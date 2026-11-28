@@ -1,0 +1,27 @@
+export const state = {
+  projects: [],
+  activeProjectKey: localStorage.getItem('ptm.activeProject') || '',
+  activeTab: localStorage.getItem('ptm.activeTab') || 'dashboard',
+  selectedTaskKey: '',
+  treeNodes: [],
+  collapsedKeys: new Set(),
+  filters: {
+    status: 'open', // open | all | todo | in_progress | blocked | done | cancelled
+    owner: '',
+    kind: '',
+    staleOnly: false,
+    readyOnly: false,
+    query: '',
+  },
+  searchResults: null,
+};
+
+export function setActiveProject(key) {
+  state.activeProjectKey = key;
+  localStorage.setItem('ptm.activeProject', key);
+}
+
+export function setActiveTab(tab) {
+  state.activeTab = tab;
+  localStorage.setItem('ptm.activeTab', tab);
+}

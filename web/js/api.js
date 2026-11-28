@@ -1,0 +1,79 @@
+async function request(method, path, body) {
+  const opts = {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+  };
+  if (body !== undefined) {
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const json = await resp.json().catch(() => ({ ok: false, error: { message: resp.statusText } }));
+  if (!resp.ok || !json.ok) {
+    const err = new Error(json?.error?.message || `HTTP ${resp.status}`);
+    err.code = json?.error?.code;
+    err.hint = json?.error?.hint;
+    throw err;
+  }
+  return json.data;
+}
+
+export const api = {
+  listProjects: () => request('GET', '/api/v1/projects'),
+  createProject: (data) => request('POST', '/api/v1/projects', data),
+  getTree: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/tree`),
+  getGraph: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/graph`),
+  getNext: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/next`),
+  getTask: (key) => request('GET', `/api/v1/tasks/${encodeURIComponent(key)}`),
+  getContext: (key) => request('GET', `/api/v1/tasks/${encodeURIComponent(key)}/context`),
+  createTask: (projKey, data) => request('POST', `/api/v1/projects/${encodeURIComponent(projKey)}/tasks`, data),
+  updateTask: (key, data) => request('PATCH', `/api/v1/tasks/${encodeURIComponent(key)}`, data),
+  deleteTask: (key, cascade = false) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}?cascade=${cascade}`),
+  startTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/start`, { ack_stale: true }),
+  doneTask: (key, body = {}) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/done`, body),
+  resolveTask: (key, resolution) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/resolve`, { resolution, by_user: true }),
+  blockTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/block`, { reason }),
+  unblockTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/unblock`, {}),
+  cancelTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/cancel`, { reason }),
+  reopenTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/reopen`, {}),
+  moveTask: (key, parent) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/move`, { parent }),
+  splitTask: (key, into, chain) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/split`, { into, chain }),
+  addComment: (key, body) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/comments`, { body }),
+  flagUpdate: (key, body) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/flag-update`, body),
+  clearUpdate: (key, body) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/clear-update`, body),
+  addDep: (key, depends_on) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/dependencies`, { depends_on }),
+  removeDep: (key, depKey) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}/dependencies/${encodeURIComponent(depKey)}`),
+  addRef: (key, to, relation_type, note) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/references`, { to, relation_type, note }),
+  removeRef: (key, to, type) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}/references?to=${encodeURIComponent(to)}&type=${encodeURIComponent(type || '')}`),
+  getUserQueue: (projKey = '') => request('GET', `/api/v1/user-queue${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  getStale: (projKey = '') => request('GET', `/api/v1/stale${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  search: (q, projKey = '') => request('GET', `/api/v1/search?q=${encodeURIComponent(q)}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
+  getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
+};
+
+export function connectSSE(onChange, onStatus) {
+  let es;
+  let retryMs = 1000;
+
+  function connect() {
+    es = new EventSource('/api/v1/events');
+    es.addEventListener('ready', () => {
+      retryMs = 1000;
+      onStatus('connected');
+    });
+    es.addEventListener('change', (e) => {
+      try {
+        onChange(JSON.parse(e.data));
+      } catch {
+        onChange({ source: 'external' });
+      }
+    });
+    es.onerror = () => {
+      onStatus('error');
+      es.close();
+      setTimeout(connect, retryMs);
+      retryMs = Math.min(retryMs * 2, 10000);
+    };
+  }
+  connect();
+  return () => es && es.close();
+}

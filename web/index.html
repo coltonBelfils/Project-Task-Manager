@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (_) {}
+  </script>
+  <title>ptm — Project Todo Manager</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Projects and Navigation">
+      <div class="brand">
+        <div class="brand-title">
+          <span class="brand-mark">ptm</span>
+          <span class="brand-sub">Todo Manager</span>
+        </div>
+        <button id="theme-toggle" class="icon-btn" type="button" title="Toggle color theme" aria-label="Toggle color theme">
+          <span class="theme-icon-light" aria-hidden="true">☀</span>
+          <span class="theme-icon-dark" aria-hidden="true">☾</span>
+        </button>
+      </div>
+
+      <nav class="nav-group" aria-label="Views">
+        <button class="nav-item" data-tab="dashboard" type="button">
+          <span>All Projects</span>
+        </button>
+        <button class="nav-item" data-tab="inbox" type="button">
+          <span>Needs You</span>
+          <span id="nav-user-badge" class="badge badge-user hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="tree" type="button">
+          <span>Task Outline</span>
+        </button>
+        <button class="nav-item" data-tab="stale" type="button">
+          <span>Needs Update</span>
+          <span id="nav-stale-badge" class="badge badge-stale hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="graph" type="button">
+          <span>Dependency Graph</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section-header">
+        <span>Projects</span>
+        <button id="btn-new-project" class="btn-xs" type="button">+ New</button>
+      </div>
+      <div id="project-list" class="project-list" role="list"></div>
+
+      <div class="sidebar-footer">
+        <div id="sse-indicator" class="sse-status" title="Live SQLite sync status">
+          <span class="sse-dot"></span>
+          <span id="sse-label">Connecting...</span>
+        </div>
+        <button id="btn-cmd-palette" class="btn-xs" type="button" title="Command Palette (Cmd+K)">⌘K</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title" class="view-title">All Projects</h1>
+          <span id="view-subtitle" class="view-subtitle"></span>
+        </div>
+        <div class="topbar-actions">
+          <div class="search-wrap">
+            <input id="global-search" type="search" placeholder="Search tasks or keys (/)..." aria-label="Search tasks">
+          </div>
+          <button id="btn-quick-add" class="btn btn-primary" type="button">+ New Task <kbd>n</kbd></button>
+        </div>
+      </header>
+
+      <section id="main-content" class="main-content" aria-live="polite"></section>
+    </main>
+
+    <aside id="inspector-drawer" class="inspector hidden" aria-label="Task Inspector">
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </div>
+
+  <!-- New Project Modal -->
+  <dialog id="dialog-project" closedby="any" aria-labelledby="dialog-project-title">
+    <form id="form-project" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-project-title">New Project</h2>
+        <button type="button" class="icon-btn" data-close-dialog="dialog-project" aria-label="Close">✕</button>
+      </div>
+      <div class="field-row">
+        <label>Project Name <input name="name" required placeholder="Lowlight"></label>
+        <label>Short Key <input name="key" required placeholder="LOW" maxlength="10" pattern="[A-Za-z][A-Za-z0-9]{1,9}"></label>
+      </div>
+      <label>Local Root Path (optional, enables cwd auto-detection)
+        <input name="root_path" placeholder="/Users/you/Developer/Lowlight">
+      </label>
+      <label>Description
+        <textarea name="description" rows="2" placeholder="Optional summary..."></textarea>
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-dialog="dialog-project">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- New Task Modal -->
+  <dialog id="dialog-task" closedby="any" aria-labelledby="dialog-task-title">
+    <form id="form-task" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-task-title">New Task</h2>
+        <button type="button" class="icon-btn" data-close-dialog="dialog-task" aria-label="Close">✕</button>
+      </div>
+      <div class="field-row">
+        <label>Project
+          <select name="project_key" id="task-modal-project" required></select>
+        </label>
+        <label>Parent Task (optional)
+          <input name="parent" id="task-modal-parent" placeholder="e.g. LOW-10">
+        </label>
+      </div>
+      <label>Title
+        <input name="title" required placeholder="Concise, atomic task title">
+      </label>
+      <div class="field-row">
+        <label>Owner
+          <select name="owner_role">
+            <option value="agent">Agent</option>
+            <option value="user">User (Decision / Manual)</option>
+          </select>
+        </label>
+        <label>Kind
+          <select name="kind">
+            <option value="task">Task</option>
+            <option value="decision">Decision</option>
+            <option value="question">Question</option>
+            <option value="bug">Bug</option>
+            <option value="chore">Chore</option>
+            <option value="epic">Epic</option>
+          </select>
+        </label>
+        <label>Priority
+          <select name="priority">
+            <option value="0">P0 - Critical</option>
+            <option value="1">P1 - High</option>
+            <option value="2" selected>P2 - Medium</option>
+            <option value="3">P3 - Low</option>
+          </select>
+        </label>
+      </div>
+      <label>Description (Markdown)
+        <textarea name="description" rows="3" placeholder="Implementation context, options, or links..."></textarea>
+      </label>
+      <label>Acceptance Criteria
+        <textarea name="acceptance_criteria" rows="2" placeholder="How an agent verifies this task is done..."></textarea>
+      </label>
+      <div class="field-row">
+        <label>File Refs (comma-separated)
+          <input name="file_refs" placeholder="internal/sema/comptime.go">
+        </label>
+        <label>Depends On (comma-separated keys)
+          <input name="depends_on" placeholder="LOW-1, LOW-2">
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-dialog="dialog-task">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Task</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Flag Needs Update Modal -->
+  <dialog id="dialog-flag-update" closedby="any" aria-labelledby="dialog-flag-title">
+    <form id="form-flag-update" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-flag-title">Flag Needs Update</h2>
+        <button type="button" class="icon-btn" data-close-dialog="dialog-flag-update" aria-label="Close">✕</button>
+      </div>
+      <p id="flag-update-preview" class="muted"></p>
+      <label>Reason (what code changed?)
+        <textarea name="reason" required rows="3" placeholder="e.g. Arena moved to std/core/arena.ll; update lowering specs"></textarea>
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" name="cascade_dependents">
+        Also flag downstream dependent tasks outside this subtree
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" name="include_done">
+        Also flag already completed subtasks
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-dialog="dialog-flag-update">Cancel</button>
+        <button type="submit" class="btn btn-warn">Flag Subtree</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Split Task Modal -->
+  <dialog id="dialog-split" closedby="any" aria-labelledby="dialog-split-title">
+    <form id="form-split" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-split-title">Split into Atomic Subtasks</h2>
+        <button type="button" class="icon-btn" data-close-dialog="dialog-split" aria-label="Close">✕</button>
+      </div>
+      <p id="split-target-label" class="muted"></p>
+      <label>Subtask Titles (one per line, at least 2)
+        <textarea name="titles" required rows="5" placeholder="Add parser AST field&#10;Update sema validation&#10;Add regression tests"></textarea>
+      </label>
+      <label class="checkbox-inline">
+        <input type="checkbox" name="chain" checked>
+        Chain subtasks sequentially (each depends on the previous)
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-dialog="dialog-split">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Subtasks</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Command Palette -->
+  <dialog id="dialog-cmd" closedby="any" aria-labelledby="dialog-cmd-title">
+    <div class="cmd-palette">
+      <div class="cmd-header">
+        <h2 id="dialog-cmd-title" class="sr-only">Command Palette</h2>
+        <input id="cmd-input" type="search" placeholder="Jump to task key, search title, or switch view..." autocomplete="off">
+        <button type="button" class="icon-btn" data-close-dialog="dialog-cmd" aria-label="Close">✕</button>
+      </div>
+      <div id="cmd-results" class="cmd-results"></div>
+    </div>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

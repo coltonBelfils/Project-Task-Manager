@@ -208,3 +208,52 @@ func TestSplitTaskAndComments(t *testing.T) {
 		t.Fatalf("expected 1 comment, got %d", len(detail.Comments))
 	}
 }
+
+func TestTaskDifficultyLifecycleAndFilters(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "LOW", Name: "Lowlight"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject invalid difficulty on create.
+	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Bad", Difficulty: "bogus"}); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected validation error on invalid difficulty, got %v", err)
+	}
+
+	t1, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Rename var", Difficulty: "TRIVIAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t1.Difficulty != model.DifficultyTrivial {
+		t.Fatalf("expected normalized difficulty trivial, got %q", t1.Difficulty)
+	}
+
+	t2, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Rewrite backend", Difficulty: model.DifficultyExpert})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Filter via ListTasks and GetReady.
+	dExpert := model.DifficultyExpert
+	list, err := s.ListTasks(ctx, ListTasksFilter{ProjectKey: "LOW", Difficulty: &dExpert})
+	if err != nil || len(list) != 1 || list[0].Key != t2.Key {
+		t.Fatalf("ListTasks difficulty filter failed: err=%v list=%+v", err, list)
+	}
+	ready, err := s.GetReady(ctx, ReadyOptions{ProjectKey: "LOW", Difficulty: &dExpert})
+	if err != nil || len(ready) != 1 || ready[0].Key != t2.Key {
+		t.Fatalf("GetReady difficulty filter failed: err=%v ready=%+v", err, ready)
+	}
+
+	// Update and clear with "none".
+	dHard := model.DifficultyHard
+	updated, err := s.UpdateTask(ctx, "LOW", t1.Key, UpdateTaskInput{Difficulty: &dHard})
+	if err != nil || updated.Difficulty != model.DifficultyHard {
+		t.Fatalf("UpdateTask difficulty failed: err=%v updated=%+v", err, updated)
+	}
+	dClear := model.Difficulty("none")
+	cleared, err := s.UpdateTask(ctx, "LOW", t1.Key, UpdateTaskInput{Difficulty: &dClear})
+	if err != nil || cleared.Difficulty != "" {
+		t.Fatalf("UpdateTask clear difficulty failed: err=%v cleared=%+v", err, cleared)
+	}
+}

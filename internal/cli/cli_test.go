@@ -115,12 +115,43 @@ func TestCLIWorkflowAndGuardrails(t *testing.T) {
 		t.Fatalf("guide --topic user-tasks failed: code=%d raw=%s", code, raw)
 	}
 	code, env, raw = runCLI(t, dbPath, "schema")
-	if code != model.ExitOK || !env.OK || !strings.Contains(string(env.Data), "exit_codes") {
+	if code != model.ExitOK || !env.OK || !strings.Contains(string(env.Data), "exit_codes") || !strings.Contains(string(env.Data), `"difficulty"`) {
 		t.Fatalf("schema failed: code=%d raw=%s", code, raw)
 	}
 	code, _, raw = runCLI(t, dbPath, "init-agent-docs", "--format", "agents-md")
 	if code != model.ExitOK || !strings.Contains(raw, "ptm next --json") {
 		t.Fatalf("init-agent-docs failed: code=%d raw=%s", code, raw)
+	}
+	// Difficulty add, filter (list & ready), update, and clear.
+	code, env, raw = runCLI(t, dbPath, "--json", "add", "Hard compiler task", "--difficulty", "hard")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("add --difficulty failed: code=%d raw=%s", code, raw)
+	}
+	var hardTask model.Task
+	_ = json.Unmarshal(env.Data, &hardTask)
+	if hardTask.Difficulty != model.DifficultyHard {
+		t.Fatalf("expected difficulty=hard, got %q", hardTask.Difficulty)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "list", "--difficulty", "hard")
+	if code != model.ExitOK || !env.OK || !strings.Contains(string(env.Data), hardTask.Key) {
+		t.Fatalf("list --difficulty failed: code=%d raw=%s", code, raw)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "ready", "--difficulty", "hard")
+	if code != model.ExitOK || !env.OK || !strings.Contains(string(env.Data), hardTask.Key) {
+		t.Fatalf("ready --difficulty failed: code=%d raw=%s", code, raw)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "update", hardTask.Key, "--difficulty", "none")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("update --difficulty none failed: code=%d raw=%s", code, raw)
+	}
+	var clearedTask model.Task
+	_ = json.Unmarshal(env.Data, &clearedTask)
+	if clearedTask.Difficulty != "" {
+		t.Fatalf("expected cleared difficulty '', got %q", clearedTask.Difficulty)
+	}
+	code, _, _ = runCLI(t, dbPath, "--json", "add", "Bad diff", "--difficulty", "impossible")
+	if code != model.ExitValidation {
+		t.Fatalf("expected ExitValidation(2) for invalid difficulty, got %d", code)
 	}
 	// Not found exit code 3.
 	code, _, _ = runCLI(t, dbPath, "--json", "show", "LOW-9999")

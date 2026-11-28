@@ -50,7 +50,7 @@ func (a *App) newNextCmd() *cobra.Command {
 }
 
 func (a *App) newReadyCmd() *cobra.Command {
-	var ownerStr, underRef string
+	var ownerStr, underRef, diffStr string
 	var includeStale, includeComposite bool
 
 	cmd := &cobra.Command{
@@ -84,6 +84,13 @@ func (a *App) newReadyCmd() *cobra.Command {
 				}
 				opts.OwnerRole = &o
 			}
+			if cmd.Flags().Changed("difficulty") {
+				d, err := model.NormalizeDifficulty(diffStr)
+				if err != nil {
+					return err
+				}
+				opts.Difficulty = &d
+			}
 			tasks, err := st.GetReady(cmd.Context(), opts)
 			if err != nil {
 				return err
@@ -96,6 +103,7 @@ func (a *App) newReadyCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&ownerStr, "for", "", "Filter by owner: agent|user")
+	cmd.Flags().StringVar(&diffStr, "difficulty", "", "Filter by difficulty: trivial|easy|medium|hard|expert|none")
 	cmd.Flags().StringVar(&underRef, "under", "", "Restrict to descendants under a parent task key")
 	cmd.Flags().BoolVar(&includeStale, "include-stale", false, "Include tasks flagged needs_update")
 	cmd.Flags().BoolVar(&includeComposite, "include-parents", false, "Include composite parent tasks")

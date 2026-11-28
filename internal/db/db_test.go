@@ -45,8 +45,40 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("expected 1 migration applied, got %d", count)
+	if count != 2 {
+		t.Fatalf("expected 2 migrations applied, got %d", count)
+	}
+}
+
+func TestDifficultyColumnConstraint(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := Open(filepath.Join(dir, "diff.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer conn.Close()
+
+	now := "2026-11-28T00:00:00Z"
+	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('LOW', 'lowlight', 'Lowlight', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`
+		INSERT INTO tasks(project_id, task_num, key, title, created_at, updated_at)
+		VALUES (1, 1, 'LOW-1', 'Default difficulty', ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert default difficulty: %v", err)
+	}
+	var diff string
+	if err := conn.QueryRow(`SELECT difficulty FROM tasks WHERE key = 'LOW-1'`).Scan(&diff); err != nil {
+		t.Fatal(err)
+	}
+	if diff != "" {
+		t.Fatalf("expected empty default difficulty, got %q", diff)
+	}
+
+	if _, err := conn.Exec(`
+		INSERT INTO tasks(project_id, task_num, key, title, difficulty, created_at, updated_at)
+		VALUES (1, 2, 'LOW-2', 'Invalid difficulty', 'impossible', ?, ?)`, now, now); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid difficulty")
 	}
 }
 

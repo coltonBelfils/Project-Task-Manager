@@ -5,7 +5,7 @@
 ## Key Features
 
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project.
-- **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
+- **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks.
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by CLI guardrails so agents present them to the user and record answers with `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).

@@ -112,6 +112,7 @@ Keep every leaf task **as atomic as possible**—ideally one focused change veri
 - Write an imperative `title` ("Fix NaN != handling in emitBinaryOp", not "LLVM work").
 - Fill `--accept` (`acceptance_criteria`) with the exact test or command proving completion.
 - Attach exact file/symbol pointers with `--files "internal/codegen/llvmgen.go:emitBinaryOp"`.
+- Optionally set `--difficulty trivial|easy|medium|hard|expert` when creating/updating tasks, and filter with `ptm ready --difficulty ...` or `ptm list --difficulty ...` to match tasks to the right effort level (pass `--difficulty none` on `update` to clear).
 - If a leaf has >5 files or multiple independent deliverables, split it with `ptm split <id> --into ... [--chain]`.
 - Run `ptm lint` periodically to catch oversized leaves, cancelled dependencies, and empty user decisions.
 

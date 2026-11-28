@@ -11,7 +11,7 @@ import (
 )
 
 func (a *App) newAddCmd() *cobra.Command {
-	var desc, accept, kindStr, ownerStr, parentRef string
+	var desc, accept, kindStr, ownerStr, parentRef, diffStr string
 	var priority int
 	var files, tags, deps []string
 
@@ -38,6 +38,10 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 			}
 			role, name := a.actor()
 			prio := model.Priority(priority)
+			diff, err := model.NormalizeDifficulty(diffStr)
+			if err != nil {
+				return err
+			}
 			t, err := st.CreateTask(cmd.Context(), store.CreateTaskInput{
 				ProjectKey:         projKey,
 				ParentRef:          parentRef,
@@ -47,6 +51,7 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 				Kind:               model.Kind(kindStr),
 				OwnerRole:          model.OwnerRole(ownerStr),
 				Priority:           &prio,
+				Difficulty:         diff,
 				FileRefs:           files,
 				Tags:               tags,
 				DependsOn:          deps,
@@ -69,6 +74,7 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 	cmd.Flags().StringVar(&kindStr, "kind", "task", "Task kind: task|decision|question|bug|chore|epic")
 	cmd.Flags().StringVar(&ownerStr, "for", "agent", "Owner role: agent|user")
 	cmd.Flags().IntVar(&priority, "priority", 2, "Priority: 0 (critical), 1 (high), 2 (medium), 3 (low)")
+	cmd.Flags().StringVar(&diffStr, "difficulty", "", "Estimated difficulty: trivial|easy|medium|hard|expert")
 	cmd.Flags().StringVar(&parentRef, "parent", "", "Parent task key or number (makes this a subtask)")
 	cmd.Flags().StringSliceVar(&files, "files", nil, "Relevant file/symbol references (repeatable or comma-separated)")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Tags (repeatable or comma-separated)")
@@ -130,7 +136,7 @@ bidirectional references, and comments.`,
 }
 
 func (a *App) newListCmd() *cobra.Command {
-	var statusStr, ownerStr, kindStr, parentRef, tag string
+	var statusStr, ownerStr, kindStr, parentRef, tag, diffStr string
 	var priority int
 	var topLevel, needsUpdate, noStale, readyOnly, blockedOnly, leavesOnly bool
 
@@ -191,6 +197,13 @@ func (a *App) newListCmd() *cobra.Command {
 				}
 				f.Priority = &p
 			}
+			if cmd.Flags().Changed("difficulty") {
+				d, err := model.NormalizeDifficulty(diffStr)
+				if err != nil {
+					return err
+				}
+				f.Difficulty = &d
+			}
 			if needsUpdate {
 				v := true
 				f.NeedsUpdate = &v
@@ -215,6 +228,7 @@ func (a *App) newListCmd() *cobra.Command {
 	cmd.Flags().StringVar(&ownerStr, "for", "", "Filter by owner: agent|user")
 	cmd.Flags().StringVar(&kindStr, "kind", "", "Filter by kind: task|decision|question|bug|chore|epic")
 	cmd.Flags().IntVar(&priority, "priority", 2, "Filter by priority (0-3)")
+	cmd.Flags().StringVar(&diffStr, "difficulty", "", "Filter by difficulty: trivial|easy|medium|hard|expert|none")
 	cmd.Flags().StringVar(&parentRef, "parent", "", "Filter by direct parent task key")
 	cmd.Flags().BoolVar(&topLevel, "top", false, "Only top-level tasks (no parent)")
 	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag name")
@@ -263,7 +277,7 @@ func (a *App) newTreeCmd() *cobra.Command {
 }
 
 func (a *App) newUpdateCmd() *cobra.Command {
-	var title, desc, accept, kindStr, ownerStr, resolution string
+	var title, desc, accept, kindStr, ownerStr, resolution, diffStr string
 	var priority int
 	var expectedVer int64
 	var files, tags []string
@@ -307,6 +321,13 @@ func (a *App) newUpdateCmd() *cobra.Command {
 				p := model.Priority(priority)
 				in.Priority = &p
 			}
+			if cmd.Flags().Changed("difficulty") {
+				d, err := model.NormalizeDifficulty(diffStr)
+				if err != nil {
+					return err
+				}
+				in.Difficulty = &d
+			}
 			if cmd.Flags().Changed("files") {
 				in.FileRefs = &files
 			}
@@ -338,6 +359,7 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&kindStr, "kind", "", "New kind: task|decision|question|bug|chore|epic")
 	cmd.Flags().StringVar(&ownerStr, "for", "", "New owner: agent|user")
 	cmd.Flags().IntVar(&priority, "priority", 2, "New priority (0-3)")
+	cmd.Flags().StringVar(&diffStr, "difficulty", "", "New difficulty: trivial|easy|medium|hard|expert|none")
 	cmd.Flags().StringSliceVar(&files, "files", nil, "Replace file references")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Replace tags")
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Update resolution text")

@@ -46,6 +46,14 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 			f.Priority = &p
 		}
 	}
+	if v := q.Get("difficulty"); v != "" {
+		d, err := model.NormalizeDifficulty(v)
+		if err != nil {
+			writeAppError(w, err)
+			return
+		}
+		f.Difficulty = &d
+	}
 
 	tasks, err := s.store.ListTasks(r.Context(), f)
 	if err != nil {

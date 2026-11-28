@@ -18,9 +18,10 @@ type CreateTaskInput struct {
 	Description        string          `json:"description,omitempty"`
 	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"`
 	Kind               model.Kind      `json:"kind,omitempty"`
-	OwnerRole          model.OwnerRole `json:"owner_role,omitempty"`
-	Priority           *model.Priority `json:"priority,omitempty"`
-	FileRefs           []string        `json:"file_refs,omitempty"`
+	OwnerRole          model.OwnerRole  `json:"owner_role,omitempty"`
+	Priority           *model.Priority  `json:"priority,omitempty"`
+	Difficulty         model.Difficulty `json:"difficulty,omitempty"`
+	FileRefs           []string         `json:"file_refs,omitempty"`
 	Tags               []string        `json:"tags,omitempty"`
 	DependsOn          []string        `json:"depends_on,omitempty"`
 	SortOrder          *float64        `json:"sort_order,omitempty"`
@@ -34,9 +35,10 @@ type UpdateTaskInput struct {
 	Description        *string          `json:"description,omitempty"`
 	AcceptanceCriteria *string          `json:"acceptance_criteria,omitempty"`
 	Kind               *model.Kind      `json:"kind,omitempty"`
-	OwnerRole          *model.OwnerRole `json:"owner_role,omitempty"`
-	Priority           *model.Priority  `json:"priority,omitempty"`
-	FileRefs           *[]string        `json:"file_refs,omitempty"`
+	OwnerRole          *model.OwnerRole  `json:"owner_role,omitempty"`
+	Priority           *model.Priority   `json:"priority,omitempty"`
+	Difficulty         *model.Difficulty `json:"difficulty,omitempty"`
+	FileRefs           *[]string         `json:"file_refs,omitempty"`
 	Tags               *[]string        `json:"tags,omitempty"`
 	Resolution         *string          `json:"resolution,omitempty"`
 	SortOrder          *float64         `json:"sort_order,omitempty"`
@@ -61,6 +63,7 @@ type ListTasksFilter struct {
 	BlockedOnly bool
 	LeavesOnly  bool
 	Priority    *model.Priority
+	Difficulty  *model.Difficulty
 }
 
 // CreateTask creates a new task (and optional tags/dependencies), reopening any done ancestors.
@@ -90,11 +93,15 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 	if !prio.Valid() {
 		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", prio), "Priority must be 0 (critical), 1 (high), 2 (medium), or 3 (low).")
 	}
+	diff, err := model.NormalizeDifficulty(string(in.Difficulty))
+	if err != nil {
+		return model.Task{}, err
+	}
 
 	actorRole, actorName := normalizeActor(in.ActorRole, in.ActorName)
 
 	var outKey string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		var proj model.Project
 		var parentID any
 		var parentTask *model.Task
@@ -152,10 +159,10 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO tasks(
 				project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-				kind, status, owner_role, priority, file_refs, sort_order, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, 1, ?, ?)
+				kind, status, owner_role, priority, difficulty, file_refs, sort_order, version, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, 1, ?, ?)
 		`, proj.ID, taskNum, key, parentID, title, strings.TrimSpace(in.Description),
-			strings.TrimSpace(in.AcceptanceCriteria), string(kind), string(owner), int(prio),
+			strings.TrimSpace(in.AcceptanceCriteria), string(kind), string(owner), int(prio), string(diff),
 			marshalFileRefs(in.FileRefs), sortOrder, now, now)
 		if err != nil {
 			return err
@@ -194,10 +201,11 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 		}
 
 		if err := logActivityTx(ctx, tx, proj.ID, &taskID, actorRole, actorName, "task_created", map[string]any{
-			"key":   key,
-			"title": title,
-			"owner": owner,
-			"kind":  kind,
+			"key":        key,
+			"title":      title,
+			"owner":      owner,
+			"kind":       kind,
+			"difficulty": diff,
 		}); err != nil {
 			return err
 		}
@@ -312,6 +320,10 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 		if f.Priority != nil {
 			where = append(where, "t.priority = ?")
 			args = append(args, int(*f.Priority))
+		}
+		if f.Difficulty != nil {
+			where = append(where, "t.difficulty = ?")
+			args = append(args, string(*f.Difficulty))
 		}
 		if f.NeedsUpdate != nil {
 			if *f.NeedsUpdate {
@@ -500,6 +512,13 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 			}
 			t.Priority = *in.Priority
 		}
+		if in.Difficulty != nil {
+			d, err := model.NormalizeDifficulty(string(*in.Difficulty))
+			if err != nil {
+				return err
+			}
+			t.Difficulty = d
+		}
 		if in.FileRefs != nil {
 			t.FileRefs = *in.FileRefs
 		}
@@ -538,13 +557,13 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			SET title = ?, description = ?, acceptance_criteria = ?, kind = ?, owner_role = ?,
-			    priority = ?, file_refs = ?, resolution = ?, sort_order = ?,
+			    priority = ?, difficulty = ?, file_refs = ?, resolution = ?, sort_order = ?,
 			    needs_update = ?, needs_update_source = ?, needs_update_origin_id = ?,
 			    needs_update_reason = ?, needs_update_at = ?,
 			    version = version + 1, updated_at = ?
 			WHERE id = ?
 		`, t.Title, t.Description, t.AcceptanceCriteria, string(t.Kind), string(t.OwnerRole),
-			int(t.Priority), marshalFileRefs(t.FileRefs), t.Resolution, t.SortOrder,
+			int(t.Priority), string(t.Difficulty), marshalFileRefs(t.FileRefs), t.Resolution, t.SortOrder,
 			needsUpdateInt, staleSrc, originID, t.NeedsUpdateReason, staleAt,
 			now, t.ID); err != nil {
 			return err
@@ -1388,7 +1407,7 @@ func getDescendantIDsTx(ctx context.Context, tx *sql.Tx, rootID int64, includeTe
 
 func loadDirectDependenciesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.TaskRef, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.resolution
+		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty, d.resolution
 		FROM task_dependencies td
 		JOIN tasks d ON d.id = td.depends_on_id
 		WHERE td.task_id = ?
@@ -1401,15 +1420,16 @@ func loadDirectDependenciesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]
 	out := []model.TaskRef{}
 	for rows.Next() {
 		var r model.TaskRef
-		var st, own, knd string
+		var st, own, knd, diff string
 		var prio int
-		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio, &r.Resolution); err != nil {
+		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio, &diff, &r.Resolution); err != nil {
 			return nil, err
 		}
 		r.Status = model.Status(st)
 		r.OwnerRole = model.OwnerRole(own)
 		r.Kind = model.Kind(knd)
 		r.Priority = model.Priority(prio)
+		r.Difficulty = model.Difficulty(diff)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1417,7 +1437,7 @@ func loadDirectDependenciesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]
 
 func loadDirectDependentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.TaskRef, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.resolution
+		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty, d.resolution
 		FROM task_dependencies td
 		JOIN tasks d ON d.id = td.task_id
 		WHERE td.depends_on_id = ?
@@ -1430,15 +1450,16 @@ func loadDirectDependentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]mo
 	out := []model.TaskRef{}
 	for rows.Next() {
 		var r model.TaskRef
-		var st, own, knd string
+		var st, own, knd, diff string
 		var prio int
-		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio, &r.Resolution); err != nil {
+		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio, &diff, &r.Resolution); err != nil {
 			return nil, err
 		}
 		r.Status = model.Status(st)
 		r.OwnerRole = model.OwnerRole(own)
 		r.Kind = model.Kind(knd)
 		r.Priority = model.Priority(prio)
+		r.Difficulty = model.Difficulty(diff)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -1562,13 +1583,14 @@ func findNewlyUnblockedTx(ctx context.Context, tx *sql.Tx, completedIDs []int64)
 	for _, t := range allTasks {
 		if candidateSet[t.ID] && t.EffectiveState == model.EffectiveReady {
 			out = append(out, model.TaskRef{
-				ID:        t.ID,
-				Key:       t.Key,
-				Title:     t.Title,
-				Status:    t.Status,
-				OwnerRole: t.OwnerRole,
-				Kind:      t.Kind,
-				Priority:  t.Priority,
+				ID:         t.ID,
+				Key:        t.Key,
+				Title:      t.Title,
+				Status:     t.Status,
+				OwnerRole:  t.OwnerRole,
+				Kind:       t.Kind,
+				Priority:   t.Priority,
+				Difficulty: t.Difficulty,
 			})
 		}
 	}
@@ -1588,7 +1610,7 @@ func findImpactedDependentsForSetTx(ctx context.Context, tx *sql.Tx, rootSet []i
 		args[i] = id
 	}
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
-		SELECT DISTINCT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority
+		SELECT DISTINCT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty
 		FROM task_dependencies td
 		JOIN tasks d ON d.id = td.task_id
 		WHERE td.depends_on_id IN (%s) AND d.status NOT IN ('done', 'cancelled')
@@ -1601,9 +1623,9 @@ func findImpactedDependentsForSetTx(ctx context.Context, tx *sql.Tx, rootSet []i
 	var out []model.TaskRef
 	for rows.Next() {
 		var r model.TaskRef
-		var st, own, knd string
+		var st, own, knd, diff string
 		var prio int
-		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio); err != nil {
+		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &st, &own, &knd, &prio, &diff); err != nil {
 			return nil, err
 		}
 		if inSet[r.ID] {
@@ -1613,6 +1635,7 @@ func findImpactedDependentsForSetTx(ctx context.Context, tx *sql.Tx, rootSet []i
 		r.OwnerRole = model.OwnerRole(own)
 		r.Kind = model.Kind(knd)
 		r.Priority = model.Priority(prio)
+		r.Difficulty = model.Difficulty(diff)
 		out = append(out, r)
 	}
 	return out, rows.Err()

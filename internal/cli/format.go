@@ -36,6 +36,9 @@ func formatTaskBadges(t model.Task) string {
 		badges = append(badges, "["+strings.ToUpper(string(t.Kind))+"]")
 	}
 	badges = append(badges, fmt.Sprintf("[P%d]", t.Priority))
+	if t.Difficulty != "" {
+		badges = append(badges, "[diff:"+string(t.Difficulty)+"]")
+	}
 	if !t.IsLeaf {
 		badges = append(badges, fmt.Sprintf("(%d/%d)", t.ChildrenDone, t.ChildrenTotal))
 	}
@@ -117,8 +120,12 @@ func (a *App) renderTree(nodes []*model.TaskNode) {
 func (a *App) renderTaskDetail(d model.TaskDetail) {
 	t := d.Task
 	fmt.Fprintf(a.Out, "%s %s — %s\n", statusIcon(t.Status), t.Key, t.Title)
-	fmt.Fprintf(a.Out, "Project: %s | State: %s (effective: %s) | Owner: %s | Kind: %s | Priority: %s | Version: %d\n",
+	fmt.Fprintf(a.Out, "Project: %s | State: %s (effective: %s) | Owner: %s | Kind: %s | Priority: %s | Version: %d",
 		t.ProjectKey, t.Status, t.EffectiveState, t.OwnerRole, t.Kind, t.Priority.Label(), t.Version)
+	if t.Difficulty != "" {
+		fmt.Fprintf(a.Out, " | Difficulty: %s", t.Difficulty)
+	}
+	fmt.Fprintln(a.Out)
 	if t.ParentKey != "" {
 		fmt.Fprintf(a.Out, "Parent: %s\n", t.ParentKey)
 	}
@@ -194,8 +201,12 @@ func (a *App) renderContextDossier(c model.ContextDossier) {
 	t := c.Task
 	fmt.Fprintf(a.Out, "=== CONTEXT: %s (%s) ===\n", t.Key, c.Project.Name)
 	fmt.Fprintf(a.Out, "%s %s\n", statusIcon(t.Status), t.Title)
-	fmt.Fprintf(a.Out, "State: %s | Owner: %s | Kind: %s | Priority: %s | Leaf: %v\n",
+	fmt.Fprintf(a.Out, "State: %s | Owner: %s | Kind: %s | Priority: %s | Leaf: %v",
 		t.EffectiveState, t.OwnerRole, t.Kind, t.Priority.Label(), t.IsLeaf)
+	if t.Difficulty != "" {
+		fmt.Fprintf(a.Out, " | Difficulty: %s", t.Difficulty)
+	}
+	fmt.Fprintln(a.Out)
 	if len(c.Ancestors) > 0 {
 		var chain []string
 		for _, anc := range c.Ancestors {

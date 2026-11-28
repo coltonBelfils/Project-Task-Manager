@@ -79,9 +79,30 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 	resp, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/projects/LOW/tasks", map[string]any{
 		"title":      "Implement ABI",
 		"depends_on": []string{"LOW-1"},
+		"difficulty": "hard",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create task 2 failed: %d", resp.StatusCode)
+	}
+
+	// Filter by difficulty and patch difficulty.
+	resp, out = doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/projects/LOW/tasks?difficulty=hard", nil)
+	if resp.StatusCode != http.StatusOK || out["ok"] != true {
+		t.Fatalf("filter by difficulty failed: %d %v", resp.StatusCode, out)
+	}
+	items, _ := out["data"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 hard task, got %v", out["data"])
+	}
+	resp, out = doJSON(t, client, http.MethodPatch, ts.URL+"/api/v1/tasks/LOW-2", map[string]any{
+		"difficulty": "expert",
+	})
+	if resp.StatusCode != http.StatusOK || out["ok"] != true {
+		t.Fatalf("patch difficulty failed: %d %v", resp.StatusCode, out)
+	}
+	patched, _ := out["data"].(map[string]any)
+	if patched["difficulty"] != "expert" {
+		t.Fatalf("expected patched difficulty=expert, got %v", patched["difficulty"])
 	}
 
 	// 3. Cycle check returns 409 Conflict.

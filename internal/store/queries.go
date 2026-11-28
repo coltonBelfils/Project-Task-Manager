@@ -13,11 +13,12 @@ import (
 
 // ReadyOptions filters actionable leaf tasks.
 type ReadyOptions struct {
-	ProjectKey   string
-	AllProjects  bool
-	OwnerRole    *model.OwnerRole
-	UnderRef     string
-	IncludeStale bool
+	ProjectKey       string
+	AllProjects      bool
+	OwnerRole        *model.OwnerRole
+	Difficulty       *model.Difficulty
+	UnderRef         string
+	IncludeStale     bool
 	IncludeComposite bool
 }
 
@@ -42,6 +43,10 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 		if opts.OwnerRole != nil {
 			where = append(where, "t.owner_role = ?")
 			args = append(args, string(*opts.OwnerRole))
+		}
+		if opts.Difficulty != nil {
+			where = append(where, "t.difficulty = ?")
+			args = append(args, string(*opts.Difficulty))
 		}
 
 		var underSet map[int64]bool
@@ -194,13 +199,14 @@ func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf,
 			queue = append(queue, cur)
 			if cur != startID {
 				refs = append(refs, model.TaskRef{
-					ID:        lt.id,
-					Key:       lt.key,
-					Title:     lt.title,
-					Status:    lt.status,
-					OwnerRole: lt.ownerRole,
-					Kind:      lt.kind,
-					Priority:  lt.priority,
+					ID:         lt.id,
+					Key:        lt.key,
+					Title:      lt.title,
+					Status:     lt.status,
+					OwnerRole:  lt.ownerRole,
+					Kind:       lt.kind,
+					Priority:   lt.priority,
+					Difficulty: lt.difficulty,
 				})
 			}
 			for _, cid := range childrenOf[cur] {
@@ -338,6 +344,7 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 				OwnerRole:  anc.OwnerRole,
 				Kind:       anc.Kind,
 				Priority:   anc.Priority,
+				Difficulty: anc.Difficulty,
 				Resolution: anc.Resolution,
 			})
 			curParent = anc.ParentID

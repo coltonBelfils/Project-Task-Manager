@@ -132,6 +132,9 @@ export function makeTaskBadges(task) {
     badges.push(el('span', { class: 'badge badge-neutral', text: task.kind }));
   }
   badges.push(el('span', { class: 'badge badge-neutral', text: `P${task.priority}` }));
+  if (task.difficulty) {
+    badges.push(el('span', { class: `badge badge-diff-${task.difficulty}`, text: task.difficulty }));
+  }
   if (task.needs_update) {
     badges.push(el('span', {
       class: 'badge badge-stale',

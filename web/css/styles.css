@@ -231,6 +231,11 @@ kbd {
 .badge-wip { background: var(--wip-soft); color: var(--wip-color); }
 .badge-blocked { background: var(--danger-soft); color: var(--danger-color); }
 .badge-neutral { background: var(--bg-subtle); color: var(--text-muted); }
+.badge-diff-trivial { background: light-dark(#e2e8f0, rgba(148, 163, 184, 0.16)); color: light-dark(#475569, #cbd5e1); }
+.badge-diff-easy { background: light-dark(#dcfce7, rgba(74, 222, 128, 0.16)); color: light-dark(#166534, #86efac); }
+.badge-diff-medium { background: light-dark(#fef9c3, rgba(250, 204, 21, 0.16)); color: light-dark(#854d0e, #fde047); }
+.badge-diff-hard { background: light-dark(#ffedd5, rgba(251, 146, 60, 0.16)); color: light-dark(#9a3412, #fdba74); }
+.badge-diff-expert { background: light-dark(#fee2e2, rgba(248, 113, 113, 0.16)); color: light-dark(#991b1b, #fca5a5); }
 
 /* Cards & Grid */
 .card-grid {

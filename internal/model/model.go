@@ -98,6 +98,55 @@ func (p Priority) Label() string {
 	}
 }
 
+// Difficulty estimates the complexity/effort of a task (optional; "" means unset).
+type Difficulty string
+
+const (
+	DifficultyNone    Difficulty = ""
+	DifficultyTrivial Difficulty = "trivial"
+	DifficultyEasy    Difficulty = "easy"
+	DifficultyMedium  Difficulty = "medium"
+	DifficultyHard    Difficulty = "hard"
+	DifficultyExpert  Difficulty = "expert"
+)
+
+var ValidDifficulties = []Difficulty{
+	DifficultyTrivial,
+	DifficultyEasy,
+	DifficultyMedium,
+	DifficultyHard,
+	DifficultyExpert,
+}
+
+func (d Difficulty) Valid() bool {
+	if d == DifficultyNone {
+		return true
+	}
+	for _, v := range ValidDifficulties {
+		if d == v {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeDifficulty trims/lowercases raw difficulty strings ("none" maps to "").
+func NormalizeDifficulty(raw string) (Difficulty, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "none" {
+		return DifficultyNone, nil
+	}
+	d := Difficulty(s)
+	if !d.Valid() {
+		return "", NewAppError(
+			ErrCodeValidation,
+			fmt.Sprintf("invalid difficulty %q", raw),
+			"Valid difficulties: trivial, easy, medium, hard, expert (or none to clear).",
+		)
+	}
+	return d, nil
+}
+
 // RelationType classifies non-blocking references between tasks.
 type RelationType string
 
@@ -221,6 +270,7 @@ type Task struct {
 	Status              Status      `json:"status"`
 	OwnerRole           OwnerRole   `json:"owner_role"`
 	Priority            Priority    `json:"priority"`
+	Difficulty          Difficulty  `json:"difficulty,omitempty"`
 	FileRefs            []string    `json:"file_refs"`
 	Resolution          string      `json:"resolution"`
 	BlockedReason       string      `json:"blocked_reason"`
@@ -254,9 +304,10 @@ type TaskRef struct {
 	Title      string    `json:"title"`
 	Status     Status    `json:"status"`
 	OwnerRole  OwnerRole `json:"owner_role"`
-	Kind       Kind      `json:"kind"`
-	Priority   Priority  `json:"priority"`
-	Resolution string    `json:"resolution,omitempty"`
+	Kind       Kind       `json:"kind"`
+	Priority   Priority   `json:"priority"`
+	Difficulty Difficulty `json:"difficulty,omitempty"`
+	Resolution string     `json:"resolution,omitempty"`
 	Inherited  bool      `json:"inherited,omitempty"`
 	ViaKey     string    `json:"via_key,omitempty"`
 }
@@ -398,6 +449,7 @@ type GraphNode struct {
 	OwnerRole     OwnerRole      `json:"owner_role"`
 	Kind          Kind           `json:"kind"`
 	Priority      Priority       `json:"priority"`
+	Difficulty    Difficulty     `json:"difficulty,omitempty"`
 	IsLeaf        bool           `json:"is_leaf"`
 	NeedsUpdate   bool           `json:"needs_update"`
 	ParentKey     string         `json:"parent_key,omitempty"`

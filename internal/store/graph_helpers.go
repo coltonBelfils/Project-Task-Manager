@@ -17,6 +17,7 @@ type lightTask struct {
 	ownerRole   model.OwnerRole
 	kind        model.Kind
 	priority    model.Priority
+	difficulty  model.Difficulty
 	parentID    *int64
 	needsUpdate bool
 	resolution  string
@@ -24,7 +25,7 @@ type lightTask struct {
 
 func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, map[int64][]int64, map[int64][]int64, map[int64][]int64, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, key, title, status, owner_role, kind, priority, parent_id, needs_update, resolution
+		SELECT id, key, title, status, owner_role, kind, priority, difficulty, parent_id, needs_update, resolution
 		FROM tasks
 	`)
 	if err != nil {
@@ -38,15 +39,16 @@ func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, 
 		var lt lightTask
 		var parentID sql.NullInt64
 		var nu int
-		var st, own, knd string
+		var st, own, knd, diff string
 		var prio int
-		if err := rows.Scan(&lt.id, &lt.key, &lt.title, &st, &own, &knd, &prio, &parentID, &nu, &lt.resolution); err != nil {
+		if err := rows.Scan(&lt.id, &lt.key, &lt.title, &st, &own, &knd, &prio, &diff, &parentID, &nu, &lt.resolution); err != nil {
 			return nil, nil, nil, nil, err
 		}
 		lt.status = model.Status(st)
 		lt.ownerRole = model.OwnerRole(own)
 		lt.kind = model.Kind(knd)
 		lt.priority = model.Priority(prio)
+		lt.difficulty = model.Difficulty(diff)
 		lt.needsUpdate = nu != 0
 		if parentID.Valid {
 			v := parentID.Int64
@@ -139,14 +141,15 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 				}
 				seenBlocker[depID] = struct{}{}
 				ref := model.TaskRef{
-					ID:        dep.id,
-					Key:       dep.key,
-					Title:     dep.title,
-					Status:    dep.status,
-					OwnerRole: dep.ownerRole,
-					Kind:      dep.kind,
-					Priority:  dep.priority,
-					Inherited: depth > 0,
+					ID:         dep.id,
+					Key:        dep.key,
+					Title:      dep.title,
+					Status:     dep.status,
+					OwnerRole:  dep.ownerRole,
+					Kind:       dep.kind,
+					Priority:   dep.priority,
+					Difficulty: dep.difficulty,
+					Inherited:  depth > 0,
 				}
 				if depth > 0 {
 					ref.ViaKey = cur.key

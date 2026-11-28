@@ -9,6 +9,7 @@ export const state = {
     status: 'open', // open | all | todo | in_progress | blocked | done | cancelled
     owner: '',
     kind: '',
+    difficulty: '',
     staleOnly: false,
     readyOnly: false,
     query: '',

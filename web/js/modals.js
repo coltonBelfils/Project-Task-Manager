@@ -49,6 +49,7 @@ export function initModals(state, cb) {
         owner_role: fd.get('owner_role'),
         kind: fd.get('kind'),
         priority: Number(fd.get('priority')),
+        difficulty: fd.get('difficulty') || '',
         description: fd.get('description'),
         acceptance_criteria: fd.get('acceptance_criteria'),
         file_refs: files,

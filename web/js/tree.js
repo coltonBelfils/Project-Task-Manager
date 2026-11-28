@@ -27,12 +27,21 @@ export async function renderTreeView(container, state, cb) {
     el('option', { value: 'agent', text: 'Agent only', selected: state.filters.owner === 'agent' }),
     el('option', { value: 'user', text: 'User only', selected: state.filters.owner === 'user' }),
   ]);
+  const diffSel = el('select', { 'aria-label': 'Difficulty filter', onChange: (e) => { state.filters.difficulty = e.target.value; drawList(); } }, [
+    el('option', { value: '', text: 'All difficulties', selected: state.filters.difficulty === '' }),
+    el('option', { value: 'trivial', text: 'Trivial', selected: state.filters.difficulty === 'trivial' }),
+    el('option', { value: 'easy', text: 'Easy', selected: state.filters.difficulty === 'easy' }),
+    el('option', { value: 'medium', text: 'Medium', selected: state.filters.difficulty === 'medium' }),
+    el('option', { value: 'hard', text: 'Hard', selected: state.filters.difficulty === 'hard' }),
+    el('option', { value: 'expert', text: 'Expert', selected: state.filters.difficulty === 'expert' }),
+  ]);
   const staleChk = el('input', { type: 'checkbox', checked: state.filters.staleOnly, onChange: (e) => { state.filters.staleOnly = e.target.checked; drawList(); } });
   const readyChk = el('input', { type: 'checkbox', checked: state.filters.readyOnly, onChange: (e) => { state.filters.readyOnly = e.target.checked; drawList(); } });
 
   bar.append(
     statusSel,
     ownerSel,
+    diffSel,
     el('label', { class: 'checkbox-inline' }, [staleChk, 'Needs Update']),
     el('label', { class: 'checkbox-inline' }, [readyChk, 'Ready Leaves']),
   );
@@ -71,6 +80,7 @@ export async function renderTreeView(container, state, cb) {
     if (f.status === 'open' && (node.status === 'done' || node.status === 'cancelled')) selfMatch = false;
     else if (f.status !== 'open' && f.status !== 'all' && node.status !== f.status) selfMatch = false;
     if (f.owner && node.owner_role !== f.owner) selfMatch = false;
+    if (f.difficulty && (node.difficulty || '') !== f.difficulty) selfMatch = false;
     if (f.staleOnly && !node.needs_update) selfMatch = false;
     if (f.readyOnly && node.effective_state !== 'ready') selfMatch = false;
     if (f.query) {

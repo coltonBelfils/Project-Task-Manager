@@ -120,6 +120,7 @@ func (a *App) newSchemaCmd() *cobra.Command {
 					"status":        model.ValidStatuses,
 					"owner_role":    []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
 					"priority":      []int{0, 1, 2, 3},
+					"difficulty":    model.ValidDifficulties,
 					"relation_type": model.ValidRelationTypes,
 					"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
 				},

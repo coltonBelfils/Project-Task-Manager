@@ -176,6 +176,11 @@ export async function openInspector(taskKey, state, cb) {
         el('option', { value: p, text: lbl, selected: detail.priority === p })
       )
     )]),
+    el('label', {}, ['Difficulty', el('select', { onChange: (e) => runUpdate({ difficulty: e.target.value }) },
+      [['', 'Unset'], ['trivial', 'Trivial'], ['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard'], ['expert', 'Expert']].map(([d, lbl]) =>
+        el('option', { value: d, text: lbl, selected: (detail.difficulty || '') === d })
+      )
+    )]),
     el('label', {}, ['Parent Key', el('input', {
       type: 'text',
       value: detail.parent_key || '',

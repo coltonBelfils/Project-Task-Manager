@@ -143,7 +143,7 @@ func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (mod
 
 	t, err := scanTaskByQuery(ctx, tx, `
 		SELECT t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
-		       t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority,
+		       t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
 		       t.file_refs, t.resolution, t.blocked_reason,
 		       t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 		       COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
@@ -170,7 +170,7 @@ func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (mod
 
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
-	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority,
+	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
 	t.file_refs, t.resolution, t.blocked_reason,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
@@ -190,12 +190,12 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	var fileRefsJSON string
 	var needsUpdate int
 	var staleSrc string
-	var kindStr, statusStr, ownerStr string
+	var kindStr, statusStr, ownerStr, diffStr string
 	var prio int
 
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
-		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio,
+		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
 		&fileRefsJSON, &t.Resolution, &t.BlockedReason,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
@@ -216,6 +216,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	t.Status = model.Status(statusStr)
 	t.OwnerRole = model.OwnerRole(ownerStr)
 	t.Priority = model.Priority(prio)
+	t.Difficulty = model.Difficulty(diffStr)
 	t.NeedsUpdate = needsUpdate != 0
 	t.NeedsUpdateSource = model.StaleSource(staleSrc)
 	if fileRefsJSON != "" {

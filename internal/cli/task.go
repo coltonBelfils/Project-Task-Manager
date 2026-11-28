@@ -1,0 +1,706 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+func (a *App) newAddCmd() *cobra.Command {
+	var desc, accept, kindStr, ownerStr, parentRef string
+	var priority int
+	var files, tags, deps []string
+
+	cmd := &cobra.Command{
+		Use:   "add <title>",
+		Short: "Create an atomic task (or composite parent task)",
+		Long: `Creates a new task in the active project with optional parent, dependencies, file pointers,
+acceptance criteria, tags, and ownership (agent vs user).`,
+		Example: `  ptm add "Fix NaN != handling in LLVM backend" --files internal/codegen/llvmgen.go --accept "go test ./tests -run NaN passes"
+  ptm add "Choose concurrency model" --for user --kind decision --desc "1:1 OS threads vs M:N green threads"
+  ptm add "Port lexer" --parent LOW-10 --depends-on LOW-9 --tag selfhost`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			projKey := a.optionalProjectKey(cmd.Context())
+			if projKey == "" && strings.TrimSpace(parentRef) == "" {
+				projKey, err = a.resolveProjectKey(cmd.Context())
+				if err != nil {
+					return err
+				}
+			}
+			role, name := a.actor()
+			prio := model.Priority(priority)
+			t, err := st.CreateTask(cmd.Context(), store.CreateTaskInput{
+				ProjectKey:         projKey,
+				ParentRef:          parentRef,
+				Title:              args[0],
+				Description:        desc,
+				AcceptanceCriteria: accept,
+				Kind:               model.Kind(kindStr),
+				OwnerRole:          model.OwnerRole(ownerStr),
+				Priority:           &prio,
+				FileRefs:           files,
+				Tags:               tags,
+				DependsOn:          deps,
+				ActorRole:          role,
+				ActorName:          name,
+			})
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Created %s: %s %s\n", t.Key, t.Title, formatTaskBadges(t))
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&desc, "desc", "", "Detailed description (Markdown)")
+	cmd.Flags().StringVar(&accept, "accept", "", "Acceptance criteria / verification checklist")
+	cmd.Flags().StringVar(&kindStr, "kind", "task", "Task kind: task|decision|question|bug|chore|epic")
+	cmd.Flags().StringVar(&ownerStr, "for", "agent", "Owner role: agent|user")
+	cmd.Flags().IntVar(&priority, "priority", 2, "Priority: 0 (critical), 1 (high), 2 (medium), 3 (low)")
+	cmd.Flags().StringVar(&parentRef, "parent", "", "Parent task key or number (makes this a subtask)")
+	cmd.Flags().StringSliceVar(&files, "files", nil, "Relevant file/symbol references (repeatable or comma-separated)")
+	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Tags (repeatable or comma-separated)")
+	cmd.Flags().StringSliceVar(&deps, "depends-on", nil, "Blocking prerequisite task keys (repeatable or comma-separated)")
+	return cmd
+}
+
+func (a *App) newShowCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "show <id>",
+		Short:   "Show task details, subtasks, dependencies, references, and comments",
+		Example: `  ptm show LOW-42`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			projKey := a.optionalProjectKey(cmd.Context())
+			detail, err := st.GetTask(cmd.Context(), projKey, args[0])
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(detail)
+			}
+			a.renderTaskDetail(detail)
+			return nil
+		},
+	}
+}
+
+func (a *App) newContextCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "context <id>",
+		Short: "Load complete agent context dossier for a task in one call",
+		Long: `Returns everything an AI agent needs to execute a task: project info, ancestor chain,
+direct subtasks, own & inherited prerequisites (including resolved decisions!), tasks it unblocks,
+bidirectional references, and comments.`,
+		Example: `  ptm context LOW-42 --json`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			projKey := a.optionalProjectKey(cmd.Context())
+			ctxDossier, err := st.GetContext(cmd.Context(), projKey, args[0])
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(ctxDossier)
+			}
+			a.renderContextDossier(ctxDossier)
+			return nil
+		},
+	}
+}
+
+func (a *App) newListCmd() *cobra.Command {
+	var statusStr, ownerStr, kindStr, parentRef, tag string
+	var priority int
+	var topLevel, needsUpdate, noStale, readyOnly, blockedOnly, leavesOnly bool
+
+	cmd := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List tasks with rich filters",
+		Example: `  ptm list --ready
+  ptm list --for user --status todo
+  ptm list --needs-update --all-projects --json`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			projKey := ""
+			if !a.AllProjects {
+				projKey, err = a.resolveProjectKey(cmd.Context())
+				if err != nil {
+					return err
+				}
+			}
+			f := store.ListTasksFilter{
+				ProjectKey:  projKey,
+				AllProjects: a.AllProjects,
+				ParentRef:   parentRef,
+				TopLevel:    topLevel,
+				Tag:         tag,
+				ReadyOnly:   readyOnly,
+				BlockedOnly: blockedOnly,
+				LeavesOnly:  leavesOnly,
+			}
+			if cmd.Flags().Changed("status") {
+				s := model.Status(statusStr)
+				if !s.Valid() {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", statusStr), "Valid: todo, in_progress, blocked, done, cancelled.")
+				}
+				f.Status = &s
+			}
+			if cmd.Flags().Changed("for") {
+				o := model.OwnerRole(ownerStr)
+				if !o.Valid() {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner %q", ownerStr), "Valid: agent, user.")
+				}
+				f.OwnerRole = &o
+			}
+			if cmd.Flags().Changed("kind") {
+				k := model.Kind(kindStr)
+				if !k.Valid() {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", kindStr), "")
+				}
+				f.Kind = &k
+			}
+			if cmd.Flags().Changed("priority") {
+				p := model.Priority(priority)
+				if !p.Valid() {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", priority), "")
+				}
+				f.Priority = &p
+			}
+			if needsUpdate {
+				v := true
+				f.NeedsUpdate = &v
+			} else if noStale {
+				v := false
+				f.NeedsUpdate = &v
+			}
+
+			tasks, err := st.ListTasks(cmd.Context(), f)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(tasks)
+			}
+			a.renderTaskList(tasks)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&statusStr, "status", "", "Filter by status: todo|in_progress|blocked|done|cancelled")
+	cmd.Flags().StringVar(&ownerStr, "for", "", "Filter by owner: agent|user")
+	cmd.Flags().StringVar(&kindStr, "kind", "", "Filter by kind: task|decision|question|bug|chore|epic")
+	cmd.Flags().IntVar(&priority, "priority", 2, "Filter by priority (0-3)")
+	cmd.Flags().StringVar(&parentRef, "parent", "", "Filter by direct parent task key")
+	cmd.Flags().BoolVar(&topLevel, "top", false, "Only top-level tasks (no parent)")
+	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag name")
+	cmd.Flags().BoolVar(&needsUpdate, "needs-update", false, "Only tasks marked needs_update")
+	cmd.Flags().BoolVar(&noStale, "no-stale", false, "Exclude tasks marked needs_update")
+	cmd.Flags().BoolVar(&readyOnly, "ready", false, "Only unblocked ready leaf tasks")
+	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "Only blocked tasks")
+	cmd.Flags().BoolVar(&leavesOnly, "leaves", false, "Only leaf tasks")
+	return cmd
+}
+
+func (a *App) newTreeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "tree [root-id]",
+		Short:   "Display hierarchical task tree with progress and badges",
+		Example: `  ptm tree
+  ptm tree LOW-10`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			rootRef := ""
+			if len(args) > 0 {
+				rootRef = args[0]
+			}
+			projKey := a.optionalProjectKey(cmd.Context())
+			if projKey == "" && rootRef == "" {
+				projKey, err = a.resolveProjectKey(cmd.Context())
+				if err != nil {
+					return err
+				}
+			}
+			tree, err := st.GetTree(cmd.Context(), projKey, rootRef)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(tree)
+			}
+			a.renderTree(tree)
+			return nil
+		},
+	}
+}
+
+func (a *App) newUpdateCmd() *cobra.Command {
+	var title, desc, accept, kindStr, ownerStr, resolution string
+	var priority int
+	var expectedVer int64
+	var files, tags []string
+	var clearUpdate bool
+
+	cmd := &cobra.Command{
+		Use:   "update <id>",
+		Short: "Update task fields (optionally clearing needs_update atomically)",
+		Example: `  ptm update LOW-42 --desc "Updated plan" --files internal/sema/a.go --clear-update
+  ptm update LOW-42 --for user --kind decision`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			in := store.UpdateTaskInput{
+				ClearUpdate: clearUpdate,
+				ActorRole:   role,
+				ActorName:   name,
+			}
+			if cmd.Flags().Changed("title") {
+				in.Title = &title
+			}
+			if cmd.Flags().Changed("desc") {
+				in.Description = &desc
+			}
+			if cmd.Flags().Changed("accept") {
+				in.AcceptanceCriteria = &accept
+			}
+			if cmd.Flags().Changed("kind") {
+				k := model.Kind(kindStr)
+				in.Kind = &k
+			}
+			if cmd.Flags().Changed("for") {
+				o := model.OwnerRole(ownerStr)
+				in.OwnerRole = &o
+			}
+			if cmd.Flags().Changed("priority") {
+				p := model.Priority(priority)
+				in.Priority = &p
+			}
+			if cmd.Flags().Changed("files") {
+				in.FileRefs = &files
+			}
+			if cmd.Flags().Changed("tag") {
+				in.Tags = &tags
+			}
+			if cmd.Flags().Changed("resolution") {
+				in.Resolution = &resolution
+			}
+			if cmd.Flags().Changed("expected-version") {
+				in.ExpectedVersion = &expectedVer
+			}
+
+			t, err := st.UpdateTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], in)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Updated %s (v%d): %s\n", t.Key, t.Version, t.Title)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&title, "title", "", "New title")
+	cmd.Flags().StringVar(&desc, "desc", "", "New description")
+	cmd.Flags().StringVar(&accept, "accept", "", "New acceptance criteria")
+	cmd.Flags().StringVar(&kindStr, "kind", "", "New kind: task|decision|question|bug|chore|epic")
+	cmd.Flags().StringVar(&ownerStr, "for", "", "New owner: agent|user")
+	cmd.Flags().IntVar(&priority, "priority", 2, "New priority (0-3)")
+	cmd.Flags().StringSliceVar(&files, "files", nil, "Replace file references")
+	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Replace tags")
+	cmd.Flags().StringVar(&resolution, "resolution", "", "Update resolution text")
+	cmd.Flags().BoolVar(&clearUpdate, "clear-update", false, "Atomically clear needs_update flag on this task")
+	cmd.Flags().Int64Var(&expectedVer, "expected-version", 0, "Optimistic concurrency version check")
+	return cmd
+}
+
+func (a *App) newMoveCmd() *cobra.Command {
+	var parentRef string
+	cmd := &cobra.Command{
+		Use:   "move <id> --parent <parent-id|none>",
+		Short: "Reparent a task or promote it to top-level",
+		Example: `  ptm move LOW-14 --parent LOW-10
+  ptm move LOW-14 --parent none`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, err := st.MoveTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], parentRef, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			if t.ParentKey != "" {
+				fmt.Fprintf(a.Out, "Moved %s under %s\n", t.Key, t.ParentKey)
+			} else {
+				fmt.Fprintf(a.Out, "Moved %s to top level\n", t.Key)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&parentRef, "parent", "", "Target parent key or 'none' for top-level (required)")
+	_ = cmd.MarkFlagRequired("parent")
+	return cmd
+}
+
+func (a *App) newSplitCmd() *cobra.Command {
+	var into []string
+	var chain bool
+	var ownerStr string
+
+	cmd := &cobra.Command{
+		Use:   "split <id> --into <subtask1> --into <subtask2>...",
+		Short: "Break a task into atomic child subtasks",
+		Long:  "Creates atomic child subtasks under <id>. With --chain, each new subtask depends on the previous one.",
+		Example: `  ptm split LOW-20 --into "Add parser AST node" --into "Update sema checks" --into "Add unit tests" --chain`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			var ownerPtr *model.OwnerRole
+			if cmd.Flags().Changed("for") {
+				o := model.OwnerRole(ownerStr)
+				ownerPtr = &o
+			}
+			role, name := a.actor()
+			children, err := st.SplitTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], into, chain, ownerPtr, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(children)
+			}
+			fmt.Fprintf(a.Out, "Split into %d subtasks:\n", len(children))
+			a.renderTaskList(children)
+			return nil
+		},
+	}
+	cmd.Flags().StringArrayVar(&into, "into", nil, "Subtask title (repeat at least twice)")
+	cmd.Flags().BoolVar(&chain, "chain", false, "Chain subtasks sequentially via depends_on")
+	cmd.Flags().StringVar(&ownerStr, "for", "", "Override owner role for created subtasks (agent|user)")
+	_ = cmd.MarkFlagRequired("into")
+	return cmd
+}
+
+func (a *App) newStartCmd() *cobra.Command {
+	var ackStale bool
+	cmd := &cobra.Command{
+		Use:     "start <id>",
+		Short:   "Mark a ready leaf task as in_progress",
+		Long:    "Enforces guardrails: refuses composite parents, unfinished dependencies, for:user tasks (unless --actor user), and needs_update tasks (unless --ack-stale).",
+		Example: `  ptm start LOW-42`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, err := st.StartTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], ackStale, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Started %s: %s\n", t.Key, t.Title)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow starting even if marked needs_update")
+	return cmd
+}
+
+func (a *App) newDoneCmd() *cobra.Command {
+	var resolution string
+	var byUser, completeChildren bool
+	cmd := &cobra.Command{
+		Use:   "done <id>",
+		Short: "Mark a task complete and record its resolution",
+		Long:  "Completes a task, auto-completes eligible parents, and reports newly unblocked downstream tasks.",
+		Example: `  ptm done LOW-42 --resolution "Added IEEE-754 fcmp une handling; parity tests pass"`,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, completeChildren, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(res)
+			}
+			fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
+			if len(res.AutoCompleted) > 0 {
+				fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
+			}
+			if len(res.NewlyUnblocked) > 0 {
+				var keys []string
+				for _, u := range res.NewlyUnblocked {
+					keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
+				}
+				fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&resolution, "resolution", "", "Summary of outcome, implementation, or decision")
+	cmd.Flags().BoolVar(&byUser, "by-user", false, "Confirm completion on behalf of the user (required for for:user tasks)")
+	cmd.Flags().BoolVar(&completeChildren, "complete-children", false, "Also mark all open descendant subtasks done")
+	return cmd
+}
+
+func (a *App) newResolveCmd() *cobra.Command {
+	var resolution string
+	var byUser bool
+	cmd := &cobra.Command{
+		Use:   "resolve <id> --resolution \"...\"",
+		Short: "Record the user's answer/completion for a decision or user task",
+		Long:  "Convenience command for agents and humans to record a decision or user task outcome, mark it done, and surface newly unblocked tasks.",
+		Example: `  ptm resolve LOW-12 --by-user --resolution "Use 1:1 OS threads with structured scope"`,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(resolution) == "" {
+				return model.NewAppError(model.ErrCodeValidation, "--resolution is required", "Pass --resolution \"...\" with the user's decision or outcome.")
+			}
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			// `resolve` defaults to user attribution if --by-user is passed OR if --actor user was specified.
+			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, false, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(res)
+			}
+			fmt.Fprintf(a.Out, "Resolved %s: %s\n", res.Task.Key, res.Task.Resolution)
+			if len(res.NewlyUnblocked) > 0 {
+				var keys []string
+				for _, u := range res.NewlyUnblocked {
+					keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
+				}
+				fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&resolution, "resolution", "", "Recorded answer/decision/outcome (required)")
+	cmd.Flags().BoolVar(&byUser, "by-user", true, "Record resolution as provided by the user")
+	return cmd
+}
+
+func (a *App) newBlockCmd() *cobra.Command {
+	var reason string
+	cmd := &cobra.Command{
+		Use:   "block <id> --reason \"...\"",
+		Short: "Mark a task externally blocked",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, err := st.BlockTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Blocked %s: %s\n", t.Key, t.BlockedReason)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required)")
+	_ = cmd.MarkFlagRequired("reason")
+	return cmd
+}
+
+func (a *App) newUnblockCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "unblock <id>",
+		Short: "Clear an external block on a task",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, err := st.UnblockTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Unblocked %s (status: %s)\n", t.Key, t.Status)
+			return nil
+		},
+	}
+}
+
+func (a *App) newCancelCmd() *cobra.Command {
+	var reason string
+	var flagDeps bool
+	cmd := &cobra.Command{
+		Use:   "cancel <id>",
+		Short: "Cancel a task (and its open subtasks)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, impacted, err := st.CancelTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, flagDeps, role, name)
+			if err != nil {
+				return err
+			}
+			var warnings []string
+			if len(impacted) > 0 && !flagDeps {
+				var keys []string
+				for _, imp := range impacted {
+					keys = append(keys, imp.Key)
+				}
+				warnings = append(warnings, fmt.Sprintf("Downstream tasks depend on cancelled %s: %s", t.Key, strings.Join(keys, ", ")))
+			}
+			if a.JSONOutput {
+				return a.printJSON(map[string]any{
+					"task":                t,
+					"impacted_dependents": impacted,
+				}, warnings...)
+			}
+			fmt.Fprintf(a.Out, "Cancelled %s\n", t.Key)
+			for _, w := range warnings {
+				fmt.Fprintf(a.Out, "Warning: %s\n", w)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Cancellation reason")
+	cmd.Flags().BoolVar(&flagDeps, "flag-dependents", false, "Mark downstream dependents as needs_update")
+	return cmd
+}
+
+func (a *App) newReopenCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "reopen <id>",
+		Short: "Reopen a done or cancelled task",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			t, err := st.ReopenTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			fmt.Fprintf(a.Out, "Reopened %s\n", t.Key)
+			return nil
+		},
+	}
+}
+
+func (a *App) newDeleteCmd() *cobra.Command {
+	var cascade bool
+	cmd := &cobra.Command{
+		Use:     "delete <id>",
+		Aliases: []string{"rm"},
+		Short:   "Permanently delete a task",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			if err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name); err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(map[string]any{"deleted": args[0]})
+			}
+			fmt.Fprintf(a.Out, "Deleted %s\n", args[0])
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&cascade, "cascade", false, "Delete task along with all child subtasks")
+	return cmd
+}
+
+func (a *App) newCommentCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "comment <id> \"<body>\"",
+		Short:   "Add a comment to a task",
+		Example: `  ptm comment LOW-42 "Verified C11 parity; waiting on LLVM test run"`,
+		Args:    cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name := a.actor()
+			c, err := st.AddComment(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(c)
+			}
+			fmt.Fprintf(a.Out, "Comment added to %s (#%d)\n", args[0], c.ID)
+			return nil
+		},
+	}
+}

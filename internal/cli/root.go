@@ -1,0 +1,267 @@
+package cli
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"ptm/internal/config"
+	"ptm/internal/db"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// ServeFunc launches the local HTTP server and Web UI. Wired by cmd/ptm or tests.
+type ServeFunc func(ctx context.Context, st *store.Store, host string, port int, webDir string, openBrowser bool) error
+
+// App holds shared CLI runtime state across commands.
+type App struct {
+	Out         io.Writer
+	ErrOut      io.Writer
+	DBPathFlag  string
+	ProjectFlag string
+	AllProjects bool
+	JSONOutput  bool
+	ActorFlag   string
+	ActorName   string
+	Quiet       bool
+	ServeFn     ServeFunc
+
+	conn  *sql.DB
+	store *store.Store
+}
+
+// NewApp constructs a CLI App with standard output/error streams.
+func NewApp(out, errOut io.Writer, serveFn ServeFunc) *App {
+	return &App{
+		Out:     out,
+		ErrOut:  errOut,
+		ServeFn: serveFn,
+	}
+}
+
+// Execute runs the CLI with os.Args[1:] and returns a deterministic exit code.
+func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
+	app := NewApp(out, errOut, serveFn)
+	defer app.Close()
+
+	root := app.NewRootCmd()
+	root.SetArgs(args)
+	root.SilenceErrors = true
+	root.SilenceUsage = true
+
+	if err := root.Execute(); err != nil {
+		app.printError(err)
+		return model.ExitCodeFor(err)
+	}
+	return model.ExitOK
+}
+
+// Close closes the underlying SQLite connection if opened.
+func (a *App) Close() {
+	if a.conn != nil {
+		_ = a.conn.Close()
+		a.conn = nil
+		a.store = nil
+	}
+}
+
+func (a *App) ensureStore() (*store.Store, error) {
+	if a.store != nil {
+		return a.store, nil
+	}
+	dbPath, err := config.ResolveDBPath(a.DBPathFlag)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	a.conn = conn
+	a.store = store.New(conn)
+	return a.store, nil
+}
+
+func (a *App) actor() (model.OwnerRole, string) {
+	role, name := config.DefaultActor()
+	if strings.TrimSpace(a.ActorFlag) != "" {
+		v := strings.ToLower(strings.TrimSpace(a.ActorFlag))
+		if v == string(model.OwnerUser) {
+			role = model.OwnerUser
+		} else if v == string(model.OwnerAgent) {
+			role = model.OwnerAgent
+		}
+	}
+	if strings.TrimSpace(a.ActorName) != "" {
+		name = strings.TrimSpace(a.ActorName)
+	}
+	return role, name
+}
+
+// resolveProjectKey returns the explicit -p project, or auto-detects from cwd.
+func (a *App) resolveProjectKey(ctx context.Context) (string, error) {
+	if strings.TrimSpace(a.ProjectFlag) != "" {
+		return strings.TrimSpace(a.ProjectFlag), nil
+	}
+	st, err := a.ensureStore()
+	if err != nil {
+		return "", err
+	}
+	cwd, err := os.Getwd()
+	if err == nil {
+		if p, err := st.DetectProject(ctx, cwd); err == nil && p != nil {
+			return p.Key, nil
+		}
+	}
+	return "", model.NewAppError(
+		model.ErrCodeValidation,
+		"no active project specified or detected from current directory",
+		"Pass -p <KEY> (or --all-projects where supported), or register this directory with `ptm project create <Name> --key <KEY> --path .`.",
+	)
+}
+
+// optionalProjectKey resolves -p or cwd if available, without failing if none is detected
+// (useful when a task key like LOW-42 already identifies the project).
+func (a *App) optionalProjectKey(ctx context.Context) string {
+	if strings.TrimSpace(a.ProjectFlag) != "" {
+		return strings.TrimSpace(a.ProjectFlag)
+	}
+	st, err := a.ensureStore()
+	if err != nil {
+		return ""
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	if p, err := st.DetectProject(ctx, cwd); err == nil && p != nil {
+		return p.Key
+	}
+	return ""
+}
+
+// NewRootCmd builds the Cobra command tree.
+func (a *App) NewRootCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "ptm",
+		Short: "Project Todo Manager — SQLite-backed task & dependency manager for AI agents and humans",
+		Long: `ptm manages atomic tasks, subtasks, dependencies, references, recursive needs_update staleness,
+and user-vs-agent ownership across multiple projects in a single local SQLite database.
+
+AI agents should run 'ptm guide' (or 'ptm schema') to learn the full workflow, guardrails, and JSON output contract.`,
+		Example: `  # Register the current directory as a project
+  ptm project create "Lowlight" --key LOW --path .
+
+  # Check what to work on next
+  ptm next --json
+
+  # Load complete context for a task before starting
+  ptm context LOW-42 --json`,
+	}
+
+	pf := root.PersistentFlags()
+	pf.StringVarP(&a.ProjectFlag, "project", "p", "", "Target project key or slug (auto-detected from cwd if omitted)")
+	pf.BoolVar(&a.AllProjects, "all-projects", false, "Query across all non-archived projects")
+	pf.StringVar(&a.DBPathFlag, "db", "", "Path to SQLite database (default ~/.local/share/ptm/ptm.db or $PTM_DB)")
+	pf.BoolVar(&a.JSONOutput, "json", false, "Emit machine-readable JSON envelope")
+	pf.StringVar(&a.ActorFlag, "actor", "", "Actor role for audit log & guardrails: agent|user (default $PTM_ACTOR or agent)")
+	pf.StringVar(&a.ActorName, "actor-name", "", "Actor display name for comments/activity log (default $PTM_ACTOR_NAME)")
+	pf.BoolVarP(&a.Quiet, "quiet", "q", false, "Minimize non-essential output")
+
+	root.AddCommand(
+		a.newProjectCmd(),
+		a.newAddCmd(),
+		a.newShowCmd(),
+		a.newContextCmd(),
+		a.newListCmd(),
+		a.newTreeCmd(),
+		a.newUpdateCmd(),
+		a.newMoveCmd(),
+		a.newSplitCmd(),
+		a.newStartCmd(),
+		a.newDoneCmd(),
+		a.newResolveCmd(),
+		a.newBlockCmd(),
+		a.newUnblockCmd(),
+		a.newCancelCmd(),
+		a.newReopenCmd(),
+		a.newDeleteCmd(),
+		a.newCommentCmd(),
+		a.newDepCmd(),
+		a.newRefCmd(),
+		a.newFlagUpdateCmd(),
+		a.newClearUpdateCmd(),
+		a.newStaleCmd(),
+		a.newNextCmd(),
+		a.newReadyCmd(),
+		a.newUserQueueCmd(),
+		a.newSearchCmd(),
+		a.newStatusCmd(),
+		a.newLintCmd(),
+		a.newGuideCmd(),
+		a.newSchemaCmd(),
+		a.newInitAgentDocsCmd(),
+		a.newServeCmd(),
+	)
+
+	// Map unknown command / flag errors to exit code 2 cleanly.
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return model.NewAppError(model.ErrCodeValidation, err.Error(), fmt.Sprintf("Run `ptm %s --help` for usage.", cmd.Name()))
+	})
+
+	return root
+}
+
+func (a *App) printJSON(data any, warnings ...string) error {
+	env := struct {
+		OK       bool     `json:"ok"`
+		Data     any      `json:"data"`
+		Warnings []string `json:"warnings,omitempty"`
+	}{
+		OK:       true,
+		Data:     data,
+		Warnings: warnings,
+	}
+	enc := json.NewEncoder(a.Out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(env)
+}
+
+func (a *App) printError(err error) {
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) {
+		msg := err.Error()
+		code := model.ErrCodeGeneral
+		if strings.Contains(msg, "unknown command") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires at least") || strings.Contains(msg, "required flag") {
+			code = model.ErrCodeValidation
+		}
+		appErr = model.NewAppError(code, msg, "")
+	}
+
+	if a.JSONOutput {
+		env := struct {
+			OK    bool            `json:"ok"`
+			Error *model.AppError `json:"error"`
+		}{
+			OK:    false,
+			Error: appErr,
+		}
+		enc := json.NewEncoder(a.Out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(env)
+		return
+	}
+
+	fmt.Fprintf(a.ErrOut, "Error [%s]: %s\n", appErr.Code, appErr.Message)
+	if appErr.Hint != "" {
+		fmt.Fprintf(a.ErrOut, "Hint: %s\n", appErr.Hint)
+	}
+}

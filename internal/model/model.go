@@ -1,0 +1,514 @@
+package model
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+)
+
+// Kind describes the semantic nature of a task.
+type Kind string
+
+const (
+	KindTask     Kind = "task"
+	KindDecision Kind = "decision"
+	KindQuestion Kind = "question"
+	KindBug      Kind = "bug"
+	KindChore    Kind = "chore"
+	KindEpic     Kind = "epic"
+)
+
+var ValidKinds = []Kind{KindTask, KindDecision, KindQuestion, KindBug, KindChore, KindEpic}
+
+func (k Kind) Valid() bool {
+	for _, v := range ValidKinds {
+		if k == v {
+			return true
+		}
+	}
+	return false
+}
+
+// Status describes the lifecycle state of a task.
+type Status string
+
+const (
+	StatusTodo       Status = "todo"
+	StatusInProgress Status = "in_progress"
+	StatusBlocked    Status = "blocked"
+	StatusDone       Status = "done"
+	StatusCancelled  Status = "cancelled"
+)
+
+var ValidStatuses = []Status{StatusTodo, StatusInProgress, StatusBlocked, StatusDone, StatusCancelled}
+
+func (s Status) Valid() bool {
+	for _, v := range ValidStatuses {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Status) IsTerminal() bool {
+	return s == StatusDone || s == StatusCancelled
+}
+
+// OwnerRole indicates whether an agent or the human user owns executing/answering a task.
+type OwnerRole string
+
+const (
+	OwnerAgent OwnerRole = "agent"
+	OwnerUser  OwnerRole = "user"
+)
+
+func (r OwnerRole) Valid() bool {
+	return r == OwnerAgent || r == OwnerUser
+}
+
+// Priority ranks scheduling importance (0=critical, 1=high, 2=medium, 3=low).
+type Priority int
+
+const (
+	PriorityCritical Priority = 0
+	PriorityHigh     Priority = 1
+	PriorityMedium   Priority = 2
+	PriorityLow      Priority = 3
+)
+
+func (p Priority) Valid() bool {
+	return p >= PriorityCritical && p <= PriorityLow
+}
+
+func (p Priority) Label() string {
+	switch p {
+	case PriorityCritical:
+		return "P0-critical"
+	case PriorityHigh:
+		return "P1-high"
+	case PriorityMedium:
+		return "P2-medium"
+	case PriorityLow:
+		return "P3-low"
+	default:
+		return fmt.Sprintf("P%d", p)
+	}
+}
+
+// RelationType classifies non-blocking references between tasks.
+type RelationType string
+
+const (
+	RelRelated    RelationType = "related"
+	RelSeeAlso    RelationType = "see_also"
+	RelSupersedes RelationType = "supersedes"
+	RelInformedBy RelationType = "informed_by"
+	RelDuplicates RelationType = "duplicates"
+)
+
+var ValidRelationTypes = []RelationType{RelRelated, RelSeeAlso, RelSupersedes, RelInformedBy, RelDuplicates}
+
+func (rt RelationType) Valid() bool {
+	for _, v := range ValidRelationTypes {
+		if rt == v {
+			return true
+		}
+	}
+	return false
+}
+
+// StaleSource distinguishes direct staleness flags from ancestor-propagated flags.
+type StaleSource string
+
+const (
+	StaleDirect     StaleSource = "direct"
+	StalePropagated StaleSource = "propagated"
+)
+
+// EffectiveState represents computed schedulability of a task.
+type EffectiveState string
+
+const (
+	EffectiveReady           EffectiveState = "ready"
+	EffectiveBlockedByDeps   EffectiveState = "blocked_by_deps"
+	EffectiveBlockedExternal EffectiveState = "blocked_external"
+	EffectiveInProgress      EffectiveState = "in_progress"
+	EffectiveNeedsUpdate     EffectiveState = "needs_update"
+	EffectiveComposite       EffectiveState = "composite"
+	EffectiveDone            EffectiveState = "done"
+	EffectiveCancelled       EffectiveState = "cancelled"
+)
+
+var ProjectKeyRegex = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
+
+// NormalizeProjectKey uppercases and validates a project key.
+func NormalizeProjectKey(raw string) (string, error) {
+	k := strings.ToUpper(strings.TrimSpace(raw))
+	if !ProjectKeyRegex.MatchString(k) {
+		return "", NewAppError(
+			ErrCodeValidation,
+			fmt.Sprintf("invalid project key %q", raw),
+			"Project key must be 2-10 uppercase alphanumeric characters starting with a letter (e.g. LOW, PTM).",
+		)
+	}
+	return k, nil
+}
+
+// Slugify produces a URL/CLI friendly slug from a project name.
+func Slugify(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "project"
+	}
+	return out
+}
+
+// Project represents a tracked software project.
+type Project struct {
+	ID          int64  `json:"id"`
+	Key         string `json:"key"`
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	RootPath    string `json:"root_path,omitempty"`
+	NextTaskNum int64  `json:"next_task_num"`
+	Archived    bool   `json:"archived"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// ProjectSummary pairs a project with live task health counters.
+type ProjectSummary struct {
+	Project
+	TotalTasks       int `json:"total_tasks"`
+	OpenTasks        int `json:"open_tasks"`
+	ReadyAgent       int `json:"ready_agent"`
+	ReadyUser        int `json:"ready_user"`
+	UserBlocking     int `json:"user_blocking"`
+	NeedsUpdateCount int `json:"needs_update_count"`
+	InProgressCount  int `json:"in_progress_count"`
+	DoneCount        int `json:"done_count"`
+}
+
+// Task is the core atomic or composite work item.
+type Task struct {
+	ID                  int64       `json:"id"`
+	ProjectID           int64       `json:"project_id"`
+	ProjectKey          string      `json:"project_key,omitempty"`
+	TaskNum             int64       `json:"task_num"`
+	Key                 string      `json:"key"`
+	ParentID            *int64      `json:"parent_id,omitempty"`
+	ParentKey           string      `json:"parent_key,omitempty"`
+	Title               string      `json:"title"`
+	Description         string      `json:"description"`
+	AcceptanceCriteria  string      `json:"acceptance_criteria"`
+	Kind                Kind        `json:"kind"`
+	Status              Status      `json:"status"`
+	OwnerRole           OwnerRole   `json:"owner_role"`
+	Priority            Priority    `json:"priority"`
+	FileRefs            []string    `json:"file_refs"`
+	Resolution          string      `json:"resolution"`
+	BlockedReason       string      `json:"blocked_reason"`
+	NeedsUpdate         bool        `json:"needs_update"`
+	NeedsUpdateSource   StaleSource `json:"needs_update_source,omitempty"`
+	NeedsUpdateOriginID *int64      `json:"needs_update_origin_id,omitempty"`
+	NeedsUpdateOriginKey string     `json:"needs_update_origin_key,omitempty"`
+	NeedsUpdateReason   string      `json:"needs_update_reason,omitempty"`
+	NeedsUpdateAt       string      `json:"needs_update_at,omitempty"`
+	SortOrder           float64     `json:"sort_order"`
+	Version             int64       `json:"version"`
+	CreatedAt           string      `json:"created_at"`
+	UpdatedAt           string      `json:"updated_at"`
+	CompletedAt         string      `json:"completed_at,omitempty"`
+
+	// Computed fields populated on read queries.
+	Tags           []string       `json:"tags,omitempty"`
+	IsLeaf         bool           `json:"is_leaf"`
+	ChildrenTotal  int            `json:"children_total"`
+	ChildrenDone   int            `json:"children_done"`
+	ChildrenOpen   int            `json:"children_open"`
+	EffectiveState EffectiveState `json:"effective_state"`
+	BlockingDeps   []TaskRef      `json:"blocking_deps,omitempty"`
+	UnblocksCount  int            `json:"unblocks_count"`
+}
+
+// TaskRef is a compact task pointer used in dependencies, queues, and rollups.
+type TaskRef struct {
+	ID         int64     `json:"id"`
+	Key        string    `json:"key"`
+	Title      string    `json:"title"`
+	Status     Status    `json:"status"`
+	OwnerRole  OwnerRole `json:"owner_role"`
+	Kind       Kind      `json:"kind"`
+	Priority   Priority  `json:"priority"`
+	Resolution string    `json:"resolution,omitempty"`
+	Inherited  bool      `json:"inherited,omitempty"`
+	ViaKey     string    `json:"via_key,omitempty"`
+}
+
+// TaskNode represents a task inside a nested tree response.
+type TaskNode struct {
+	Task
+	Children []*TaskNode `json:"children"`
+}
+
+// Reference links two tasks without blocking execution.
+type Reference struct {
+	FromKey      string       `json:"from_key"`
+	FromTitle    string       `json:"from_title,omitempty"`
+	FromStatus   Status       `json:"from_status,omitempty"`
+	ToKey        string       `json:"to_key"`
+	ToTitle      string       `json:"to_title,omitempty"`
+	ToStatus     Status       `json:"to_status,omitempty"`
+	RelationType RelationType `json:"relation_type"`
+	Note         string       `json:"note,omitempty"`
+	CreatedAt    string       `json:"created_at"`
+}
+
+// Tag represents a project-scoped label.
+type Tag struct {
+	ID        int64  `json:"id"`
+	ProjectID int64  `json:"project_id"`
+	Name      string `json:"name"`
+	Color     string `json:"color,omitempty"`
+}
+
+// Comment records discussion or updates on a task.
+type Comment struct {
+	ID         int64     `json:"id"`
+	TaskID     int64     `json:"task_id"`
+	AuthorRole OwnerRole `json:"author_role"`
+	AuthorName string    `json:"author_name,omitempty"`
+	Body       string    `json:"body"`
+	CreatedAt  string    `json:"created_at"`
+}
+
+// ActivityEvent records audit log entries across a project.
+type ActivityEvent struct {
+	ID         int64  `json:"id"`
+	ProjectID  int64  `json:"project_id"`
+	ProjectKey string `json:"project_key,omitempty"`
+	TaskID     *int64 `json:"task_id,omitempty"`
+	TaskKey    string `json:"task_key,omitempty"`
+	ActorRole  string `json:"actor_role"`
+	ActorName  string `json:"actor_name,omitempty"`
+	Action     string `json:"action"`
+	Payload    any    `json:"payload,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// TaskDetail holds a task plus its direct children, dependencies, dependents, references, and comments.
+type TaskDetail struct {
+	Task
+	Children     []Task      `json:"children"`
+	Dependencies []TaskRef   `json:"dependencies"`
+	Dependents   []TaskRef   `json:"dependents"`
+	References   []Reference `json:"references"`
+	ReferencedBy []Reference `json:"referenced_by"`
+	Comments     []Comment   `json:"comments"`
+}
+
+// ContextDossier is the single-call rich context returned to AI agents via `ptm context`.
+type ContextDossier struct {
+	Project         Project     `json:"project"`
+	Task            Task        `json:"task"`
+	Ancestors       []TaskRef   `json:"ancestors"`
+	Children        []Task      `json:"children"`
+	OwnDependencies []TaskRef   `json:"own_dependencies"`
+	InheritedDeps   []TaskRef   `json:"inherited_dependencies"`
+	Unblocks        []TaskRef   `json:"unblocks"`
+	References      []Reference `json:"references"`
+	ReferencedBy    []Reference `json:"referenced_by"`
+	Comments        []Comment   `json:"comments"`
+}
+
+// NextReport summarizes what an AI agent should do right now.
+type NextReport struct {
+	ProjectKey   string          `json:"project_key,omitempty"`
+	ReadyAgent   []Task          `json:"ready_agent"`
+	BlockingUser []UserQueueItem `json:"blocking_user"`
+	OtherUser    []UserQueueItem `json:"other_user"`
+	NeedsUpdate  []Task          `json:"needs_update"`
+	InProgress   []Task          `json:"in_progress"`
+}
+
+// UserQueueItem highlights a user-owned task and the downstream work waiting on it.
+type UserQueueItem struct {
+	Task
+	WaitingTasks []TaskRef `json:"waiting_tasks"`
+}
+
+// StaleGroup groups needs_update tasks under their originating root task.
+type StaleGroup struct {
+	Origin *Task  `json:"origin,omitempty"`
+	Tasks  []Task `json:"tasks"`
+}
+
+// FlagUpdateResult reports what happened when flagging a task as needs_update.
+type FlagUpdateResult struct {
+	RootKey            string    `json:"root_key"`
+	FlaggedKeys        []string  `json:"flagged_keys"`
+	AlreadyDirectKeys  []string  `json:"already_direct_keys,omitempty"`
+	ImpactedDependents []TaskRef `json:"impacted_dependents,omitempty"`
+}
+
+// ClearUpdateResult reports what happened when clearing needs_update flags.
+type ClearUpdateResult struct {
+	ClearedKeys    []string `json:"cleared_keys"`
+	AutoCompleted  []string `json:"auto_completed,omitempty"`
+	SkippedDirect  []string `json:"skipped_direct,omitempty"`
+}
+
+// CompleteResult reports completion plus any auto-completed parents and newly unblocked tasks.
+type CompleteResult struct {
+	Task           Task      `json:"task"`
+	AutoCompleted  []string  `json:"auto_completed,omitempty"`
+	NewlyUnblocked []TaskRef `json:"newly_unblocked,omitempty"`
+}
+
+// DepTreeNode represents a node in an upstream/downstream dependency tree.
+type DepTreeNode struct {
+	TaskRef
+	NeedsUpdate bool           `json:"needs_update"`
+	Children    []*DepTreeNode `json:"children"`
+}
+
+// GraphNode and GraphEdge power the Web UI dependency DAG view.
+type GraphNode struct {
+	ID            int64          `json:"id"`
+	Key           string         `json:"key"`
+	Title         string         `json:"title"`
+	Status        Status         `json:"status"`
+	Effective     EffectiveState `json:"effective_state"`
+	OwnerRole     OwnerRole      `json:"owner_role"`
+	Kind          Kind           `json:"kind"`
+	Priority      Priority       `json:"priority"`
+	IsLeaf        bool           `json:"is_leaf"`
+	NeedsUpdate   bool           `json:"needs_update"`
+	ParentKey     string         `json:"parent_key,omitempty"`
+	ChildrenTotal int            `json:"children_total"`
+	ChildrenDone  int            `json:"children_done"`
+}
+
+type GraphEdge struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Type string `json:"type"` // "depends_on" | "parent" | "reference"
+	Note string `json:"note,omitempty"`
+}
+
+type GraphData struct {
+	ProjectKey string      `json:"project_key"`
+	Nodes      []GraphNode `json:"nodes"`
+	Edges      []GraphEdge `json:"edges"`
+}
+
+// LintIssue identifies potential quality or structural problems in a project's task graph.
+type LintIssue struct {
+	Severity string `json:"severity"` // "warning" | "info"
+	Code     string `json:"code"`
+	TaskKey  string `json:"task_key"`
+	Title    string `json:"title"`
+	Message  string `json:"message"`
+	Hint     string `json:"hint,omitempty"`
+}
+
+// Standardized application error codes and exit codes.
+const (
+	ExitOK         = 0
+	ExitGeneral    = 1
+	ExitValidation = 2
+	ExitNotFound   = 3
+	ExitConflict   = 4
+	ExitGuardrail  = 5
+)
+
+const (
+	ErrCodeGeneral            = "INTERNAL_ERROR"
+	ErrCodeValidation         = "VALIDATION_ERROR"
+	ErrCodeNotFound           = "NOT_FOUND"
+	ErrCodeConflict           = "CONFLICT"
+	ErrCodeCycle              = "DEPENDENCY_CYCLE"
+	ErrCodeVersionMismatch    = "VERSION_MISMATCH"
+	ErrCodeGuardrailUserTask  = "GUARDRAIL_USER_TASK"
+	ErrCodeGuardrailStaleTask = "GUARDRAIL_NEEDS_UPDATE"
+	ErrCodeGuardrailComposite = "GUARDRAIL_COMPOSITE_TASK"
+	ErrCodeGuardrailBlocked   = "GUARDRAIL_BLOCKED_TASK"
+)
+
+// AppError provides structured code, message, and hint for both CLI and HTTP API.
+type AppError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+func (e *AppError) Error() string {
+	if e.Hint != "" {
+		return fmt.Sprintf("%s (hint: %s)", e.Message, e.Hint)
+	}
+	return e.Message
+}
+
+func NewAppError(code, message, hint string) *AppError {
+	return &AppError{Code: code, Message: message, Hint: hint}
+}
+
+func ExitCodeFor(err error) int {
+	if err == nil {
+		return ExitOK
+	}
+	var appErr *AppError
+	if !errors.As(err, &appErr) {
+		return ExitGeneral
+	}
+	switch appErr.Code {
+	case ErrCodeValidation:
+		return ExitValidation
+	case ErrCodeNotFound:
+		return ExitNotFound
+	case ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch:
+		return ExitConflict
+	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
+		return ExitGuardrail
+	default:
+		return ExitGeneral
+	}
+}
+
+func HTTPStatusFor(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	var appErr *AppError
+	if !errors.As(err, &appErr) {
+		return http.StatusInternalServerError
+	}
+	switch appErr.Code {
+	case ErrCodeValidation:
+		return http.StatusBadRequest
+	case ErrCodeNotFound:
+		return http.StatusNotFound
+	case ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch:
+		return http.StatusConflict
+	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
+		return http.StatusUnprocessableEntity
+	default:
+		return http.StatusInternalServerError
+	}
+}

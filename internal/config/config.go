@@ -1,0 +1,152 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+
+	"ptm/internal/model"
+)
+
+const (
+	DefaultHost    = "127.0.0.1"
+	DefaultPort    = 8787
+	MarkerFileName = ".ptm-project"
+)
+
+// Config holds runtime configuration resolved from flags and environment variables.
+type Config struct {
+	DBPath    string
+	Actor     model.OwnerRole
+	ActorName string
+}
+
+// DefaultDBPath returns ~/.local/share/ptm/ptm.db (or PTM_DB if set).
+func DefaultDBPath() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("PTM_DB")); env != "" {
+		return expandHome(env)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "ptm", "ptm.db"), nil
+}
+
+// ResolveDBPath expands a user-supplied db path or falls back to DefaultDBPath.
+func ResolveDBPath(flagPath string) (string, error) {
+	if p := strings.TrimSpace(flagPath); p != "" {
+		return expandHome(p)
+	}
+	return DefaultDBPath()
+}
+
+// DefaultActor resolves actor role and name from environment variables.
+func DefaultActor() (model.OwnerRole, string) {
+	role := model.OwnerAgent
+	if v := strings.TrimSpace(strings.ToLower(os.Getenv("PTM_ACTOR"))); v == string(model.OwnerUser) {
+		role = model.OwnerUser
+	}
+	name := strings.TrimSpace(os.Getenv("PTM_ACTOR_NAME"))
+	return role, name
+}
+
+// CanonicalPath resolves symlinks and cleans an absolute filesystem path.
+func CanonicalPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", nil
+	}
+	expanded, err := expandHome(p)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		// Path may not exist yet; return cleaned abs path.
+		return filepath.Clean(abs), nil
+	}
+	return filepath.Clean(resolved), nil
+}
+
+// DetectProjectFromCWD walks up from cwd looking for a .ptm-project marker file
+// or the deepest project whose RootPath is a prefix of cwd.
+func DetectProjectFromCWD(cwd string, projects []model.Project) *model.Project {
+	if len(projects) == 0 || strings.TrimSpace(cwd) == "" {
+		return nil
+	}
+	canonCWD, err := CanonicalPath(cwd)
+	if err != nil {
+		return nil
+	}
+
+	// 1. Check .ptm-project marker files walking upward.
+	dir := canonCWD
+	for {
+		marker := filepath.Join(dir, MarkerFileName)
+		if data, err := os.ReadFile(marker); err == nil {
+			token := strings.TrimSpace(string(data))
+			if token != "" {
+				for i := range projects {
+					if projects[i].Archived {
+						continue
+					}
+					if strings.EqualFold(projects[i].Key, token) || strings.EqualFold(projects[i].Slug, token) {
+						return &projects[i]
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+
+	// 2. Match against RootPath, preferring the deepest (longest) matching path.
+	var best *model.Project
+	bestLen := -1
+	for i := range projects {
+		p := &projects[i]
+		if p.Archived || strings.TrimSpace(p.RootPath) == "" {
+			continue
+		}
+		canonRoot, err := CanonicalPath(p.RootPath)
+		if err != nil || canonRoot == "" {
+			continue
+		}
+		if isPathWithin(canonCWD, canonRoot) && len(canonRoot) > bestLen {
+			best = p
+			bestLen = len(canonRoot)
+		}
+	}
+	return best
+}
+
+func isPathWithin(path, root string) bool {
+	if path == root {
+		return true
+	}
+	if root == string(filepath.Separator) {
+		return strings.HasPrefix(path, root)
+	}
+	return strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+func expandHome(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}

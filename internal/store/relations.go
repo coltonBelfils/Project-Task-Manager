@@ -1,0 +1,334 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+
+	"ptm/internal/model"
+)
+
+// AddDependency adds a blocking dependency (taskRef depends on dependsOnRef),
+// validating against cycles and parent-child deadlocks across the combined graph.
+func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) error {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
+		if err != nil {
+			return err
+		}
+		dep, err := resolveTaskTx(ctx, tx, projectKey, dependsOnRef)
+		if err != nil {
+			return err
+		}
+		if t.ID == dep.ID {
+			return model.NewAppError(model.ErrCodeCycle, fmt.Sprintf("%s cannot depend on itself", t.Key), "")
+		}
+
+		// Idempotent check if edge already exists.
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists > 0 {
+			return nil
+		}
+
+		if err := validateCombinedGraphTx(ctx, tx, &[2]int64{t.ID, dep.ID}, nil); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
+		`, t.ID, dep.ID, nowUTC()); err != nil {
+			return err
+		}
+
+		return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "dep_added", map[string]any{
+			"task":       t.Key,
+			"depends_on": dep.Key,
+		})
+	})
+}
+
+// RemoveDependency removes a blocking dependency edge.
+func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) error {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
+		if err != nil {
+			return err
+		}
+		dep, err := resolveTaskTx(ctx, tx, projectKey, dependsOnRef)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key), "")
+		}
+		return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "dep_removed", map[string]any{
+			"task":       t.Key,
+			"depends_on": dep.Key,
+		})
+	})
+}
+
+// GetDependencyTree returns either upstream prerequisites ("up") or downstream dependents ("down").
+func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, direction string) (*model.DepTreeNode, error) {
+	dir := strings.ToLower(strings.TrimSpace(direction))
+	if dir == "" {
+		dir = "up"
+	}
+	if dir != "up" && dir != "down" {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid direction %q", direction), "Use 'up' or 'down'.")
+	}
+
+	var root *model.DepTreeNode
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		byID, _, depsOf, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		var build func(id int64, stack map[int64]bool) *model.DepTreeNode
+		build = func(id int64, stack map[int64]bool) *model.DepTreeNode {
+			lt, ok := byID[id]
+			if !ok {
+				return nil
+			}
+			node := &model.DepTreeNode{
+				TaskRef: model.TaskRef{
+					ID:        lt.id,
+					Key:       lt.key,
+					Title:     lt.title,
+					Status:    lt.status,
+					OwnerRole: lt.ownerRole,
+					Kind:      lt.kind,
+					Priority:  lt.priority,
+				},
+				NeedsUpdate: lt.needsUpdate,
+				Children:    []*model.DepTreeNode{},
+			}
+			if stack[id] {
+				return node
+			}
+			stack[id] = true
+			defer delete(stack, id)
+
+			var nextIDs []int64
+			if dir == "up" {
+				nextIDs = depsOf[id]
+			} else {
+				nextIDs = dependentsOf[id]
+			}
+			for _, nid := range nextIDs {
+				if child := build(nid, stack); child != nil {
+					node.Children = append(node.Children, child)
+				}
+			}
+			return node
+		}
+
+		root = build(t.ID, make(map[int64]bool))
+		return nil
+	})
+	return root, err
+}
+
+// AddReference adds a typed, non-blocking reference between two tasks.
+func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, note string, actorRole model.OwnerRole, actorName string) error {
+	if relType == "" {
+		relType = model.RelRelated
+	}
+	if !relType.Valid() {
+		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", relType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
+	}
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
+		if err != nil {
+			return err
+		}
+		toTask, err := resolveTaskTx(ctx, tx, projectKey, toRef)
+		if err != nil {
+			return err
+		}
+		if fromTask.ID == toTask.ID {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot reference itself", fromTask.Key), "")
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO task_references(from_task_id, to_task_id, relation_type, note, created_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(from_task_id, to_task_id, relation_type) DO UPDATE SET note = excluded.note
+		`, fromTask.ID, toTask.ID, string(relType), strings.TrimSpace(note), nowUTC()); err != nil {
+			return err
+		}
+
+		return logActivityTx(ctx, tx, fromTask.ProjectID, &fromTask.ID, roleStr, nameStr, "ref_added", map[string]any{
+			"from": fromTask.Key,
+			"to":   toTask.Key,
+			"type": relType,
+		})
+	})
+}
+
+// RemoveReference deletes a reference link between two tasks.
+func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, actorRole model.OwnerRole, actorName string) error {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
+		if err != nil {
+			return err
+		}
+		toTask, err := resolveTaskTx(ctx, tx, projectKey, toRef)
+		if err != nil {
+			return err
+		}
+
+		var res sql.Result
+		if relType != "" {
+			res, err = tx.ExecContext(ctx, `
+				DELETE FROM task_references WHERE from_task_id = ? AND to_task_id = ? AND relation_type = ?
+			`, fromTask.ID, toTask.ID, string(relType))
+		} else {
+			res, err = tx.ExecContext(ctx, `
+				DELETE FROM task_references WHERE from_task_id = ? AND to_task_id = ?
+			`, fromTask.ID, toTask.ID)
+		}
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key), "")
+		}
+		return logActivityTx(ctx, tx, fromTask.ProjectID, &fromTask.ID, roleStr, nameStr, "ref_removed", map[string]any{
+			"from": fromTask.Key,
+			"to":   toTask.Key,
+		})
+	})
+}
+
+// GetProjectGraph returns nodes and edges (parent, depends_on, reference) for the Web UI graph view.
+func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.GraphData, error) {
+	var data model.GraphData
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		p, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return err
+		}
+		data.ProjectKey = p.Key
+
+		tasks, err := queryTasksTx(ctx, tx, `
+			SELECT `+taskSelectCols+taskFromJoins+`
+			WHERE t.project_id = ?
+			ORDER BY t.sort_order ASC, t.task_num ASC
+		`, p.ID)
+		if err != nil {
+			return err
+		}
+		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
+			return err
+		}
+
+		idSet := make(map[int64]string, len(tasks))
+		data.Nodes = make([]model.GraphNode, 0, len(tasks))
+		data.Edges = []model.GraphEdge{}
+		for _, t := range tasks {
+			idSet[t.ID] = t.Key
+			data.Nodes = append(data.Nodes, model.GraphNode{
+				ID:            t.ID,
+				Key:           t.Key,
+				Title:         t.Title,
+				Status:        t.Status,
+				Effective:     t.EffectiveState,
+				OwnerRole:     t.OwnerRole,
+				Kind:          t.Kind,
+				Priority:      t.Priority,
+				IsLeaf:        t.IsLeaf,
+				NeedsUpdate:   t.NeedsUpdate,
+				ParentKey:     t.ParentKey,
+				ChildrenTotal: t.ChildrenTotal,
+				ChildrenDone:  t.ChildrenDone,
+			})
+			if t.ParentKey != "" {
+				data.Edges = append(data.Edges, model.GraphEdge{
+					From: t.ParentKey,
+					To:   t.Key,
+					Type: "parent",
+				})
+			}
+		}
+
+		depRows, err := tx.QueryContext(ctx, `
+			SELECT t.key, d.key
+			FROM task_dependencies td
+			JOIN tasks t ON t.id = td.task_id
+			JOIN tasks d ON d.id = td.depends_on_id
+			WHERE t.project_id = ? OR d.project_id = ?
+		`, p.ID, p.ID)
+		if err != nil {
+			return err
+		}
+		for depRows.Next() {
+			var taskKey, depKey string
+			if err := depRows.Scan(&taskKey, &depKey); err != nil {
+				depRows.Close()
+				return err
+			}
+			// Edge direction for graph readability: prerequisite -> dependent (depKey -> taskKey).
+			data.Edges = append(data.Edges, model.GraphEdge{
+				From: depKey,
+				To:   taskKey,
+				Type: "depends_on",
+			})
+		}
+		if err := depRows.Err(); err != nil {
+			depRows.Close()
+			return err
+		}
+		depRows.Close()
+
+		refRows, err := tx.QueryContext(ctx, `
+			SELECT f.key, t.key, r.relation_type, r.note
+			FROM task_references r
+			JOIN tasks f ON f.id = r.from_task_id
+			JOIN tasks t ON t.id = r.to_task_id
+			WHERE f.project_id = ? OR t.project_id = ?
+		`, p.ID, p.ID)
+		if err != nil {
+			return err
+		}
+		defer refRows.Close()
+		for refRows.Next() {
+			var fk, tk, rt, note string
+			if err := refRows.Scan(&fk, &tk, &rt, &note); err != nil {
+				return err
+			}
+			label := rt
+			if note != "" {
+				label = rt + ": " + note
+			}
+			data.Edges = append(data.Edges, model.GraphEdge{
+				From: fk,
+				To:   tk,
+				Type: "reference",
+				Note: label,
+			})
+		}
+		return refRows.Err()
+	})
+	return data, err
+}

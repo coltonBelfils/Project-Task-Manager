@@ -1,0 +1,366 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"ptm/internal/model"
+)
+
+// Store encapsulates all SQLite-backed persistence and graph logic for ptm.
+type Store struct {
+	db *sql.DB
+}
+
+// New creates a Store backed by the given SQLite connection.
+func New(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+// DB returns the underlying *sql.DB handle.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+// DataVersion returns SQLite's PRAGMA data_version, which increments whenever
+// another connection commits changes to the database.
+func (s *Store) DataVersion(ctx context.Context) (int64, error) {
+	var v int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version;`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func nowUTC() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+func normalizeActor(role model.OwnerRole, name string) (string, string) {
+	r := string(role)
+	if r != string(model.OwnerUser) && r != string(model.OwnerAgent) {
+		r = string(model.OwnerAgent)
+	}
+	return r, strings.TrimSpace(name)
+}
+
+func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.Project, error) {
+	q := strings.TrimSpace(keyOrSlug)
+	if q == "" {
+		return model.Project{}, model.NewAppError(
+			model.ErrCodeValidation,
+			"project identifier is required",
+			"Pass -p <KEY> or run inside a directory linked to a project.",
+		)
+	}
+	var p model.Project
+	var rootPath sql.NullString
+	var archived int
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
+		FROM projects
+		WHERE UPPER(key) = UPPER(?) OR LOWER(slug) = LOWER(?)
+		LIMIT 1
+	`, q, q).Scan(
+		&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &rootPath,
+		&p.NextTaskNum, &archived, &p.CreatedAt, &p.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Project{}, model.NewAppError(
+			model.ErrCodeNotFound,
+			fmt.Sprintf("project %q not found", keyOrSlug),
+			"Run `ptm project list` to see available projects or `ptm project create` to register one.",
+		)
+	}
+	if err != nil {
+		return model.Project{}, err
+	}
+	p.RootPath = rootPath.String
+	p.Archived = archived != 0
+	return p, nil
+}
+
+// ResolveTaskRef resolves either a full key ("LOW-42") or bare task number ("42" when projectKey is set)
+// to its database task ID and canonical key.
+func (s *Store) ResolveTaskRef(ctx context.Context, projectKey, ref string) (int64, string, error) {
+	var id int64
+	var key string
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		id = t.ID
+		key = t.Key
+		return nil
+	})
+	return id, key, err
+}
+
+func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (model.Task, error) {
+	raw := strings.TrimSpace(ref)
+	if raw == "" {
+		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "task reference is required", "Provide a task key such as LOW-12.")
+	}
+
+	canonicalKey := strings.ToUpper(raw)
+	if num, err := strconv.ParseInt(raw, 10, 64); err == nil && num > 0 {
+		if strings.TrimSpace(projectKey) == "" {
+			return model.Task{}, model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("bare task number %q requires an active project", raw),
+				"Use the full task key (e.g. LOW-42) or pass -p <PROJECT>.",
+			)
+		}
+		proj, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return model.Task{}, err
+		}
+		canonicalKey = fmt.Sprintf("%s-%d", proj.Key, num)
+	}
+
+	t, err := scanTaskByQuery(ctx, tx, `
+		SELECT t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
+		       t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority,
+		       t.file_refs, t.resolution, t.blocked_reason,
+		       t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
+		       COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
+		       t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
+		FROM tasks t
+		JOIN projects p ON p.id = t.project_id
+		LEFT JOIN tasks par ON par.id = t.parent_id
+		LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
+		WHERE UPPER(t.key) = UPPER(?)
+		LIMIT 1
+	`, canonicalKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Task{}, model.NewAppError(
+			model.ErrCodeNotFound,
+			fmt.Sprintf("task %q not found", ref),
+			"Run `ptm list` or `ptm search` to find valid task keys.",
+		)
+	}
+	if err != nil {
+		return model.Task{}, err
+	}
+	return t, nil
+}
+
+const taskSelectCols = `
+	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
+	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority,
+	t.file_refs, t.resolution, t.blocked_reason,
+	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
+	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
+	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
+`
+
+const taskFromJoins = `
+	FROM tasks t
+	JOIN projects p ON p.id = t.project_id
+	LEFT JOIN tasks par ON par.id = t.parent_id
+	LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
+`
+
+func scanTask(sc rowScanner) (model.Task, error) {
+	var t model.Task
+	var parentID, originID sql.NullInt64
+	var fileRefsJSON string
+	var needsUpdate int
+	var staleSrc string
+	var kindStr, statusStr, ownerStr string
+	var prio int
+
+	err := sc.Scan(
+		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
+		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio,
+		&fileRefsJSON, &t.Resolution, &t.BlockedReason,
+		&needsUpdate, &staleSrc, &originID,
+		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
+		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
+	)
+	if err != nil {
+		return model.Task{}, err
+	}
+	if parentID.Valid {
+		v := parentID.Int64
+		t.ParentID = &v
+	}
+	if originID.Valid {
+		v := originID.Int64
+		t.NeedsUpdateOriginID = &v
+	}
+	t.Kind = model.Kind(kindStr)
+	t.Status = model.Status(statusStr)
+	t.OwnerRole = model.OwnerRole(ownerStr)
+	t.Priority = model.Priority(prio)
+	t.NeedsUpdate = needsUpdate != 0
+	t.NeedsUpdateSource = model.StaleSource(staleSrc)
+	if fileRefsJSON != "" {
+		_ = json.Unmarshal([]byte(fileRefsJSON), &t.FileRefs)
+	}
+	if t.FileRefs == nil {
+		t.FileRefs = []string{}
+	}
+	return t, nil
+}
+
+func scanTaskByQuery(ctx context.Context, tx *sql.Tx, query string, args ...any) (model.Task, error) {
+	row := tx.QueryRowContext(ctx, query, args...)
+	return scanTask(row)
+}
+
+func queryTasksTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]model.Task, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func loadTagsForTasksTx(ctx context.Context, tx *sql.Tx, tasks []model.Task) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	ids := make([]any, 0, len(tasks))
+	placeholders := make([]string, 0, len(tasks))
+	idxMap := make(map[int64][]int, len(tasks))
+	for i, t := range tasks {
+		if tasks[i].Tags == nil {
+			tasks[i].Tags = []string{}
+		}
+		ids = append(ids, t.ID)
+		placeholders = append(placeholders, "?")
+		idxMap[t.ID] = append(idxMap[t.ID], i)
+	}
+	q := fmt.Sprintf(`
+		SELECT tt.task_id, tg.name
+		FROM task_tags tt
+		JOIN tags tg ON tg.id = tt.tag_id
+		WHERE tt.task_id IN (%s)
+		ORDER BY tg.name ASC
+	`, strings.Join(placeholders, ","))
+	rows, err := tx.QueryContext(ctx, q, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var taskID int64
+		var tagName string
+		if err := rows.Scan(&taskID, &tagName); err != nil {
+			return err
+		}
+		for _, idx := range idxMap[taskID] {
+			tasks[idx].Tags = append(tasks[idx].Tags, tagName)
+		}
+	}
+	return rows.Err()
+}
+
+func setTaskTagsTx(ctx context.Context, tx *sql.Tx, projectID, taskID int64, rawTags []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_tags WHERE task_id = ?`, taskID); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(rawTags))
+	for _, raw := range rawTags {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO tags(project_id, name) VALUES (?, ?)
+		`, projectID, name); err != nil {
+			return err
+		}
+		var tagID int64
+		if err := tx.QueryRowContext(ctx, `
+			SELECT id FROM tags WHERE project_id = ? AND name = ?
+		`, projectID, name).Scan(&tagID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO task_tags(task_id, tag_id) VALUES (?, ?)
+		`, taskID, tagID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func logActivityTx(ctx context.Context, tx *sql.Tx, projectID int64, taskID *int64, actorRole, actorName, action string, payload any) error {
+	payloadJSON := "{}"
+	if payload != nil {
+		if b, err := json.Marshal(payload); err == nil {
+			payloadJSON = string(b)
+		}
+	}
+	var tid any
+	if taskID != nil {
+		tid = *taskID
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO activity_log(project_id, task_id, actor_role, actor_name, action, payload_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, projectID, tid, actorRole, actorName, action, payloadJSON, nowUTC())
+	return err
+}
+
+func marshalFileRefs(refs []string) string {
+	clean := make([]string, 0, len(refs))
+	seen := make(map[string]struct{}, len(refs))
+	for _, r := range refs {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		clean = append(clean, trimmed)
+	}
+	b, _ := json.Marshal(clean)
+	return string(b)
+}

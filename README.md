@@ -1,0 +1,62 @@
+# `ptm` — Project Todo Manager
+
+`ptm` is a local SQLite-backed task, dependency, and decision manager built primarily for **AI agents** (via a fast, structured CLI) and the **human developer** (via a local pure HTML/CSS/JS Web UI and chat-driven workflows).
+
+## Key Features
+
+- **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project.
+- **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
+- **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks.
+- **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
+- **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by CLI guardrails so agents present them to the user and record answers with `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
+- **Extensively Documented for Agents**: Built-in `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm context <id> --json`, and deterministic exit codes (`0`–`5`).
+- **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the CLI modifies SQLite.
+
+## Build & Install
+
+```sh
+make build       # Builds ./bin/ptm
+make install     # Installs to ~/.local/bin/ptm
+```
+
+## Quickstart
+
+```sh
+# Register a project and bind it to its repo path for cwd auto-detection
+ptm project create "Lowlight" --key LOW --path ~/Developer/Lowlight
+
+# Add a user decision and dependent atomic agent tasks
+ptm add "Choose concurrency model" --for user --kind decision --desc "1:1 OS threads vs M:N green threads"
+ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "ThreadPool tests pass"
+
+# Break a larger task into sequential subtasks
+ptm add "Port std/net"
+ptm split LOW-3 --into "TCP sockets" --into "UDP sockets" --into "TLS wrapper" --chain
+
+# Agent session workflow
+ptm next --json
+ptm context LOW-2 --json
+ptm start LOW-2
+ptm done LOW-2 --resolution "Implemented ThreadPool"
+
+# User answers decision in chat (or in Web UI)
+ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
+
+# Mark a subtree stale when code changes
+ptm flag-update LOW-3 --reason "Syscall signature changed; update socket bindings"
+ptm clear-update LOW-3 --recursive --note "Updated specs"
+
+# Launch the local Web UI (http://127.0.0.1:8787)
+ptm serve --open
+```
+
+## Agent Integration
+
+Drop `ptm` instructions into any repository's `AGENTS.md` or skill file:
+
+```sh
+ptm init-agent-docs --format agents-md
+ptm init-agent-docs --format skill
+```
+
+Run `ptm guide` or `ptm schema` anytime for the full CLI contract and exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail).

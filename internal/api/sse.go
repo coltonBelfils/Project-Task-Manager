@@ -1,0 +1,134 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"ptm/internal/store"
+)
+
+// ChangeEvent is pushed over SSE whenever data changes via the API or an external CLI process.
+type ChangeEvent struct {
+	Source    string `json:"source"` // "api" | "external"
+	Action    string `json:"action,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Timestamp string `json:"ts"`
+}
+
+// Broadcaster fans out SSE change events to all connected browser clients.
+type Broadcaster struct {
+	mu      sync.Mutex
+	clients map[chan []byte]struct{}
+}
+
+func NewBroadcaster() *Broadcaster {
+	return &Broadcaster{
+		clients: make(map[chan []byte]struct{}),
+	}
+}
+
+func (b *Broadcaster) Subscribe() chan []byte {
+	ch := make(chan []byte, 16)
+	b.mu.Lock()
+	b.clients[ch] = struct{}{}
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *Broadcaster) Unsubscribe(ch chan []byte) {
+	b.mu.Lock()
+	if _, ok := b.clients[ch]; ok {
+		delete(b.clients, ch)
+		close(ch)
+	}
+	b.mu.Unlock()
+}
+
+func (b *Broadcaster) Publish(ev ChangeEvent) {
+	if ev.Timestamp == "" {
+		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.clients {
+		select {
+		case ch <- payload:
+		default:
+			// Drop slow client event rather than blocking writers.
+		}
+	}
+}
+
+// StartDataVersionPoller polls SQLite PRAGMA data_version every 400ms and publishes
+// an "external" ChangeEvent whenever another process (such as the CLI) commits a write.
+func StartDataVersionPoller(ctx context.Context, st *store.Store, b *Broadcaster) {
+	lastVer, err := st.DataVersion(ctx)
+	if err != nil {
+		lastVer = 0
+	}
+	ticker := time.NewTicker(400 * time.Millisecond)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				ver, err := st.DataVersion(ctx)
+				if err != nil {
+					continue
+				}
+				if ver != lastVer {
+					lastVer = ver
+					b.Publish(ChangeEvent{Source: "external", Action: "db_sync"})
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "streaming unsupported", "")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := s.broadcaster.Subscribe()
+	defer s.broadcaster.Unsubscribe(ch)
+
+	// Send initial connected ping.
+	_, _ = fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true}\n\n")
+	flusher.Flush()
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case payload, open := <-ch:
+			if !open {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: change\ndata: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
+}

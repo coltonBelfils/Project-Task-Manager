@@ -1,0 +1,373 @@
+package api
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	q := r.URL.Query()
+	f := store.ListTasksFilter{
+		ProjectKey:  key,
+		ParentRef:   q.Get("parent"),
+		TopLevel:    q.Get("top") == "1" || q.Get("top") == "true",
+		Tag:         q.Get("tag"),
+		ReadyOnly:   q.Get("ready") == "1" || q.Get("ready") == "true",
+		BlockedOnly: q.Get("blocked") == "1" || q.Get("blocked") == "true",
+		LeavesOnly:  q.Get("leaves") == "1" || q.Get("leaves") == "true",
+	}
+	if v := q.Get("status"); v != "" {
+		st := model.Status(v)
+		f.Status = &st
+	}
+	if v := q.Get("for"); v != "" {
+		own := model.OwnerRole(v)
+		f.OwnerRole = &own
+	}
+	if v := q.Get("kind"); v != "" {
+		k := model.Kind(v)
+		f.Kind = &k
+	}
+	if v := q.Get("needs_update"); v == "1" || v == "true" {
+		b := true
+		f.NeedsUpdate = &b
+	} else if v == "0" || v == "false" {
+		b := false
+		f.NeedsUpdate = &b
+	}
+	if v := q.Get("priority"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			p := model.Priority(n)
+			f.Priority = &p
+		}
+	}
+
+	tasks, err := s.store.ListTasks(r.Context(), f)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	rootRef := r.URL.Query().Get("root")
+	tree, err := s.store.GetTree(r.Context(), key, rootRef)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tree)
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var in store.CreateTaskInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	in.ProjectKey = key
+	in.ActorRole, in.ActorName = actorFromRequest(r)
+
+	t, err := s.store.CreateTask(r.Context(), in)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_created", Key: t.Key})
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	detail, err := s.store.GetTask(r.Context(), "", key)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleGetTaskContext(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	ctxDossier, err := s.store.GetContext(r.Context(), "", key)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ctxDossier)
+}
+
+func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var in store.UpdateTaskInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	in.ActorRole, in.ActorName = actorFromRequest(r)
+	t, err := s.store.UpdateTask(r.Context(), "", key, in)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_updated", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
+	role, name := actorFromRequest(r)
+	if err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_deleted", Key: key})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": key})
+}
+
+func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		AckStale bool `json:"ack_stale"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	t, err := s.store.StartTask(r.Context(), "", key, body.AckStale, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_started", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Resolution       string `json:"resolution"`
+		ByUser           bool   `json:"by_user"`
+		CompleteChildren bool   `json:"complete_children"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	if role == model.OwnerUser {
+		body.ByUser = true
+	}
+	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_completed", Key: res.Task.Key})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Resolution string `json:"resolution"`
+		ByUser     *bool  `json:"by_user"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.Resolution) == "" {
+		writeError(w, http.StatusBadRequest, model.ErrCodeValidation, "resolution is required", "")
+		return
+	}
+	byUser := true
+	if body.ByUser != nil {
+		byUser = *body.ByUser
+	}
+	role, name := actorFromRequest(r)
+	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_resolved", Key: res.Task.Key})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	t, err := s.store.BlockTask(r.Context(), "", key, body.Reason, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_blocked", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleUnblockTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	role, name := actorFromRequest(r)
+	t, err := s.store.UnblockTask(r.Context(), "", key, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_unblocked", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Reason         string `json:"reason"`
+		FlagDependents bool   `json:"flag_dependents"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	t, impacted, err := s.store.CancelTask(r.Context(), "", key, body.Reason, body.FlagDependents, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_cancelled", Key: t.Key})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task":                t,
+		"impacted_dependents": impacted,
+	})
+}
+
+func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	role, name := actorFromRequest(r)
+	t, err := s.store.ReopenTask(r.Context(), "", key, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_reopened", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Parent string `json:"parent"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	t, err := s.store.MoveTask(r.Context(), "", key, body.Parent, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_moved", Key: t.Key})
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Into      []string         `json:"into"`
+		Chain     bool             `json:"chain"`
+		OwnerRole *model.OwnerRole `json:"owner_role"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	children, err := s.store.SplitTask(r.Context(), "", key, body.Into, body.Chain, body.OwnerRole, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_split", Key: key})
+	writeJSON(w, http.StatusCreated, children)
+}
+
+func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	c, err := s.store.AddComment(r.Context(), "", key, body.Body, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "comment_added", Key: key})
+	writeJSON(w, http.StatusCreated, c)
+}
+
+func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Reason            string `json:"reason"`
+		IncludeDone       bool   `json:"include_done"`
+		CascadeDependents bool   `json:"cascade_dependents"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	res, err := s.store.FlagNeedsUpdate(r.Context(), "", key, body.Reason, body.IncludeDone, body.CascadeDependents, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "flagged_needs_update", Key: key})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var body struct {
+		Recursive bool   `json:"recursive"`
+		ForceAll  bool   `json:"force_all"`
+		Note      string `json:"note"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	res, err := s.store.ClearNeedsUpdate(r.Context(), "", key, body.Recursive, body.ForceAll, body.Note, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "cleared_needs_update", Key: key})
+	writeJSON(w, http.StatusOK, res)
+}

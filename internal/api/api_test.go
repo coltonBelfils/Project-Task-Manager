@@ -1,0 +1,156 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ptm/internal/db"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+func doJSON(t *testing.T, client *http.Client, method, url string, body any) (*http.Response, map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(method, url, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp, out
+}
+
+func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "api.db")
+	conn, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	st := store.New(conn)
+
+	srv := NewServer(st, nil)
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	defer cancelPoll()
+	StartDataVersionPoller(pollCtx, st, srv.Broadcaster())
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. Create project.
+	resp, out := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/projects", map[string]any{
+		"key":  "LOW",
+		"name": "Lowlight",
+	})
+	if resp.StatusCode != http.StatusCreated || out["ok"] != true {
+		t.Fatalf("create project failed: status=%d out=%v", resp.StatusCode, out)
+	}
+
+	// 2. Create user decision & dependent task.
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/projects/LOW/tasks", map[string]any{
+		"title":      "Pick ABI",
+		"kind":       "decision",
+		"owner_role": "user",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task 1 failed: %d %v", resp.StatusCode, out)
+	}
+	resp, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/projects/LOW/tasks", map[string]any{
+		"title":      "Implement ABI",
+		"depends_on": []string{"LOW-1"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task 2 failed: %d", resp.StatusCode)
+	}
+
+	// 3. Cycle check returns 409 Conflict.
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tasks/LOW-1/dependencies", map[string]any{
+		"depends_on": "LOW-2",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on cycle, got %d (%v)", resp.StatusCode, out)
+	}
+
+	// 4. Resolve LOW-1 from Web UI (defaults to user actor).
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tasks/LOW-1/resolve", map[string]any{
+		"resolution": "System V AMD64",
+	})
+	if resp.StatusCode != http.StatusOK || out["ok"] != true {
+		t.Fatalf("resolve failed: %d %v", resp.StatusCode, out)
+	}
+
+	// 5. Connect SSE stream, write from a separate SQLite connection (simulating CLI), and assert SSE receives external event!
+	sseReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/events", nil)
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	evCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "data:") {
+				evCh <- line
+			}
+		}
+	}()
+
+	// Drain initial ready event.
+	select {
+	case <-evCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SSE ready event")
+	}
+
+	// Separate process-style SQLite connection creates LOW-3.
+	extConn, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extConn.Close()
+	extStore := store.New(extConn)
+	if _, err := extStore.CreateTask(context.Background(), store.CreateTaskInput{
+		ProjectKey: "LOW",
+		Title:      "External CLI task",
+		ActorRole:  model.OwnerAgent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.After(3 * time.Second)
+	gotExternal := false
+	for !gotExternal {
+		select {
+		case msg := <-evCh:
+			if strings.Contains(msg, `"source":"external"`) {
+				gotExternal = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for SSE external change event after separate DB write")
+		}
+	}
+}

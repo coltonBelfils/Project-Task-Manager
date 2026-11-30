@@ -61,7 +61,7 @@ func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, 
 		return nil, nil, nil, nil, err
 	}
 
-	depsOf := make(map[int64][]int64)      // task_id -> []depends_on_id
+	depsOf := make(map[int64][]int64)       // task_id -> []depends_on_id
 	dependentsOf := make(map[int64][]int64) // depends_on_id -> []task_id
 	depRows, err := tx.QueryContext(ctx, `SELECT task_id, depends_on_id FROM task_dependencies`)
 	if err != nil {

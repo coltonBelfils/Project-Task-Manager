@@ -54,8 +54,8 @@ func (a *App) newReadyCmd() *cobra.Command {
 	var includeStale, includeComposite bool
 
 	cmd := &cobra.Command{
-		Use:     "ready",
-		Short:   "List unblocked actionable leaf tasks",
+		Use:   "ready",
+		Short: "List unblocked actionable leaf tasks",
 		Example: `  ptm ready --for agent
   ptm ready --under LOW-10 --json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -63,12 +63,15 @@ func (a *App) newReadyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			projKey := ""
-			if !a.AllProjects {
+			projKey := a.optionalProjectKey(cmd.Context())
+			if !a.AllProjects && projKey == "" && strings.TrimSpace(underRef) == "" {
 				projKey, err = a.resolveProjectKey(cmd.Context())
 				if err != nil {
 					return err
 				}
+			}
+			if a.AllProjects {
+				projKey = ""
 			}
 			opts := store.ReadyOptions{
 				ProjectKey:       projKey,
@@ -162,8 +165,8 @@ func (a *App) newUserQueueCmd() *cobra.Command {
 
 func (a *App) newSearchCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "search <query>",
-		Short:   "Full-text search across task titles, descriptions, resolutions, and keys",
+		Use:   "search <query>",
+		Short: "Full-text search across task titles, descriptions, resolutions, and keys",
 		Example: `  ptm search "arena" --json
   ptm search LOW-42`,
 		Args: cobra.ExactArgs(1),
@@ -194,8 +197,8 @@ func (a *App) newSearchCmd() *cobra.Command {
 
 func (a *App) newStatusCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "status",
-		Short:   "Show compact project health summary",
+		Use:   "status",
+		Short: "Show compact project health summary",
 		Example: `  ptm status
   ptm status --all-projects --json`,
 		RunE: func(cmd *cobra.Command, args []string) error {

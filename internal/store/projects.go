@@ -13,20 +13,24 @@ import (
 
 // CreateProjectInput defines inputs for creating a new project.
 type CreateProjectInput struct {
-	Key         string `json:"key"`
-	Name        string `json:"name"`
-	Slug        string `json:"slug,omitempty"`
-	Description string `json:"description,omitempty"`
-	RootPath    string `json:"root_path,omitempty"`
+	Key         string          `json:"key"`
+	Name        string          `json:"name"`
+	Slug        string          `json:"slug,omitempty"`
+	Description string          `json:"description,omitempty"`
+	RootPath    string          `json:"root_path,omitempty"`
+	ActorRole   model.OwnerRole `json:"-"`
+	ActorName   string          `json:"-"`
 }
 
 // UpdateProjectInput defines optional updates for a project.
 type UpdateProjectInput struct {
-	Name        *string `json:"name,omitempty"`
-	Slug        *string `json:"slug,omitempty"`
-	Description *string `json:"description,omitempty"`
-	RootPath    *string `json:"root_path,omitempty"`
-	Archived    *bool   `json:"archived,omitempty"`
+	Name        *string         `json:"name,omitempty"`
+	Slug        *string         `json:"slug,omitempty"`
+	Description *string         `json:"description,omitempty"`
+	RootPath    *string         `json:"root_path,omitempty"`
+	Archived    *bool           `json:"archived,omitempty"`
+	ActorRole   model.OwnerRole `json:"-"`
+	ActorName   string          `json:"-"`
 }
 
 // CreateProject registers a new project in SQLite.
@@ -86,7 +90,11 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 			CreatedAt:   now,
 			UpdatedAt:   now,
 		}
-		return logActivityTx(ctx, tx, id, nil, "system", "", "project_created", map[string]any{
+		actorRole, actorName := "system", ""
+		if in.ActorRole != "" || strings.TrimSpace(in.ActorName) != "" {
+			actorRole, actorName = normalizeActor(in.ActorRole, in.ActorName)
+		}
+		return logActivityTx(ctx, tx, id, nil, actorRole, actorName, "project_created", map[string]any{
 			"key":  key,
 			"name": name,
 		})
@@ -222,6 +230,9 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			p.Name = name
 		}
 		if in.Slug != nil {
+			if strings.TrimSpace(*in.Slug) == "" {
+				return model.NewAppError(model.ErrCodeValidation, "project slug cannot be empty", "Pass a non-empty slug.")
+			}
 			p.Slug = model.Slugify(*in.Slug)
 		}
 		if in.Description != nil {
@@ -262,7 +273,11 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			return err
 		}
 		out = p
-		return logActivityTx(ctx, tx, p.ID, nil, "user", "", "project_updated", map[string]any{
+		actorRole, actorName := "user", ""
+		if in.ActorRole != "" || strings.TrimSpace(in.ActorName) != "" {
+			actorRole, actorName = normalizeActor(in.ActorRole, in.ActorName)
+		}
+		return logActivityTx(ctx, tx, p.ID, nil, actorRole, actorName, "project_updated", map[string]any{
 			"key": p.Key,
 		})
 	})

@@ -3,17 +3,35 @@ import { el, renderMarkdownDOM, showToast } from './utils.js';
 
 export async function renderInboxView(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading user tasks...' }));
-  const items = await api.getUserQueue(state.activeProjectKey || '');
+  const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
+  const items = await api.getUserQueue(projScope);
+
+  const frag = document.createDocumentFragment();
+  if (state.activeProjectKey) {
+    const scopeBar = el('div', { class: 'filter-bar' }, [
+      el('label', { class: 'checkbox-inline' }, [
+        el('input', {
+          type: 'checkbox',
+          checked: state.scopeAllProjects,
+          onChange: async (e) => {
+            state.scopeAllProjects = e.target.checked;
+            await renderInboxView(container, state, cb);
+          },
+        }),
+        `All projects (uncheck for ${state.activeProjectKey} only)`,
+      ]),
+    ]);
+    frag.append(scopeBar);
+  }
 
   if (!items.length) {
-    container.replaceChildren(el('div', { class: 'card' }, [
+    frag.append(el('div', { class: 'card' }, [
       el('h3', { text: 'Nothing waiting on you' }),
       el('p', { class: 'muted', text: 'All open user decisions and manual tasks are resolved or waiting on upstream prerequisites.' }),
     ]));
+    container.replaceChildren(frag);
     return;
   }
-
-  const frag = document.createDocumentFragment();
   for (const item of items) {
     const card = el('div', { class: 'card inbox-card' });
     const head = el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [

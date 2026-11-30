@@ -90,20 +90,8 @@ func (a *App) ensureStore() (*store.Store, error) {
 	return a.store, nil
 }
 
-func (a *App) actor() (model.OwnerRole, string) {
-	role, name := config.DefaultActor()
-	if strings.TrimSpace(a.ActorFlag) != "" {
-		v := strings.ToLower(strings.TrimSpace(a.ActorFlag))
-		if v == string(model.OwnerUser) {
-			role = model.OwnerUser
-		} else if v == string(model.OwnerAgent) {
-			role = model.OwnerAgent
-		}
-	}
-	if strings.TrimSpace(a.ActorName) != "" {
-		name = strings.TrimSpace(a.ActorName)
-	}
-	return role, name
+func (a *App) actor() (model.OwnerRole, string, error) {
+	return config.ResolveActor(a.ActorFlag, a.ActorName)
 }
 
 // resolveProjectKey returns the explicit -p project, or auto-detects from cwd.
@@ -214,7 +202,7 @@ AI agents should run 'ptm guide' (or 'ptm schema') to learn the full workflow, g
 
 	// Map unknown command / flag errors to exit code 2 cleanly.
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		return model.NewAppError(model.ErrCodeValidation, err.Error(), fmt.Sprintf("Run `ptm %s --help` for usage.", cmd.Name()))
+		return model.NewAppError(model.ErrCodeValidation, err.Error(), fmt.Sprintf("Run `%s --help` for usage.", cmd.CommandPath()))
 	})
 
 	return root

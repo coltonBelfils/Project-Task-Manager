@@ -34,15 +34,23 @@ func (a *App) newDepAddCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			projKey := a.optionalProjectKey(cmd.Context())
-			if err := st.AddDependency(cmd.Context(), projKey, args[0], onRef, role, name); err != nil {
+			taskKey, depKey, err := st.AddDependency(cmd.Context(), projKey, args[0], onRef, role, name)
+			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"task": args[0], "depends_on": onRef})
+				return a.printJSON(map[string]any{"task": taskKey, "depends_on": depKey})
 			}
-			fmt.Fprintf(a.Out, "Added dependency: %s depends on %s\n", args[0], onRef)
+			if a.Quiet {
+				fmt.Fprintf(a.Out, "%s %s\n", taskKey, depKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Added dependency: %s depends on %s\n", taskKey, depKey)
 			return nil
 		},
 	}
@@ -63,15 +71,23 @@ func (a *App) newDepRmCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			projKey := a.optionalProjectKey(cmd.Context())
-			if err := st.RemoveDependency(cmd.Context(), projKey, args[0], onRef, role, name); err != nil {
+			taskKey, depKey, err := st.RemoveDependency(cmd.Context(), projKey, args[0], onRef, role, name)
+			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"removed": true, "task": args[0], "depends_on": onRef})
+				return a.printJSON(map[string]any{"removed": true, "task": taskKey, "depends_on": depKey})
 			}
-			fmt.Fprintf(a.Out, "Removed dependency: %s no longer depends on %s\n", args[0], onRef)
+			if a.Quiet {
+				fmt.Fprintf(a.Out, "%s %s\n", taskKey, depKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Removed dependency: %s no longer depends on %s\n", taskKey, depKey)
 			return nil
 		},
 	}
@@ -132,19 +148,27 @@ func (a *App) newRefAddCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
-			if err := st.AddReference(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], model.RelationType(relType), note, role, name); err != nil {
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			fromKey, toKey, normType, err := st.AddReference(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], model.RelationType(relType), note, role, name)
+			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(map[string]any{
-					"from": args[0],
-					"to":   args[1],
-					"type": relType,
+					"from": fromKey,
+					"to":   toKey,
+					"type": normType,
 					"note": note,
 				})
 			}
-			fmt.Fprintf(a.Out, "Added reference: %s -[%s]-> %s\n", args[0], relType, args[1])
+			if a.Quiet {
+				fmt.Fprintf(a.Out, "%s %s\n", fromKey, toKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Added reference: %s -[%s]-> %s\n", fromKey, normType, toKey)
 			return nil
 		},
 	}
@@ -164,14 +188,22 @@ func (a *App) newRefRmCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
-			if err := st.RemoveReference(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], model.RelationType(relType), role, name); err != nil {
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			fromKey, toKey, err := st.RemoveReference(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], model.RelationType(relType), role, name)
+			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"removed": true, "from": args[0], "to": args[1]})
+				return a.printJSON(map[string]any{"removed": true, "from": fromKey, "to": toKey})
 			}
-			fmt.Fprintf(a.Out, "Removed reference %s -> %s\n", args[0], args[1])
+			if a.Quiet {
+				fmt.Fprintf(a.Out, "%s %s\n", fromKey, toKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Removed reference %s -> %s\n", fromKey, toKey)
 			return nil
 		},
 	}

@@ -22,33 +22,33 @@ func TestCombinedCycleAndDeadlockDetection(t *testing.T) {
 	b, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Leaf B"})
 
 	// 1. Self dependency.
-	if err := s.AddDependency(ctx, "LOW", a.Key, a.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
+	if _, _, err := s.AddDependency(ctx, "LOW", a.Key, a.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
 		t.Fatalf("expected cycle error on self-dep, got %v", err)
 	}
 
 	// 2. Direct cycle A -> B -> A.
-	if err := s.AddDependency(ctx, "LOW", b.Key, a.Key, model.OwnerAgent, ""); err != nil {
+	if _, _, err := s.AddDependency(ctx, "LOW", b.Key, a.Key, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddDependency(ctx, "LOW", a.Key, b.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
+	if _, _, err := s.AddDependency(ctx, "LOW", a.Key, b.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
 		t.Fatalf("expected cycle error on direct A<->B cycle, got %v", err)
 	}
 
 	// 3. Child depending on ancestor (c1 depends_on p1 -> deadlock).
-	if err := s.AddDependency(ctx, "LOW", c1.Key, p1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
+	if _, _, err := s.AddDependency(ctx, "LOW", c1.Key, p1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
 		t.Fatalf("expected cycle error for child depending on parent, got %v", err)
 	}
 
 	// 4. Ancestor depending on descendant (p1 depends_on c1 -> redundant/invalid).
-	if err := s.AddDependency(ctx, "LOW", p1.Key, c1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
+	if _, _, err := s.AddDependency(ctx, "LOW", p1.Key, c1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
 		t.Fatalf("expected validation error for parent depending on child, got %v", err)
 	}
 
 	// 5. Combined parent + dependency deadlock: P1 depends_on P2, then C2 depends_on C1!
-	if err := s.AddDependency(ctx, "LOW", p1.Key, p2.Key, model.OwnerAgent, ""); err != nil {
+	if _, _, err := s.AddDependency(ctx, "LOW", p1.Key, p2.Key, model.OwnerAgent, ""); err != nil {
 		t.Fatalf("P1 -> P2 failed: %v", err)
 	}
-	if err := s.AddDependency(ctx, "LOW", c2.Key, c1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
+	if _, _, err := s.AddDependency(ctx, "LOW", c2.Key, c1.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitConflict {
 		t.Fatalf("expected combined parent+dep deadlock for C2 -> C1, got %v", err)
 	}
 
@@ -84,7 +84,7 @@ func TestRecursiveNeedsUpdateAndSelectiveClear(t *testing.T) {
 	leaf1, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", ParentRef: mid.Key, Title: "TcpStream"})
 	leaf2, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", ParentRef: mid.Key, Title: "TcpListener"})
 	doneLeaf, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", ParentRef: mid.Key, Title: "Already done"})
-	if _, err := s.CompleteTask(ctx, "LOW", doneLeaf.Key, "done", false, false, model.OwnerAgent, ""); err != nil {
+	if _, err := s.CompleteTask(ctx, "LOW", doneLeaf.Key, "done", false, false, false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
 	downstream, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "HTTP client", DependsOn: []string{root.Key}})
@@ -166,7 +166,7 @@ func TestQueriesNextContextSearchLint(t *testing.T) {
 		Title:      "Fix lexer bug",
 		Kind:       model.KindBug,
 	})
-	if err := s.AddReference(ctx, "LOW", leaf.Key, otherAgent.Key, model.RelRelated, "Shares atomic helpers", model.OwnerAgent, ""); err != nil {
+	if _, _, _, err := s.AddReference(ctx, "LOW", leaf.Key, otherAgent.Key, model.RelRelated, "Shares atomic helpers", model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -183,7 +183,7 @@ func TestQueriesNextContextSearchLint(t *testing.T) {
 	}
 
 	// User resolves decision -> leaf becomes ready and context includes the decision's resolution!
-	comp, err := s.CompleteTask(ctx, "LOW", dec.Key, "Use 1:1 OS threads + scoped spawn", true, false, model.OwnerUser, "colton")
+	comp, err := s.CompleteTask(ctx, "LOW", dec.Key, "Use 1:1 OS threads + scoped spawn", true, false, false, model.OwnerUser, "colton")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,5 +225,79 @@ func TestQueriesNextContextSearchLint(t *testing.T) {
 	issues, err := s.Lint(ctx, "LOW", false)
 	if err != nil || len(issues) == 0 {
 		t.Fatalf("expected lint issue for empty user decision, err=%v issues=%+v", err, issues)
+	}
+}
+
+func TestDepValidationStalePromotionAndSearchFixes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "LOW", Name: "Lowlight"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// PTM-16: reject cancelled prerequisites and unfinished deps on done tasks.
+	canTask, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Cancelled prereq"})
+	if _, _, err := s.CancelTask(ctx, "LOW", canTask.Key, "nope", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	openTask, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Open task", FileRefs: []string{"web/js/app.js"}, Tags: []string{"100%_tag"}})
+	if _, _, err := s.AddDependency(ctx, "LOW", openTask.Key, canTask.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected validation error adding cancelled dep, got %v", err)
+	}
+	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Bad", DependsOn: []string{canTask.Key}}); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected validation error creating task with cancelled dep, got %v", err)
+	}
+
+	doneTask, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Already done"})
+	if _, err := s.CompleteTask(ctx, "LOW", doneTask.Key, "done", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddDependency(ctx, "LOW", doneTask.Key, openTask.Key, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected validation error adding unfinished dep to done task, got %v", err)
+	}
+
+	// PTM-17: Search finds file_refs even when FTS matches another task, and escapes LIKE wildcards.
+	_, _ = s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "web app router"})
+	hits, err := s.Search(ctx, "LOW", false, "web/js/app.js")
+	if err != nil || len(hits) == 0 || hits[0].Key != openTask.Key {
+		// Ensure openTask is included even when FTS returns "web app router"
+		found := false
+		for _, h := range hits {
+			if h.Key == openTask.Key {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected Search to find file_refs match %s alongside FTS hits, got %+v (err=%v)", openTask.Key, hits, err)
+		}
+	}
+	pctHits, err := s.Search(ctx, "LOW", false, "100%_tag")
+	if err != nil || len(pctHits) != 1 || pctHits[0].Key != openTask.Key {
+		t.Fatalf("expected Search to match escaped tag 100%%_tag, got %+v (err=%v)", pctHits, err)
+	}
+	justPct, err := s.Search(ctx, "LOW", false, "%")
+	if err != nil || len(justPct) != 1 || justPct[0].Key != openTask.Key {
+		t.Fatalf("expected Search('%%') to match literal %% only, got %d hits (err=%v)", len(justPct), err)
+	}
+
+	// PTM-14: deleting stale origin promotes surviving propagated task.
+	origParent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Origin"})
+	propChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", ParentRef: origParent.Key, Title: "Propagated"})
+	if _, err := s.FlagNeedsUpdate(ctx, "LOW", origParent.Key, "spec shifted", false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Move propChild out to top-level while still pointing to origParent, then delete origParent.
+	if _, err := s.MoveTask(ctx, "LOW", propChild.Key, "none", model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteTask(ctx, "LOW", origParent.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.GetTask(ctx, "LOW", propChild.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.NeedsUpdate || after.NeedsUpdateSource != model.StaleDirect || after.NeedsUpdateOriginKey != propChild.Key {
+		t.Fatalf("expected promoted direct staleness on %s, got src=%q orig=%q", propChild.Key, after.NeedsUpdateSource, after.NeedsUpdateOriginKey)
 	}
 }

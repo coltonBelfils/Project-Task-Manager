@@ -22,6 +22,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
+	in.ActorRole, in.ActorName = actorFromRequest(r)
 	proj, err := s.store.CreateProject(r.Context(), in)
 	if err != nil {
 		writeAppError(w, err)
@@ -48,6 +49,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
+	in.ActorRole, in.ActorName = actorFromRequest(r)
 	proj, err := s.store.UpdateProject(r.Context(), key, in)
 	if err != nil {
 		writeAppError(w, err)

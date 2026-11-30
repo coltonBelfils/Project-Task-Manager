@@ -11,9 +11,11 @@ import (
 
 // AddDependency adds a blocking dependency (taskRef depends on dependsOnRef),
 // validating against cycles and parent-child deadlocks across the combined graph.
-func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) error {
+// Returns the canonical task key and prerequisite key.
+func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	var taskKey, depKey string
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
@@ -22,8 +24,24 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 		if err != nil {
 			return err
 		}
+		taskKey = t.Key
+		depKey = dep.Key
 		if t.ID == dep.ID {
 			return model.NewAppError(model.ErrCodeCycle, fmt.Sprintf("%s cannot depend on itself", t.Key), "")
+		}
+		if dep.Status == model.StatusCancelled {
+			return model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("cannot depend on cancelled task %s", dep.Key),
+				"Reopen the prerequisite task first or choose another dependency.",
+			)
+		}
+		if t.Status == model.StatusDone && dep.Status != model.StatusDone {
+			return model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("done task %s cannot depend on unfinished task %s", t.Key, dep.Key),
+				fmt.Sprintf("Reopen %s first or complete %s before adding this dependency.", t.Key, dep.Key),
+			)
 		}
 
 		// Idempotent check if edge already exists.
@@ -50,12 +68,14 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 			"depends_on": dep.Key,
 		})
 	})
+	return taskKey, depKey, err
 }
 
-// RemoveDependency removes a blocking dependency edge.
-func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) error {
+// RemoveDependency removes a blocking dependency edge and returns canonical keys.
+func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	var taskKey, depKey string
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
@@ -72,11 +92,14 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 		if affected == 0 {
 			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key), "")
 		}
+		taskKey = t.Key
+		depKey = dep.Key
 		return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "dep_removed", map[string]any{
 			"task":       t.Key,
 			"depends_on": dep.Key,
 		})
 	})
+	return taskKey, depKey, err
 }
 
 // GetDependencyTree returns either upstream prerequisites ("up") or downstream dependents ("down").
@@ -146,17 +169,18 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 	return root, err
 }
 
-// AddReference adds a typed, non-blocking reference between two tasks.
-func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, note string, actorRole model.OwnerRole, actorName string) error {
+// AddReference adds a typed, non-blocking reference between two tasks and returns canonical keys and normalized type.
+func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, note string, actorRole model.OwnerRole, actorName string) (string, string, model.RelationType, error) {
 	if relType == "" {
 		relType = model.RelRelated
 	}
 	if !relType.Valid() {
-		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", relType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
+		return "", "", "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", relType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	var fromKey, toKey string
 
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
@@ -177,18 +201,22 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 			return err
 		}
 
+		fromKey = fromTask.Key
+		toKey = toTask.Key
 		return logActivityTx(ctx, tx, fromTask.ProjectID, &fromTask.ID, roleStr, nameStr, "ref_added", map[string]any{
 			"from": fromTask.Key,
 			"to":   toTask.Key,
 			"type": relType,
 		})
 	})
+	return fromKey, toKey, relType, err
 }
 
-// RemoveReference deletes a reference link between two tasks.
-func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, actorRole model.OwnerRole, actorName string) error {
+// RemoveReference deletes a reference link between two tasks and returns canonical keys.
+func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	var fromKey, toKey string
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
@@ -215,11 +243,14 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 		if affected == 0 {
 			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key), "")
 		}
+		fromKey = fromTask.Key
+		toKey = toTask.Key
 		return logActivityTx(ctx, tx, fromTask.ProjectID, &fromTask.ID, roleStr, nameStr, "ref_removed", map[string]any{
 			"from": fromTask.Key,
 			"to":   toTask.Key,
 		})
 	})
+	return fromKey, toKey, err
 }
 
 // GetProjectGraph returns nodes and edges (parent, depends_on, reference) for the Web UI graph view.

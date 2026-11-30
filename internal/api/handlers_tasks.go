@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,14 +24,26 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	}
 	if v := q.Get("status"); v != "" {
 		st := model.Status(v)
+		if !st.Valid() {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+			return
+		}
 		f.Status = &st
 	}
 	if v := q.Get("for"); v != "" {
 		own := model.OwnerRole(v)
+		if !own.Valid() {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid owner %q", v), "Valid: agent, user.")
+			return
+		}
 		f.OwnerRole = &own
 	}
 	if v := q.Get("kind"); v != "" {
 		k := model.Kind(v)
+		if !k.Valid() {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", v), "Valid: task, decision, question, bug, chore, epic.")
+			return
+		}
 		f.Kind = &k
 	}
 	if v := q.Get("needs_update"); v == "1" || v == "true" {
@@ -41,10 +54,17 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 		f.NeedsUpdate = &b
 	}
 	if v := q.Get("priority"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			p := model.Priority(n)
-			f.Priority = &p
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid priority %q", v), "Priority must be 0-3.")
+			return
 		}
+		p := model.Priority(n)
+		if !p.Valid() {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", n), "Priority must be 0-3.")
+			return
+		}
+		f.Priority = &p
 	}
 	if v := q.Get("difficulty"); v != "" {
 		d, err := model.NormalizeDifficulty(v)
@@ -134,12 +154,13 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	role, name := actorFromRequest(r)
-	if err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name); err != nil {
+	deletedKey, err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name)
+	if err != nil {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_deleted", Key: key})
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": key})
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_deleted", Key: deletedKey})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deletedKey})
 }
 
 func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +188,7 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 		Resolution       string `json:"resolution"`
 		ByUser           bool   `json:"by_user"`
 		CompleteChildren bool   `json:"complete_children"`
+		AckStale         bool   `json:"ack_stale"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeAppError(w, err)
@@ -176,7 +198,7 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 	if role == model.OwnerUser {
 		body.ByUser = true
 	}
-	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, role, name)
+	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -190,6 +212,7 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Resolution string `json:"resolution"`
 		ByUser     *bool  `json:"by_user"`
+		AckStale   bool   `json:"ack_stale"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeAppError(w, err)
@@ -204,7 +227,7 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 		byUser = *body.ByUser
 	}
 	role, name := actorFromRequest(r)
-	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, role, name)
+	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -334,7 +357,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "comment_added", Key: key})
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "comment_added", Key: c.TaskKey})
 	writeJSON(w, http.StatusCreated, c)
 }
 

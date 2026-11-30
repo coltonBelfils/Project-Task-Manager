@@ -416,7 +416,9 @@ dialog::backdrop {
   padding: 8px 10px; border-radius: 6px; border: none; background: transparent;
   color: var(--text); cursor: pointer; text-align: left; width: 100%;
 }
-.cmd-item:hover { background: var(--bg-subtle); }
+.cmd-item:hover,
+.cmd-item.active { background: var(--bg-subtle); }
+.cmd-item.active { outline: 1px solid var(--accent); }
 
 /* Toast */
 .toast-container {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -133,15 +134,15 @@ func TestCompositeRollupsAndGuardrails(t *testing.T) {
 	if _, err := s.StartTask(ctx, "LOW", c2.Key, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
 		t.Fatalf("expected ExitGuardrail for user task start, got %v", err)
 	}
-	if _, err := s.CompleteTask(ctx, "LOW", c2.Key, "yes", false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+	if _, err := s.CompleteTask(ctx, "LOW", c2.Key, "yes", false, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
 		t.Fatalf("expected ExitGuardrail for user task complete, got %v", err)
 	}
 
 	// Complete c1, then complete c2 by user -> parent auto-completes!
-	if _, err := s.CompleteTask(ctx, "LOW", c1.Key, "implemented", false, false, model.OwnerAgent, ""); err != nil {
+	if _, err := s.CompleteTask(ctx, "LOW", c1.Key, "implemented", false, false, false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
-	compRes, err := s.CompleteTask(ctx, "LOW", c2.Key, "chosen option A", true, false, model.OwnerAgent, "")
+	compRes, err := s.CompleteTask(ctx, "LOW", c2.Key, "chosen option A", true, false, false, model.OwnerAgent, "")
 	if err != nil {
 		t.Fatalf("CompleteTask c2 by user: %v", err)
 	}
@@ -255,5 +256,186 @@ func TestTaskDifficultyLifecycleAndFilters(t *testing.T) {
 	cleared, err := s.UpdateTask(ctx, "LOW", t1.Key, UpdateTaskInput{Difficulty: &dClear})
 	if err != nil || cleared.Difficulty != "" {
 		t.Fatalf("UpdateTask clear difficulty failed: err=%v cleared=%+v", err, cleared)
+	}
+}
+
+func TestTrivialAndEasyStoreFixes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "PTM", Name: "Project Todo Manager", ActorRole: model.OwnerAgent, ActorName: "bot"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// PTM-22: UpdateProject rejects empty slug and records actor.
+	emptySlug := "   "
+	if _, err := s.UpdateProject(ctx, "PTM", UpdateProjectInput{Slug: &emptySlug, ActorRole: model.OwnerAgent, ActorName: "bot"}); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected validation error for empty slug, got %v", err)
+	}
+	newDesc := "Updated"
+	if _, err := s.UpdateProject(ctx, "PTM", UpdateProjectInput{Description: &newDesc, ActorRole: model.OwnerAgent, ActorName: "bot"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// PTM-19: ActivityEvent.Payload serializes as JSON object, not double-encoded string.
+	acts, err := s.ListActivity(ctx, "PTM", false, 10)
+	if err != nil || len(acts) == 0 {
+		t.Fatalf("ListActivity failed: err=%v acts=%+v", err, acts)
+	}
+	if acts[0].ActorRole != string(model.OwnerAgent) || acts[0].ActorName != "bot" {
+		t.Fatalf("expected actor agent/bot in project_updated activity, got %s/%s", acts[0].ActorRole, acts[0].ActorName)
+	}
+	rawAct, err := json.Marshal(acts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawAct, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["payload"].(map[string]any); !ok {
+		t.Fatalf("expected activity payload to be JSON object, got %T (%s)", decoded["payload"], string(rawAct))
+	}
+
+	// PTM-11: for:user guardrails on UpdateTask, CancelTask, DeleteTask (direct & cascade).
+	parent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "Parent", Difficulty: model.DifficultyHard})
+	uTask, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: parent.Key, Title: "User decision", OwnerRole: model.OwnerUser})
+	agentRole := model.OwnerAgent
+	if _, err := s.UpdateTask(ctx, "PTM", uTask.Key, UpdateTaskInput{OwnerRole: &agentRole, ActorRole: model.OwnerAgent}); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected guardrail on UpdateTask --for agent on user task, got %v", err)
+	}
+	if _, _, err := s.CancelTask(ctx, "PTM", uTask.Key, "nope", false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected guardrail on CancelTask user task, got %v", err)
+	}
+	if _, _, err := s.CancelTask(ctx, "PTM", parent.Key, "nope", false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected guardrail on CancelTask parent with user child, got %v", err)
+	}
+	if _, err := s.DeleteTask(ctx, "PTM", uTask.Key, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected guardrail on DeleteTask user task, got %v", err)
+	}
+	if _, err := s.DeleteTask(ctx, "PTM", parent.Key, true, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected guardrail on DeleteTask cascade with user child, got %v", err)
+	}
+
+	// PTM-14: DeleteTask ignores cancelled children and promotes orphaned stale origins.
+	canParent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "CanParent"})
+	canChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: canParent.Key, Title: "CanChild"})
+	if _, _, err := s.CancelTask(ctx, "PTM", canChild.Key, "obsolete", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	delKey, err := s.DeleteTask(ctx, "PTM", canParent.Key, false, model.OwnerAgent, "")
+	if err != nil || delKey != canParent.Key {
+		t.Fatalf("expected DeleteTask to succeed with only cancelled child, got key=%q err=%v", delKey, err)
+	}
+
+	// PTM-15: SplitTask appends sort_order and inherits difficulty.
+	splitParent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "SplitMe", Difficulty: model.DifficultyHard})
+	_, _ = s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: splitParent.Key, Title: "Existing"})
+	kids, err := s.SplitTask(ctx, "PTM", splitParent.Key, []string{"Sub A", "Sub B"}, false, nil, model.OwnerAgent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kids[0].SortOrder <= 1 || kids[0].Difficulty != model.DifficultyHard {
+		t.Fatalf("expected SplitTask sort_order>1 and difficulty=hard, got sort=%v diff=%q", kids[0].SortOrder, kids[0].Difficulty)
+	}
+}
+
+func TestCompleteTaskGuardrailsAndCompleteChildren(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "PTM", Name: "PTM"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cancelled & already done tasks reject CompleteTask with ExitValidation.
+	tCan, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "Cancelled"})
+	if _, _, err := s.CancelTask(ctx, "PTM", tCan.Key, "drop", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", tCan.Key, "done", false, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected ExitValidation completing cancelled task, got %v", err)
+	}
+
+	tDone, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "AlreadyDone"})
+	if _, err := s.CompleteTask(ctx, "PTM", tDone.Key, "first", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", tDone.Key, "second", false, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected ExitValidation completing already done task, got %v", err)
+	}
+
+	// 2. Externally blocked self and ancestor block CompleteTask.
+	blkParent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "BlockedParent"})
+	blkChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: blkParent.Key, Title: "ChildOfBlocked"})
+	if _, err := s.BlockTask(ctx, "PTM", blkParent.Key, "waiting on vendor", model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", blkParent.Key, "done", false, true, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail completing blocked parent, got %v", err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", blkChild.Key, "done", false, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail completing child of blocked parent, got %v", err)
+	}
+
+	// 3. Stale task requires ackStale=true.
+	staleTask, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "StaleLeaf"})
+	if _, err := s.FlagNeedsUpdate(ctx, "PTM", staleTask.Key, "spec changed", false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", staleTask.Key, "done", false, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail completing stale task without ackStale, got %v", err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", staleTask.Key, "done", false, false, true, model.OwnerAgent, ""); err != nil {
+		t.Fatalf("expected CompleteTask with ackStale=true to succeed, got %v", err)
+	}
+
+	// 4. completeChildren enforces descendant guardrails (for:user, blocked, stale, external deps)
+	//    while allowing internal subtree deps and reporting NewlyUnblocked from descendants!
+	root, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "SubtreeRoot"})
+	subA, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: root.Key, Title: "SubA"})
+	subB, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: root.Key, Title: "SubB", DependsOn: []string{subA.Key}})
+	downstream, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "Downstream", DependsOn: []string{subB.Key}})
+
+	// Add an external blocker on subA -> completeChildren must refuse!
+	extPrereq, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", Title: "ExtPrereq"})
+	if _, _, err := s.AddDependency(ctx, "PTM", subA.Key, extPrereq.Key, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", root.Key, "done", false, true, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail when child has external unfinished dep, got %v", err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", extPrereq.Key, "done", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a for:user child under root -> agent completeChildren must refuse!
+	userChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PTM", ParentRef: root.Key, Title: "UserChild", OwnerRole: model.OwnerUser})
+	if _, err := s.CompleteTask(ctx, "PTM", root.Key, "done", false, true, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail when child is for:user, got %v", err)
+	}
+	// Resolve userChild, then flag root stale -> completeChildren refuses without ackStale.
+	if _, err := s.CompleteTask(ctx, "PTM", userChild.Key, "ok", true, false, false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FlagNeedsUpdate(ctx, "PTM", root.Key, "refresh", false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "PTM", root.Key, "done", false, true, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+		t.Fatalf("expected ExitGuardrail when subtree is stale without ackStale, got %v", err)
+	}
+
+	// With ackStale=true and only internal subA -> subB dep remaining, completeChildren succeeds and unblocks downstream!
+	res, err := s.CompleteTask(ctx, "PTM", root.Key, "all done", false, true, true, model.OwnerAgent, "")
+	if err != nil {
+		t.Fatalf("expected CompleteTask completeChildren with ackStale=true to succeed, got %v", err)
+	}
+	foundDownstream := false
+	for _, u := range res.NewlyUnblocked {
+		if u.Key == downstream.Key {
+			foundDownstream = true
+		}
+	}
+	if !foundDownstream {
+		t.Fatalf("expected NewlyUnblocked to include %s (unblocked by completed descendant %s), got %+v", downstream.Key, subB.Key, res.NewlyUnblocked)
 	}
 }

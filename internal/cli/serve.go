@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"fmt"
-
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
@@ -15,9 +13,9 @@ func (a *App) newServeCmd() *cobra.Command {
 	var openBrowser bool
 
 	cmd := &cobra.Command{
-		Use:     "serve",
-		Short:   "Start the local Web UI and REST/SSE server",
-		Long:    "Serves the local pure-HTML/CSS/JS web interface and /api/v1 REST + SSE endpoints against the SQLite backend.",
+		Use:   "serve",
+		Short: "Start the local Web UI and REST/SSE server",
+		Long:  "Serves the local pure-HTML/CSS/JS web interface and /api/v1 REST + SSE endpoints against the SQLite backend.",
 		Example: `  ptm serve
   ptm serve --port 9000 --open`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -28,7 +26,6 @@ func (a *App) newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(a.Out, "Starting ptm web server at http://%s:%d\n", host, port)
 			return a.ServeFn(cmd.Context(), st, host, port, webDir, openBrowser)
 		},
 	}

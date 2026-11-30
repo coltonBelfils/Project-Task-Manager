@@ -28,7 +28,8 @@ export function initModals(state, cb) {
       e.target.reset();
       document.getElementById('dialog-project').close();
       cb.switchProject(proj.key);
-      cb.switchTab('tree');
+      await cb.switchTab('tree');
+      await cb.refresh();
       showToast(`Created project ${proj.key}`);
     } catch (err) {
       showToast(err.message, true);
@@ -41,6 +42,7 @@ export function initModals(state, cb) {
     const fd = new FormData(e.target);
     const projKey = fd.get('project_key');
     const files = String(fd.get('file_refs') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const tags = String(fd.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean);
     const deps = String(fd.get('depends_on') || '').split(',').map((s) => s.trim()).filter(Boolean);
     try {
       const task = await api.createTask(projKey, {
@@ -53,6 +55,7 @@ export function initModals(state, cb) {
         description: fd.get('description'),
         acceptance_criteria: fd.get('acceptance_criteria'),
         file_refs: files,
+        tags,
         depends_on: deps,
       });
       e.target.reset();
@@ -105,12 +108,42 @@ export function initModals(state, cb) {
   const cmdInput = document.getElementById('cmd-input');
   const cmdResults = document.getElementById('cmd-results');
   let timer;
+  let cmdSeq = 0;
+  let activeIndex = -1;
+
+  function syncCmdActive() {
+    const items = cmdResults.querySelectorAll('.cmd-item');
+    items.forEach((item, idx) => item.classList.toggle('active', idx === activeIndex));
+    if (activeIndex >= 0 && items[activeIndex]) {
+      items[activeIndex].scrollIntoView({ block: 'nearest' });
+    }
+  }
+
   cmdInput.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(() => renderCmdResults(cmdInput.value), 120);
   });
 
+  cmdInput.addEventListener('keydown', (e) => {
+    const items = cmdResults.querySelectorAll('.cmd-item');
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeIndex = (activeIndex + 1) % items.length;
+      syncCmdActive();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeIndex = activeIndex <= 0 ? items.length - 1 : activeIndex - 1;
+      syncCmdActive();
+    } else if (e.key === 'Enter' && activeIndex >= 0 && items[activeIndex]) {
+      e.preventDefault();
+      items[activeIndex].click();
+    }
+  });
+
   async function renderCmdResults(q) {
+    const mySeq = ++cmdSeq;
+    activeIndex = -1;
     cmdResults.replaceChildren();
     const views = [
       { label: 'Go to: All Projects Dashboard', fn: () => cb.switchTab('dashboard') },
@@ -132,21 +165,30 @@ export function initModals(state, cb) {
       }
     }
     if (q.trim()) {
-      const hits = await api.search(q.trim(), '');
-      for (const t of hits.slice(0, 12)) {
-        cmdResults.append(el('button', {
-          type: 'button',
-          class: 'cmd-item',
-          onClick: () => {
-            document.getElementById('dialog-cmd').close();
-            cb.switchProject(t.project_key);
-            cb.selectTask(t.key);
-          },
-        }, [
-          el('span', {}, [el('strong', { class: 'mono', text: t.key }), ' — ', t.title]),
-          el('span', { class: 'badge badge-neutral', text: t.status }),
-        ]));
+      try {
+        const hits = await api.search(q.trim(), '');
+        if (mySeq !== cmdSeq) return;
+        for (const t of hits.slice(0, 12)) {
+          cmdResults.append(el('button', {
+            type: 'button',
+            class: 'cmd-item',
+            onClick: () => {
+              document.getElementById('dialog-cmd').close();
+              cb.switchProject(t.project_key);
+              cb.selectTask(t.key);
+            },
+          }, [
+            el('span', {}, [el('strong', { class: 'mono', text: t.key }), ' — ', t.title]),
+            el('span', { class: 'badge badge-neutral', text: t.status }),
+          ]));
+        }
+      } catch (err) {
+        if (mySeq === cmdSeq) showToast(err.message, true);
       }
+    }
+    if (cmdResults.children.length > 0) {
+      activeIndex = 0;
+      syncCmdActive();
     }
   }
 
@@ -174,6 +216,7 @@ export function openTaskModal(state, parentKey = '') {
 
 export function openFlagUpdateModal(task) {
   flagTargetKey = task.key;
+  document.getElementById('form-flag-update').reset();
   const openKids = task.children_open || 0;
   document.getElementById('flag-update-preview').textContent =
     openKids > 0
@@ -184,6 +227,7 @@ export function openFlagUpdateModal(task) {
 
 export function openSplitModal(task) {
   splitTargetKey = task.key;
+  document.getElementById('form-split').reset();
   document.getElementById('split-target-label').textContent = `Splitting ${task.key}: ${task.title}`;
   document.getElementById('dialog-split').showModal();
 }

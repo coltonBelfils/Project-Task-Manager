@@ -25,13 +25,22 @@ func (a *App) newFlagUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			res, err := st.FlagNeedsUpdate(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, includeDone, cascadeDeps, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(res)
+			}
+			if a.Quiet {
+				for _, k := range res.FlaggedKeys {
+					fmt.Fprintln(a.Out, k)
+				}
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Flagged %d task(s) as needs_update (origin %s): %s\n",
 				len(res.FlaggedKeys), res.RootKey, strings.Join(res.FlaggedKeys, ", "))
@@ -72,13 +81,22 @@ originated from <id> (preserving independent direct flags on children unless --f
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			res, err := st.ClearNeedsUpdate(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], recursive, forceAll, note, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(res)
+			}
+			if a.Quiet {
+				for _, k := range res.ClearedKeys {
+					fmt.Fprintln(a.Out, k)
+				}
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Cleared needs_update on %d task(s): %s\n", len(res.ClearedKeys), strings.Join(res.ClearedKeys, ", "))
 			if len(res.SkippedDirect) > 0 {

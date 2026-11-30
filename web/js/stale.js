@@ -3,26 +3,46 @@ import { el, showToast } from './utils.js';
 
 export async function renderStaleView(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading stale tasks...' }));
-  const groups = await api.getStale(state.activeProjectKey || '');
+  const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
+  const groups = await api.getStale(projScope);
+
+  const frag = document.createDocumentFragment();
+  if (state.activeProjectKey) {
+    const scopeBar = el('div', { class: 'filter-bar' }, [
+      el('label', { class: 'checkbox-inline' }, [
+        el('input', {
+          type: 'checkbox',
+          checked: state.scopeAllProjects,
+          onChange: async (e) => {
+            state.scopeAllProjects = e.target.checked;
+            await renderStaleView(container, state, cb);
+          },
+        }),
+        `All projects (uncheck for ${state.activeProjectKey} only)`,
+      ]),
+    ]);
+    frag.append(scopeBar);
+  }
 
   if (!groups.length) {
-    container.replaceChildren(el('div', { class: 'card' }, [
+    frag.append(el('div', { class: 'card' }, [
       el('h3', { text: 'Everything is up to date' }),
       el('p', { class: 'muted', text: 'No tasks are currently flagged needs_update.' }),
     ]));
+    container.replaceChildren(frag);
     return;
   }
 
-  const frag = document.createDocumentFragment();
   for (const g of groups) {
     const card = el('div', { class: 'card stale-group' });
     const originKey = g.origin?.key || g.tasks[0]?.key;
+    const groupReason = g.origin?.needs_update_reason || g.tasks[0]?.needs_update_reason;
     const head = el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;' }, [
       el('div', {}, [
         el('span', { class: 'badge badge-stale', text: `Origin: ${originKey}` }),
         ' ',
         el('strong', { text: g.origin?.title || 'Stale Subtree' }),
-        g.origin?.needs_update_reason ? el('div', { class: 'muted', style: 'margin-top:4px;', text: `Reason: ${g.origin.needs_update_reason}` }) : null,
+        groupReason ? el('div', { class: 'muted', style: 'margin-top:4px;', text: `Reason: ${groupReason}` }) : null,
       ]),
       originKey ? el('button', {
         type: 'button',

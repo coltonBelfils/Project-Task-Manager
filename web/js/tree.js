@@ -21,11 +21,21 @@ export async function renderTreeView(container, state, cb) {
     el('option', { value: 'in_progress', text: 'In Progress', selected: state.filters.status === 'in_progress' }),
     el('option', { value: 'blocked', text: 'Blocked', selected: state.filters.status === 'blocked' }),
     el('option', { value: 'done', text: 'Done', selected: state.filters.status === 'done' }),
+    el('option', { value: 'cancelled', text: 'Cancelled', selected: state.filters.status === 'cancelled' }),
   ]);
   const ownerSel = el('select', { 'aria-label': 'Owner filter', onChange: (e) => { state.filters.owner = e.target.value; drawList(); } }, [
     el('option', { value: '', text: 'All owners', selected: state.filters.owner === '' }),
     el('option', { value: 'agent', text: 'Agent only', selected: state.filters.owner === 'agent' }),
     el('option', { value: 'user', text: 'User only', selected: state.filters.owner === 'user' }),
+  ]);
+  const kindSel = el('select', { 'aria-label': 'Kind filter', onChange: (e) => { state.filters.kind = e.target.value; drawList(); } }, [
+    el('option', { value: '', text: 'All kinds', selected: state.filters.kind === '' }),
+    el('option', { value: 'task', text: 'Task', selected: state.filters.kind === 'task' }),
+    el('option', { value: 'decision', text: 'Decision', selected: state.filters.kind === 'decision' }),
+    el('option', { value: 'question', text: 'Question', selected: state.filters.kind === 'question' }),
+    el('option', { value: 'bug', text: 'Bug', selected: state.filters.kind === 'bug' }),
+    el('option', { value: 'chore', text: 'Chore', selected: state.filters.kind === 'chore' }),
+    el('option', { value: 'epic', text: 'Epic', selected: state.filters.kind === 'epic' }),
   ]);
   const diffSel = el('select', { 'aria-label': 'Difficulty filter', onChange: (e) => { state.filters.difficulty = e.target.value; drawList(); } }, [
     el('option', { value: '', text: 'All difficulties', selected: state.filters.difficulty === '' }),
@@ -41,6 +51,7 @@ export async function renderTreeView(container, state, cb) {
   bar.append(
     statusSel,
     ownerSel,
+    kindSel,
     diffSel,
     el('label', { class: 'checkbox-inline' }, [staleChk, 'Needs Update']),
     el('label', { class: 'checkbox-inline' }, [readyChk, 'Ready Leaves']),
@@ -74,39 +85,58 @@ export async function renderTreeView(container, state, cb) {
   frag.append(listWrap);
   container.replaceChildren(frag);
 
-  function matchesFilters(node) {
+  function matchesSelf(node) {
     const f = state.filters;
-    let selfMatch = true;
-    if (f.status === 'open' && (node.status === 'done' || node.status === 'cancelled')) selfMatch = false;
-    else if (f.status !== 'open' && f.status !== 'all' && node.status !== f.status) selfMatch = false;
-    if (f.owner && node.owner_role !== f.owner) selfMatch = false;
-    if (f.difficulty && (node.difficulty || '') !== f.difficulty) selfMatch = false;
-    if (f.staleOnly && !node.needs_update) selfMatch = false;
-    if (f.readyOnly && node.effective_state !== 'ready') selfMatch = false;
+    if (f.status === 'open' && (node.status === 'done' || node.status === 'cancelled')) return false;
+    if (f.status === 'blocked') {
+      const isBlocked = node.status === 'blocked'
+        || node.effective_state === 'blocked_by_deps'
+        || node.effective_state === 'blocked_external';
+      if (!isBlocked) return false;
+    } else if (f.status !== 'open' && f.status !== 'all' && node.status !== f.status) {
+      return false;
+    }
+    if (f.owner && node.owner_role !== f.owner) return false;
+    if (f.kind && node.kind !== f.kind) return false;
+    if (f.difficulty && (node.difficulty || '') !== f.difficulty) return false;
+    if (f.staleOnly && !node.needs_update) return false;
+    if (f.readyOnly && node.effective_state !== 'ready') return false;
     if (f.query) {
       const q = f.query.toLowerCase();
-      if (!node.key.toLowerCase().includes(q) && !node.title.toLowerCase().includes(q)) selfMatch = false;
+      if (!node.key.toLowerCase().includes(q) && !node.title.toLowerCase().includes(q)) return false;
     }
-    const matchingChildren = (node.children || []).filter(hasMatchingDescendant);
-    return selfMatch || matchingChildren.length > 0;
+    return true;
   }
 
-  function hasMatchingDescendant(node) {
-    return matchesFilters(node);
+  function computeVisibleSet(roots) {
+    const visible = new Set();
+    const visit = (node) => {
+      let childVisible = false;
+      for (const child of node.children || []) {
+        if (visit(child)) childVisible = true;
+      }
+      const ok = matchesSelf(node) || childVisible;
+      if (ok) visible.add(node.key);
+      return ok;
+    };
+    for (const r of roots) visit(r);
+    return visible;
   }
 
   function drawList() {
     listWrap.replaceChildren();
+    const visible = computeVisibleSet(tree);
     let count = 0;
 
     function renderNode(node, depth) {
-      if (!matchesFilters(node)) return;
+      if (!visible.has(node.key)) return;
       count++;
       const hasKids = node.children && node.children.length > 0;
       const collapsed = state.collapsedKeys.has(node.key);
 
       const row = el('div', {
         class: `tree-row ${state.selectedTaskKey === node.key ? 'selected' : ''} ${node.needs_update ? 'is-stale' : ''} ${node.owner_role === 'user' ? 'is-user' : ''}`,
+        dataset: { taskKey: node.key },
         style: `margin-left:${depth * 22}px`,
         onClick: () => cb.selectTask(node.key),
       });

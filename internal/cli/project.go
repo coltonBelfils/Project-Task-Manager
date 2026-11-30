@@ -40,18 +40,28 @@ func (a *App) newProjectCreateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			p, err := st.CreateProject(cmd.Context(), store.CreateProjectInput{
 				Key:         key,
 				Name:        args[0],
 				Slug:        slug,
 				Description: desc,
 				RootPath:    path,
+				ActorRole:   role,
+				ActorName:   name,
 			})
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(p)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, p.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Created project %s (%s)", p.Key, p.Name)
 			if p.RootPath != "" {
@@ -141,7 +151,14 @@ func (a *App) newProjectUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var in store.UpdateProjectInput
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			in := store.UpdateProjectInput{
+				ActorRole: role,
+				ActorName: name,
+			}
 			if cmd.Flags().Changed("name") {
 				in.Name = &name
 			}
@@ -160,6 +177,10 @@ func (a *App) newProjectUpdateCmd() *cobra.Command {
 			}
 			if a.JSONOutput {
 				return a.printJSON(p)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, p.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Updated project %s (%s)\n", p.Key, p.Name)
 			return nil
@@ -183,13 +204,25 @@ func (a *App) newProjectArchiveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			role, actorName, err := a.actor()
+			if err != nil {
+				return err
+			}
 			archived := !unarchive
-			p, err := st.UpdateProject(cmd.Context(), args[0], store.UpdateProjectInput{Archived: &archived})
+			p, err := st.UpdateProject(cmd.Context(), args[0], store.UpdateProjectInput{
+				Archived:  &archived,
+				ActorRole: role,
+				ActorName: actorName,
+			})
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(p)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, p.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Project %s archived=%v\n", p.Key, p.Archived)
 			return nil

@@ -22,6 +22,7 @@ type ChangeEvent struct {
 // Broadcaster fans out SSE change events to all connected browser clients.
 type Broadcaster struct {
 	mu      sync.Mutex
+	closed  bool
 	clients map[chan []byte]struct{}
 }
 
@@ -34,6 +35,11 @@ func NewBroadcaster() *Broadcaster {
 func (b *Broadcaster) Subscribe() chan []byte {
 	ch := make(chan []byte, 16)
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		close(ch)
+		return ch
+	}
 	b.clients[ch] = struct{}{}
 	b.mu.Unlock()
 	return ch
@@ -48,6 +54,28 @@ func (b *Broadcaster) Unsubscribe(ch chan []byte) {
 	b.mu.Unlock()
 }
 
+// ClientCount returns the number of currently subscribed SSE clients.
+func (b *Broadcaster) ClientCount() int {
+	b.mu.Lock()
+	n := len(b.clients)
+	b.mu.Unlock()
+	return n
+}
+
+// Close closes all active SSE client channels so Shutdown does not hang.
+func (b *Broadcaster) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for ch := range b.clients {
+		delete(b.clients, ch)
+		close(ch)
+	}
+}
+
 func (b *Broadcaster) Publish(ev ChangeEvent) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
@@ -58,6 +86,9 @@ func (b *Broadcaster) Publish(ev ChangeEvent) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	for ch := range b.clients {
 		select {
 		case ch <- payload:
@@ -82,6 +113,9 @@ func StartDataVersionPoller(ctx context.Context, st *store.Store, b *Broadcaster
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if b.ClientCount() == 0 {
+					continue
+				}
 				ver, err := st.DataVersion(ctx)
 				if err != nil {
 					continue

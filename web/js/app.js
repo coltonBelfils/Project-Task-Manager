@@ -19,8 +19,12 @@ import {
 const cb = {
   refresh,
   selectTask: async (key) => {
+    if (state.activeTab === 'tree') {
+      for (const row of document.querySelectorAll('.tree-row[data-task-key]')) {
+        row.classList.toggle('selected', row.dataset.taskKey === key);
+      }
+    }
     await openInspector(key, state, cb);
-    if (state.activeTab === 'tree') await renderMain();
   },
   switchProject: (key) => {
     setActiveProject(key);
@@ -39,8 +43,10 @@ const cb = {
 
 async function refresh() {
   state.projects = await api.listProjects();
-  if (!state.activeProjectKey && state.projects.length > 0) {
+  if (state.projects.length > 0 && !state.projects.some((p) => p.key === state.activeProjectKey)) {
     setActiveProject(state.projects[0].key);
+  } else if (state.projects.length === 0 && state.activeProjectKey) {
+    setActiveProject('');
   }
   renderSidebar();
   await renderMain();
@@ -103,21 +109,25 @@ async function renderMain() {
 
   if (state.filters.query && state.activeTab !== 'tree') {
     titleEl.textContent = `Search: "${state.filters.query}"`;
-    const hits = await api.search(state.filters.query, state.activeProjectKey || '');
-    const list = el('div', { class: 'tree-list' });
-    if (!hits.length) {
-      list.append(el('p', { class: 'muted', text: 'No matching tasks found.' }));
-    } else {
-      for (const t of hits) {
-        list.append(el('div', { class: 'tree-row', onClick: () => cb.selectTask(t.key) }, [
-          el('span', { class: `status-dot ${t.status}` }),
-          el('span', { class: 'tree-key', text: t.key }),
-          el('span', { class: 'tree-title', text: t.title }),
-          el('span', { class: 'badge badge-neutral', text: t.status }),
-        ]));
+    try {
+      const hits = await api.search(state.filters.query, state.activeProjectKey || '');
+      const list = el('div', { class: 'tree-list' });
+      if (!hits.length) {
+        list.append(el('p', { class: 'muted', text: 'No matching tasks found.' }));
+      } else {
+        for (const t of hits) {
+          list.append(el('div', { class: 'tree-row', onClick: () => cb.selectTask(t.key) }, [
+            el('span', { class: `status-dot ${t.status}` }),
+            el('span', { class: 'tree-key', text: t.key }),
+            el('span', { class: 'tree-title', text: t.title }),
+            el('span', { class: 'badge badge-neutral', text: t.status }),
+          ]));
+        }
       }
+      container.replaceChildren(list);
+    } catch (err) {
+      showToast(err.message, true);
     }
-    container.replaceChildren(list);
     return;
   }
 

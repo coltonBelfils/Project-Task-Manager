@@ -256,35 +256,35 @@ type ProjectSummary struct {
 
 // Task is the core atomic or composite work item.
 type Task struct {
-	ID                  int64       `json:"id"`
-	ProjectID           int64       `json:"project_id"`
-	ProjectKey          string      `json:"project_key,omitempty"`
-	TaskNum             int64       `json:"task_num"`
-	Key                 string      `json:"key"`
-	ParentID            *int64      `json:"parent_id,omitempty"`
-	ParentKey           string      `json:"parent_key,omitempty"`
-	Title               string      `json:"title"`
-	Description         string      `json:"description"`
-	AcceptanceCriteria  string      `json:"acceptance_criteria"`
-	Kind                Kind        `json:"kind"`
-	Status              Status      `json:"status"`
-	OwnerRole           OwnerRole   `json:"owner_role"`
-	Priority            Priority    `json:"priority"`
-	Difficulty          Difficulty  `json:"difficulty,omitempty"`
-	FileRefs            []string    `json:"file_refs"`
-	Resolution          string      `json:"resolution"`
-	BlockedReason       string      `json:"blocked_reason"`
-	NeedsUpdate         bool        `json:"needs_update"`
-	NeedsUpdateSource   StaleSource `json:"needs_update_source,omitempty"`
-	NeedsUpdateOriginID *int64      `json:"needs_update_origin_id,omitempty"`
-	NeedsUpdateOriginKey string     `json:"needs_update_origin_key,omitempty"`
-	NeedsUpdateReason   string      `json:"needs_update_reason,omitempty"`
-	NeedsUpdateAt       string      `json:"needs_update_at,omitempty"`
-	SortOrder           float64     `json:"sort_order"`
-	Version             int64       `json:"version"`
-	CreatedAt           string      `json:"created_at"`
-	UpdatedAt           string      `json:"updated_at"`
-	CompletedAt         string      `json:"completed_at,omitempty"`
+	ID                   int64       `json:"id"`
+	ProjectID            int64       `json:"project_id"`
+	ProjectKey           string      `json:"project_key,omitempty"`
+	TaskNum              int64       `json:"task_num"`
+	Key                  string      `json:"key"`
+	ParentID             *int64      `json:"parent_id,omitempty"`
+	ParentKey            string      `json:"parent_key,omitempty"`
+	Title                string      `json:"title"`
+	Description          string      `json:"description"`
+	AcceptanceCriteria   string      `json:"acceptance_criteria"`
+	Kind                 Kind        `json:"kind"`
+	Status               Status      `json:"status"`
+	OwnerRole            OwnerRole   `json:"owner_role"`
+	Priority             Priority    `json:"priority"`
+	Difficulty           Difficulty  `json:"difficulty,omitempty"`
+	FileRefs             []string    `json:"file_refs"`
+	Resolution           string      `json:"resolution"`
+	BlockedReason        string      `json:"blocked_reason"`
+	NeedsUpdate          bool        `json:"needs_update"`
+	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
+	NeedsUpdateOriginID  *int64      `json:"needs_update_origin_id,omitempty"`
+	NeedsUpdateOriginKey string      `json:"needs_update_origin_key,omitempty"`
+	NeedsUpdateReason    string      `json:"needs_update_reason,omitempty"`
+	NeedsUpdateAt        string      `json:"needs_update_at,omitempty"`
+	SortOrder            float64     `json:"sort_order"`
+	Version              int64       `json:"version"`
+	CreatedAt            string      `json:"created_at"`
+	UpdatedAt            string      `json:"updated_at"`
+	CompletedAt          string      `json:"completed_at,omitempty"`
 
 	// Computed fields populated on read queries.
 	Tags           []string       `json:"tags,omitempty"`
@@ -299,17 +299,17 @@ type Task struct {
 
 // TaskRef is a compact task pointer used in dependencies, queues, and rollups.
 type TaskRef struct {
-	ID         int64     `json:"id"`
-	Key        string    `json:"key"`
-	Title      string    `json:"title"`
-	Status     Status    `json:"status"`
-	OwnerRole  OwnerRole `json:"owner_role"`
+	ID         int64      `json:"id"`
+	Key        string     `json:"key"`
+	Title      string     `json:"title"`
+	Status     Status     `json:"status"`
+	OwnerRole  OwnerRole  `json:"owner_role"`
 	Kind       Kind       `json:"kind"`
 	Priority   Priority   `json:"priority"`
 	Difficulty Difficulty `json:"difficulty,omitempty"`
 	Resolution string     `json:"resolution,omitempty"`
-	Inherited  bool      `json:"inherited,omitempty"`
-	ViaKey     string    `json:"via_key,omitempty"`
+	Inherited  bool       `json:"inherited,omitempty"`
+	ViaKey     string     `json:"via_key,omitempty"`
 }
 
 // TaskNode represents a task inside a nested tree response.
@@ -343,6 +343,7 @@ type Tag struct {
 type Comment struct {
 	ID         int64     `json:"id"`
 	TaskID     int64     `json:"task_id"`
+	TaskKey    string    `json:"task_key,omitempty"`
 	AuthorRole OwnerRole `json:"author_role"`
 	AuthorName string    `json:"author_name,omitempty"`
 	Body       string    `json:"body"`
@@ -420,16 +421,36 @@ type FlagUpdateResult struct {
 
 // ClearUpdateResult reports what happened when clearing needs_update flags.
 type ClearUpdateResult struct {
-	ClearedKeys    []string `json:"cleared_keys"`
-	AutoCompleted  []string `json:"auto_completed,omitempty"`
-	SkippedDirect  []string `json:"skipped_direct,omitempty"`
+	ClearedKeys   []string `json:"cleared_keys"`
+	AutoCompleted []string `json:"auto_completed,omitempty"`
+	SkippedDirect []string `json:"skipped_direct,omitempty"`
 }
 
-// CompleteResult reports completion plus any auto-completed parents and newly unblocked tasks.
+// InvalidationRule defines a completion-triggered rule that marks TargetTaskID (and its subtree)
+// as needs_update whenever WhenTaskID is completed.
+type InvalidationRule struct {
+	ID                int64  `json:"id"`
+	WhenTaskID        int64  `json:"when_task_id"`
+	WhenKey           string `json:"when_key,omitempty"`
+	WhenTitle         string `json:"when_title,omitempty"`
+	WhenStatus        Status `json:"when_status,omitempty"`
+	TargetTaskID      int64  `json:"target_task_id"`
+	TargetKey         string `json:"target_key,omitempty"`
+	TargetTitle       string `json:"target_title,omitempty"`
+	TargetStatus      Status `json:"target_status,omitempty"`
+	Reason            string `json:"reason"`
+	IncludeDone       bool   `json:"include_done"`
+	CascadeDependents bool   `json:"cascade_dependents"`
+	CreatedAt         string `json:"created_at"`
+}
+
+// CompleteResult reports completion plus any auto-completed parents, newly unblocked tasks,
+// and tasks flagged needs_update by completion-triggered invalidation rules.
 type CompleteResult struct {
 	Task           Task      `json:"task"`
 	AutoCompleted  []string  `json:"auto_completed,omitempty"`
 	NewlyUnblocked []TaskRef `json:"newly_unblocked,omitempty"`
+	FlaggedStale   []string  `json:"flagged_stale,omitempty"`
 }
 
 // DepTreeNode represents a node in an upstream/downstream dependency tree.

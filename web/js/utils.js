@@ -100,8 +100,9 @@ export function showToast(message, isError = false) {
 
 export function relTime(iso) {
   if (!iso) return '';
-  const diffSec = Math.round((Date.now() - Date.parse(iso)) / 1000);
-  if (Number.isNaN(diffSec)) return iso;
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return iso;
+  const diffSec = Math.max(0, Math.round((Date.now() - parsed) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;

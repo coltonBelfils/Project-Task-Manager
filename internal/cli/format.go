@@ -9,10 +9,16 @@ import (
 
 func (a *App) renderProjectSummaries(projects []model.ProjectSummary) {
 	if len(projects) == 0 {
-		fmt.Fprintln(a.Out, "No projects found. Create one with: ptm project create \"My App\" --key APP --path .")
+		if !a.Quiet {
+			fmt.Fprintln(a.Out, "No projects found. Create one with: ptm project create \"My App\" --key APP --path .")
+		}
 		return
 	}
 	for _, p := range projects {
+		if a.Quiet {
+			fmt.Fprintln(a.Out, p.Key)
+			continue
+		}
 		arch := ""
 		if p.Archived {
 			arch = " [ARCHIVED]"
@@ -81,10 +87,16 @@ func statusIcon(st model.Status) string {
 
 func (a *App) renderTaskList(tasks []model.Task) {
 	if len(tasks) == 0 {
-		fmt.Fprintln(a.Out, "(no tasks)")
+		if !a.Quiet {
+			fmt.Fprintln(a.Out, "(no tasks)")
+		}
 		return
 	}
 	for _, t := range tasks {
+		if a.Quiet {
+			fmt.Fprintln(a.Out, t.Key)
+			continue
+		}
 		fmt.Fprintf(a.Out, "%s %-8s %s  %s\n", statusIcon(t.Status), t.Key, t.Title, formatTaskBadges(t))
 	}
 }

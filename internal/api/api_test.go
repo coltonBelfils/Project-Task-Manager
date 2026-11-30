@@ -174,4 +174,44 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 			t.Fatal("timed out waiting for SSE external change event after separate DB write")
 		}
 	}
+
+	// PTM-30: CSRF protection rejects cross-origin & non-JSON mutating requests.
+	reqCSRF, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tasks/LOW-2/reopen", strings.NewReader(`{}`))
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	respCSRF, err := client.Do(reqCSRF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCSRF.Body.Close()
+	if respCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", respCSRF.StatusCode)
+	}
+
+	reqCT, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/tasks/LOW-2/reopen", strings.NewReader(`{}`))
+	reqCT.Header.Set("Content-Type", "text/plain")
+	respCT, err := client.Do(reqCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCT.Body.Close()
+	if respCT.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", respCT.StatusCode)
+	}
+
+	// PTM-32: Invalid query param returns 400; unknown POST /api/... returns JSON 404.
+	respBadQ, _ := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/projects/LOW/tasks?status=bogus", nil)
+	if respBadQ.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid status query param, got %d", respBadQ.StatusCode)
+	}
+	resp404, out404 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/does-not-exist", map[string]any{})
+	if resp404.StatusCode != http.StatusNotFound || out404["ok"] != false {
+		t.Fatalf("expected JSON 404 for unknown POST /api/ route, got %d %v", resp404.StatusCode, out404)
+	}
+
+	// PTM-31: Broadcaster.Close closes active client channels cleanly.
+	srv.Broadcaster().Close()
+	if srv.Broadcaster().ClientCount() != 0 {
+		t.Fatalf("expected 0 SSE clients after Broadcaster.Close(), got %d", srv.Broadcaster().ClientCount())
+	}
 }

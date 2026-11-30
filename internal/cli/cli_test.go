@@ -159,3 +159,68 @@ func TestCLIWorkflowAndGuardrails(t *testing.T) {
 		t.Fatalf("expected ExitNotFound(3), got %d", code)
 	}
 }
+
+func TestCLITrivialAndEasyFixes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli_fixes.db")
+
+	code, env, raw := runCLI(t, dbPath, "--json", "project", "create", "Lowlight", "--key", "LOW")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("project create failed: code=%d raw=%s", code, raw)
+	}
+
+	// PTM-24: flag error hint uses CommandPath().
+	_, _, raw = runCLI(t, dbPath, "project", "list", "--bogus-flag")
+	if !strings.Contains(raw, "ptm project list --help") {
+		t.Fatalf("expected 'ptm project list --help' hint, got: %s", raw)
+	}
+
+	// PTM-25: invalid --actor fails with validation error (exit code 2); --quiet emits key only.
+	code, _, _ = runCLI(t, dbPath, "--actor", "robot", "add", "Test")
+	if code != model.ExitValidation {
+		t.Fatalf("expected ExitValidation(2) for invalid --actor, got %d", code)
+	}
+	code, _, raw = runCLI(t, dbPath, "-p", "LOW", "--quiet", "add", "Parent Epic", "--kind", "epic")
+	if code != model.ExitOK || strings.TrimSpace(raw) != "LOW-1" {
+		t.Fatalf("expected quiet add to output 'LOW-1', got code=%d raw=%q", code, raw)
+	}
+
+	// PTM-23: resolve without --by-user fails guardrail on for:user task; with --by-user prints Auto-completed parents.
+	code, _, _ = runCLI(t, dbPath, "-p", "LOW", "add", "User decision", "--for", "user", "--parent", "LOW-1")
+	if code != model.ExitOK {
+		t.Fatal("add user child failed")
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "resolve", "LOW-2", "--resolution", "A")
+	if code != model.ExitGuardrail || env.OK {
+		t.Fatalf("expected ExitGuardrail(5) without --by-user, got code=%d raw=%s", code, raw)
+	}
+	code, _, raw = runCLI(t, dbPath, "resolve", "LOW-2", "--by-user", "--resolution", "A")
+	if code != model.ExitOK || !strings.Contains(raw, "Auto-completed parents: LOW-1") {
+		t.Fatalf("expected Auto-completed parents in resolve output, got code=%d raw=%s", code, raw)
+	}
+
+	// PTM-26: conflicting flags rejected; ready --under and list --parent infer project from task key.
+	code, _, _ = runCLI(t, dbPath, "-p", "LOW", "list", "--needs-update", "--no-stale")
+	if code != model.ExitValidation {
+		t.Fatalf("expected ExitValidation(2) for conflicting list flags, got %d", code)
+	}
+	_, _, _ = runCLI(t, dbPath, "-p", "LOW", "add", "Parent2")
+	_, _, _ = runCLI(t, dbPath, "-p", "LOW", "add", "Child2", "--parent", "LOW-3")
+	code, env, raw = runCLI(t, dbPath, "--json", "ready", "--under", "LOW-3")
+	if code != model.ExitOK || !strings.Contains(string(env.Data), "LOW-4") {
+		t.Fatalf("expected ready --under LOW-3 without -p to find LOW-4, got code=%d raw=%s", code, raw)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "list", "--parent", "LOW-3")
+	if code != model.ExitOK || !strings.Contains(string(env.Data), "LOW-4") {
+		t.Fatalf("expected list --parent LOW-3 without -p to find LOW-4, got code=%d raw=%s", code, raw)
+	}
+
+	// PTM-27: canonical keys returned for comment, dep, ref, delete.
+	code, env, raw = runCLI(t, dbPath, "-p", "LOW", "--json", "comment", "4", "hello")
+	if code != model.ExitOK || !strings.Contains(string(env.Data), `"task_key":"LOW-4"`) && !strings.Contains(string(env.Data), `"task_key": "LOW-4"`) {
+		t.Fatalf("expected canonical task_key LOW-4 in comment JSON, got code=%d raw=%s", code, raw)
+	}
+	code, env, raw = runCLI(t, dbPath, "-p", "LOW", "--json", "delete", "4")
+	if code != model.ExitOK || !strings.Contains(string(env.Data), "LOW-4") {
+		t.Fatalf("expected canonical LOW-4 in delete JSON, got code=%d raw=%s", code, raw)
+	}
+}

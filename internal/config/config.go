@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"ptm/internal/model"
@@ -41,14 +43,51 @@ func ResolveDBPath(flagPath string) (string, error) {
 	return DefaultDBPath()
 }
 
+// ParseActorRole trims/lowercases a raw actor role string and validates it.
+func ParseActorRole(raw string) (model.OwnerRole, error) {
+	v := strings.TrimSpace(strings.ToLower(raw))
+	switch v {
+	case string(model.OwnerAgent):
+		return model.OwnerAgent, nil
+	case string(model.OwnerUser):
+		return model.OwnerUser, nil
+	default:
+		return "", model.NewAppError(
+			model.ErrCodeValidation,
+			fmt.Sprintf("invalid actor %q", raw),
+			"Valid values: agent, user.",
+		)
+	}
+}
+
 // DefaultActor resolves actor role and name from environment variables.
 func DefaultActor() (model.OwnerRole, string) {
-	role := model.OwnerAgent
-	if v := strings.TrimSpace(strings.ToLower(os.Getenv("PTM_ACTOR"))); v == string(model.OwnerUser) {
-		role = model.OwnerUser
+	role, name, err := ResolveActor("", "")
+	if err != nil {
+		return model.OwnerAgent, name
 	}
-	name := strings.TrimSpace(os.Getenv("PTM_ACTOR_NAME"))
 	return role, name
+}
+
+// ResolveActor validates explicit actor flag or PTM_ACTOR env var and returns role and display name.
+func ResolveActor(flagActor, flagName string) (model.OwnerRole, string, error) {
+	name := strings.TrimSpace(flagName)
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("PTM_ACTOR_NAME"))
+	}
+	role := model.OwnerAgent
+	rawRole := strings.TrimSpace(flagActor)
+	if rawRole == "" {
+		rawRole = strings.TrimSpace(os.Getenv("PTM_ACTOR"))
+	}
+	if rawRole != "" {
+		parsed, err := ParseActorRole(rawRole)
+		if err != nil {
+			return "", name, err
+		}
+		role = parsed
+	}
+	return role, name, nil
 }
 
 // CanonicalPath resolves symlinks and cleans an absolute filesystem path.
@@ -128,6 +167,17 @@ func DetectProjectFromCWD(cwd string, projects []model.Project) *model.Project {
 }
 
 func isPathWithin(path, root string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		if strings.EqualFold(path, root) {
+			return true
+		}
+		lowerPath := strings.ToLower(path)
+		lowerRoot := strings.ToLower(root)
+		if root == string(filepath.Separator) {
+			return strings.HasPrefix(lowerPath, lowerRoot)
+		}
+		return strings.HasPrefix(lowerPath, lowerRoot+string(filepath.Separator))
+	}
 	if path == root {
 		return true
 	}

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -44,7 +46,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return csrfMiddleware(s.mux)
 }
 
 // Broadcaster returns the SSE broadcaster.
@@ -70,13 +72,16 @@ func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, 
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
+	displayURL := formatServeURL(ln.Addr().String())
+	fmt.Printf("Starting ptm web server at %s\n", displayURL)
+
 	httpSrv := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	if openBrowser {
-		openURL(fmt.Sprintf("http://%s", addr))
+		openURL(displayURL)
 	}
 
 	errCh := make(chan error, 1)
@@ -94,10 +99,25 @@ func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, 
 	case err := <-errCh:
 		return err
 	case <-sigCtx.Done():
+		cancelPoll()
+		srv.broadcaster.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return httpSrv.Shutdown(shutCtx)
 	}
+}
+
+func formatServeURL(boundAddr string) string {
+	h, p, err := net.SplitHostPort(boundAddr)
+	if err != nil {
+		return "http://" + boundAddr
+	}
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		h = "127.0.0.1"
+	} else if strings.Contains(h, ":") {
+		h = "[" + h + "]"
+	}
+	return fmt.Sprintf("http://%s:%s", h, p)
 }
 
 func openURL(url string) {
@@ -107,6 +127,8 @@ func openURL(url string) {
 		cmd = exec.Command("open", url)
 	case "linux":
 		cmd = exec.Command("xdg-open", url)
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "start", "", url)
 	default:
 		return
 	}
@@ -162,13 +184,78 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
-	// Static Web UI + SPA fallback
-	s.mux.HandleFunc("GET /", s.handleStatic)
+	// Static Web UI + SPA fallback (and JSON 404 for unknown /api/ paths across all methods)
+	s.mux.HandleFunc("/", s.handleStatic)
+}
+
+func csrfMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			r.Method != http.MethodGet &&
+			r.Method != http.MethodHead &&
+			r.Method != http.MethodOptions {
+			if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+				if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+					writeError(w, http.StatusForbidden, model.ErrCodeValidation, "cross-origin API request rejected", "")
+					return
+				}
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !isSameOrigin(origin, r.Host) {
+					writeError(w, http.StatusForbidden, model.ErrCodeValidation, "cross-origin API request rejected", "")
+					return
+				}
+			}
+			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+			if r.ContentLength > 0 || len(r.TransferEncoding) > 0 || ct != "" {
+				mediaType, _, err := mime.ParseMediaType(ct)
+				if err != nil || mediaType != "application/json" {
+					writeError(w, http.StatusUnsupportedMediaType, model.ErrCodeValidation, "Content-Type must be application/json", "")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isSameOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	oHost, oPort := splitHostPortDefault(u.Host, u.Scheme)
+	rHost, rPort := splitHostPortDefault(reqHost, u.Scheme)
+	if oPort != rPort {
+		return false
+	}
+	return isLoopbackHost(oHost) && isLoopbackHost(rHost)
+}
+
+func splitHostPortDefault(hostport, scheme string) (string, string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	if strings.EqualFold(scheme, "https") {
+		return hostport, "443"
+	}
+	return hostport, "80"
+}
+
+func isLoopbackHost(h string) bool {
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, model.ErrCodeNotFound, "API endpoint not found", "")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if s.webFS == nil {

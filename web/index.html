@@ -78,7 +78,7 @@
         </div>
       </header>
 
-      <section id="main-content" class="main-content" aria-live="polite"></section>
+      <section id="main-content" class="main-content"></section>
     </main>
 
     <aside id="inspector-drawer" class="inspector hidden" aria-label="Task Inspector">
@@ -173,6 +173,9 @@
       <div class="field-row">
         <label>File Refs (comma-separated)
           <input name="file_refs" placeholder="internal/sema/comptime.go">
+        </label>
+        <label>Tags (comma-separated)
+          <input name="tags" placeholder="cli, bug">
         </label>
         <label>Depends On (comma-separated keys)
           <input name="depends_on" placeholder="LOW-1, LOW-2">

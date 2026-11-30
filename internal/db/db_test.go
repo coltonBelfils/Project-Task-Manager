@@ -45,8 +45,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 migrations applied, got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 migrations applied, got %d", count)
 	}
 }
 
@@ -138,5 +138,59 @@ func TestFTS5TriggersSync(t *testing.T) {
 	}
 	if matched != 0 {
 		t.Fatalf("expected 0 fts matches after delete, got %d", matched)
+	}
+}
+
+func TestInvalidationRulesTableConstraints(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := Open(filepath.Join(dir, "rules.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer conn.Close()
+
+	now := "2026-11-30T00:00:00Z"
+	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('PTM', 'ptm', 'PTM', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`
+		INSERT INTO tasks(project_id, task_num, key, title, created_at, updated_at)
+		VALUES (1, 1, 'PTM-1', 'Source', ?, ?), (1, 2, 'PTM-2', 'Target', ?, ?)`,
+		now, now, now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid rule insert.
+	if _, err := conn.Exec(`
+		INSERT INTO task_invalidation_rules(when_task_id, target_task_id, reason, include_done, cascade_dependents, created_at)
+		VALUES (1, 2, 'Spec invalidated', 0, 1, ?)`, now); err != nil {
+		t.Fatalf("insert valid rule failed: %v", err)
+	}
+
+	// Self-reference CHECK constraint fails.
+	if _, err := conn.Exec(`
+		INSERT INTO task_invalidation_rules(when_task_id, target_task_id, reason, created_at)
+		VALUES (1, 1, 'Self', ?)`, now); err == nil {
+		t.Fatal("expected CHECK constraint error for self-referencing invalidation rule")
+	}
+
+	// Duplicate (when_task_id, target_task_id) UNIQUE constraint fails.
+	if _, err := conn.Exec(`
+		INSERT INTO task_invalidation_rules(when_task_id, target_task_id, reason, created_at)
+		VALUES (1, 2, 'Dup', ?)`, now); err == nil {
+		t.Fatal("expected UNIQUE constraint error for duplicate invalidation rule")
+	}
+
+	// ON DELETE CASCADE removes rule when source or target task is deleted.
+	if _, err := conn.Exec(`DELETE FROM tasks WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM task_invalidation_rules`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 0 {
+		t.Fatalf("expected cascade delete to remove rule, got %d remaining", cnt)
 	}
 }

@@ -36,7 +36,10 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 					return err
 				}
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			prio := model.Priority(priority)
 			diff, err := model.NormalizeDifficulty(diffStr)
 			if err != nil {
@@ -63,6 +66,10 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Created %s: %s %s\n", t.Key, t.Title, formatTaskBadges(t))
 			return nil
@@ -148,15 +155,27 @@ func (a *App) newListCmd() *cobra.Command {
   ptm list --for user --status todo
   ptm list --needs-update --all-projects --json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if needsUpdate && noStale {
+				return model.NewAppError(model.ErrCodeValidation, "conflicting flags: --needs-update and --no-stale cannot be combined", "")
+			}
+			if readyOnly && blockedOnly {
+				return model.NewAppError(model.ErrCodeValidation, "conflicting flags: --ready and --blocked cannot be combined", "")
+			}
+			if topLevel && strings.TrimSpace(parentRef) != "" {
+				return model.NewAppError(model.ErrCodeValidation, "conflicting flags: --top and --parent cannot be combined", "")
+			}
 			st, err := a.ensureStore()
 			if err != nil {
 				return err
 			}
 			projKey := ""
 			if !a.AllProjects {
-				projKey, err = a.resolveProjectKey(cmd.Context())
-				if err != nil {
-					return err
+				projKey = a.optionalProjectKey(cmd.Context())
+				if projKey == "" && strings.TrimSpace(parentRef) == "" {
+					projKey, err = a.resolveProjectKey(cmd.Context())
+					if err != nil {
+						return err
+					}
 				}
 			}
 			f := store.ListTasksFilter{
@@ -242,8 +261,8 @@ func (a *App) newListCmd() *cobra.Command {
 
 func (a *App) newTreeCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "tree [root-id]",
-		Short:   "Display hierarchical task tree with progress and badges",
+		Use:   "tree [root-id]",
+		Short: "Display hierarchical task tree with progress and badges",
 		Example: `  ptm tree
   ptm tree LOW-10`,
 		Args: cobra.MaximumNArgs(1),
@@ -294,7 +313,10 @@ func (a *App) newUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			in := store.UpdateTaskInput{
 				ClearUpdate: clearUpdate,
 				ActorRole:   role,
@@ -348,6 +370,10 @@ func (a *App) newUpdateCmd() *cobra.Command {
 			if a.JSONOutput {
 				return a.printJSON(t)
 			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
+			}
 			fmt.Fprintf(a.Out, "Updated %s (v%d): %s\n", t.Key, t.Version, t.Title)
 			return nil
 		},
@@ -381,13 +407,20 @@ func (a *App) newMoveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, err := st.MoveTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], parentRef, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			if t.ParentKey != "" {
 				fmt.Fprintf(a.Out, "Moved %s under %s\n", t.Key, t.ParentKey)
@@ -408,11 +441,11 @@ func (a *App) newSplitCmd() *cobra.Command {
 	var ownerStr string
 
 	cmd := &cobra.Command{
-		Use:   "split <id> --into <subtask1> --into <subtask2>...",
-		Short: "Break a task into atomic child subtasks",
-		Long:  "Creates atomic child subtasks under <id>. With --chain, each new subtask depends on the previous one.",
+		Use:     "split <id> --into <subtask1> --into <subtask2>...",
+		Short:   "Break a task into atomic child subtasks",
+		Long:    "Creates atomic child subtasks under <id>. With --chain, each new subtask depends on the previous one.",
 		Example: `  ptm split LOW-20 --into "Add parser AST node" --into "Update sema checks" --into "Add unit tests" --chain`,
-		Args: cobra.ExactArgs(1),
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
 			if err != nil {
@@ -423,7 +456,10 @@ func (a *App) newSplitCmd() *cobra.Command {
 				o := model.OwnerRole(ownerStr)
 				ownerPtr = &o
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			children, err := st.SplitTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], into, chain, ownerPtr, role, name)
 			if err != nil {
 				return err
@@ -431,7 +467,9 @@ func (a *App) newSplitCmd() *cobra.Command {
 			if a.JSONOutput {
 				return a.printJSON(children)
 			}
-			fmt.Fprintf(a.Out, "Split into %d subtasks:\n", len(children))
+			if !a.Quiet {
+				fmt.Fprintf(a.Out, "Split into %d subtasks:\n", len(children))
+			}
 			a.renderTaskList(children)
 			return nil
 		},
@@ -456,13 +494,20 @@ func (a *App) newStartCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, err := st.StartTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], ackStale, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Started %s: %s\n", t.Key, t.Title)
 			return nil
@@ -474,25 +519,32 @@ func (a *App) newStartCmd() *cobra.Command {
 
 func (a *App) newDoneCmd() *cobra.Command {
 	var resolution string
-	var byUser, completeChildren bool
+	var byUser, completeChildren, ackStale bool
 	cmd := &cobra.Command{
-		Use:   "done <id>",
-		Short: "Mark a task complete and record its resolution",
-		Long:  "Completes a task, auto-completes eligible parents, and reports newly unblocked downstream tasks.",
+		Use:     "done <id>",
+		Short:   "Mark a task complete and record its resolution",
+		Long:    "Completes a task, auto-completes eligible parents, and reports newly unblocked downstream tasks.",
 		Example: `  ptm done LOW-42 --resolution "Added IEEE-754 fcmp une handling; parity tests pass"`,
-		Args:  cobra.ExactArgs(1),
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
-			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, completeChildren, role, name)
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, completeChildren, ackStale, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(res)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, res.Task.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
 			if len(res.AutoCompleted) > 0 {
@@ -511,18 +563,19 @@ func (a *App) newDoneCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Summary of outcome, implementation, or decision")
 	cmd.Flags().BoolVar(&byUser, "by-user", false, "Confirm completion on behalf of the user (required for for:user tasks)")
 	cmd.Flags().BoolVar(&completeChildren, "complete-children", false, "Also mark all open descendant subtasks done")
+	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow completing even if marked needs_update")
 	return cmd
 }
 
 func (a *App) newResolveCmd() *cobra.Command {
 	var resolution string
-	var byUser bool
+	var byUser, ackStale bool
 	cmd := &cobra.Command{
-		Use:   "resolve <id> --resolution \"...\"",
-		Short: "Record the user's answer/completion for a decision or user task",
-		Long:  "Convenience command for agents and humans to record a decision or user task outcome, mark it done, and surface newly unblocked tasks.",
+		Use:     "resolve <id> --resolution \"...\"",
+		Short:   "Record the user's answer/completion for a decision or user task",
+		Long:    "Convenience command for agents and humans to record a decision or user task outcome, mark it done, and surface newly unblocked tasks.",
 		Example: `  ptm resolve LOW-12 --by-user --resolution "Use 1:1 OS threads with structured scope"`,
-		Args:  cobra.ExactArgs(1),
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(resolution) == "" {
 				return model.NewAppError(model.ErrCodeValidation, "--resolution is required", "Pass --resolution \"...\" with the user's decision or outcome.")
@@ -531,16 +584,26 @@ func (a *App) newResolveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
-			// `resolve` defaults to user attribution if --by-user is passed OR if --actor user was specified.
-			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, false, role, name)
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			// `resolve` requires --by-user or --actor user for for:user tasks.
+			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, false, ackStale, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(res)
 			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, res.Task.Key)
+				return nil
+			}
 			fmt.Fprintf(a.Out, "Resolved %s: %s\n", res.Task.Key, res.Task.Resolution)
+			if len(res.AutoCompleted) > 0 {
+				fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
+			}
 			if len(res.NewlyUnblocked) > 0 {
 				var keys []string
 				for _, u := range res.NewlyUnblocked {
@@ -552,7 +615,8 @@ func (a *App) newResolveCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Recorded answer/decision/outcome (required)")
-	cmd.Flags().BoolVar(&byUser, "by-user", true, "Record resolution as provided by the user")
+	cmd.Flags().BoolVar(&byUser, "by-user", false, "Confirm resolution as provided by the user (required for for:user tasks unless --actor user)")
+	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow resolving even if marked needs_update")
 	return cmd
 }
 
@@ -567,13 +631,20 @@ func (a *App) newBlockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, err := st.BlockTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Blocked %s: %s\n", t.Key, t.BlockedReason)
 			return nil
@@ -594,13 +665,20 @@ func (a *App) newUnblockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, err := st.UnblockTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Unblocked %s (status: %s)\n", t.Key, t.Status)
 			return nil
@@ -620,7 +698,10 @@ func (a *App) newCancelCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, impacted, err := st.CancelTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, flagDeps, role, name)
 			if err != nil {
 				return err
@@ -638,6 +719,10 @@ func (a *App) newCancelCmd() *cobra.Command {
 					"task":                t,
 					"impacted_dependents": impacted,
 				}, warnings...)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Cancelled %s\n", t.Key)
 			for _, w := range warnings {
@@ -661,13 +746,20 @@ func (a *App) newReopenCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			t, err := st.ReopenTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], role, name)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
 				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
 			}
 			fmt.Fprintf(a.Out, "Reopened %s\n", t.Key)
 			return nil
@@ -687,14 +779,22 @@ func (a *App) newDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
-			if err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name); err != nil {
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			deletedKey, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name)
+			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"deleted": args[0]})
+				return a.printJSON(map[string]any{"deleted": deletedKey})
 			}
-			fmt.Fprintf(a.Out, "Deleted %s\n", args[0])
+			if a.Quiet {
+				fmt.Fprintln(a.Out, deletedKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Deleted %s\n", deletedKey)
 			return nil
 		},
 	}
@@ -713,7 +813,10 @@ func (a *App) newCommentCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name := a.actor()
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
 			c, err := st.AddComment(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], args[1], role, name)
 			if err != nil {
 				return err
@@ -721,7 +824,11 @@ func (a *App) newCommentCmd() *cobra.Command {
 			if a.JSONOutput {
 				return a.printJSON(c)
 			}
-			fmt.Fprintf(a.Out, "Comment added to %s (#%d)\n", args[0], c.ID)
+			if a.Quiet {
+				fmt.Fprintln(a.Out, c.TaskKey)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Comment added to %s (#%d)\n", c.TaskKey, c.ID)
 			return nil
 		},
 	}

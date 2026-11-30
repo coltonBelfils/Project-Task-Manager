@@ -30,13 +30,32 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 		var args []any
 
 		where = append(where, "t.status = 'todo'")
+		var underSet map[int64]bool
 		if !opts.AllProjects {
-			p, err := resolveProjectTx(ctx, tx, opts.ProjectKey)
-			if err != nil {
-				return err
+			if strings.TrimSpace(opts.ProjectKey) == "" && strings.TrimSpace(opts.UnderRef) != "" {
+				root, err := resolveTaskTx(ctx, tx, "", opts.UnderRef)
+				if err != nil {
+					return err
+				}
+				where = append(where, "t.project_id = ?")
+				args = append(args, root.ProjectID)
+				descIDs, err := getDescendantIDsTx(ctx, tx, root.ID, false)
+				if err != nil {
+					return err
+				}
+				underSet = make(map[int64]bool, len(descIDs)+1)
+				underSet[root.ID] = true
+				for _, id := range descIDs {
+					underSet[id] = true
+				}
+			} else {
+				p, err := resolveProjectTx(ctx, tx, opts.ProjectKey)
+				if err != nil {
+					return err
+				}
+				where = append(where, "t.project_id = ?")
+				args = append(args, p.ID)
 			}
-			where = append(where, "t.project_id = ?")
-			args = append(args, p.ID)
 		} else {
 			where = append(where, "p.archived = 0")
 		}
@@ -49,8 +68,7 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 			args = append(args, string(*opts.Difficulty))
 		}
 
-		var underSet map[int64]bool
-		if strings.TrimSpace(opts.UnderRef) != "" {
+		if underSet == nil && strings.TrimSpace(opts.UnderRef) != "" {
 			root, err := resolveTaskTx(ctx, tx, opts.ProjectKey, opts.UnderRef)
 			if err != nil {
 				return err
@@ -484,19 +502,62 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 			}
 		}
 
-		// 3. Fallback LIKE search if neither exact key nor FTS matched (e.g. file path fragments).
+		// 3. Always search key substrings, file_refs, and tags (with escaped LIKE wildcards) so FTS hits don't mask path/tag matches.
+		const searchLimit = 100
+		likePat := "%" + escapeLike(q) + "%"
+		metaArgs := append([]any{likePat, likePat, likePat}, projArgs...)
+		metaMatches, err := queryTasksTx(ctx, tx, `
+			SELECT `+taskSelectCols+taskFromJoins+`
+			WHERE (
+				t.key LIKE ? ESCAPE '\'
+				OR t.file_refs LIKE ? ESCAPE '\'
+				OR EXISTS (
+					SELECT 1 FROM task_tags tt
+					JOIN tags tg ON tg.id = tt.tag_id
+					WHERE tt.task_id = t.id AND tg.name LIKE ? ESCAPE '\'
+				)
+			)`+projFilter+`
+			ORDER BY t.updated_at DESC
+			LIMIT 100
+		`, metaArgs...)
+		if err != nil {
+			return err
+		}
+		for _, t := range metaMatches {
+			if !seen[t.ID] {
+				seen[t.ID] = true
+				out = append(out, t)
+			}
+		}
+
+		// 4. Broad LIKE fallback across text columns if nothing matched yet.
 		if len(out) == 0 {
-			likePat := "%" + q + "%"
-			likeArgs := append([]any{likePat, likePat, likePat, likePat}, projArgs...)
+			likeArgs := append([]any{likePat, likePat, likePat, likePat, likePat}, projArgs...)
 			likeMatches, err := queryTasksTx(ctx, tx, `
 				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE (t.key LIKE ? OR t.title LIKE ? OR t.description LIKE ? OR t.file_refs LIKE ?)`+projFilter+`
+				WHERE (
+					t.title LIKE ? ESCAPE '\'
+					OR t.description LIKE ? ESCAPE '\'
+					OR t.acceptance_criteria LIKE ? ESCAPE '\'
+					OR t.resolution LIKE ? ESCAPE '\'
+					OR t.needs_update_reason LIKE ? ESCAPE '\'
+				)`+projFilter+`
 				ORDER BY t.updated_at DESC
+				LIMIT 100
 			`, likeArgs...)
 			if err != nil {
 				return err
 			}
-			out = append(out, likeMatches...)
+			for _, t := range likeMatches {
+				if !seen[t.ID] {
+					seen[t.ID] = true
+					out = append(out, t)
+				}
+			}
+		}
+
+		if len(out) > searchLimit {
+			out = out[:searchLimit]
 		}
 
 		if err := loadTagsForTasksTx(ctx, tx, out); err != nil {
@@ -508,6 +569,11 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 		out = []model.Task{}
 	}
 	return out, err
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 func buildSafeFTSQuery(q string) string {

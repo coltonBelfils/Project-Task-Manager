@@ -2,6 +2,7 @@ export const state = {
   projects: [],
   activeProjectKey: localStorage.getItem('ptm.activeProject') || '',
   activeTab: localStorage.getItem('ptm.activeTab') || 'dashboard',
+  scopeAllProjects: true,
   selectedTaskKey: '',
   treeNodes: [],
   collapsedKeys: new Set(),

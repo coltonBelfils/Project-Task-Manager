@@ -290,7 +290,7 @@ func TestDepValidationStalePromotionAndSearchFixes(t *testing.T) {
 	if _, err := s.MoveTask(ctx, "LOW", propChild.Key, "none", model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DeleteTask(ctx, "LOW", origParent.Key, false, model.OwnerAgent, ""); err != nil {
+	if _, _, err := s.DeleteTask(ctx, "LOW", origParent.Key, false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
 	after, err := s.GetTask(ctx, "LOW", propChild.Key)

@@ -1,0 +1,93 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ptm/internal/db"
+	"ptm/internal/store"
+)
+
+func newTestAPI(t *testing.T) (*httptest.Server, *store.Store) {
+	t.Helper()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "sec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.New(conn)
+	ts := httptest.NewServer(NewServer(st, nil).Handler())
+	t.Cleanup(ts.Close)
+	return ts, st
+}
+
+func send(t *testing.T, ts *httptest.Server, method, path, body string, hdr map[string]string) int {
+	t.Helper()
+	req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range hdr {
+		if k == "Host" {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestLocalGuardBlocksCrossSiteAndRebinding(t *testing.T) {
+	ts, _ := newTestAPI(t)
+	proj := `{"key":"SEC","name":"Sec"}`
+	jsonCT := map[string]string{"Content-Type": "application/json"}
+
+	if code := send(t, ts, "POST", "/api/v1/projects", proj, map[string]string{"Content-Type": "text/plain"}); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain write: want 415, got %d", code)
+	}
+	if code := send(t, ts, "POST", "/api/v1/projects", proj, map[string]string{"Content-Type": "application/json", "Origin": "https://evil.example"}); code != http.StatusForbidden {
+		t.Fatalf("foreign Origin: want 403, got %d", code)
+	}
+	if code := send(t, ts, "POST", "/api/v1/projects", proj, map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}); code != http.StatusForbidden {
+		t.Fatalf("cross-site fetch: want 403, got %d", code)
+	}
+	if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"Host": "attacker.example:8787"}); code != http.StatusForbidden {
+		t.Fatalf("rebinding Host: want 403, got %d", code)
+	}
+	host := strings.TrimPrefix(ts.URL, "http://")
+	if code := send(t, ts, "POST", "/api/v1/projects", proj, map[string]string{"Content-Type": "application/json", "Origin": ts.URL, "Host": host}); code != http.StatusCreated {
+		t.Fatalf("same-origin JSON write: want 201, got %d", code)
+	}
+	if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"Host": "localhost:1234"}); code != http.StatusOK {
+		t.Fatalf("localhost Host: want 200, got %d", code)
+	}
+	if code := send(t, ts, "GET", "/api/v1/projects/SEC/tasks?status=bogus", "", nil); code != http.StatusBadRequest {
+		t.Fatalf("invalid status filter: want 400, got %d", code)
+	}
+	if code := send(t, ts, "POST", "/api/v1/projects/SEC/tasks", `{"title":"Decide","owner_role":"user"}`, jsonCT); code != http.StatusCreated {
+		t.Fatalf("create user task: %d", code)
+	}
+	agentHdr := map[string]string{"Content-Type": "application/json", "X-PTM-Actor": "agent"}
+	if code := send(t, ts, "POST", "/api/v1/tasks/SEC-1/resolve", `{"resolution":"x"}`, agentHdr); code != http.StatusUnprocessableEntity {
+		t.Fatalf("agent resolve without by_user: want 422, got %d", code)
+	}
+	if code := send(t, ts, "DELETE", "/api/v1/tasks/SEC-1", "", agentHdr); code != http.StatusUnprocessableEntity {
+		t.Fatalf("agent delete of user task: want 422, got %d", code)
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	for h, want := range map[string]bool{"127.0.0.1": true, "localhost": true, "::1": true, "[::1]": true, "app.localhost": true, "10.0.0.5": false, "evil.example": false, "localhost.evil.example": false} {
+		if got := isLoopbackHost(h); got != want {
+			t.Errorf("isLoopbackHost(%q)=%v want %v", h, got, want)
+		}
+	}
+}

@@ -783,18 +783,29 @@ func (a *App) newDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			deletedKey, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name)
+			deletedKey, impacted, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name)
 			if err != nil {
 				return err
 			}
+			var warnings []string
+			if len(impacted) > 0 {
+				keys := make([]string, 0, len(impacted))
+				for _, imp := range impacted {
+					keys = append(keys, imp.Key)
+				}
+				warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", deletedKey, strings.Join(keys, ", ")))
+			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"deleted": deletedKey})
+				return a.printJSON(map[string]any{"deleted": deletedKey, "impacted_dependents": impacted}, warnings...)
 			}
 			if a.Quiet {
 				fmt.Fprintln(a.Out, deletedKey)
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Deleted %s\n", deletedKey)
+			for _, w := range warnings {
+				fmt.Fprintf(a.Out, "Warning: %s\n", w)
+			}
 			return nil
 		},
 	}

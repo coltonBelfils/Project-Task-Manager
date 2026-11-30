@@ -101,7 +101,12 @@ export async function openInspector(taskKey, state, cb) {
       class: 'btn',
       text: 'Start',
       onClick: async () => {
-        try { await api.startTask(detail.key); await cb.refresh(); }
+        let ack = false;
+        if (detail.needs_update) {
+          ack = confirm(`${detail.key} is flagged Needs Update (${detail.needs_update_reason || 'no reason given'}). Start anyway?`);
+          if (!ack) return;
+        }
+        try { await api.startTask(detail.key, ack); await cb.refresh(); }
         catch (err) { showToast(err.message, true); }
       },
     }));
@@ -112,10 +117,13 @@ export async function openInspector(taskKey, state, cb) {
       class: 'btn btn-primary',
       text: detail.owner_role === 'user' ? 'Resolve' : 'Mark Done',
       onClick: async () => {
+        const openKids = detail.children_open || 0;
+        if (!detail.is_leaf && openKids > 0 &&
+            !confirm(`${detail.key} still has ${openKids} open subtask(s). Mark them ALL done too?`)) return;
         const resText = prompt('Resolution / outcome note (optional):', detail.resolution || '');
         if (resText === null) return;
         try {
-          await api.doneTask(detail.key, { resolution: resText, by_user: true, complete_children: !detail.is_leaf });
+          await api.doneTask(detail.key, { resolution: resText, by_user: true, complete_children: !detail.is_leaf && openKids > 0 });
           showToast(`Completed ${detail.key}`);
           await cb.refresh();
         } catch (err) {
@@ -128,7 +136,10 @@ export async function openInspector(taskKey, state, cb) {
       type: 'button',
       class: 'btn',
       text: 'Reopen',
-      onClick: async () => { await api.reopenTask(detail.key); await cb.refresh(); },
+      onClick: async () => {
+        try { await api.reopenTask(detail.key); await cb.refresh(); }
+        catch (err) { showToast(err.message, true); }
+      },
     }));
   }
   actions.append(el('button', {
@@ -148,9 +159,17 @@ export async function openInspector(taskKey, state, cb) {
     class: 'btn btn-danger',
     text: 'Delete',
     onClick: async () => {
-      if (!confirm(`Delete ${detail.key}?`)) return;
+      const kids = detail.children?.length || 0;
+      const deps = detail.dependents?.filter((d) => d.status !== 'done' && d.status !== 'cancelled').length || 0;
+      let msg = `Permanently delete ${detail.key}?`;
+      if (kids > 0) msg += `\n\nThis also deletes its ${kids} subtask(s) and everything under them.`;
+      if (deps > 0) msg += `\n\n${deps} open task(s) depend on it and will lose that dependency.`;
+      if (!confirm(msg)) return;
       try {
-        await api.deleteTask(detail.key, !detail.is_leaf);
+        const res = await api.deleteTask(detail.key, kids > 0);
+        if (res?.impacted_dependents?.length) {
+          showToast(`Removed dependency on ${detail.key} from: ${res.impacted_dependents.map((d) => d.key).join(', ')}`);
+        }
         closeInspector(state);
         await cb.refresh();
       } catch (err) {
@@ -382,10 +401,12 @@ export async function openInspector(taskKey, state, cb) {
 
   async function runUpdate(payload) {
     try {
-      await api.updateTask(detail.key, payload);
+      // Optimistic concurrency: refuse to overwrite edits made since this panel loaded.
+      await api.updateTask(detail.key, { ...payload, expected_version: detail.version });
       await cb.refresh();
     } catch (err) {
-      showToast(err.message, true);
+      showToast(err.code === 'VERSION_MISMATCH' ? `${detail.key} changed elsewhere; reloaded the latest version.` : err.message, true);
+      if (err.code === 'VERSION_MISMATCH') await cb.refresh();
     }
   }
 }

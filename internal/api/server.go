@@ -30,6 +30,7 @@ type Server struct {
 	broadcaster *Broadcaster
 	webFS       fs.FS
 	mux         *http.ServeMux
+	anyHost     bool
 }
 
 // NewServer constructs an HTTP Server without starting a background listener.
@@ -46,7 +47,33 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return csrfMiddleware(s.mux)
+	return s.hostGuard(csrfMiddleware(s.mux))
+}
+
+// AllowAnyHost disables the loopback Host check. Serve uses it only when the user explicitly
+// binds to a non-loopback address; the Origin and Content-Type checks still apply.
+func (s *Server) AllowAnyHost() {
+	s.anyHost = true
+}
+
+// hostGuard rejects requests whose Host header is not a loopback name. Without it a web page
+// can use DNS rebinding to point its own hostname at 127.0.0.1 and read or write the API
+// as a same-origin page, which the Origin/Sec-Fetch-Site checks cannot catch.
+func (s *Server) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.anyHost && !isLoopbackHost(hostOnly(r.Host)) {
+			writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "request Host is not a loopback address", "Open the UI via http://127.0.0.1:<port> or http://localhost:<port>.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
 }
 
 // Broadcaster returns the SSE broadcaster.
@@ -62,11 +89,15 @@ func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, 
 	}
 
 	srv := NewServer(st, assets)
+	if !isLoopbackHost(host) {
+		srv.AllowAnyHost()
+		fmt.Fprintf(os.Stderr, "WARNING: binding to %q exposes the unauthenticated ptm API to your network.\n", host)
+	}
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
 	StartDataVersionPoller(pollCtx, st, srv.broadcaster)
 
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(strings.Trim(host, "[]"), fmt.Sprint(port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
@@ -246,7 +277,12 @@ func splitHostPortDefault(hostport, scheme string) (string, string) {
 }
 
 func isLoopbackHost(h string) bool {
-	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {

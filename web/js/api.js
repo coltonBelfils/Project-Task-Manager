@@ -28,7 +28,7 @@ export const api = {
   createTask: (projKey, data) => request('POST', `/api/v1/projects/${encodeURIComponent(projKey)}/tasks`, data),
   updateTask: (key, data) => request('PATCH', `/api/v1/tasks/${encodeURIComponent(key)}`, data),
   deleteTask: (key, cascade = false) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}?cascade=${cascade}`),
-  startTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/start`, { ack_stale: true }),
+  startTask: (key, ackStale = false) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/start`, { ack_stale: ackStale }),
   doneTask: (key, body = {}) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/done`, body),
   resolveTask: (key, resolution) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/resolve`, { resolution, by_user: true }),
   blockTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/block`, { reason }),

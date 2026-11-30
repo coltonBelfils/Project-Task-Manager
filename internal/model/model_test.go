@@ -90,8 +90,8 @@ func TestNormalizeProjectKeyAndSlugify(t *testing.T) {
 		"Lowlight":             "lowlight",
 		"  Project Todo Mgr! ": "project-todo-mgr",
 		"foo---bar__baz":       "foo-bar-baz",
-		"---":                  "project",
-		"":                     "project",
+		"---":                  "",
+		"":                     "",
 	}
 	for in, want := range cases {
 		if got := Slugify(in); got != want {

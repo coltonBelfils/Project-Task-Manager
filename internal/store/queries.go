@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +26,7 @@ type ReadyOptions struct {
 // GetReady returns unblocked todo leaf tasks ordered by downstream impact, priority, and sort order.
 func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, error) {
 	var out []model.Task
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var where []string
 		var args []any
 
@@ -141,7 +142,7 @@ func sortTasksForWork(tasks []model.Task) {
 // GetUserQueue returns all open, unblocked user-owned tasks sorted by how many downstream tasks they unblock.
 func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects bool) ([]model.UserQueueItem, error) {
 	var out []model.UserQueueItem
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var where string
 		var args []any
 		if !allProjects {
@@ -326,7 +327,7 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 // GetContext returns a comprehensive single-call dossier for an AI agent about to work on a task.
 func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.ContextDossier, error) {
 	var dossier model.ContextDossier
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -453,7 +454,7 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 	}
 
 	var out []model.Task
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var projFilter string
 		var projArgs []any
 		if !allProjects {
@@ -469,8 +470,14 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 
 		seen := make(map[int64]bool)
 
-		// 1. Direct key or substring key match first.
-		keyArgs := append([]any{strings.ToUpper(q)}, projArgs...)
+		// 1. Exact task key match first (bare numbers resolve within the active project).
+		keyQuery := strings.ToUpper(q)
+		if n, err := strconv.ParseInt(q, 10, 64); err == nil && n > 0 && !allProjects {
+			if p, err := resolveProjectTx(ctx, tx, projectKey); err == nil {
+				keyQuery = fmt.Sprintf("%s-%d", p.Key, n)
+			}
+		}
+		keyArgs := append([]any{keyQuery}, projArgs...)
 		keyMatches, err := queryTasksTx(ctx, tx, `
 			SELECT `+taskSelectCols+taskFromJoins+`
 			WHERE UPPER(t.key) = ?`+projFilter, keyArgs...)
@@ -492,12 +499,14 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 				WHERE tasks_fts MATCH ?`+projFilter+`
 				ORDER BY bm25(tasks_fts) ASC
 			`, ftsArgs...)
-			if err == nil {
-				for _, t := range ftsMatches {
-					if !seen[t.ID] {
-						seen[t.ID] = true
-						out = append(out, t)
-					}
+			if err != nil {
+				// Don't silently fall back to partial results if the FTS index is broken.
+				return fmt.Errorf("full-text search: %w", err)
+			}
+			for _, t := range ftsMatches {
+				if !seen[t.ID] {
+					seen[t.ID] = true
+					out = append(out, t)
 				}
 			}
 		}
@@ -594,7 +603,7 @@ func buildSafeFTSQuery(q string) string {
 // Lint audits a project (or all projects) for structural or atomicity issues.
 func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) ([]model.LintIssue, error) {
 	issues := []model.LintIssue{}
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var where string
 		var args []any
 		if !allProjects {
@@ -614,6 +623,18 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 		}
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 			return err
+		}
+
+		if cycle, err := findAnyCycleTx(ctx, tx); err != nil {
+			return err
+		} else if cycle != nil {
+			issues = append(issues, model.LintIssue{
+				Severity: "warning",
+				Code:     "DEPENDENCY_CYCLE",
+				TaskKey:  cycle[0],
+				Message:  "Tasks wait on each other in a cycle: " + strings.Join(cycle, " -> "),
+				Hint:     "Remove one dependency in the cycle with `ptm dep rm`.",
+			})
 		}
 
 		now := time.Now().UTC()

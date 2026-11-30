@@ -113,7 +113,7 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 	}
 
 	var root *model.DepTreeNode
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -256,7 +256,7 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 // GetProjectGraph returns nodes and edges (parent, depends_on, reference) for the Web UI graph view.
 func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.GraphData, error) {
 	var data model.GraphData
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		p, err := resolveProjectTx(ctx, tx, projectKey)
 		if err != nil {
 			return err

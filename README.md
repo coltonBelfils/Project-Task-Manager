@@ -39,7 +39,7 @@ ptm context LOW-2 --json
 ptm start LOW-2
 ptm done LOW-2 --resolution "Implemented ThreadPool"
 
-# User answers decision in chat (or in Web UI)
+# User answers decision in chat (or in Web UI); --by-user is required when an agent records it
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 
 # Mark a subtree stale when code changes
@@ -49,6 +49,18 @@ ptm clear-update LOW-3 --recursive --note "Updated specs"
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open
 ```
+
+### Web UI security
+
+`ptm serve` has no login, so it only accepts requests that come from the machine itself:
+
+- The `Host` header must be a loopback name (`127.0.0.1`, `localhost`, `[::1]`), which blocks DNS-rebinding attacks.
+- Cross-site requests (`Origin` or `Sec-Fetch-Site` from another site) are rejected.
+- Writes must send `Content-Type: application/json`, so web pages can't forge them with simple form or `text/plain` posts.
+
+Binding to another address (`--host 0.0.0.0`) disables the Host check and prints a warning: anyone on that network can then read and change your tasks.
+
+API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents calling the API directly should always send that header so the for:user guardrails apply.
 
 ## Agent Integration
 

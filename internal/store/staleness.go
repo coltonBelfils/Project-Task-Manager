@@ -172,7 +172,7 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 // ListStale returns all tasks flagged needs_update, grouped by their originating root task.
 func (s *Store) ListStale(ctx context.Context, projectKey string, allProjects, directOnly bool) ([]model.StaleGroup, error) {
 	var groups []model.StaleGroup
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var where []string
 		var args []any
 

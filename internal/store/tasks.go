@@ -234,7 +234,7 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 // GetTask returns a task and its direct children, dependencies, dependents, references, and comments.
 func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.TaskDetail, error) {
 	var detail model.TaskDetail
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -299,7 +299,7 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 // ListTasks returns tasks matching the provided filter criteria.
 func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task, error) {
 	var out []model.Task
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var where []string
 		var args []any
 
@@ -408,7 +408,7 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 // GetTree builds the hierarchical task tree for a project (or rooted under a specific task).
 func (s *Store) GetTree(ctx context.Context, projectKey string, rootRef string) ([]*model.TaskNode, error) {
 	var roots []*model.TaskNode
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		var tasks []model.Task
 		var rootParentID *int64
 
@@ -711,6 +711,7 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 // CompleteTask marks a task done, records its resolution, auto-completes eligible parents,
 // and returns newly unblocked downstream tasks.
 func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution string, byUser, completeChildren, ackStale bool, actorRole model.OwnerRole, actorName string) (model.CompleteResult, error) {
+	recordedBy, _ := normalizeActor(actorRole, actorName)
 	if byUser {
 		actorRole = model.OwnerUser
 	}
@@ -850,11 +851,19 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		}
 		res.NewlyUnblocked = unblocked
 
-		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_completed", map[string]any{
+		payload := map[string]any{
 			"key":            t.Key,
 			"resolution":     resText,
 			"auto_completed": res.AutoCompleted,
-		}); err != nil {
+		}
+		if recordedBy != roleStr {
+			// An agent recorded this on the user's behalf (--by-user); keep who actually ran it.
+			payload["recorded_by"] = recordedBy
+		}
+		if len(completedDescIDs) > 0 {
+			payload["completed_children"] = len(completedDescIDs)
+		}
+		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_completed", payload); err != nil {
 			return err
 		}
 
@@ -889,6 +898,12 @@ func (s *Store) BlockTask(ctx context.Context, projectKey, ref, reason string, a
 			UPDATE tasks SET status = 'blocked', blocked_reason = ?, version = version + 1, updated_at = ? WHERE id = ?
 		`, strings.TrimSpace(reason), now, t.ID); err != nil {
 			return err
+		}
+		if t.ParentID != nil {
+			// Blocking the only in-progress child should drop the parent back to todo.
+			if _, _, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr); err != nil {
+				return err
+			}
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_blocked", map[string]any{
 			"key":    t.Key,
@@ -960,6 +975,10 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 				"Present this task to the user or pass --actor user.",
 			)
 		}
+		if t.Status.IsTerminal() {
+			// Re-cancelling would overwrite the recorded resolution (e.g. a user's decision).
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already %s", t.Key, t.Status), "Reopen it first if you need to change its outcome.")
+		}
 		now := nowUTC()
 		resText := t.Resolution
 		if strings.TrimSpace(reason) != "" {
@@ -980,7 +999,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 		for _, id := range allIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
-				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END,
+				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '',
 				    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
 				    needs_update_reason = '', needs_update_at = NULL,
 				    version = version + 1, updated_at = ?
@@ -1040,10 +1059,21 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		if t.Status != model.StatusDone && t.Status != model.StatusCancelled {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already open (status: %s)", t.Key, t.Status), "")
 		}
+		if anc, err := cancelledAncestorTx(ctx, tx, t.ParentID); err != nil {
+			return err
+		} else if anc != "" {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("cannot reopen %s while its ancestor %s is cancelled", t.Key, anc), "Reopen "+anc+" first.")
+		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', completed_at = NULL, version = version + 1, updated_at = ? WHERE id = ?
+			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '',
+			       version = version + 1, updated_at = ?
+			WHERE id = ?
 		`, now, t.ID); err != nil {
+			return err
+		}
+		// A cancelled task is ignored by cycle checks, so reopening it can resurrect a cycle.
+		if err := validateReopenTx(ctx, tx, t.ID); err != nil {
 			return err
 		}
 		if t.ParentID != nil {
@@ -1052,7 +1082,9 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 			}
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_reopened", map[string]any{
-			"key": t.Key,
+			"key":                 t.Key,
+			"previous_status":     t.Status,
+			"previous_resolution": t.Resolution,
 		}); err != nil {
 			return err
 		}
@@ -1067,10 +1099,12 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 }
 
 // DeleteTask deletes a task (refusing if it has non-cancelled children unless cascade=true)
-// and returns the canonical task key.
-func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade bool, actorRole model.OwnerRole, actorName string) (string, error) {
+// and returns the canonical task key plus the open tasks that depended on the deleted
+// subtree: their dependency edges are removed with it, so they may become ready.
+func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade bool, actorRole model.OwnerRole, actorName string) (string, []model.TaskRef, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var deletedKey string
+	var impacted []model.TaskRef
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
@@ -1110,6 +1144,10 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade 
 		if err := promoteOrphanedStaleOriginsTx(ctx, tx, deletedIDs); err != nil {
 			return err
 		}
+		impacted, err = findImpactedDependentsForSetTx(ctx, tx, deletedIDs)
+		if err != nil {
+			return err
+		}
 
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, t.ID); err != nil {
 			return err
@@ -1120,13 +1158,18 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade 
 			}
 		}
 		deletedKey = t.Key
+		impactedKeys := make([]string, 0, len(impacted))
+		for _, d := range impacted {
+			impactedKeys = append(impactedKeys, d.Key)
+		}
 		return logActivityTx(ctx, tx, t.ProjectID, nil, roleStr, nameStr, "task_deleted", map[string]any{
-			"key":     t.Key,
-			"title":   t.Title,
-			"cascade": cascade,
+			"key":                 t.Key,
+			"title":               t.Title,
+			"cascade":             cascade,
+			"impacted_dependents": impactedKeys,
 		})
 	})
-	return deletedKey, err
+	return deletedKey, impacted, err
 }
 
 // MoveTask changes a task's parent_id (or moves it to top-level when newParentRef is "" or "none"),
@@ -1359,7 +1402,7 @@ func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects
 		limit = 50
 	}
 	var out []model.ActivityEvent
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		where := ""
 		var args []any
 		if !allProjects {
@@ -1452,7 +1495,9 @@ func syncAncestorsTx(ctx context.Context, tx *sql.Tx, startParentID *int64, acto
 			return nil, nil, err
 		}
 
-		if total > 0 && parent.Status != model.StatusCancelled {
+		// Cancelled parents stay cancelled, and externally blocked parents keep their block
+		// until someone runs `ptm unblock`.
+		if total > 0 && parent.Status != model.StatusCancelled && parent.Status != model.StatusBlocked {
 			now := nowUTC()
 			if doneCount == total && !parent.NeedsUpdate {
 				if parent.Status != model.StatusDone {
@@ -1485,6 +1530,13 @@ func syncAncestorsTx(ctx context.Context, tx *sql.Tx, startParentID *int64, acto
 				} else if parent.Status == model.StatusTodo && inProgressCount > 0 {
 					if _, err := tx.ExecContext(ctx, `
 						UPDATE tasks SET status = 'in_progress', version = version + 1, updated_at = ? WHERE id = ?
+					`, now, parent.ID); err != nil {
+						return nil, nil, err
+					}
+				} else if parent.Status == model.StatusInProgress && inProgressCount == 0 {
+					// No child is in progress any more (reopened, blocked, cancelled or deleted).
+					if _, err := tx.ExecContext(ctx, `
+						UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?
 					`, now, parent.ID); err != nil {
 						return nil, nil, err
 					}
@@ -1688,29 +1740,35 @@ func findNewlyUnblockedTx(ctx context.Context, tx *sql.Tx, completedIDs []int64)
 		return nil, nil
 	}
 
-	allTasks, err := queryTasksTx(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.status = 'todo'`)
+	_, childrenOf, _, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	if err := computeEffectiveStatesTx(ctx, tx, allTasks); err != nil {
-		return nil, err
-	}
-	byID, childrenOf, _, _, err := loadAllTasksLightTx(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	_ = byID
-
+	// Only load and evaluate the candidate subtrees, not every open task in the database.
 	candidateSet := make(map[int64]bool)
+	var candArgs []any
+	var candPH []string
 	for _, root := range candidateRootIDs {
 		for _, id := range collectSubtreeIDs(root, childrenOf) {
-			candidateSet[id] = true
+			if !candidateSet[id] {
+				candidateSet[id] = true
+				candArgs = append(candArgs, id)
+				candPH = append(candPH, "?")
+			}
 		}
+	}
+	candTasks, err := queryTasksTx(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+
+		` WHERE t.status = 'todo' AND t.id IN (`+strings.Join(candPH, ",")+`) ORDER BY t.priority ASC, t.task_num ASC`, candArgs...)
+	if err != nil {
+		return nil, err
+	}
+	if err := computeEffectiveStatesTx(ctx, tx, candTasks); err != nil {
+		return nil, err
 	}
 
 	var out []model.TaskRef
-	for _, t := range allTasks {
-		if candidateSet[t.ID] && t.EffectiveState == model.EffectiveReady {
+	for _, t := range candTasks {
+		if t.EffectiveState == model.EffectiveReady {
 			out = append(out, model.TaskRef{
 				ID:         t.ID,
 				Key:        t.Key,
@@ -1914,8 +1972,32 @@ func jsonRawOrString(s string) any {
 	return s
 }
 
-// Placeholder for flagSubtreeTx used by CancelTask(flagDependents=true); implemented in staleness.go in Step 3,
-// or let's forward-declare via a tiny internal method if needed. Let's put flagSubtreeTx in graph_helpers or staleness.go.
+// cancelledAncestorTx returns the key of the nearest cancelled ancestor, or "".
+func cancelledAncestorTx(ctx context.Context, tx *sql.Tx, parentID *int64) (string, error) {
+	cur := parentID
+	for cur != nil {
+		var key, st string
+		var next sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT key, status, parent_id FROM tasks WHERE id = ?`, *cur).Scan(&key, &st, &next)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if model.Status(st) == model.StatusCancelled {
+			return key, nil
+		}
+		if !next.Valid {
+			return "", nil
+		}
+		v := next.Int64
+		cur = &v
+	}
+	return "", nil
+}
+
+// flagSubtreeTx flags rootID as needs_update ('direct') and its descendants as 'propagated'.
 func flagSubtreeTx(ctx context.Context, tx *sql.Tx, rootID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
 	root, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, rootID)
 	if err != nil {

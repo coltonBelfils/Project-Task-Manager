@@ -220,11 +220,8 @@ func Slugify(name string) string {
 			prevDash = true
 		}
 	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return "project"
-	}
-	return out
+	// Returns "" when the name has no ASCII letters or digits; callers fall back to the key.
+	return strings.Trim(b.String(), "-")
 }
 
 // Project represents a tracked software project.
@@ -515,6 +512,7 @@ const (
 	ErrCodeGeneral            = "INTERNAL_ERROR"
 	ErrCodeValidation         = "VALIDATION_ERROR"
 	ErrCodeNotFound           = "NOT_FOUND"
+	ErrCodeForbidden          = "FORBIDDEN"
 	ErrCodeConflict           = "CONFLICT"
 	ErrCodeCycle              = "DEPENDENCY_CYCLE"
 	ErrCodeVersionMismatch    = "VERSION_MISMATCH"

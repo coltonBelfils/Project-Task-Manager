@@ -50,8 +50,21 @@ func normalizeActor(role model.OwnerRole, name string) (string, string) {
 	return r, strings.TrimSpace(name)
 }
 
+// withTx runs fn in a write transaction. The DSN sets _txlock=immediate, so the write lock
+// is taken at BEGIN and concurrent writers in other processes wait out busy_timeout instead
+// of failing with SQLITE_BUSY when a deferred read lock cannot be upgraded.
 func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	return s.runTx(ctx, nil, fn)
+}
+
+// withReadTx runs fn in a deferred (read) transaction for a consistent snapshot without
+// taking the write lock.
+func (s *Store) withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.runTx(ctx, &sql.TxOptions{ReadOnly: true}, fn)
+}
+
+func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -82,8 +95,9 @@ func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.
 		SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
 		FROM projects
 		WHERE UPPER(key) = UPPER(?) OR LOWER(slug) = LOWER(?)
+		ORDER BY (UPPER(key) = UPPER(?)) DESC
 		LIMIT 1
-	`, q, q).Scan(
+	`, q, q, q).Scan(
 		&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &rootPath,
 		&p.NextTaskNum, &archived, &p.CreatedAt, &p.UpdatedAt,
 	)
@@ -107,7 +121,7 @@ func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.
 func (s *Store) ResolveTaskRef(ctx context.Context, projectKey, ref string) (int64, string, error) {
 	var id int64
 	var key string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err

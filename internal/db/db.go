@@ -59,7 +59,7 @@ func buildDSN(dbPath string) string {
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	return dbPath + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	return dbPath + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 }
 
 func applyPragmas(conn *sql.DB) error {
@@ -120,18 +120,21 @@ func Migrate(conn *sql.DB) error {
 	})
 
 	for _, m := range migrations {
-		var exists int
-		err := conn.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists)
-		if err != nil {
-			return fmt.Errorf("check migration %d: %w", m.version, err)
-		}
-		if exists > 0 {
-			continue
-		}
-
+		// BEGIN IMMEDIATE (via _txlock) serializes concurrent first-run migrations across
+		// processes; the applied check happens inside the transaction so a second process
+		// skips a migration the first one just committed.
 		tx, err := conn.Begin()
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", m.name, err)
+		}
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			_ = tx.Rollback()
+			continue
 		}
 		if _, err := tx.Exec(m.sql); err != nil {
 			_ = tx.Rollback()

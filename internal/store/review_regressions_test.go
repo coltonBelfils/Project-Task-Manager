@@ -1,0 +1,471 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"ptm/internal/db"
+	"ptm/internal/model"
+)
+
+// Regression tests for the 2026-11-28 code review findings.
+
+const (
+	agent = model.OwnerAgent
+	user  = model.OwnerUser
+)
+
+func appCode(err error) string {
+	var ae *model.AppError
+	if errors.As(err, &ae) {
+		return ae.Code
+	}
+	return ""
+}
+
+func setupProject(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "RV", Name: "Review"}); err != nil {
+		t.Fatal(err)
+	}
+	return s, ctx
+}
+
+func add(t *testing.T, s *Store, ctx context.Context, in CreateTaskInput) model.Task {
+	t.Helper()
+	if in.ProjectKey == "" {
+		in.ProjectKey = "RV"
+	}
+	tk, err := s.CreateTask(ctx, in)
+	if err != nil {
+		t.Fatalf("CreateTask %q: %v", in.Title, err)
+	}
+	return tk
+}
+
+func status(t *testing.T, s *Store, ctx context.Context, key string) model.TaskDetail {
+	t.Helper()
+	d, err := s.GetTask(ctx, "", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestDoneRejectsCancelledAndDoneTasks(t *testing.T) {
+	s, ctx := setupProject(t)
+	a := add(t, s, ctx, CreateTaskInput{Title: "A"})
+	if _, _, err := s.CancelTask(ctx, "", a.Key, "nope", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "", a.Key, "x", false, false, false, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("done on cancelled task: want validation error, got %v", err)
+	}
+	if got := status(t, s, ctx, a.Key).Status; got != model.StatusCancelled {
+		t.Fatalf("status changed to %s", got)
+	}
+
+	b := add(t, s, ctx, CreateTaskInput{Title: "B"})
+	if _, err := s.CompleteTask(ctx, "", b.Key, "first", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "", b.Key, "second", false, false, false, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("second done: want validation error, got %v", err)
+	}
+	if got := status(t, s, ctx, b.Key).Resolution; got != "first" {
+		t.Fatalf("resolution overwritten: %q", got)
+	}
+}
+
+func TestCancelRejectsTerminalTasks(t *testing.T) {
+	s, ctx := setupProject(t)
+	a := add(t, s, ctx, CreateTaskInput{Title: "A"})
+	if _, err := s.CompleteTask(ctx, "", a.Key, "", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CancelTask(ctx, "", a.Key, "", false, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("cancel done task: want validation error, got %v", err)
+	}
+}
+
+func TestReopenCancelledCannotCreateCycle(t *testing.T) {
+	s, ctx := setupProject(t)
+	x := add(t, s, ctx, CreateTaskInput{Title: "X"})
+	y := add(t, s, ctx, CreateTaskInput{Title: "Y"})
+	if _, _, err := s.AddDependency(ctx, "", y.Key, x.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CancelTask(ctx, "", x.Key, "", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddDependency(ctx, "", x.Key, y.Key, agent, ""); err != nil {
+		t.Fatal(err) // allowed while X is cancelled
+	}
+	if _, err := s.ReopenTask(ctx, "", x.Key, agent, ""); appCode(err) != model.ErrCodeCycle {
+		t.Fatalf("reopen into cycle: want cycle error, got %v", err)
+	}
+	if got := status(t, s, ctx, x.Key).Status; got != model.StatusCancelled {
+		t.Fatalf("reopen should have rolled back, status=%s", got)
+	}
+}
+
+func TestExistingCycleDoesNotBlockUnrelatedDependencies(t *testing.T) {
+	s, ctx := setupProject(t)
+	x := add(t, s, ctx, CreateTaskInput{Title: "X"})
+	y := add(t, s, ctx, CreateTaskInput{Title: "Y"})
+	// Simulate a cycle left behind by an older version.
+	for _, pair := range [][2]int64{{x.ID, y.ID}, {y.ID, x.ID}} {
+		if _, err := s.DB().Exec(`INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, 'x')`, pair[0], pair[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "OT", Name: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+	a := add(t, s, ctx, CreateTaskInput{ProjectKey: "OT", Title: "a"})
+	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "OT", Title: "b", DependsOn: []string{a.Key}}); err != nil {
+		t.Fatalf("unrelated dependency blocked by existing cycle: %v", err)
+	}
+	issues, err := s.Lint(ctx, "RV", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, is := range issues {
+		if is.Code == "DEPENDENCY_CYCLE" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("lint should report the existing cycle, got %+v", issues)
+	}
+}
+
+func TestResolveOnBehalfOfUserIsAudited(t *testing.T) {
+	s, ctx := setupProject(t)
+	d := add(t, s, ctx, CreateTaskInput{Title: "Decide", OwnerRole: user, Kind: model.KindDecision})
+	if _, err := s.CompleteTask(ctx, "", d.Key, "x", false, false, false, agent, "bot"); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("agent done on user task: want guardrail, got %v", err)
+	}
+	if _, err := s.CompleteTask(ctx, "", d.Key, "user said yes", true, false, false, agent, "bot"); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := s.ListActivity(ctx, "RV", false, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := evs[0].Payload.(json.RawMessage)
+	if !ok {
+		t.Fatalf("payload should be raw JSON, got %T", evs[0].Payload)
+	}
+	var p map[string]any
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	if evs[0].ActorRole != "user" || p["recorded_by"] != "agent" {
+		t.Fatalf("want actor user recorded_by agent, got actor=%s payload=%v", evs[0].ActorRole, p)
+	}
+}
+
+func TestCompleteChildrenGuardrails(t *testing.T) {
+	s, ctx := setupProject(t)
+	p := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+	add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: p.Key})
+	q := add(t, s, ctx, CreateTaskInput{Title: "UserQ", ParentRef: p.Key, OwnerRole: user})
+	if _, err := s.CompleteTask(ctx, "", p.Key, "", false, true, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("agent complete-children over user task: want guardrail, got %v", err)
+	}
+	if got := status(t, s, ctx, q.Key).Status; got != model.StatusTodo {
+		t.Fatalf("user task touched: %s", got)
+	}
+
+	// A descendant blocked by an outside dependency cannot be swept to done.
+	ext := add(t, s, ctx, CreateTaskInput{Title: "External"})
+	p2 := add(t, s, ctx, CreateTaskInput{Title: "Parent2"})
+	add(t, s, ctx, CreateTaskInput{Title: "Waits", ParentRef: p2.Key, DependsOn: []string{ext.Key}})
+	if _, err := s.CompleteTask(ctx, "", p2.Key, "", false, true, false, agent, ""); appCode(err) != model.ErrCodeGuardrailBlocked {
+		t.Fatalf("complete-children over blocked subtask: want guardrail, got %v", err)
+	}
+
+	// The user may complete the whole subtree, and dependents of descendants are reported.
+	dep := add(t, s, ctx, CreateTaskInput{Title: "AfterChild", DependsOn: []string{q.Key}})
+	res, err := s.CompleteTask(ctx, "", p.Key, "", true, true, false, user, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, u := range res.NewlyUnblocked {
+		if u.Key == dep.Key {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("newly_unblocked should include %s, got %+v", dep.Key, res.NewlyUnblocked)
+	}
+}
+
+func TestAgentCannotCancelDeleteOrReassignUserTasks(t *testing.T) {
+	s, ctx := setupProject(t)
+	d := add(t, s, ctx, CreateTaskInput{Title: "Decide", OwnerRole: user})
+	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, _, err := s.DeleteTask(ctx, "", d.Key, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("delete: %v", err)
+	}
+	ag := agent
+	if _, err := s.UpdateTask(ctx, "", d.Key, UpdateTaskInput{OwnerRole: &ag, ActorRole: agent}); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("reassign: %v", err)
+	}
+	p := add(t, s, ctx, CreateTaskInput{Title: "P"})
+	add(t, s, ctx, CreateTaskInput{Title: "UQ", ParentRef: p.Key, OwnerRole: user})
+	if _, _, err := s.CancelTask(ctx, "", p.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("cancel subtree: %v", err)
+	}
+	if _, _, err := s.DeleteTask(ctx, "", p.Key, true, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("delete subtree: %v", err)
+	}
+	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, user, ""); err != nil {
+		t.Fatalf("user cancel should work: %v", err)
+	}
+}
+
+func TestDeleteReportsImpactedDependents(t *testing.T) {
+	s, ctx := setupProject(t)
+	pre := add(t, s, ctx, CreateTaskInput{Title: "Pre"})
+	post := add(t, s, ctx, CreateTaskInput{Title: "Post", DependsOn: []string{pre.Key}})
+	_, impacted, err := s.DeleteTask(ctx, "", pre.Key, false, agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(impacted) != 1 || impacted[0].Key != post.Key {
+		t.Fatalf("want %s impacted, got %+v", post.Key, impacted)
+	}
+}
+
+func TestReopenUnderCancelledParentRejected(t *testing.T) {
+	s, ctx := setupProject(t)
+	p := add(t, s, ctx, CreateTaskInput{Title: "P"})
+	c := add(t, s, ctx, CreateTaskInput{Title: "C", ParentRef: p.Key})
+	if _, _, err := s.CancelTask(ctx, "", p.Key, "", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReopenTask(ctx, "", c.Key, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("want validation error, got %v", err)
+	}
+	if _, err := s.ReopenTask(ctx, "", p.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, p.Key); got.Resolution != "" || got.Status != model.StatusTodo {
+		t.Fatalf("reopen should clear resolution: %+v", got.Task)
+	}
+}
+
+func TestReadyIncludeStaleSkipsBlocked(t *testing.T) {
+	s, ctx := setupProject(t)
+	base := add(t, s, ctx, CreateTaskInput{Title: "Base"})
+	dep := add(t, s, ctx, CreateTaskInput{Title: "Dep", DependsOn: []string{base.Key}})
+	if _, err := s.FlagNeedsUpdate(ctx, "", dep.Key, "r", false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.GetReady(ctx, ReadyOptions{ProjectKey: "RV", IncludeStale: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ready {
+		if r.Key == dep.Key {
+			t.Fatalf("%s is blocked by %s but was listed as ready", dep.Key, base.Key)
+		}
+	}
+	if got := status(t, s, ctx, dep.Key); got.EffectiveState != model.EffectiveBlockedByDeps || !got.NeedsUpdate {
+		t.Fatalf("want blocked_by_deps with needs_update flag, got %s %v", got.EffectiveState, got.NeedsUpdate)
+	}
+}
+
+func TestRollupKeepsBlockedParentAndRevertsInProgress(t *testing.T) {
+	s, ctx := setupProject(t)
+	p := add(t, s, ctx, CreateTaskInput{Title: "P"})
+	c1 := add(t, s, ctx, CreateTaskInput{Title: "C1", ParentRef: p.Key})
+	c2 := add(t, s, ctx, CreateTaskInput{Title: "C2", ParentRef: p.Key})
+	if _, err := s.StartTask(ctx, "", c1.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, p.Key).Status; got != model.StatusInProgress {
+		t.Fatalf("parent should bubble to in_progress, got %s", got)
+	}
+	if _, err := s.BlockTask(ctx, "", c1.Key, "waiting", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, p.Key).Status; got != model.StatusTodo {
+		t.Fatalf("parent should revert to todo once no child is in progress, got %s", got)
+	}
+
+	if _, err := s.BlockTask(ctx, "", p.Key, "vendor", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTask(ctx, "", c2.Key, false, agent, ""); appCode(err) != model.ErrCodeGuardrailBlocked {
+		t.Fatalf("child of blocked parent should not start: %v", err)
+	}
+	if _, err := s.UnblockTask(ctx, "", c1.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, p.Key).Status; got != model.StatusBlocked {
+		t.Fatalf("rollup overwrote the parent's block: %s", got)
+	}
+}
+
+func TestSearchFileRefsAndLiteralWildcards(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Refactor", FileRefs: []string{"internal/codegen/llvmgen.go"}})
+	add(t, s, ctx, CreateTaskInput{Title: "Plain task"})
+	res, err := s.Search(ctx, "RV", false, "llvmgen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 1 || res[0].Key != tk.Key {
+		t.Fatalf("file_refs search: %+v", res)
+	}
+	res, err = s.Search(ctx, "RV", false, "%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("%% should match literally, got %d tasks", len(res))
+	}
+	res, err = s.Search(ctx, "RV", false, fmt.Sprint(tk.TaskNum))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) == 0 || res[0].Key != tk.Key {
+		t.Fatalf("bare number search should find %s first, got %+v", tk.Key, res)
+	}
+}
+
+func TestProjectLookupSlugAndConflicts(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	// Project B's slug "aa" equals project A's key "AA" (case-insensitively).
+	a, err := s.CreateProject(ctx, CreateProjectInput{Key: "ZZ", Name: "aa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.CreateProject(ctx, CreateProjectInput{Key: "AA", Name: "Bee"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetProject(ctx, "AA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Key != b.Key {
+		t.Fatalf("key match should win over %s's slug, got %s", a.Key, got.Key)
+	}
+
+	jp, err := s.CreateProject(ctx, CreateProjectInput{Key: "JP", Name: "日本語"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jp.Slug != "jp" {
+		t.Fatalf("non-ASCII name should fall back to key slug, got %q", jp.Slug)
+	}
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "KR", Name: "한국어"}); err != nil {
+		t.Fatalf("second non-ASCII project should not collide: %v", err)
+	}
+
+	root := t.TempDir()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "OLD", Name: "Old", RootPath: root}); err != nil {
+		t.Fatal(err)
+	}
+	arch := true
+	if _, err := s.UpdateProject(ctx, "OLD", UpdateProjectInput{Archived: &arch}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateProject(ctx, CreateProjectInput{Key: "NEW", Name: "New", RootPath: root})
+	if appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), "OLD (archived)") {
+		t.Fatalf("conflict should name the archived project, got %v", err)
+	}
+}
+
+func TestUnblockCounterMatchesBFS(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	byID := map[int64]lightTask{}
+	childrenOf := map[int64][]int64{}
+	dependentsOf := map[int64][]int64{}
+	statuses := []model.Status{model.StatusTodo, model.StatusTodo, model.StatusInProgress, model.StatusDone, model.StatusCancelled}
+	const n = 300
+	for i := int64(1); i <= n; i++ {
+		lt := lightTask{id: i, status: statuses[r.Intn(len(statuses))]}
+		if i > 1 && r.Intn(3) == 0 {
+			p := 1 + r.Int63n(i-1)
+			lt.parentID = &p
+			childrenOf[p] = append(childrenOf[p], i)
+		}
+		byID[i] = lt
+		// Dependencies only point "forward" so the graph stays acyclic.
+		for k := 0; k < 2; k++ {
+			if i > 1 && r.Intn(2) == 0 {
+				d := 1 + r.Int63n(i-1)
+				dependentsOf[d] = append(dependentsOf[d], i)
+			}
+		}
+	}
+	uc := newUnblockCounter(byID, childrenOf, dependentsOf)
+	for i := int64(1); i <= n; i++ {
+		if want, got := countTransitiveUnblocked(i, byID, childrenOf, dependentsOf), uc.count(i); want != got {
+			t.Fatalf("task %d: bitset=%d bfs=%d", i, got, want)
+		}
+	}
+}
+
+func TestConcurrentWritersAcrossConnections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.db")
+	first, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	if _, err := New(first).CreateProject(context.Background(), CreateProjectInput{Key: "CC", Name: "C"}); err != nil {
+		t.Fatal(err)
+	}
+	const writers, each = 6, 10
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*each)
+	for w := 0; w < writers; w++ {
+		conn, err := db.Open(path) // separate connection, like separate CLI processes
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		st := New(conn)
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for j := 0; j < each; j++ {
+				if _, err := st.CreateTask(context.Background(), CreateTaskInput{ProjectKey: "CC", Title: fmt.Sprintf("t%d-%d", w, j)}); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent write failed: %v", err)
+	}
+	tasks, err := New(first).ListTasks(context.Background(), ListTasksFilter{ProjectKey: "CC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != writers*each {
+		t.Fatalf("want %d tasks, got %d", writers*each, len(tasks))
+	}
+}

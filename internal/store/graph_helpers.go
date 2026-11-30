@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math/bits"
 	"strings"
 
 	"ptm/internal/model"
@@ -94,6 +95,7 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 		return err
 	}
 
+	uc := newUnblockCounter(byID, childrenOf, dependentsOf)
 	// Precompute non-cancelled subtree counts per task.
 	for i := range tasks {
 		t := &tasks[i]
@@ -164,28 +166,25 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 		}
 		t.BlockingDeps = blockers
 
-		// Compute effective state.
+		// Compute effective state. Blockers win over needs_update so a stale task that is also
+		// blocked is never reported as actionable; the needs_update flag stays visible on the task.
 		switch {
 		case t.Status == model.StatusCancelled:
 			t.EffectiveState = model.EffectiveCancelled
 		case t.Status == model.StatusDone:
 			t.EffectiveState = model.EffectiveDone
-		case t.NeedsUpdate:
-			t.EffectiveState = model.EffectiveNeedsUpdate
-		case !t.IsLeaf:
-			if extBlocked {
-				t.EffectiveState = model.EffectiveBlockedExternal
-			} else if len(blockers) > 0 {
-				t.EffectiveState = model.EffectiveBlockedByDeps
-			} else if t.Status == model.StatusInProgress {
-				t.EffectiveState = model.EffectiveInProgress
-			} else {
-				t.EffectiveState = model.EffectiveComposite
-			}
 		case extBlocked:
 			t.EffectiveState = model.EffectiveBlockedExternal
 		case len(blockers) > 0:
 			t.EffectiveState = model.EffectiveBlockedByDeps
+		case t.NeedsUpdate:
+			t.EffectiveState = model.EffectiveNeedsUpdate
+		case !t.IsLeaf:
+			if t.Status == model.StatusInProgress {
+				t.EffectiveState = model.EffectiveInProgress
+			} else {
+				t.EffectiveState = model.EffectiveComposite
+			}
 		case t.Status == model.StatusInProgress:
 			t.EffectiveState = model.EffectiveInProgress
 		default:
@@ -195,10 +194,96 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 		// Compute UnblocksCount: transitive non-terminal tasks waiting on t (via dependents,
 		// inherited down to descendants of dependents, plus ancestor completion cascade).
 		if !t.Status.IsTerminal() {
-			t.UnblocksCount = countTransitiveUnblocked(t.ID, byID, childrenOf, dependentsOf)
+			t.UnblocksCount = uc.count(t.ID)
 		}
 	}
 	return nil
+}
+
+// unblockCounter computes countTransitiveUnblocked for many tasks at once. It memoizes a
+// reachability bitset per node (node, its open children, and its open dependents, recursively),
+// which turns the per-task BFS (O(N) each, O(N^2) per list) into a bitset union. If the
+// reachability graph has a cycle it falls back to the plain BFS.
+type unblockCounter struct {
+	byID         map[int64]lightTask
+	childrenOf   map[int64][]int64
+	dependentsOf map[int64][]int64
+	index        map[int64]int
+	reach        map[int64][]uint64
+	state        map[int64]uint8 // 1 = in progress, 2 = done
+	cyclic       bool
+}
+
+func newUnblockCounter(byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) *unblockCounter {
+	idx := make(map[int64]int, len(byID))
+	for id := range byID {
+		idx[id] = len(idx)
+	}
+	// Bitsets cost O(N^2/64) memory in the worst case; past ~20k tasks use the BFS instead.
+	return &unblockCounter{byID: byID, childrenOf: childrenOf, dependentsOf: dependentsOf, index: idx,
+		reach: map[int64][]uint64{}, state: map[int64]uint8{}, cyclic: len(idx) > 20000}
+}
+
+func (u *unblockCounter) words() int { return (len(u.index) + 63) / 64 }
+
+func (u *unblockCounter) reachOf(id int64) []uint64 {
+	if r, ok := u.reach[id]; ok {
+		return r
+	}
+	if u.state[id] == 1 {
+		u.cyclic = true
+		return nil
+	}
+	u.state[id] = 1
+	bits := make([]uint64, u.words())
+	i := u.index[id]
+	bits[i/64] |= 1 << (uint(i) % 64)
+	next := append(append([]int64{}, u.childrenOf[id]...), u.dependentsOf[id]...)
+	for _, n := range next {
+		lt, ok := u.byID[n]
+		if !ok || lt.status.IsTerminal() {
+			continue
+		}
+		sub := u.reachOf(n)
+		if u.cyclic {
+			return nil
+		}
+		for w := range bits {
+			bits[w] |= sub[w]
+		}
+	}
+	u.state[id] = 2
+	u.reach[id] = bits
+	return bits
+}
+
+func (u *unblockCounter) count(startID int64) int {
+	if !u.cyclic {
+		acc := make([]uint64, u.words())
+		for _, d := range u.dependentsOf[startID] {
+			lt, ok := u.byID[d]
+			if !ok || lt.status.IsTerminal() {
+				continue
+			}
+			sub := u.reachOf(d)
+			if u.cyclic {
+				break
+			}
+			for w := range acc {
+				acc[w] |= sub[w]
+			}
+		}
+		if !u.cyclic {
+			i := u.index[startID]
+			acc[i/64] &^= 1 << (uint(i) % 64)
+			n := 0
+			for _, w := range acc {
+				n += bits.OnesCount64(w)
+			}
+			return n
+		}
+	}
+	return countTransitiveUnblocked(startID, u.byID, u.childrenOf, u.dependentsOf)
 }
 
 func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) int {
@@ -324,25 +409,58 @@ func validateCombinedGraphTx(ctx context.Context, tx *sql.Tx, proposedDep *[2]in
 		depsOf[taskID] = append(depsOf[taskID], depID)
 	}
 
-	// Build waits-for adjacency graph among all non-cancelled tasks.
-	adj := make(map[int64][]int64, len(byID))
-	addEdge := func(from, to int64) {
-		adj[from] = append(adj[from], to)
+	// Only cycles that pass through a node touched by the proposal are reported, so a
+	// pre-existing cycle elsewhere in the database cannot block unrelated edits.
+	var touched []int64
+	if proposedDep != nil {
+		touched = append(touched, proposedDep[1])
 	}
+	if proposedReparent != nil {
+		touched = append(touched, collectSubtreeIDs(proposedReparent[0], childrenOf)...)
+	}
+	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	if cycle := findCycleThrough(adj, touched, byID); cycle != nil {
+		return cycleError(cycle)
+	}
+	return nil
+}
 
-	// Parent -> Child edges.
+// validateReopenTx checks that reopening a cancelled/done task does not bring back a
+// cycle that was ignored while the task was cancelled. Call it after the status update.
+func validateReopenTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	if cycle := findCycleThrough(adj, []int64{taskID}, byID); cycle != nil {
+		return cycleError(cycle)
+	}
+	return nil
+}
+
+func cycleError(cycle []string) error {
+	return model.NewAppError(
+		model.ErrCodeCycle,
+		fmt.Sprintf("dependency cycle detected: %s", strings.Join(cycle, " -> ")),
+		"Remove or reverse one of the dependencies or parent links in the cycle.",
+	)
+}
+
+// buildWaitsForGraph builds the waits-for adjacency among non-cancelled tasks:
+// parent -> child, and for u depends_on v, every x in {u} U descendants(u) -> v.
+func buildWaitsForGraph(byID map[int64]lightTask, childrenOf, depsOf map[int64][]int64) map[int64][]int64 {
+	adj := make(map[int64][]int64, len(byID))
 	for pid, cids := range childrenOf {
 		if byID[pid].status == model.StatusCancelled {
 			continue
 		}
 		for _, cid := range cids {
 			if byID[cid].status != model.StatusCancelled {
-				addEdge(pid, cid)
+				adj[pid] = append(adj[pid], cid)
 			}
 		}
 	}
-
-	// Dependency edges: u depends on v => {u} U descendants(u) -> v.
 	for u, vs := range depsOf {
 		if byID[u].status == model.StatusCancelled {
 			continue
@@ -354,64 +472,87 @@ func validateCombinedGraphTx(ctx context.Context, tx *sql.Tx, proposedDep *[2]in
 			}
 			for _, x := range sub {
 				if byID[x].status != model.StatusCancelled {
-					addEdge(x, v)
+					adj[x] = append(adj[x], v)
 				}
 			}
 		}
 	}
+	return adj
+}
 
-	// Standard 3-color DFS cycle detection across waits-for graph.
-	color := make(map[int64]uint8, len(byID)) // 0=unvisited, 1=visiting, 2=done
-	parentTrace := make(map[int64]int64)
-	var cycle []string
+// findCycleThrough returns the keys of a cycle that passes through one of the start nodes,
+// as start -> ... -> start, or nil if there is none.
+func findCycleThrough(adj map[int64][]int64, starts []int64, byID map[int64]lightTask) []string {
+	for _, start := range starts {
+		if lt, ok := byID[start]; !ok || lt.status == model.StatusCancelled {
+			continue
+		}
+		prev := map[int64]int64{}
+		seen := map[int64]bool{}
+		queue := []int64{start}
+		found := false
+		var last int64
+		for len(queue) > 0 && !found {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, nxt := range adj[cur] {
+				if nxt == start {
+					found, last = true, cur
+					break
+				}
+				if !seen[nxt] {
+					seen[nxt] = true
+					prev[nxt] = cur
+					queue = append(queue, nxt)
+				}
+			}
+		}
+		if !found {
+			continue
+		}
+		path := []string{byID[start].key}
+		var rev []string
+		for cur := last; cur != start; cur = prev[cur] {
+			rev = append(rev, byID[cur].key)
+		}
+		for i := len(rev) - 1; i >= 0; i-- {
+			path = append(path, rev[i])
+		}
+		return append(path, byID[start].key)
+	}
+	return nil
+}
 
+// findAnyCycleTx reports any cycle in the whole waits-for graph (used by lint).
+func findAnyCycleTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
+	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	color := make(map[int64]uint8, len(byID))
+	var hit int64
 	var dfs func(int64) bool
 	dfs = func(u int64) bool {
 		color[u] = 1
 		for _, v := range adj[u] {
 			if color[v] == 1 {
-				// Reconstruct cycle path.
-				var keys []string
-				keys = append(keys, byID[v].key)
-				cur := u
-				var rev []string
-				for cur != v && cur != 0 {
-					rev = append(rev, byID[cur].key)
-					cur = parentTrace[cur]
-				}
-				for i := len(rev) - 1; i >= 0; i-- {
-					keys = append(keys, rev[i])
-				}
-				keys = append(keys, byID[v].key)
-				cycle = keys
+				hit = v
 				return true
 			}
-			if color[v] == 0 {
-				parentTrace[v] = u
-				if dfs(v) {
-					return true
-				}
+			if color[v] == 0 && dfs(v) {
+				return true
 			}
 		}
 		color[u] = 2
 		return false
 	}
-
-	for id := range byID {
-		if byID[id].status == model.StatusCancelled {
-			continue
-		}
-		if color[id] == 0 {
-			if dfs(id) {
-				return model.NewAppError(
-					model.ErrCodeCycle,
-					fmt.Sprintf("dependency cycle detected: %s", strings.Join(cycle, " -> ")),
-					"Remove or reverse one of the dependencies or parent links in the cycle.",
-				)
-			}
+	for id, lt := range byID {
+		if lt.status != model.StatusCancelled && color[id] == 0 && dfs(id) {
+			return findCycleThrough(adj, []int64{hit}, byID), nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func isAncestorInMap(candidateAncestor, node int64, byID map[int64]lightTask) bool {

@@ -154,13 +154,16 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	role, name := actorFromRequest(r)
-	deletedKey, err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name)
+	deletedKey, impacted, err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_deleted", Key: deletedKey})
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": deletedKey})
+	if impacted == nil {
+		impacted = []model.TaskRef{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deletedKey, "impacted_dependents": impacted})
 }
 
 func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
@@ -222,11 +225,12 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, model.ErrCodeValidation, "resolution is required", "")
 		return
 	}
-	byUser := true
+	role, name := actorFromRequest(r)
+	// Default to user attribution only for user (Web UI) callers; agents must opt in explicitly.
+	byUser := role == model.OwnerUser
 	if body.ByUser != nil {
 		byUser = *body.ByUser
 	}
-	role, name := actorFromRequest(r)
 	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)

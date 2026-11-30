@@ -43,11 +43,13 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 	if err != nil {
 		return model.Project{}, err
 	}
-	slug := strings.TrimSpace(in.Slug)
+	slug := model.Slugify(in.Slug)
 	if slug == "" {
 		slug = model.Slugify(name)
-	} else {
-		slug = model.Slugify(slug)
+	}
+	if slug == "" {
+		// Names without ASCII letters/digits (e.g. "日本語") would otherwise all share one slug.
+		slug = strings.ToLower(key)
 	}
 
 	var rootPath any
@@ -69,11 +71,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 		`, key, slug, name, strings.TrimSpace(in.Description), rootPath, now, now)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
-				return model.NewAppError(
-					model.ErrCodeConflict,
-					fmt.Sprintf("project with key %q, slug %q, or root_path %q already exists", key, slug, canonRoot),
-					"Choose a distinct --key, --slug, or --path.",
-				)
+				return projectConflictError(ctx, tx, key, slug, canonRoot)
 			}
 			return err
 		}
@@ -105,7 +103,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 // GetProject retrieves a project by key or slug, along with summary counters.
 func (s *Store) GetProject(ctx context.Context, keyOrSlug string) (model.ProjectSummary, error) {
 	var out model.ProjectSummary
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
 			return err
@@ -123,7 +121,7 @@ func (s *Store) GetProject(ctx context.Context, keyOrSlug string) (model.Project
 // ListProjects returns all projects (optionally including archived ones) with task health counters.
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.ProjectSummary, error) {
 	var out []model.ProjectSummary
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		where := "WHERE archived = 0"
 		if includeArchived {
 			where = ""
@@ -233,7 +231,11 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			if strings.TrimSpace(*in.Slug) == "" {
 				return model.NewAppError(model.ErrCodeValidation, "project slug cannot be empty", "Pass a non-empty slug.")
 			}
-			p.Slug = model.Slugify(*in.Slug)
+			slug := model.Slugify(*in.Slug)
+			if slug == "" {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid slug %q", *in.Slug), "Use letters or digits.")
+			}
+			p.Slug = slug
 		}
 		if in.Description != nil {
 			p.Description = strings.TrimSpace(*in.Description)
@@ -268,7 +270,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			WHERE id = ?
 		`, p.Slug, p.Name, p.Description, rootVal, archivedInt, p.UpdatedAt, p.ID); err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
-				return model.NewAppError(model.ErrCodeConflict, "duplicate project slug or root_path", "")
+				return projectConflictError(ctx, tx, "", p.Slug, p.RootPath)
 			}
 			return err
 		}
@@ -287,7 +289,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 // DetectProject resolves the active project for a given working directory.
 func (s *Store) DetectProject(ctx context.Context, cwd string) (*model.Project, error) {
 	var projects []model.Project
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
 			FROM projects
@@ -350,4 +352,34 @@ func (s *Store) ListProjectsRaw(ctx context.Context) ([]model.Project, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// projectConflictError names the existing project that already holds the key, slug or
+// root_path, including whether it is archived (archived projects keep their root_path).
+func projectConflictError(ctx context.Context, tx *sql.Tx, key, slug, root string) error {
+	var otherKey, field string
+	var archived int
+	checks := []struct{ col, val string }{{"key", key}, {"slug", slug}, {"root_path", root}}
+	for _, c := range checks {
+		if c.val == "" {
+			continue
+		}
+		err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE `+c.col+` = ? LIMIT 1`, c.val).Scan(&otherKey, &archived)
+		if err == nil {
+			field = c.col
+			break
+		}
+	}
+	if field == "" {
+		return model.NewAppError(model.ErrCodeConflict, "a project with that key, slug or root_path already exists", "Choose a distinct --key, --slug, or --path.")
+	}
+	hint := "Choose a distinct --key, --slug, or --path."
+	state := ""
+	if archived != 0 {
+		state = " (archived)"
+		if field == "root_path" {
+			hint = fmt.Sprintf("Clear its path with `ptm project update %s --path \"\"` or unarchive it.", otherKey)
+		}
+	}
+	return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("project %s%s already uses this %s", otherKey, state, field), hint)
 }

@@ -35,7 +35,8 @@ vet:
 
 install: build
 	mkdir -p $(INSTALL_DIR)
-	cp $(BINARY) $(INSTALL_DIR)/ptm
+	rm -f $(INSTALL_DIR)/ptm
+	install -m 755 $(BINARY) $(INSTALL_DIR)/ptm
 	@echo "Installed ptm to $(INSTALL_DIR)/ptm"
 
 clean:

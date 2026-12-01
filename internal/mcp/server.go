@@ -1,0 +1,601 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+
+	"ptm/docs"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+const serverInstructions = `ptm (Project Todo Manager) tracks tasks, subtasks, dependencies, references, and user decisions in a shared SQLite database.
+
+Session loop:
+1. Orient with ptm_status and ptm_next (pass cwd=<workspace_path> or project=<KEY> when not pre-configured).
+2. Surface any blocking_user items (for: user tasks/decisions) to the human user and wait for their answer; never start, complete, cancel, or delete for: user tasks as an agent. Record user answers via ptm_resolve with by_user=true only after the user answers.
+3. Refresh any needs_update tasks before implementing (ptm_update with clear_update=true or ptm_clear_update).
+4. Load ptm_context before starting work, then call ptm_start and finish with ptm_done.`
+
+// Options configures an MCP stdio Server instance.
+type Options struct {
+	DefaultProject string
+	DefaultCWD     string
+	ActorRole      model.OwnerRole
+	ActorName      string
+	Version        string
+}
+
+type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
+
+type toolEntry struct {
+	def     Tool
+	handler toolHandler
+}
+
+// Server implements the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+type Server struct {
+	store    *store.Store
+	opts     Options
+	tools    map[string]toolEntry
+	toolList []Tool
+	writeMu  sync.Mutex
+}
+
+// NewServer constructs an MCP Server backed by st and configured with opts.
+func NewServer(st *store.Store, opts Options) *Server {
+	if !opts.ActorRole.Valid() {
+		opts.ActorRole = model.OwnerAgent
+	}
+	if strings.TrimSpace(opts.Version) == "" {
+		opts.Version = "1.0.0"
+	}
+	s := &Server{
+		store: st,
+		opts:  opts,
+		tools: make(map[string]toolEntry),
+	}
+	s.registerTools()
+	return s
+}
+
+func (s *Server) registerTool(def Tool, handler toolHandler) {
+	s.tools[def.Name] = toolEntry{def: def, handler: handler}
+	s.toolList = append(s.toolList, def)
+}
+
+// Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes compact
+// single-line JSON-RPC 2.0 responses to out until EOF or ctx cancellation.
+func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	reader := bufio.NewReader(in)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				if resp := s.processLine(ctx, trimmed); resp != nil {
+					if writeErr := s.writeResponse(out, resp); writeErr != nil {
+						return writeErr
+					}
+				}
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+func (s *Server) processLine(ctx context.Context, line []byte) *jsonRPCResponse {
+	var req jsonRPCRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      json.RawMessage("null"),
+			Error: &jsonRPCError{
+				Code:    codeParseError,
+				Message: fmt.Sprintf("parse error: %v", err),
+			},
+		}
+	}
+	return s.handleRequest(ctx, req)
+}
+
+func (s *Server) writeResponse(out io.Writer, resp *jsonRPCResponse) error {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err = out.Write(payload)
+	return err
+}
+
+func responseID(id optionalID) json.RawMessage {
+	if !id.Set || len(bytes.TrimSpace(id.Raw)) == 0 {
+		return json.RawMessage("null")
+	}
+	return id.Raw
+}
+
+func errorResponse(id json.RawMessage, code int, msg string, data any) *jsonRPCResponse {
+	return &jsonRPCResponse{
+		JSONRPC: jsonRPCVersion,
+		ID:      id,
+		Error: &jsonRPCError{
+			Code:    code,
+			Message: msg,
+			Data:    data,
+		},
+	}
+}
+
+func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPCResponse {
+	if req.JSONRPC != jsonRPCVersion || strings.TrimSpace(req.Method) == "" {
+		return errorResponse(responseID(req.ID), codeInvalidRequest, "invalid JSON-RPC 2.0 request", nil)
+	}
+
+	if req.isNotification() {
+		return nil
+	}
+
+	id := responseID(req.ID)
+	switch req.Method {
+	case "initialize":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(bytes.TrimSpace(req.Params)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Params), []byte("null")) {
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				return errorResponse(id, codeInvalidParams, fmt.Sprintf("invalid initialize params: %v", err), nil)
+			}
+		}
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"protocolVersion": negotiateProtocolVersion(params.ProtocolVersion),
+				"capabilities": map[string]any{
+					"tools":     map[string]any{"listChanged": false},
+					"resources": map[string]any{"subscribe": false, "listChanged": false},
+					"prompts":   map[string]any{"listChanged": false},
+				},
+				"serverInfo": map[string]any{
+					"name":    "ptm",
+					"version": s.opts.Version,
+				},
+				"instructions": serverInstructions,
+			},
+		}
+
+	case "ping":
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result:  map[string]any{},
+		}
+
+	case "tools/list":
+		tools := s.toolList
+		if tools == nil {
+			tools = []Tool{}
+		}
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"tools": tools,
+			},
+		}
+
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return errorResponse(id, codeInvalidParams, fmt.Sprintf("invalid tools/call params: %v", err), nil)
+		}
+		entry, ok := s.tools[params.Name]
+		if !ok {
+			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
+		}
+		res, err := entry.handler(ctx, params.Arguments)
+		if err != nil {
+			return &jsonRPCResponse{
+				JSONRPC: jsonRPCVersion,
+				ID:      id,
+				Result:  toolErrorResult(err),
+			}
+		}
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result:  toolSuccessResult(res),
+		}
+
+	case "resources/list":
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"resources": staticResources,
+			},
+		}
+
+	case "resources/templates/list":
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"resourceTemplates": resourceTemplates,
+			},
+		}
+
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+			return errorResponse(id, codeInvalidParams, "resources/read requires a non-empty uri", nil)
+		}
+		contents, rpcErr := s.readResource(ctx, params.URI)
+		if rpcErr != nil {
+			return errorResponse(id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+		}
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"contents": []ResourceContents{contents},
+			},
+		}
+
+	case "prompts/list":
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result: map[string]any{
+				"prompts": promptList,
+			},
+		}
+
+	case "prompts/get":
+		var params struct {
+			Name      string            `json:"name"`
+			Arguments map[string]string `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+			return errorResponse(id, codeInvalidParams, "prompts/get requires a prompt name", nil)
+		}
+		res, rpcErr := s.getPrompt(params.Name, params.Arguments)
+		if rpcErr != nil {
+			return errorResponse(id, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+		}
+		return &jsonRPCResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      id,
+			Result:  res,
+		}
+
+	default:
+		return errorResponse(id, codeMethodNotFound, fmt.Sprintf("method %q not found", req.Method), nil)
+	}
+}
+
+func toolSuccessResult(data any) CallToolResult {
+	b, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return toolErrorResult(err)
+	}
+	return CallToolResult{
+		Content: []ContentBlock{{Type: "text", Text: string(b)}},
+	}
+}
+
+func toolErrorResult(err error) CallToolResult {
+	appErr := toAppError(err)
+	env := struct {
+		OK    bool            `json:"ok"`
+		Error *model.AppError `json:"error"`
+	}{
+		OK:    false,
+		Error: appErr,
+	}
+	b, _ := json.MarshalIndent(env, "", "  ")
+	return CallToolResult{
+		Content: []ContentBlock{{Type: "text", Text: string(b)}},
+		IsError: true,
+	}
+}
+
+func toAppError(err error) *model.AppError {
+	var appErr *model.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	return model.NewAppError(model.ErrCodeGeneral, err.Error(), "")
+}
+
+func (s *Server) resolveProjectOptional(ctx context.Context, explicitProject, explicitCWD string) string {
+	if p := strings.TrimSpace(explicitProject); p != "" {
+		return p
+	}
+	if cwd := strings.TrimSpace(explicitCWD); cwd != "" {
+		if p, err := s.store.DetectProject(ctx, cwd); err == nil && p != nil {
+			return p.Key
+		}
+	}
+	if p := strings.TrimSpace(s.opts.DefaultProject); p != "" {
+		return p
+	}
+	fallbackCWD := strings.TrimSpace(s.opts.DefaultCWD)
+	if fallbackCWD == "" {
+		if wd, err := os.Getwd(); err == nil {
+			fallbackCWD = wd
+		}
+	}
+	if fallbackCWD != "" {
+		if p, err := s.store.DetectProject(ctx, fallbackCWD); err == nil && p != nil {
+			return p.Key
+		}
+	}
+	return ""
+}
+
+func (s *Server) resolveProjectRequired(ctx context.Context, explicitProject, explicitCWD string) (string, error) {
+	if p := s.resolveProjectOptional(ctx, explicitProject, explicitCWD); p != "" {
+		return p, nil
+	}
+	return "", model.NewAppError(
+		model.ErrCodeValidation,
+		"no active project specified or detected",
+		"Pass project (key/slug), cwd (workspace path), or all_projects=true, or call ptm_project_list to see registered projects.",
+	)
+}
+
+var staticResources = []Resource{
+	{
+		URI:         "ptm://guide",
+		Name:        "PTM Agent Guide",
+		Description: "Comprehensive operational manual for AI agents using ptm.",
+		MimeType:    "text/markdown",
+	},
+	{
+		URI:         "ptm://projects",
+		Name:        "PTM Projects",
+		Description: "List of non-archived projects with task health counters.",
+		MimeType:    "application/json",
+	},
+	{
+		URI:         "ptm://schema",
+		Name:        "PTM Schema & Enums",
+		Description: "Task kinds, statuses, owner roles, priorities, difficulties, relation types, and error codes.",
+		MimeType:    "application/json",
+	},
+}
+
+var resourceTemplates = []ResourceTemplate{
+	{
+		URITemplate: "ptm://project/{key}",
+		Name:        "PTM Project Summary",
+		Description: "Project metadata and task health counters for a project key or slug.",
+		MimeType:    "application/json",
+	},
+	{
+		URITemplate: "ptm://task/{key}",
+		Name:        "PTM Task Context",
+		Description: "Full context dossier for a task key (e.g. LOW-42).",
+		MimeType:    "application/json",
+	},
+}
+
+func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents, *jsonRPCError) {
+	switch uri {
+	case "ptm://guide":
+		return ResourceContents{
+			URI:      uri,
+			MimeType: "text/markdown",
+			Text:     docs.AgentGuide,
+		}, nil
+
+	case "ptm://projects":
+		projects, err := s.store.ListProjects(ctx, false)
+		if err != nil {
+			return ResourceContents{}, &jsonRPCError{Code: codeInternalError, Message: err.Error()}
+		}
+		if projects == nil {
+			projects = []model.ProjectSummary{}
+		}
+		b, err := json.MarshalIndent(projects, "", "  ")
+		if err != nil {
+			return ResourceContents{}, &jsonRPCError{Code: codeInternalError, Message: err.Error()}
+		}
+		return ResourceContents{
+			URI:      uri,
+			MimeType: "application/json",
+			Text:     string(b),
+		}, nil
+
+	case "ptm://schema":
+		schema := map[string]any{
+			"enums": map[string]any{
+				"kind":          model.ValidKinds,
+				"status":        model.ValidStatuses,
+				"owner_role":    []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
+				"priority":      []int{0, 1, 2, 3},
+				"difficulty":    model.ValidDifficulties,
+				"relation_type": model.ValidRelationTypes,
+				"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
+			},
+			"error_codes": []string{
+				model.ErrCodeGeneral,
+				model.ErrCodeValidation,
+				model.ErrCodeNotFound,
+				model.ErrCodeForbidden,
+				model.ErrCodeConflict,
+				model.ErrCodeCycle,
+				model.ErrCodeVersionMismatch,
+				model.ErrCodeGuardrailUserTask,
+				model.ErrCodeGuardrailStaleTask,
+				model.ErrCodeGuardrailComposite,
+				model.ErrCodeGuardrailBlocked,
+			},
+		}
+		b, err := json.MarshalIndent(schema, "", "  ")
+		if err != nil {
+			return ResourceContents{}, &jsonRPCError{Code: codeInternalError, Message: err.Error()}
+		}
+		return ResourceContents{
+			URI:      uri,
+			MimeType: "application/json",
+			Text:     string(b),
+		}, nil
+	}
+
+	if key, ok := strings.CutPrefix(uri, "ptm://project/"); ok {
+		key = strings.TrimSpace(key)
+		if key == "" || strings.Contains(key, "/") {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		sum, err := s.store.GetProject(ctx, key)
+		if err != nil {
+			return ResourceContents{}, resourceStoreError(uri, err)
+		}
+		b, err := json.MarshalIndent(sum, "", "  ")
+		if err != nil {
+			return ResourceContents{}, &jsonRPCError{Code: codeInternalError, Message: err.Error()}
+		}
+		return ResourceContents{
+			URI:      uri,
+			MimeType: "application/json",
+			Text:     string(b),
+		}, nil
+	}
+
+	if key, ok := strings.CutPrefix(uri, "ptm://task/"); ok {
+		key = strings.TrimSpace(key)
+		if key == "" || strings.Contains(key, "/") {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		dossier, err := s.store.GetContext(ctx, s.resolveProjectOptional(ctx, "", ""), key)
+		if err != nil {
+			return ResourceContents{}, resourceStoreError(uri, err)
+		}
+		b, err := json.MarshalIndent(dossier, "", "  ")
+		if err != nil {
+			return ResourceContents{}, &jsonRPCError{Code: codeInternalError, Message: err.Error()}
+		}
+		return ResourceContents{
+			URI:      uri,
+			MimeType: "application/json",
+			Text:     string(b),
+		}, nil
+	}
+
+	return ResourceContents{}, &jsonRPCError{
+		Code:    codeResourceNotFound,
+		Message: fmt.Sprintf("resource %q not found", uri),
+	}
+}
+
+func resourceStoreError(uri string, err error) *jsonRPCError {
+	var appErr *model.AppError
+	if errors.As(err, &appErr) {
+		if appErr.Code == model.ErrCodeNotFound || appErr.Code == model.ErrCodeValidation {
+			return &jsonRPCError{Code: codeResourceNotFound, Message: appErr.Message, Data: appErr}
+		}
+	}
+	return &jsonRPCError{Code: codeInternalError, Message: fmt.Sprintf("read resource %q: %v", uri, err)}
+}
+
+var promptList = []Prompt{
+	{
+		Name:        "ptm_session_start",
+		Description: "Instructions for orienting an AI agent at the start of a ptm work session.",
+		Arguments: []PromptArgument{
+			{Name: "project", Description: "Optional project key or slug."},
+			{Name: "cwd", Description: "Optional workspace path for project auto-detection."},
+		},
+	},
+	{
+		Name:        "ptm_guide",
+		Description: "Load the ptm agent guide (full manual or a focused topic).",
+		Arguments: []PromptArgument{
+			{Name: "topic", Description: "Optional topic: workflow, user-tasks, needs-update, relations, atomicity, json, projects, or mcp."},
+		},
+	},
+}
+
+func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult, *jsonRPCError) {
+	switch name {
+	case "ptm_session_start":
+		scope := "using your active project (pass `cwd` or `project` if needed)"
+		if p := strings.TrimSpace(args["project"]); p != "" {
+			scope = fmt.Sprintf("with `project=%q`", p)
+		} else if cwd := strings.TrimSpace(args["cwd"]); cwd != "" {
+			scope = fmt.Sprintf("with `cwd=%q`", cwd)
+		}
+		text := fmt.Sprintf(`Start your ptm session %s:
+1. Call ptm_status and ptm_next to review project health, blocking_user tasks, needs_update items, and ready_agent tasks.
+2. If blocking_user is non-empty, present those for: user decisions/questions clearly to the human user and wait for their answer (record answers later with ptm_resolve and by_user=true).
+3. Before working on any task, call ptm_context on it to inspect ancestors, subtasks, dependencies (including resolved decisions), references, and comments.
+4. Call ptm_start before editing code, break large tasks down with ptm_split, flag invalidated plans with ptm_flag_update, and finish with ptm_done.`, scope)
+		return GetPromptResult{
+			Description: "ptm AI agent session startup workflow",
+			Messages: []PromptMessage{
+				{
+					Role:    "user",
+					Content: ContentBlock{Type: "text", Text: text},
+				},
+			},
+		}, nil
+
+	case "ptm_guide":
+		topic := args["topic"]
+		content, ok := docs.SelectGuideTopic(topic)
+		if !ok {
+			return GetPromptResult{}, &jsonRPCError{
+				Code:    codeInvalidParams,
+				Message: fmt.Sprintf("unknown guide topic %q (valid: %s)", topic, strings.Join(docs.GuideTopics, ", ")),
+			}
+		}
+		return GetPromptResult{
+			Description: "ptm agent operational guide",
+			Messages: []PromptMessage{
+				{
+					Role:    "user",
+					Content: ContentBlock{Type: "text", Text: content},
+				},
+			},
+		}, nil
+
+	default:
+		return GetPromptResult{}, &jsonRPCError{
+			Code:    codeInvalidParams,
+			Message: fmt.Sprintf("unknown prompt %q", name),
+		}
+	}
+}

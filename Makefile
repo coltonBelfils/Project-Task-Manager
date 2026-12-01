@@ -13,7 +13,7 @@ test-unit:
 	go test -race ./internal/model ./internal/config ./internal/db ./internal/store
 
 test-integration:
-	go test -race ./internal/api ./internal/cli
+	go test -race ./internal/api ./internal/cli ./internal/mcp
 
 test-fuzz:
 	@pkgs=$$(for f in $$(grep -rl "^func Fuzz" internal/ || true); do dirname "$$f"; done | sort -u); \

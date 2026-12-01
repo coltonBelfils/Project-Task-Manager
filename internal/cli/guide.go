@@ -35,42 +35,20 @@ func (a *App) newGuideCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&topic, "topic", "", "Focused topic: workflow|user-tasks|needs-update|relations|atomicity|json|projects")
+	cmd.Flags().StringVar(&topic, "topic", "", "Focused topic: workflow|user-tasks|needs-update|relations|atomicity|json|projects|mcp")
 	return cmd
 }
 
 func selectGuideTopic(topic string) (string, error) {
-	t := strings.ToLower(strings.TrimSpace(topic))
-	if t == "" {
-		return docs.AgentGuide, nil
-	}
-	sectionMap := map[string]string{
-		"projects":     "## 1. Mental Model",
-		"relations":    "## 1. Mental Model",
-		"workflow":     "## 2. Recommended Agent Session Loop",
-		"user-tasks":   "## 3. Handling `for: user` Tasks & Decisions",
-		"needs-update": "## 4. Handling `needs_update` Staleness",
-		"atomicity":    "## 5. Atomicity Best Practices",
-		"json":         "## 6. JSON Envelope & Exit Codes",
-	}
-	header, ok := sectionMap[t]
+	content, ok := docs.SelectGuideTopic(topic)
 	if !ok {
 		return "", model.NewAppError(
 			model.ErrCodeValidation,
 			fmt.Sprintf("unknown guide topic %q", topic),
-			"Valid topics: workflow, user-tasks, needs-update, relations, atomicity, json, projects.",
+			fmt.Sprintf("Valid topics: %s.", strings.Join(docs.GuideTopics, ", ")),
 		)
 	}
-	idx := strings.Index(docs.AgentGuide, header)
-	if idx < 0 {
-		return docs.AgentGuide, nil
-	}
-	rest := docs.AgentGuide[idx:]
-	// Slice until next top-level `## ` heading.
-	if next := strings.Index(rest[len(header):], "\n## "); next >= 0 {
-		rest = rest[:len(header)+next]
-	}
-	return strings.TrimSpace(rest), nil
+	return content, nil
 }
 
 func (a *App) newSchemaCmd() *cobra.Command {
@@ -170,22 +148,25 @@ func (a *App) newInitAgentDocsCmd() *cobra.Command {
 const agentsMDSnippet = `## Project Task Tracking (ptm)
 
 This repository uses ` + "`ptm`" + ` as its task & dependency source of truth.
-- Run ` + "`ptm guide`" + ` for the full CLI manual and ` + "`ptm next --json`" + ` at the start of each session.
-- Always load ` + "`ptm context <KEY> --json`" + ` before working on a task.
-- Never execute or close ` + "`for: user`" + ` tasks yourself: present them clearly to the user and record answers via ` + "`ptm resolve <KEY> --by-user --resolution \"...\"`" + `.
-- When code changes invalidate planned tasks, run ` + "`ptm flag-update <KEY> --reason \"...\"`" + ` (recursively flags all subtasks).`
+- **Always use the ` + "`ptm`" + ` MCP server (` + "`ptm_*`" + ` tools)** instead of running ` + "`ptm`" + ` in the shell (workspace sandboxes block direct CLI access to ` + "`~/.local/share/ptm/ptm.db`" + `). Pass ` + "`project`" + ` or ` + "`cwd`" + ` on project-scoped calls, and fall back to the ` + "`ptm`" + ` CLI (` + "`--json`" + `) only if no MCP server is configured.
+- Call ` + "`ptm_guide`" + ` for the full manual and ` + "`ptm_next`" + ` at the start of each session.
+- Always load ` + "`ptm_context`" + ` before working on a task, call ` + "`ptm_start`" + ` when starting, and ` + "`ptm_done`" + ` when finished.
+- Never execute or close ` + "`for: user`" + ` tasks yourself: present them clearly to the user and record answers via ` + "`ptm_resolve`" + ` (` + "`by_user: true`" + `, ` + "`resolution: \"...\"`" + `; ` + "`ptm_user_queue`" + ` lists them).
+- When code changes invalidate planned tasks, call ` + "`ptm_flag_update`" + ` with ` + "`reason`" + ` (recursively flags all subtasks).`
 
 const skillMDSnippet = `---
 name: ptm-task-manager
-description: Use ptm CLI to read, plan, decompose, and update atomic tasks, dependencies, user decisions, and needs_update flags in this project.
+description: Use the ptm MCP server (ptm_* tools) to read, plan, decompose, and update atomic tasks, dependencies, user decisions, and needs_update flags in this project.
 ---
 
 # ptm Task Management Skill
 
-1. Orient at session start: ` + "`ptm status --json && ptm next --json`" + `
-2. If ` + "`blocking_user`" + ` items exist, present them to the user and record answers with ` + "`ptm resolve <KEY> --by-user --resolution \"...\"`" + `.
-3. Before coding a task, load ` + "`ptm context <KEY> --json`" + ` and run ` + "`ptm start <KEY>`" + `.
-4. Keep tasks atomic (` + "`ptm split <KEY> --into ... --chain`" + `).
-5. When code changes invalidate planned tasks, run ` + "`ptm flag-update <KEY> --reason \"...\"`" + `.
-6. When finished, run ` + "`ptm done <KEY> --resolution \"...\"`" + `.
+Use the ` + "`ptm`" + ` MCP server (` + "`ptm_*`" + ` tools, passing ` + "`project`" + ` or ` + "`cwd`" + `) rather than running ` + "`ptm`" + ` in the shell (fall back to the CLI with ` + "`--json`" + ` only if MCP is unavailable).
+
+1. Orient at session start: call ` + "`ptm_status`" + ` and ` + "`ptm_next`" + `.
+2. If ` + "`blocking_user`" + ` items exist, present them to the user and record answers with ` + "`ptm_resolve`" + ` (` + "`by_user: true`" + `, ` + "`resolution: \"...\"`" + `).
+3. Before coding a task, call ` + "`ptm_context`" + ` and ` + "`ptm_start`" + `.
+4. Keep tasks atomic (` + "`ptm_split`" + ` with ` + "`chain: true`" + `).
+5. When code changes invalidate planned tasks, call ` + "`ptm_flag_update`" + ` with ` + "`reason`" + `.
+6. When finished, call ` + "`ptm_done`" + ` with ` + "`resolution`" + `.
 `

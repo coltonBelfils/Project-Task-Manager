@@ -1,16 +1,17 @@
 # `ptm` — Project Todo Manager
 
-`ptm` is a local SQLite-backed task, dependency, and decision manager built primarily for **AI agents** (via a fast, structured CLI) and the **human developer** (via a local pure HTML/CSS/JS Web UI and chat-driven workflows).
+`ptm` is a local SQLite-backed task, dependency, and decision manager built for **AI agents** (primarily via its built-in **MCP stdio server** `ptm mcp`, plus a structured `--json` CLI) and the **human developer** (via a local pure HTML/CSS/JS Web UI and chat-driven workflows).
 
 ## Key Features
 
-- **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project.
+- **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 36 `ptm_*` tools, resources, and prompts with full guardrails. Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
+- **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks.
-- **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
-- **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by CLI guardrails so agents present them to the user and record answers with `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
-- **Extensively Documented for Agents**: Built-in `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm context <id> --json`, and deterministic exit codes (`0`–`5`).
-- **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the CLI modifies SQLite.
+- **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_flag_update` / `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
+- **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
+- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm_context` / `ptm context <id> --json`, and deterministic CLI exit codes (`0`–`5`).
+- **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite.
 - **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
 ## Build & Install
@@ -20,7 +21,24 @@ make build       # Builds ./bin/ptm
 make install     # Installs to ~/.local/bin/ptm
 ```
 
-## Quickstart
+## MCP Server Setup (Recommended for Agents)
+
+Add `ptm mcp` to your MCP client configuration (for Antigravity, `~/.gemini/config/mcp_config.json`). Using the full path to `~/.local/bin/ptm` avoids `PATH` issues in GUI apps:
+
+```json
+{
+  "mcpServers": {
+    "ptm": {
+      "command": "/Users/your-username/.local/bin/ptm",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Because your AI host spawns `ptm mcp` outside per-command terminal sandboxes, agents working in any repository can call `ptm_*` tools (passing `cwd` or `project`, or configuring defaults via `ptm mcp --cwd /path/to/repo` / `ptm -p LOW mcp`) against the shared `~/.local/share/ptm/ptm.db` without needing terminal sandbox access to `~/.local/share/ptm`. After running `make install` to upgrade `ptm`, restart/refresh the `ptm` server in your MCP client so it picks up the new binary.
+
+## CLI Quickstart & Web UI
 
 ```sh
 # Register a project and bind it to its repo path for cwd auto-detection
@@ -34,7 +52,7 @@ ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --acc
 ptm add "Port std/net"
 ptm split LOW-3 --into "TCP sockets" --into "UDP sockets" --into "TLS wrapper" --chain
 
-# Agent session workflow
+# CLI session workflow (when not using MCP)
 ptm next --json
 ptm context LOW-2 --json
 ptm start LOW-2
@@ -65,11 +83,11 @@ API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents c
 
 ## Agent Integration
 
-Drop `ptm` instructions into any repository's `AGENTS.md` or skill file:
+Drop MCP-first `ptm` instructions into any repository's `AGENTS.md` or skill file:
 
 ```sh
 ptm init-agent-docs --format agents-md
 ptm init-agent-docs --format skill
 ```
 
-Run `ptm guide` or `ptm schema` anytime for the full CLI contract and exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail).
+Run `ptm guide` (or call `ptm_guide` via MCP) or `ptm schema` anytime for the full contract and CLI exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail).

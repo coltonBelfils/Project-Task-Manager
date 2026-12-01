@@ -25,6 +25,7 @@ type ServeFunc func(ctx context.Context, st *store.Store, host string, port int,
 
 // App holds shared CLI runtime state across commands.
 type App struct {
+	In          io.Reader
 	Out         io.Writer
 	ErrOut      io.Writer
 	DBPathFlag  string
@@ -157,7 +158,7 @@ func (a *App) NewRootCmd() *cobra.Command {
 		Long: `ptm manages atomic tasks, subtasks, dependencies, references, recursive needs_update staleness,
 and user-vs-agent ownership across multiple projects in a single local SQLite database.
 
-AI agents should run 'ptm guide' (or 'ptm schema') to learn the full workflow, guardrails, and JSON output contract.`,
+AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their primary interface, or run 'ptm guide' / 'ptm schema' to learn the full workflow, guardrails, and JSON output contract.`,
 		Example: `  # Register the current directory as a project
   ptm project create "Lowlight" --key LOW --path .
 
@@ -211,6 +212,7 @@ AI agents should run 'ptm guide' (or 'ptm schema') to learn the full workflow, g
 		a.newSchemaCmd(),
 		a.newInitAgentDocsCmd(),
 		a.newServeCmd(),
+		a.newMCPCmd(),
 	)
 
 	// Map unknown command / flag errors to exit code 2 cleanly.

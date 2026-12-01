@@ -119,7 +119,7 @@ func TestCLIWorkflowAndGuardrails(t *testing.T) {
 		t.Fatalf("schema failed: code=%d raw=%s", code, raw)
 	}
 	code, _, raw = runCLI(t, dbPath, "init-agent-docs", "--format", "agents-md")
-	if code != model.ExitOK || !strings.Contains(raw, "ptm next --json") {
+	if code != model.ExitOK || !strings.Contains(raw, "ptm_next") || !strings.Contains(raw, "ptm_context") {
 		t.Fatalf("init-agent-docs failed: code=%d raw=%s", code, raw)
 	}
 	// Difficulty add, filter (list & ready), update, and clear.

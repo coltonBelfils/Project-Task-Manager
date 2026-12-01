@@ -370,6 +370,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"init-agent-docs",
 		"lint",
 		"list",
+		"mcp",
 		"move",
 		"next",
 		"project",

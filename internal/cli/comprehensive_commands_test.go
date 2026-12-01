@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -823,7 +824,7 @@ func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	if !strings.Contains(fullGuide, "Project Todo Manager Agent Guide") {
 		t.Fatalf("unexpected full guide output: %q", fullGuide[:min(len(fullGuide), 120)])
 	}
-	topics := []string{"workflow", "user-tasks", "needs-update", "relations", "atomicity", "json", "projects"}
+	topics := []string{"workflow", "user-tasks", "needs-update", "relations", "atomicity", "json", "projects", "mcp"}
 	for _, topic := range topics {
 		gHuman := env.mustRun("guide", "--topic", topic)
 		if strings.TrimSpace(gHuman) == "" {
@@ -915,5 +916,102 @@ func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	code, _, _, errOut := env.run("project", "list", "--unknown-flag")
 	if code != model.ExitValidation || !strings.Contains(errOut, "ptm project list --help") {
 		t.Fatalf("expected validation exit code and CommandPath hint in stderr, got code=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestMCPCLICommand(t *testing.T) {
+	env := newCLITestEnv(t)
+	projDir := t.TempDir()
+
+	env.mustJSON("project", "create", "Lowlight", "--key", "LOW", "--path", projDir)
+	env.mustJSON("-p", "LOW", "add", "Trivial agent task", "--for", "agent", "--difficulty", "trivial")
+	env.mustJSON("-p", "LOW", "add", "Hard agent task", "--for", "agent", "--difficulty", "hard")
+	env.mustJSON("-p", "LOW", "add", "User decision", "--for", "user", "--kind", "decision")
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ptm_ready","arguments":{"owner_role":"agent","difficulty":"trivial"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ptm_start","arguments":{"task":"LOW-3"}}}`,
+	}, "\n") + "\n"
+
+	runMCP := func(args ...string) []string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		app := NewApp(&out, &errOut, nil)
+		app.In = strings.NewReader(input)
+		root := app.NewRootCmd()
+		root.SetArgs(append([]string{"--db", env.dbPath}, args...))
+		root.SilenceErrors = true
+		root.SilenceUsage = true
+		if err := root.Execute(); err != nil {
+			t.Fatalf("mcp execute %v failed: %v (stderr=%q)", args, err, errOut.String())
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("expected empty stderr, got %q", errOut.String())
+		}
+		lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("expected 4 JSON-RPC responses (notification omitted), got %d: %q", len(lines), out.String())
+		}
+		return lines
+	}
+
+	// Test --cwd forwarding and --actor agent guardrail enforcement.
+	lines := runMCP("mcp", "--cwd", projDir, "--actor", "agent")
+
+	var readyResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &readyResp); err != nil {
+		t.Fatal(err)
+	}
+	if readyResp.Result.IsError {
+		t.Fatalf("ptm_ready failed: %+v", readyResp)
+	}
+	var readyTasks []model.Task
+	if err := json.Unmarshal([]byte(readyResp.Result.Content[0].Text), &readyTasks); err != nil {
+		t.Fatal(err)
+	}
+	if len(readyTasks) != 1 || readyTasks[0].Key != "LOW-1" {
+		t.Fatalf("expected only trivial task LOW-1, got %+v", readyTasks)
+	}
+
+	var startResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[3]), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	if !startResp.Result.IsError || !strings.Contains(startResp.Result.Content[0].Text, model.ErrCodeGuardrailUserTask) {
+		t.Fatalf("expected agent guardrail error on LOW-3, got %+v", startResp)
+	}
+
+	// Test -p forwarding and --actor user override.
+	userLines := runMCP("-p", "LOW", "--actor", "user", "mcp")
+	var userStartResp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(userLines[3]), &userStartResp); err != nil {
+		t.Fatal(err)
+	}
+	if userStartResp.Result.IsError {
+		t.Fatalf("expected user actor to be allowed to start LOW-3, got %+v", userStartResp)
 	}
 }

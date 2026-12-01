@@ -60,8 +60,12 @@ func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
 	root.SilenceUsage = true
 
 	if err := root.Execute(); err != nil {
-		app.printError(err)
-		return model.ExitCodeFor(err)
+		if !app.JSONOutput && hasJSONFlag(args) {
+			app.JSONOutput = true
+		}
+		appErr := normalizeCLIError(err)
+		app.printError(appErr)
+		return model.ExitCodeFor(appErr)
 	}
 	return model.ExitOK
 }
@@ -232,16 +236,37 @@ func (a *App) printJSON(data any, warnings ...string) error {
 	return enc.Encode(env)
 }
 
-func (a *App) printError(err error) {
+func normalizeCLIError(err error) *model.AppError {
 	var appErr *model.AppError
-	if !errors.As(err, &appErr) {
-		msg := err.Error()
-		code := model.ErrCodeGeneral
-		if strings.Contains(msg, "unknown command") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires at least") || strings.Contains(msg, "required flag") {
-			code = model.ErrCodeValidation
-		}
-		appErr = model.NewAppError(code, msg, "")
+	if errors.As(err, &appErr) {
+		return appErr
 	}
+	msg := err.Error()
+	code := model.ErrCodeGeneral
+	if strings.Contains(msg, "unknown command") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires at least") || strings.Contains(msg, "required flag") {
+		code = model.ErrCodeValidation
+	}
+	return model.NewAppError(code, msg, "")
+}
+
+func hasJSONFlag(args []string) bool {
+	jsonOut := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "--json", "--json=true":
+			jsonOut = true
+		case "--json=false":
+			jsonOut = false
+		}
+	}
+	return jsonOut
+}
+
+func (a *App) printError(err error) {
+	appErr := normalizeCLIError(err)
 
 	if a.JSONOutput {
 		env := struct {

@@ -151,13 +151,13 @@ func (a *App) newProjectUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			role, name, err := a.actor()
+			role, actorName, err := a.actor()
 			if err != nil {
 				return err
 			}
 			in := store.UpdateProjectInput{
 				ActorRole: role,
-				ActorName: name,
+				ActorName: actorName,
 			}
 			if cmd.Flags().Changed("name") {
 				in.Name = &name

@@ -254,6 +254,8 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 }
 
 // GetProjectGraph returns nodes and edges (parent, depends_on, reference) for the Web UI graph view.
+// Dependencies and references that cross into another project are kept: the foreign endpoint is
+// included as a node with External set so the UI can draw and label it instead of dropping the edge.
 func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.GraphData, error) {
 	var data model.GraphData
 	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
@@ -271,37 +273,13 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 		if err != nil {
 			return err
 		}
-		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
-			return err
-		}
 
-		idSet := make(map[int64]string, len(tasks))
-		data.Nodes = make([]model.GraphNode, 0, len(tasks))
+		known := make(map[string]bool, len(tasks))
 		data.Edges = []model.GraphEdge{}
 		for _, t := range tasks {
-			idSet[t.ID] = t.Key
-			data.Nodes = append(data.Nodes, model.GraphNode{
-				ID:            t.ID,
-				Key:           t.Key,
-				Title:         t.Title,
-				Status:        t.Status,
-				Effective:     t.EffectiveState,
-				OwnerRole:     t.OwnerRole,
-				Kind:          t.Kind,
-				Priority:      t.Priority,
-				Difficulty:    t.Difficulty,
-				IsLeaf:        t.IsLeaf,
-				NeedsUpdate:   t.NeedsUpdate,
-				ParentKey:     t.ParentKey,
-				ChildrenTotal: t.ChildrenTotal,
-				ChildrenDone:  t.ChildrenDone,
-			})
+			known[t.Key] = true
 			if t.ParentKey != "" {
-				data.Edges = append(data.Edges, model.GraphEdge{
-					From: t.ParentKey,
-					To:   t.Key,
-					Type: "parent",
-				})
+				data.Edges = append(data.Edges, model.GraphEdge{From: t.ParentKey, To: t.Key, Type: "parent"})
 			}
 		}
 
@@ -311,6 +289,7 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 			JOIN tasks t ON t.id = td.task_id
 			JOIN tasks d ON d.id = td.depends_on_id
 			WHERE t.project_id = ? OR d.project_id = ?
+			ORDER BY td.task_id, td.depends_on_id
 		`, p.ID, p.ID)
 		if err != nil {
 			return err
@@ -322,11 +301,7 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 				return err
 			}
 			// Edge direction for graph readability: prerequisite -> dependent (depKey -> taskKey).
-			data.Edges = append(data.Edges, model.GraphEdge{
-				From: depKey,
-				To:   taskKey,
-				Type: "depends_on",
-			})
+			data.Edges = append(data.Edges, model.GraphEdge{From: depKey, To: taskKey, Type: "depends_on"})
 		}
 		if err := depRows.Err(); err != nil {
 			depRows.Close()
@@ -340,28 +315,81 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 			JOIN tasks f ON f.id = r.from_task_id
 			JOIN tasks t ON t.id = r.to_task_id
 			WHERE f.project_id = ? OR t.project_id = ?
+			ORDER BY r.from_task_id, r.to_task_id
 		`, p.ID, p.ID)
 		if err != nil {
 			return err
 		}
-		defer refRows.Close()
 		for refRows.Next() {
 			var fk, tk, rt, note string
 			if err := refRows.Scan(&fk, &tk, &rt, &note); err != nil {
+				refRows.Close()
 				return err
 			}
 			label := rt
 			if note != "" {
 				label = rt + ": " + note
 			}
-			data.Edges = append(data.Edges, model.GraphEdge{
-				From: fk,
-				To:   tk,
-				Type: "reference",
-				Note: label,
+			data.Edges = append(data.Edges, model.GraphEdge{From: fk, To: tk, Type: "reference", Note: label})
+		}
+		if err := refRows.Err(); err != nil {
+			refRows.Close()
+			return err
+		}
+		refRows.Close()
+
+		// Pull in foreign endpoints of cross-project dependency/reference edges.
+		var extKeys []string
+		seenExt := map[string]bool{}
+		for _, e := range data.Edges {
+			for _, k := range []string{e.From, e.To} {
+				if !known[k] && !seenExt[k] {
+					seenExt[k] = true
+					extKeys = append(extKeys, k)
+				}
+			}
+		}
+		if len(extKeys) > 0 {
+			args := make([]any, len(extKeys))
+			for i, k := range extKeys {
+				args[i] = k
+			}
+			ext, err := queryTasksTx(ctx, tx, `
+				SELECT `+taskSelectCols+taskFromJoins+`
+				WHERE t.key IN (?`+strings.Repeat(",?", len(extKeys)-1)+`)
+				ORDER BY p.key ASC, t.task_num ASC
+			`, args...)
+			if err != nil {
+				return err
+			}
+			tasks = append(tasks, ext...)
+		}
+
+		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
+			return err
+		}
+		data.Nodes = make([]model.GraphNode, 0, len(tasks))
+		for _, t := range tasks {
+			data.Nodes = append(data.Nodes, model.GraphNode{
+				ID:            t.ID,
+				Key:           t.Key,
+				ProjectKey:    t.ProjectKey,
+				External:      t.ProjectID != p.ID,
+				Title:         t.Title,
+				Status:        t.Status,
+				Effective:     t.EffectiveState,
+				OwnerRole:     t.OwnerRole,
+				Kind:          t.Kind,
+				Priority:      t.Priority,
+				Difficulty:    t.Difficulty,
+				IsLeaf:        t.IsLeaf,
+				NeedsUpdate:   t.NeedsUpdate,
+				ParentKey:     t.ParentKey,
+				ChildrenTotal: t.ChildrenTotal,
+				ChildrenDone:  t.ChildrenDone,
 			})
 		}
-		return refRows.Err()
+		return nil
 	})
 	return data, err
 }

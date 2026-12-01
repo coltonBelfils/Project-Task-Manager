@@ -461,6 +461,8 @@ type DepTreeNode struct {
 type GraphNode struct {
 	ID            int64          `json:"id"`
 	Key           string         `json:"key"`
+	ProjectKey    string         `json:"project_key"`
+	External      bool           `json:"external,omitempty"` // belongs to another project; shown only as a cross-project edge endpoint
 	Title         string         `json:"title"`
 	Status        Status         `json:"status"`
 	Effective     EffectiveState `json:"effective_state"`

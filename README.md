@@ -11,6 +11,7 @@
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by CLI guardrails so agents present them to the user and record answers with `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
 - **Extensively Documented for Agents**: Built-in `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm context <id> --json`, and deterministic exit codes (`0`–`5`).
 - **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the CLI modifies SQLite.
+- **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
 ## Build & Install
 

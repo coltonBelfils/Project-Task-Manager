@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -21,10 +22,16 @@ var migrationsFS embed.FS
 // Open opens (or creates) the SQLite database with WAL, foreign keys, and busy timeout enabled,
 // and applies any pending embedded migrations.
 func Open(dbPath string) (*sql.DB, error) {
+	return openDB(dbPath, ensureDBDir)
+}
+
+func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
+	var dirPermErr error
 	if dbPath != ":memory:" {
-		dir := filepath.Dir(dbPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create db directory %s: %w", dir, err)
+		var err error
+		dirPermErr, err = ensureDirFn(filepath.Dir(dbPath), 0o755)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -38,20 +45,104 @@ func Open(dbPath string) (*sql.DB, error) {
 
 	if err := conn.Ping(); err != nil {
 		_ = conn.Close()
+		if dirPermErr != nil {
+			return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, dirPermErr, err)
+		}
+		if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") && !strings.Contains(dbPath, "?") {
+			if _, statErr := os.Stat(dbPath); errors.Is(statErr, fs.ErrPermission) {
+				return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, statErr, err)
+			}
+			if f, openErr := os.OpenFile(dbPath, os.O_RDWR, 0); openErr == nil {
+				_ = f.Close()
+			} else if errors.Is(openErr, fs.ErrPermission) {
+				return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, openErr, err)
+			}
+		}
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
 	if err := applyPragmas(conn); err != nil {
 		_ = conn.Close()
+		if dirPermErr != nil {
+			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
+		}
 		return nil, err
 	}
 
 	if err := Migrate(conn); err != nil {
 		_ = conn.Close()
+		if dirPermErr != nil {
+			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
+		}
 		return nil, err
 	}
 
 	return conn, nil
+}
+
+func ensureDBDir(dir string, perm os.FileMode) (permErr error, err error) {
+	return ensureDBDirWith(dir, perm, os.Stat, os.Lstat, os.Mkdir)
+}
+
+// ensureDBDirWith ensures dir exists while avoiding os.MkdirAll's misleading EEXIST return
+// when stat/lstat on an existing directory is denied by a sandbox or filesystem permissions.
+func ensureDBDirWith(
+	dir string,
+	perm os.FileMode,
+	statFn, lstatFn func(string) (os.FileInfo, error),
+	mkdirFn func(string, os.FileMode) error,
+) (permErr error, err error) {
+	dir = filepath.Clean(dir)
+
+	info, statErr := statFn(dir)
+	if statErr == nil {
+		if info.IsDir() {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("db directory %s is not a directory", dir)
+	}
+	if errors.Is(statErr, fs.ErrPermission) {
+		// Directory may already exist even though stat is denied (e.g. sandboxed ~/.local/share/ptm);
+		// defer to SQLite to open the database directly and report this permission error if it fails.
+		return statErr, nil
+	}
+	if !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, fmt.Errorf("check db directory %s: %w", dir, statErr)
+	}
+
+	if linfo, lerr := lstatFn(dir); lerr == nil && linfo.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("db directory %s is a broken symlink", dir)
+	}
+
+	var parentPermErr error
+	if parent := filepath.Dir(dir); parent != dir {
+		var parentErr error
+		parentPermErr, parentErr = ensureDBDirWith(parent, perm, statFn, lstatFn, mkdirFn)
+		if parentErr != nil {
+			return nil, parentErr
+		}
+	}
+
+	mkErr := mkdirFn(dir, perm)
+	if mkErr == nil {
+		return nil, nil
+	}
+	if errors.Is(mkErr, fs.ErrExist) {
+		info2, statErr2 := statFn(dir)
+		if statErr2 == nil {
+			if info2.IsDir() {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("db directory %s is not a directory", dir)
+		}
+		if errors.Is(statErr2, fs.ErrPermission) {
+			return statErr2, nil
+		}
+	}
+	if parentPermErr != nil && !errors.Is(mkErr, fs.ErrPermission) {
+		return nil, fmt.Errorf("create db directory %s: %w (%w)", dir, parentPermErr, mkErr)
+	}
+	return nil, fmt.Errorf("create db directory %s: %w", dir, mkErr)
 }
 
 func buildDSN(dbPath string) string {

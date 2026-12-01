@@ -224,3 +224,38 @@ func TestCLITrivialAndEasyFixes(t *testing.T) {
 		t.Fatalf("expected canonical LOW-4 in delete JSON, got code=%d raw=%s", code, raw)
 	}
 }
+
+func TestCLIPermissionDeniedDBError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod permission test when running as root")
+	}
+
+	lockedParent := filepath.Join(t.TempDir(), "locked")
+	sub := filepath.Join(lockedParent, "ptm")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(lockedParent, 0o755)
+	})
+
+	code, env, raw := runCLI(t, filepath.Join(sub, "ptm.db"), "--json", "ready", "--for", "agent", "--difficulty", "medium")
+	if code != model.ExitGeneral {
+		t.Fatalf("expected ExitGeneral(%d), got %d raw=%s", model.ExitGeneral, code, raw)
+	}
+	if env.OK || env.Error == nil {
+		t.Fatalf("expected JSON error envelope, got raw=%s", raw)
+	}
+	if env.Error.Code != model.ErrCodeForbidden {
+		t.Fatalf("expected error code %s, got %s (raw=%s)", model.ErrCodeForbidden, env.Error.Code, raw)
+	}
+	if !strings.Contains(env.Error.Hint, "--db") {
+		t.Fatalf("expected actionable --db hint, got %q", env.Error.Hint)
+	}
+	if strings.Contains(env.Error.Message, "file exists") {
+		t.Fatalf("error message must not contain misleading 'file exists': %s", env.Error.Message)
+	}
+}

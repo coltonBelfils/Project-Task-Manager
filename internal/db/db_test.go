@@ -1,8 +1,14 @@
 package db
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestOpenAndMigrationsIdempotent(t *testing.T) {
@@ -192,5 +198,205 @@ func TestInvalidationRulesTableConstraints(t *testing.T) {
 	}
 	if cnt != 0 {
 		t.Fatalf("expected cascade delete to remove rule, got %d remaining", cnt)
+	}
+}
+
+type fakeFileInfo struct {
+	name  string
+	isDir bool
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { if f.isDir { return fs.ModeDir | 0o755 }; return 0o644 }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.isDir }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestEnsureDBDirEdgeCasesAndSandboxSimulation(t *testing.T) {
+	// 1. Nested missing directory creation succeeds.
+	nestedDB := filepath.Join(t.TempDir(), "a", "b", "c", "ptm.db")
+	conn, err := Open(nestedDB)
+	if err != nil {
+		t.Fatalf("Open nested missing dir failed: %v", err)
+	}
+	_ = conn.Close()
+
+	// 2. Existing regular file at db directory path fails cleanly.
+	fileParent := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileParent, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(fileParent, "ptm.db")); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected 'not a directory' error, got %v", err)
+	}
+
+	// 3. Broken symlink at db directory path fails cleanly.
+	symDir := filepath.Join(t.TempDir(), "broken-link")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing-target"), symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(symDir, "ptm.db")); err == nil || !strings.Contains(err.Error(), "broken symlink") {
+		t.Fatalf("expected 'broken symlink' error, got %v", err)
+	}
+
+	// 4. Valid symlink to existing directory succeeds.
+	realTarget := filepath.Join(t.TempDir(), "real-dir")
+	if err := os.MkdirAll(realTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validLink := filepath.Join(t.TempDir(), "valid-link")
+	if err := os.Symlink(realTarget, validLink); err != nil {
+		t.Fatal(err)
+	}
+	connSym, err := Open(filepath.Join(validLink, "ptm.db"))
+	if err != nil {
+		t.Fatalf("Open via valid symlink failed: %v", err)
+	}
+	_ = connSym.Close()
+
+	// 5. Simulate macOS Seatbelt: stat/lstat return EPERM on existing directory; mkdir would return EEXIST.
+	mkdirCalled := false
+	targetDir := "/sandbox/blocked/ptm"
+	permErr, err := ensureDBDirWith(
+		targetDir,
+		0o755,
+		func(string) (os.FileInfo, error) {
+			return nil, &os.PathError{Op: "stat", Path: targetDir, Err: syscall.EPERM}
+		},
+		func(string) (os.FileInfo, error) {
+			return nil, &os.PathError{Op: "lstat", Path: targetDir, Err: syscall.EPERM}
+		},
+		func(string, os.FileMode) error {
+			mkdirCalled = true
+			return &os.PathError{Op: "mkdir", Path: targetDir, Err: syscall.EEXIST}
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected nil err on stat EPERM, got %v", err)
+	}
+	if !errors.Is(permErr, fs.ErrPermission) {
+		t.Fatalf("expected permErr matching fs.ErrPermission, got %v", permErr)
+	}
+	if mkdirCalled {
+		t.Fatal("expected mkdirFn not to be called when stat returns EPERM")
+	}
+
+	// Also verify openDB succeeds when DB file is actually openable despite stat(dir) returning EPERM.
+	realDBPath := filepath.Join(t.TempDir(), "openable.db")
+	connFallback, err := openDB(realDBPath, func(string, os.FileMode) (error, error) {
+		return &os.PathError{Op: "stat", Path: filepath.Dir(realDBPath), Err: syscall.EPERM}, nil
+	})
+	if err != nil {
+		t.Fatalf("expected openDB to succeed when sqlite can open file despite dir stat EPERM, got %v", err)
+	}
+	_ = connFallback.Close()
+
+	// 6. Simulate missing child directory under a Seatbelt-blocked ancestor.
+	parentDir := "/sandbox/blocked"
+	subDir := "/sandbox/blocked/sub"
+	permErr, err = ensureDBDirWith(
+		subDir,
+		0o755,
+		func(p string) (os.FileInfo, error) {
+			if p == subDir {
+				return nil, &os.PathError{Op: "stat", Path: p, Err: syscall.ENOENT}
+			}
+			if p == parentDir {
+				return nil, &os.PathError{Op: "stat", Path: p, Err: syscall.EPERM}
+			}
+			return fakeFileInfo{name: filepath.Base(p), isDir: true}, nil
+		},
+		func(p string) (os.FileInfo, error) {
+			return nil, &os.PathError{Op: "lstat", Path: p, Err: syscall.ENOENT}
+		},
+		func(p string, _ os.FileMode) error {
+			return nil
+		},
+	)
+	if err != nil || permErr != nil {
+		t.Fatalf("expected missing subdir under EPERM ancestor to succeed when mkdir succeeds, got permErr=%v err=%v", permErr, err)
+	}
+
+	// If mkdir of missing subdir under EPERM ancestor fails (e.g. ENOENT or EROFS), fs.ErrPermission is preserved and "file exists" is never emitted.
+	_, err = ensureDBDirWith(
+		subDir,
+		0o755,
+		func(p string) (os.FileInfo, error) {
+			if p == subDir {
+				return nil, &os.PathError{Op: "stat", Path: p, Err: syscall.ENOENT}
+			}
+			if p == parentDir {
+				return nil, &os.PathError{Op: "stat", Path: p, Err: syscall.EPERM}
+			}
+			return fakeFileInfo{name: filepath.Base(p), isDir: true}, nil
+		},
+		func(p string) (os.FileInfo, error) {
+			return nil, &os.PathError{Op: "lstat", Path: p, Err: syscall.ENOENT}
+		},
+		func(p string, _ os.FileMode) error {
+			return &os.PathError{Op: "mkdir", Path: p, Err: syscall.EACCES}
+		},
+	)
+	if err == nil || !errors.Is(err, fs.ErrPermission) || strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("expected fs.ErrPermission without 'file exists', got %v", err)
+	}
+}
+
+func TestOpenPermissionDeniedRealFS(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod permission test when running as root")
+	}
+
+	// 1. Existing ptm/ directory under a chmod 000 parent directory.
+	base := t.TempDir()
+	lockedParent := filepath.Join(base, "locked")
+	ptmDir := filepath.Join(lockedParent, "ptm")
+	if err := os.MkdirAll(ptmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(lockedParent, 0o755)
+	})
+
+	_, err := Open(filepath.Join(ptmDir, "ptm.db"))
+	if err == nil {
+		t.Fatal("expected permission error when opening DB under chmod 000 parent")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected fs.ErrPermission, got %v", err)
+	}
+	if strings.Contains(err.Error(), "file exists") {
+		t.Fatalf("error must not report misleading 'file exists': %v", err)
+	}
+
+	// 2. Existing chmod 000 ptm.db inside a readable directory.
+	readableDir := filepath.Join(t.TempDir(), "readable")
+	if err := os.MkdirAll(readableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockedDB := filepath.Join(readableDir, "ptm.db")
+	conn, err := Open(lockedDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+
+	if err := os.Chmod(lockedDB, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(lockedDB, 0o644)
+	})
+
+	_, err = Open(lockedDB)
+	if err == nil {
+		t.Fatal("expected permission error when opening chmod 000 DB file")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("expected fs.ErrPermission for locked DB file, got %v", err)
 	}
 }

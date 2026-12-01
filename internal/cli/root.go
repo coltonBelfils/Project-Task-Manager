@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -83,6 +85,13 @@ func (a *App) ensureStore() (*store.Store, error) {
 	}
 	conn, err := db.Open(dbPath)
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, model.NewAppError(
+				model.ErrCodeForbidden,
+				err.Error(),
+				fmt.Sprintf("Grant read/write access to %s (or run outside the sandbox), or set --db / $PTM_DB to an accessible path.", filepath.Dir(dbPath)),
+			)
+		}
 		return nil, err
 	}
 	a.conn = conn

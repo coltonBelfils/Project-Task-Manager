@@ -180,7 +180,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 		relType = model.RelRelated
 	}
 	if !relType.Valid() {
-		return "", "", "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", relType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
+		return "", "", "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", relType), "Valid types: related, see_also, supersedes, informed_by, duplicates, discovered_from.")
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var fromKey, toKey string

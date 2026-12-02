@@ -71,7 +71,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 - **Three kinds of link.**
   - `parent`: decomposition.
   - `depends_on` / `add_deps`: ordering. B waits until A is done; a cancelled A never counts as done.
-  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`).
+  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). When you add a task (`ptm_add`, `ptm_ask`) or log unplanned work (`ptm_done {title}`) while exactly one leaf task is `in_progress`, a `discovered_from` ref to that task is added automatically.
 - **Dependencies are inherited.** If a parent depends on X, every task under it waits for X. Depending on a parent means waiting for everything under it. `ptm_show {detail: "full"}` explains why a task is blocked, including the root blocker at the bottom of each chain. If a task is blocked only by where it sits, move it or move the dependency down.
 - **Deferring.** There is no "someday" status, because deferred work gets forgotten. Either depend on a milestone task, or `ptm_update {action: "block", reason, review_after: "YYYY-MM-DD"}`. After that date the task shows up in `ptm_next` under `due_for_review`.
 - **Many at once.** `ptm_add {tasks: [{tmp_id: "e", title: "...", kind: "epic"}, {title: "...", parent: "@e", depends_on: ["@a"]}]}` creates and wires the whole graph in one transaction.

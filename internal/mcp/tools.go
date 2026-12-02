@@ -168,7 +168,7 @@ var (
 	ownerEnums      = []string{"agent", "user"}
 	diffEnums       = []string{"trivial", "easy", "medium", "hard", "expert"}
 	diffFilterEnums = []string{"trivial", "easy", "medium", "hard", "expert", "none"}
-	relEnums        = []string{"related", "see_also", "supersedes", "informed_by", "duplicates"}
+	relEnums        = []string{"related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"}
 )
 
 func (s *Server) registerTools() {

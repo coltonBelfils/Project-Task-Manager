@@ -35,10 +35,11 @@ type CreateTaskInput struct {
 	FileRefs           []string         `json:"file_refs,omitempty"`
 	Tags               []string         `json:"tags,omitempty"`
 	DependsOn          []string         `json:"depends_on,omitempty"`
-	Refs               []InlineRefInput `json:"refs,omitempty"`
-	SortOrder          *float64         `json:"sort_order,omitempty"`
-	ActorRole          model.OwnerRole  `json:"-"`
-	ActorName          string           `json:"-"`
+	Refs                      []InlineRefInput `json:"refs,omitempty"`
+	SortOrder                 *float64         `json:"sort_order,omitempty"`
+	DisableAutoDiscoveredFrom bool             `json:"-"`
+	ActorRole                 model.OwnerRole  `json:"-"`
+	ActorName                 string           `json:"-"`
 }
 
 // UpdateTaskInput defines partial updates for an existing task.
@@ -339,12 +340,22 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			}
 		}
 
+		hasDiscoveredFrom := false
 		for _, r := range normRefs {
 			toTask, err := resolveTaskTx(ctx, tx, proj.Key, r.to)
 			if err != nil {
 				return err
 			}
 			if err := upsertReferenceTx(ctx, tx, taskID, toTask.ID, key, r.rt, r.note, now); err != nil {
+				return err
+			}
+			if r.rt == model.RelDiscoveredFrom {
+				hasDiscoveredFrom = true
+			}
+		}
+
+		if !in.DisableAutoDiscoveredFrom && !hasDiscoveredFrom && model.OwnerRole(actorRole) == model.OwnerAgent {
+			if err := autoLinkDiscoveredFromTx(ctx, tx, proj.ID, taskID, parentTask, now); err != nil {
 				return err
 			}
 		}
@@ -399,11 +410,51 @@ func normalizeInlineRefs(refs []InlineRefInput) ([]normalizedInlineRef, error) {
 			rt = model.RelRelated
 		}
 		if !rt.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", r.RelationType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", r.RelationType), "Valid types: related, see_also, supersedes, informed_by, duplicates, discovered_from.")
 		}
 		out = append(out, normalizedInlineRef{to: to, rt: rt, note: strings.TrimSpace(r.Note)})
 	}
 	return out, nil
+}
+
+func autoLinkDiscoveredFromTx(ctx context.Context, tx *Tx, projectID, newTaskID int64, parentTask *model.Task, now string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id
+		FROM tasks t
+		WHERE t.project_id = ? AND t.status = 'in_progress' AND t.id != ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'cancelled')
+		  )
+	`, projectID, newTaskID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(ids) != 1 {
+		return nil
+	}
+	if parentTask != nil && parentTask.ID == ids[0] {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at)
+		VALUES (?, ?, 'discovered_from', '', ?)
+	`, newTaskID, ids[0], now)
+	return err
 }
 
 func upsertReferenceTx(ctx context.Context, tx *Tx, fromID, toID int64, fromKey string, rt model.RelationType, note, now string) error {

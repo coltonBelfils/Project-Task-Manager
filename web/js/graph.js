@@ -270,6 +270,7 @@ export async function renderGraphView(container, state, cb) {
     if (style.dash) line.setAttribute('stroke-dasharray', style.dash);
     const label = e.type === 'depends_on' ? `${e.to} depends on ${e.from}`
       : e.type === 'parent' ? `${e.from} is parent of ${e.to}`
+      : e.note && e.note.startsWith('discovered_from') ? `${e.from} discovered from ${e.to}${e.note.length > 15 ? ` (${e.note.slice(17)})` : ''}`
       : `${e.from} → ${e.to} (${e.note || 'reference'})`;
     line.append(svgEl('title'));
     line.lastChild.textContent = label;

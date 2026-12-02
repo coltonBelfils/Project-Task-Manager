@@ -151,14 +151,15 @@ func NormalizeDifficulty(raw string) (Difficulty, error) {
 type RelationType string
 
 const (
-	RelRelated    RelationType = "related"
-	RelSeeAlso    RelationType = "see_also"
-	RelSupersedes RelationType = "supersedes"
-	RelInformedBy RelationType = "informed_by"
-	RelDuplicates RelationType = "duplicates"
+	RelRelated        RelationType = "related"
+	RelSeeAlso        RelationType = "see_also"
+	RelSupersedes     RelationType = "supersedes"
+	RelInformedBy     RelationType = "informed_by"
+	RelDuplicates     RelationType = "duplicates"
+	RelDiscoveredFrom RelationType = "discovered_from"
 )
 
-var ValidRelationTypes = []RelationType{RelRelated, RelSeeAlso, RelSupersedes, RelInformedBy, RelDuplicates}
+var ValidRelationTypes = []RelationType{RelRelated, RelSeeAlso, RelSupersedes, RelInformedBy, RelDuplicates, RelDiscoveredFrom}
 
 func (rt RelationType) Valid() bool {
 	for _, v := range ValidRelationTypes {

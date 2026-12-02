@@ -83,7 +83,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 			"description": "Remove references ({to, relation_type?}).",
 			"items": objSchema(map[string]any{
 				"to":            strProp("Target task key."),
-				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates"),
+				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
 		"action":             strProp("Status change: block (needs reason; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen.", "block", "unblock", "cancel", "reopen"),

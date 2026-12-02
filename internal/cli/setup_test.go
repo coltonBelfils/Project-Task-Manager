@@ -446,3 +446,59 @@ func TestPrimeAntigravityFormat(t *testing.T) {
 		t.Fatalf("expected '{}' for unregistered workspace, got %q", out.String())
 	}
 }
+
+func TestSetupAllIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "unused.db")
+	mcpCfgPath := filepath.Join(t.TempDir(), "mcp_config.json")
+
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "all", "--dir", dir, "--mcp-config", mcpCfgPath)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup all failed: code=%d raw=%s", code, raw)
+	}
+
+	var reply struct {
+		Tool  string   `json:"tool"`
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal(env.Data, &reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply.Tool != "all" {
+		t.Fatalf("expected tool=all, got %+v", reply)
+	}
+
+	expectedPaths := []string{
+		filepath.Join(dir, ".agents", "hooks.json"),
+		filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md"),
+		filepath.Join(dir, ".mcp.json"),
+		filepath.Join(dir, ".claude", "settings.json"),
+		filepath.Join(dir, ".codex", "skills", "ptm", "SKILL.md"),
+		filepath.Join(dir, ".codex", "config.toml"),
+		filepath.Join(dir, "AGENTS.md"),
+		mcpCfgPath,
+	}
+	if len(reply.Files) != len(expectedPaths) {
+		t.Fatalf("expected %d deduplicated files, got %d (%v)", len(expectedPaths), len(reply.Files), reply.Files)
+	}
+	before := make(map[string][]byte, len(expectedPaths))
+	for _, p := range expectedPaths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("missing %s: %v", p, err)
+		}
+		before[p] = b
+	}
+
+	// Re-run and verify idempotency.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "all", "--dir", dir, "--mcp-config", mcpCfgPath)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("second setup all failed: code=%d raw=%s", code, raw)
+	}
+	for _, p := range expectedPaths {
+		after, _ := os.ReadFile(p)
+		if !bytes.Equal(before[p], after) {
+			t.Fatalf("%s changed on re-run:\n%s\n---\n%s", p, before[p], after)
+		}
+	}
+}

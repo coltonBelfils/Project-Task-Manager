@@ -376,9 +376,9 @@ func (a *App) newSetupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Configure ptm MCP, session hooks, skills, and AGENTS.md for AI coding tools",
-		Long:  "Idempotently configures Antigravity, Claude Code, or Codex to use ptm (MCP server, session hooks, skill, and marked AGENTS.md section).",
+		Long:  "Idempotently configures Antigravity, Claude Code, Codex, or all of them to use ptm (MCP server, session hooks, skill, and marked AGENTS.md section).",
 	}
-	cmd.AddCommand(a.newSetupAntigravityCmd(), a.newSetupClaudeCmd(), a.newSetupCodexCmd())
+	cmd.AddCommand(a.newSetupAllCmd(), a.newSetupAntigravityCmd(), a.newSetupClaudeCmd(), a.newSetupCodexCmd())
 	return cmd
 }
 
@@ -394,8 +394,15 @@ func (f *setupFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.token, "token", "", "Optional API token for --remote (defaults to ${PTM_REMOTE_TOKEN} reference)")
 }
 
-func (f *setupFlags) primeCommand(projKey string) string {
-	parts := []string{"ptm", "prime"}
+func (f *setupFlags) effectiveDir() string {
+	if strings.TrimSpace(f.dir) == "" {
+		return "."
+	}
+	return f.dir
+}
+
+func (f *setupFlags) primeCommand(projKey string, extra ...string) string {
+	parts := append([]string{"ptm", "prime"}, extra...)
 	if strings.TrimSpace(projKey) != "" {
 		parts = append(parts, "-p", strings.TrimSpace(projKey))
 	}
@@ -403,6 +410,150 @@ func (f *setupFlags) primeCommand(projKey string) string {
 		parts = append(parts, "--remote", strings.TrimSpace(f.remote))
 	}
 	return strings.Join(parts, " ")
+}
+
+func (a *App) runSetupAntigravity(sf setupFlags, mcpConfigPath string, skipMCP bool) (string, []string, error) {
+	dir := sf.effectiveDir()
+	hooksPath := filepath.Join(dir, ".agents", "hooks.json")
+	skillPath := filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md")
+	agentsPath := filepath.Join(dir, "AGENTS.md")
+	primeCmd := sf.primeCommand(a.ProjectFlag, "--format", "antigravity")
+
+	if err := upsertAntigravityHooks(hooksPath, primeCmd); err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+		return "", nil, err
+	}
+	if err := os.WriteFile(skillPath, []byte(strings.TrimSpace(docs.SkillMD)+"\n"), 0o644); err != nil {
+		return "", nil, err
+	}
+	if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
+		return "", nil, err
+	}
+
+	files := []string{hooksPath, skillPath, agentsPath}
+	if !skipMCP {
+		cfgPath := strings.TrimSpace(mcpConfigPath)
+		if cfgPath == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", nil, fmt.Errorf("resolve home directory for mcp_config.json: %w", err)
+			}
+			cfgPath = filepath.Join(home, ".gemini", "config", "mcp_config.json")
+		}
+		if err := upsertMCPServers(cfgPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), false); err != nil {
+			return "", nil, err
+		}
+		files = append(files, cfgPath)
+	}
+	return primeCmd, files, nil
+}
+
+func (a *App) runSetupClaude(sf setupFlags) (string, []string, error) {
+	dir := sf.effectiveDir()
+	mcpPath := filepath.Join(dir, ".mcp.json")
+	settingsPath := filepath.Join(dir, ".claude", "settings.json")
+	agentsPath := filepath.Join(dir, "AGENTS.md")
+
+	if err := upsertMCPServers(mcpPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), true); err != nil {
+		return "", nil, err
+	}
+	primeCmd := sf.primeCommand(a.ProjectFlag)
+	if err := upsertClaudeHooks(settingsPath, primeCmd); err != nil {
+		return "", nil, err
+	}
+	if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
+		return "", nil, err
+	}
+	return primeCmd, []string{mcpPath, settingsPath, agentsPath}, nil
+}
+
+func (a *App) runSetupCodex(sf setupFlags) ([]string, error) {
+	dir := sf.effectiveDir()
+	skillPath := filepath.Join(dir, ".codex", "skills", "ptm", "SKILL.md")
+	configPath := filepath.Join(dir, ".codex", "config.toml")
+	agentsPath := filepath.Join(dir, "AGENTS.md")
+
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+		return nil, err
+	}
+	skillBody := strings.TrimSpace(docs.SkillMD) + "\n"
+	if err := os.WriteFile(skillPath, []byte(skillBody), 0o644); err != nil {
+		return nil, err
+	}
+
+	tomlBlock := codexMCPBlock(strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token))
+	if err := upsertMarkedSection(configPath, tomlStartMarker, tomlEndMarker, tomlBlock); err != nil {
+		return nil, err
+	}
+	if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
+		return nil, err
+	}
+	return []string{skillPath, configPath, agentsPath}, nil
+}
+
+func (a *App) renderSetupResult(tool, dir, primeCmd string, files []string) error {
+	if a.JSONOutput {
+		payload := map[string]any{
+			"tool":  tool,
+			"dir":   dir,
+			"files": files,
+		}
+		if primeCmd != "" {
+			payload["prime_command"] = primeCmd
+		}
+		return a.printJSON(payload)
+	}
+	fmt.Fprintf(a.Out, "Configured %s for ptm:\n", tool)
+	for _, p := range files {
+		fmt.Fprintf(a.Out, "  %s\n", p)
+	}
+	return nil
+}
+
+func (a *App) newSetupAllCmd() *cobra.Command {
+	var sf setupFlags
+	var mcpConfigPath string
+	var skipMCP bool
+
+	cmd := &cobra.Command{
+		Use:   "all",
+		Short: "Configure Antigravity, Claude Code, and Codex together",
+		Example: `  ptm setup all
+  ptm setup all --dir /path/to/repo -p LOW
+  ptm setup all --remote https://abc.lambda-url.us-east-1.on.aws`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, agyFiles, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
+			if err != nil {
+				return err
+			}
+			_, claudeFiles, err := a.runSetupClaude(sf)
+			if err != nil {
+				return err
+			}
+			codexFiles, err := a.runSetupCodex(sf)
+			if err != nil {
+				return err
+			}
+
+			seen := map[string]bool{}
+			var files []string
+			for _, f := range append(append(agyFiles, claudeFiles...), codexFiles...) {
+				if !seen[f] {
+					seen[f] = true
+					files = append(files, f)
+				}
+			}
+			return a.renderSetupResult("all", sf.effectiveDir(), "", files)
+		},
+	}
+
+	sf.register(cmd)
+	cmd.Flags().StringVar(&mcpConfigPath, "mcp-config", "", "Path to Antigravity mcp_config.json (default ~/.gemini/config/mcp_config.json)")
+	cmd.Flags().BoolVar(&skipMCP, "skip-mcp", false, "Skip registering ptm in Antigravity's mcp_config.json")
+	return cmd
 }
 
 func (a *App) newSetupAntigravityCmd() *cobra.Command {
@@ -418,65 +569,11 @@ func (a *App) newSetupAntigravityCmd() *cobra.Command {
   ptm setup antigravity --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := sf.dir
-			if strings.TrimSpace(dir) == "" {
-				dir = "."
-			}
-			hooksPath := filepath.Join(dir, ".agents", "hooks.json")
-			skillPath := filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md")
-			agentsPath := filepath.Join(dir, "AGENTS.md")
-
-			primeParts := []string{"ptm", "prime", "--format", "antigravity"}
-			if strings.TrimSpace(a.ProjectFlag) != "" {
-				primeParts = append(primeParts, "-p", strings.TrimSpace(a.ProjectFlag))
-			}
-			if strings.TrimSpace(sf.remote) != "" {
-				primeParts = append(primeParts, "--remote", strings.TrimSpace(sf.remote))
-			}
-			primeCmd := strings.Join(primeParts, " ")
-
-			if err := upsertAntigravityHooks(hooksPath, primeCmd); err != nil {
+			primeCmd, files, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
+			if err != nil {
 				return err
 			}
-			if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-				return err
-			}
-			if err := os.WriteFile(skillPath, []byte(strings.TrimSpace(docs.SkillMD)+"\n"), 0o644); err != nil {
-				return err
-			}
-			if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
-				return err
-			}
-
-			files := []string{hooksPath, skillPath, agentsPath}
-			if !skipMCP {
-				cfgPath := strings.TrimSpace(mcpConfigPath)
-				if cfgPath == "" {
-					home, err := os.UserHomeDir()
-					if err != nil {
-						return fmt.Errorf("resolve home directory for mcp_config.json: %w", err)
-					}
-					cfgPath = filepath.Join(home, ".gemini", "config", "mcp_config.json")
-				}
-				if err := upsertMCPServers(cfgPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), false); err != nil {
-					return err
-				}
-				files = append(files, cfgPath)
-			}
-
-			if a.JSONOutput {
-				return a.printJSON(map[string]any{
-					"tool":          "antigravity",
-					"dir":           dir,
-					"prime_command": primeCmd,
-					"files":         files,
-				})
-			}
-			fmt.Fprintf(a.Out, "Configured Antigravity for ptm:\n")
-			for _, p := range files {
-				fmt.Fprintf(a.Out, "  %s\n", p)
-			}
-			return nil
+			return a.renderSetupResult("antigravity", sf.effectiveDir(), primeCmd, files)
 		},
 	}
 
@@ -496,39 +593,11 @@ func (a *App) newSetupClaudeCmd() *cobra.Command {
   ptm setup claude --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := sf.dir
-			if strings.TrimSpace(dir) == "" {
-				dir = "."
-			}
-			mcpPath := filepath.Join(dir, ".mcp.json")
-			settingsPath := filepath.Join(dir, ".claude", "settings.json")
-			agentsPath := filepath.Join(dir, "AGENTS.md")
-
-			if err := upsertMCPServers(mcpPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), true); err != nil {
+			primeCmd, files, err := a.runSetupClaude(sf)
+			if err != nil {
 				return err
 			}
-			primeCmd := sf.primeCommand(a.ProjectFlag)
-			if err := upsertClaudeHooks(settingsPath, primeCmd); err != nil {
-				return err
-			}
-			if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
-				return err
-			}
-
-			files := []string{mcpPath, settingsPath, agentsPath}
-			if a.JSONOutput {
-				return a.printJSON(map[string]any{
-					"tool":          "claude",
-					"dir":           dir,
-					"prime_command": primeCmd,
-					"files":         files,
-				})
-			}
-			fmt.Fprintf(a.Out, "Configured Claude Code for ptm:\n")
-			for _, p := range files {
-				fmt.Fprintf(a.Out, "  %s\n", p)
-			}
-			return nil
+			return a.renderSetupResult("claude", sf.effectiveDir(), primeCmd, files)
 		},
 	}
 	sf.register(cmd)
@@ -544,43 +613,11 @@ func (a *App) newSetupCodexCmd() *cobra.Command {
   ptm setup codex --dir /path/to/repo`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := sf.dir
-			if strings.TrimSpace(dir) == "" {
-				dir = "."
-			}
-			skillPath := filepath.Join(dir, ".codex", "skills", "ptm", "SKILL.md")
-			configPath := filepath.Join(dir, ".codex", "config.toml")
-			agentsPath := filepath.Join(dir, "AGENTS.md")
-
-			if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+			files, err := a.runSetupCodex(sf)
+			if err != nil {
 				return err
 			}
-			skillBody := strings.TrimSpace(docs.SkillMD) + "\n"
-			if err := os.WriteFile(skillPath, []byte(skillBody), 0o644); err != nil {
-				return err
-			}
-
-			tomlBlock := codexMCPBlock(strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token))
-			if err := upsertMarkedSection(configPath, tomlStartMarker, tomlEndMarker, tomlBlock); err != nil {
-				return err
-			}
-			if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
-				return err
-			}
-
-			files := []string{skillPath, configPath, agentsPath}
-			if a.JSONOutput {
-				return a.printJSON(map[string]any{
-					"tool":  "codex",
-					"dir":   dir,
-					"files": files,
-				})
-			}
-			fmt.Fprintf(a.Out, "Configured Codex for ptm:\n")
-			for _, p := range files {
-				fmt.Fprintf(a.Out, "  %s\n", p)
-			}
-			return nil
+			return a.renderSetupResult("codex", sf.effectiveDir(), "", files)
 		},
 	}
 	sf.register(cmd)

@@ -392,7 +392,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"schema",
 		"search",
 		"serve",
-		"setup", "setup antigravity", "setup claude", "setup codex", // setup_test.go
+		"setup", "setup all", "setup antigravity", "setup claude", "setup codex", // setup_test.go
 		"show",
 		"split",
 		"stale",

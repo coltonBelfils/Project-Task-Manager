@@ -286,3 +286,163 @@ func TestPrimeRemote(t *testing.T) {
 		t.Fatalf("unexpected remote prime output:\n%s", out.String())
 	}
 }
+
+func TestSetupAntigravityIdempotentAndPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "unused.db")
+	mcpCfgPath := filepath.Join(t.TempDir(), "mcp_config.json")
+
+	// Pre-populate .agents/hooks.json, mcp_config.json, and AGENTS.md.
+	if err := os.MkdirAll(filepath.Join(dir, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".agents", "hooks.json"), []byte(`{
+  "other-hook": {
+    "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "echo ok"}]}]
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpCfgPath, []byte(`{"mcpServers":{"other":{"command":"echo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("# Antigravity Repo\n\nKeep clean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "antigravity", "--dir", dir, "--mcp-config", mcpCfgPath)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup antigravity failed: code=%d raw=%s", code, raw)
+	}
+
+	hooks1, err := os.ReadFile(filepath.Join(dir, ".agents", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hooksObj map[string]any
+	if err := json.Unmarshal(hooks1, &hooksObj); err != nil {
+		t.Fatal(err)
+	}
+	if hooksObj["other-hook"] == nil {
+		t.Fatalf("lost existing hook in .agents/hooks.json: %s", hooks1)
+	}
+	ptmHook, _ := hooksObj["ptm"].(map[string]any)
+	ss, _ := ptmHook["SessionStart"].([]any)
+	if len(ss) != 1 {
+		t.Fatalf("expected 1 SessionStart handler in .agents/hooks.json: %s", hooks1)
+	}
+	h0, _ := ss[0].(map[string]any)
+	if cmd, _ := h0["command"].(string); !strings.Contains(cmd, "ptm prime --format antigravity -p LOW") {
+		t.Fatalf("unexpected SessionStart command %q in %s", cmd, hooks1)
+	}
+
+	skill1, err := os.ReadFile(filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(skill1), "name: ptm") {
+		t.Fatalf("unexpected SKILL.md:\n%s", skill1)
+	}
+
+	mcp1, err := os.ReadFile(mcpCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mcpObj map[string]any
+	if err := json.Unmarshal(mcp1, &mcpObj); err != nil {
+		t.Fatal(err)
+	}
+	servers := mcpObj["mcpServers"].(map[string]any)
+	if servers["other"] == nil || servers["ptm"] == nil {
+		t.Fatalf("expected both other and ptm in mcp_config.json: %s", mcp1)
+	}
+
+	agents1, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agents1), "Keep clean.") || !strings.Contains(string(agents1), agentsStartMarker) {
+		t.Fatalf("unexpected AGENTS.md:\n%s", agents1)
+	}
+
+	// Re-run and verify byte-identical idempotency.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "antigravity", "--dir", dir, "--mcp-config", mcpCfgPath)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("second setup antigravity failed: code=%d raw=%s", code, raw)
+	}
+	hooks2, _ := os.ReadFile(filepath.Join(dir, ".agents", "hooks.json"))
+	skill2, _ := os.ReadFile(filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md"))
+	mcp2, _ := os.ReadFile(mcpCfgPath)
+	agents2, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if !bytes.Equal(hooks1, hooks2) || !bytes.Equal(skill1, skill2) || !bytes.Equal(mcp1, mcp2) || !bytes.Equal(agents1, agents2) {
+		t.Fatalf("antigravity setup not idempotent")
+	}
+}
+
+func TestPrimeAntigravityFormat(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prime-agy.db")
+	projDir := t.TempDir()
+
+	code, _, raw := runCLI(t, dbPath, "project", "create", "Antigravity Proj", "--key", "AGY", "--path", projDir)
+	if code != model.ExitOK {
+		t.Fatalf("project create: %s", raw)
+	}
+	code, _, raw = runCLI(t, dbPath, "-p", "AGY", "add", "First task")
+	if code != model.ExitOK {
+		t.Fatalf("add task: %s", raw)
+	}
+
+	// Run from an unrelated directory, passing workspacePaths via Antigravity stdin JSON.
+	unrelatedDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(unrelatedDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	var out, errOut bytes.Buffer
+	app := NewApp(&out, &errOut, nil)
+	app.In = strings.NewReader(fmt.Sprintf(`{"conversationId":"c1","workspacePaths":[%q],"hookEventName":"SessionStart"}`, projDir))
+	defer app.Close()
+
+	root := app.NewRootCmd()
+	root.SetArgs([]string{"--db", dbPath, "prime", "--format", "antigravity"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("prime --format antigravity failed: %v", err)
+	}
+
+	var resp struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode antigravity hook output (%s): %v", out.String(), err)
+	}
+	if len(resp.InjectSteps) != 1 {
+		t.Fatalf("expected 1 injectStep, got %s", out.String())
+	}
+	msg := resp.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, "PTM [AGY]") || !strings.Contains(msg, "First task") {
+		t.Fatalf("unexpected injected message:\n%s", msg)
+	}
+	if lines := strings.Split(strings.TrimRight(msg, "\n"), "\n"); len(lines) > maxPrimeLines {
+		t.Fatalf("antigravity prime exceeded %d lines (%d)", maxPrimeLines, len(lines))
+	}
+
+	// Unregistered workspace returns empty JSON object {}.
+	out.Reset()
+	app2 := NewApp(&out, &errOut, nil)
+	app2.In = strings.NewReader(fmt.Sprintf(`{"workspacePaths":[%q]}`, unrelatedDir))
+	defer app2.Close()
+	root2 := app2.NewRootCmd()
+	root2.SetArgs([]string{"--db", dbPath, "prime", "--format", "antigravity"})
+	if err := root2.Execute(); err != nil {
+		t.Fatalf("unregistered prime --format antigravity failed: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected '{}' for unregistered workspace, got %q", out.String())
+	}
+}

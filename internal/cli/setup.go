@@ -28,22 +28,37 @@ const (
 
 func (a *App) newPrimeCmd() *cobra.Command {
 	var limit int
-	var remoteURL, token, tokenFile string
+	var remoteURL, token, tokenFile, format string
 
 	cmd := &cobra.Command{
 		Use:   "prime",
-		Short: "Print a compact plain-text project orientation for agent hooks (<= 40 lines)",
+		Short: "Print a compact project orientation for agent hooks (<= 40 lines)",
 		Long: `Outputs a concise summary of pinned notes, blocking user decisions, stale tasks,
 in-progress work, and top ready tasks sized for SessionStart / PreCompact hook injection.
-With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.`,
+With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
+With --format antigravity, reads optional SessionStart stdin JSON and emits {"injectSteps": [...]}.`,
 		Example: `  ptm prime
   ptm prime -p LOW
+  ptm prime --format antigravity
   ptm prime --remote https://example.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if limit <= 0 {
 				limit = 5
 			}
+			normFormat := strings.ToLower(strings.TrimSpace(format))
+			if normFormat == "" {
+				normFormat = "plain"
+			}
+			if normFormat != "plain" && normFormat != "antigravity" {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown format %q", format), "Use --format plain or --format antigravity.")
+			}
+
+			var hookCWD string
+			if normFormat == "antigravity" {
+				hookCWD = readAntigravityHookCWD(a.In)
+			}
+
 			url := strings.TrimSpace(remoteURL)
 			if url == "" {
 				url = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
@@ -56,7 +71,10 @@ With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
 					return err
 				}
 				projKey := strings.TrimSpace(a.ProjectFlag)
-				cwd, _ := os.Getwd()
+				cwd := hookCWD
+				if cwd == "" {
+					cwd, _ = os.Getwd()
+				}
 				report, err = fetchRemoteNext(cmd.Context(), url, tok, projKey, cwd, limit)
 				if err != nil {
 					return err
@@ -67,7 +85,16 @@ With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
 					return err
 				}
 				projKey := a.optionalProjectKey(cmd.Context())
+				if projKey == "" && hookCWD != "" {
+					if p, err := st.DetectProject(cmd.Context(), hookCWD); err == nil && p != nil {
+						projKey = p.Key
+					}
+				}
 				if projKey == "" {
+					if normFormat == "antigravity" {
+						fmt.Fprintln(a.Out, "{}")
+						return nil
+					}
 					if a.JSONOutput {
 						return a.printJSON(map[string]any{"registered": false})
 					}
@@ -80,6 +107,19 @@ With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
 				}
 			}
 
+			if normFormat == "antigravity" {
+				msg := strings.TrimRight(formatPrimeReport(report, limit), "\n")
+				return writeJSONStdout(a.Out, map[string]any{
+					"injectSteps": []any{
+						map[string]any{
+							"systemMessage": map[string]any{
+								"systemMessage": msg,
+							},
+						},
+					},
+				})
+			}
+
 			if a.JSONOutput {
 				return a.printJSON(report)
 			}
@@ -89,10 +129,49 @@ With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
 	}
 
 	cmd.Flags().IntVar(&limit, "limit", 5, "Maximum ready tasks to show")
+	cmd.Flags().StringVar(&format, "format", "plain", "Output format: plain|antigravity")
 	cmd.Flags().StringVar(&remoteURL, "remote", "", "Hosted ptm MCP server base URL (default $PTM_REMOTE_URL)")
 	cmd.Flags().StringVar(&token, "token", "", "API token for --remote (default $PTM_TOKEN / $PTM_REMOTE_TOKEN)")
 	cmd.Flags().StringVar(&tokenFile, "token-file", "", "File holding API token for --remote (default $PTM_REMOTE_TOKEN_FILE)")
 	return cmd
+}
+
+func readAntigravityHookCWD(in io.Reader) string {
+	var r io.Reader = in
+	if r == nil {
+		info, err := os.Stdin.Stat()
+		if err != nil || info.Mode()&os.ModeCharDevice != 0 {
+			return ""
+		}
+		r = os.Stdin
+	}
+	b, err := io.ReadAll(io.LimitReader(r, 64<<10))
+	if err != nil || len(bytes.TrimSpace(b)) == 0 {
+		return ""
+	}
+	var payload struct {
+		CWD            string   `json:"cwd"`
+		WorkspacePaths []string `json:"workspacePaths"`
+	}
+	if err := json.Unmarshal(b, &payload); err != nil {
+		return ""
+	}
+	if strings.TrimSpace(payload.CWD) != "" {
+		return strings.TrimSpace(payload.CWD)
+	}
+	if len(payload.WorkspacePaths) > 0 {
+		return strings.TrimSpace(payload.WorkspacePaths[0])
+	}
+	return ""
+}
+
+func writeJSONStdout(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
 }
 
 func resolvePrimeToken(flagToken, tokenFile string) (string, error) {
@@ -297,9 +376,9 @@ func (a *App) newSetupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Configure ptm MCP, session hooks, skills, and AGENTS.md for AI coding tools",
-		Long:  "Idempotently configures Claude Code or Codex to use ptm (MCP server, SessionStart/PreCompact prime hooks, skill, and marked AGENTS.md section).",
+		Long:  "Idempotently configures Antigravity, Claude Code, or Codex to use ptm (MCP server, session hooks, skill, and marked AGENTS.md section).",
 	}
-	cmd.AddCommand(a.newSetupClaudeCmd(), a.newSetupCodexCmd())
+	cmd.AddCommand(a.newSetupAntigravityCmd(), a.newSetupClaudeCmd(), a.newSetupCodexCmd())
 	return cmd
 }
 
@@ -326,6 +405,87 @@ func (f *setupFlags) primeCommand(projKey string) string {
 	return strings.Join(parts, " ")
 }
 
+func (a *App) newSetupAntigravityCmd() *cobra.Command {
+	var sf setupFlags
+	var mcpConfigPath string
+	var skipMCP bool
+
+	cmd := &cobra.Command{
+		Use:   "antigravity",
+		Short: "Configure Antigravity (.agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, mcp_config.json)",
+		Example: `  ptm setup antigravity
+  ptm setup antigravity --dir /path/to/repo -p LOW
+  ptm setup antigravity --remote https://abc.lambda-url.us-east-1.on.aws`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := sf.dir
+			if strings.TrimSpace(dir) == "" {
+				dir = "."
+			}
+			hooksPath := filepath.Join(dir, ".agents", "hooks.json")
+			skillPath := filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md")
+			agentsPath := filepath.Join(dir, "AGENTS.md")
+
+			primeParts := []string{"ptm", "prime", "--format", "antigravity"}
+			if strings.TrimSpace(a.ProjectFlag) != "" {
+				primeParts = append(primeParts, "-p", strings.TrimSpace(a.ProjectFlag))
+			}
+			if strings.TrimSpace(sf.remote) != "" {
+				primeParts = append(primeParts, "--remote", strings.TrimSpace(sf.remote))
+			}
+			primeCmd := strings.Join(primeParts, " ")
+
+			if err := upsertAntigravityHooks(hooksPath, primeCmd); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(skillPath, []byte(strings.TrimSpace(docs.SkillMD)+"\n"), 0o644); err != nil {
+				return err
+			}
+			if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
+				return err
+			}
+
+			files := []string{hooksPath, skillPath, agentsPath}
+			if !skipMCP {
+				cfgPath := strings.TrimSpace(mcpConfigPath)
+				if cfgPath == "" {
+					home, err := os.UserHomeDir()
+					if err != nil {
+						return fmt.Errorf("resolve home directory for mcp_config.json: %w", err)
+					}
+					cfgPath = filepath.Join(home, ".gemini", "config", "mcp_config.json")
+				}
+				if err := upsertMCPServers(cfgPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), false); err != nil {
+					return err
+				}
+				files = append(files, cfgPath)
+			}
+
+			if a.JSONOutput {
+				return a.printJSON(map[string]any{
+					"tool":          "antigravity",
+					"dir":           dir,
+					"prime_command": primeCmd,
+					"files":         files,
+				})
+			}
+			fmt.Fprintf(a.Out, "Configured Antigravity for ptm:\n")
+			for _, p := range files {
+				fmt.Fprintf(a.Out, "  %s\n", p)
+			}
+			return nil
+		},
+	}
+
+	sf.register(cmd)
+	cmd.Flags().StringVar(&mcpConfigPath, "mcp-config", "", "Path to Antigravity mcp_config.json (default ~/.gemini/config/mcp_config.json)")
+	cmd.Flags().BoolVar(&skipMCP, "skip-mcp", false, "Skip registering ptm in mcp_config.json")
+	return cmd
+}
+
 func (a *App) newSetupClaudeCmd() *cobra.Command {
 	var sf setupFlags
 	cmd := &cobra.Command{
@@ -344,7 +504,7 @@ func (a *App) newSetupClaudeCmd() *cobra.Command {
 			settingsPath := filepath.Join(dir, ".claude", "settings.json")
 			agentsPath := filepath.Join(dir, "AGENTS.md")
 
-			if err := upsertClaudeMCP(mcpPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token)); err != nil {
+			if err := upsertMCPServers(mcpPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), true); err != nil {
 				return err
 			}
 			primeCmd := sf.primeCommand(a.ProjectFlag)
@@ -477,7 +637,7 @@ func writeJSONObjectFile(path string, data map[string]any) error {
 	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
-func upsertClaudeMCP(path, remoteURL, token string) error {
+func upsertMCPServers(path, remoteURL, token string, includeHTTPType bool) error {
 	root, err := readJSONObjectFile(path)
 	if err != nil {
 		return err
@@ -491,13 +651,16 @@ func upsertClaudeMCP(path, remoteURL, token string) error {
 		if token != "" {
 			authVal = "Bearer " + token
 		}
-		servers["ptm"] = map[string]any{
-			"type": "http",
-			"url":  mcpEndpointURL(remoteURL),
+		entry := map[string]any{
+			"url": mcpEndpointURL(remoteURL),
 			"headers": map[string]any{
 				"Authorization": authVal,
 			},
 		}
+		if includeHTTPType {
+			entry["type"] = "http"
+		}
+		servers["ptm"] = entry
 	} else {
 		servers["ptm"] = map[string]any{
 			"command": "ptm",
@@ -505,6 +668,23 @@ func upsertClaudeMCP(path, remoteURL, token string) error {
 		}
 	}
 	root["mcpServers"] = servers
+	return writeJSONObjectFile(path, root)
+}
+
+func upsertAntigravityHooks(path, primeCmd string) error {
+	root, err := readJSONObjectFile(path)
+	if err != nil {
+		return err
+	}
+	root["ptm"] = map[string]any{
+		"SessionStart": []any{
+			map[string]any{
+				"type":    "command",
+				"command": primeCmd,
+				"timeout": 10,
+			},
+		},
+	}
 	return writeJSONObjectFile(path, root)
 }
 

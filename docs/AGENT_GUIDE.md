@@ -152,6 +152,8 @@ ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
 ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
+ptm prime --format antigravity          # Antigravity SessionStart hook JSON output
+ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, mcp_config.json
 ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
 ptm setup codex                         # install skill, MCP config, AGENTS.md
 ptm export                              # snapshot project to deterministic .ptm/ JSONL files

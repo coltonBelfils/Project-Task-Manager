@@ -144,16 +144,17 @@ API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents c
 
 ## Agent Integration
 
-Configure Claude Code or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
+Configure Antigravity, Claude Code, or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
 
 ```sh
+ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, ~/.gemini/config/mcp_config.json
 ptm setup claude                        # .mcp.json, SessionStart/PreCompact `ptm prime` hooks, AGENTS.md
 ptm setup codex                         # .codex/skills/ptm/SKILL.md, .codex/config.toml, AGENTS.md
 ptm setup claude --remote https://<host>  # hosted MCP + remote `ptm prime` hook (reads $PTM_REMOTE_TOKEN)
-ptm prime                               # compact <= 40-line orientation used by session hooks
+ptm prime                               # compact <= 40-line orientation (--format antigravity for SessionStart JSON)
 ```
 
-Claude Code `SessionStart` and `PreCompact` hooks run outside the per-command agent sandbox, so local `ptm prime` can read `~/.local/share/ptm/ptm.db` directly.
+Session hooks run outside the per-command agent sandbox, so local `ptm prime` can read `~/.local/share/ptm/ptm.db` directly.
 
 Or output the raw snippets manually for any repository's `AGENTS.md` or skill file:
 

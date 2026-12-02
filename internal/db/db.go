@@ -112,7 +112,7 @@ func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (e
 		return nil, err
 	}
 
-	if err := Migrate(conn); err != nil {
+	if err := migrateWithBackup(conn, dbPath, 0); err != nil {
 		_ = conn.Close()
 		if dirPermErr != nil {
 			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
@@ -227,20 +227,27 @@ type migrationFile struct {
 	sql     string
 }
 
+const maxMigrationBackups = 5
+
 // Migrate runs all embedded SQL migrations that have not yet been recorded in schema_migrations.
 func Migrate(conn *sql.DB) error {
-	return migrateTo(conn, 0)
+	return migrateWithBackup(conn, "", 0)
 }
 
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
-	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
-		return fmt.Errorf("ensure schema_migrations: %w", err)
-	}
+	return migrateWithBackup(conn, "", maxVersion)
+}
 
+func allowNewerSchema() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("PTM_ALLOW_NEWER_SCHEMA")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func loadMigrations() ([]migrationFile, error) {
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
-		return fmt.Errorf("read migrations: %w", err)
+		return nil, fmt.Errorf("read migrations: %w", err)
 	}
 
 	var migrations []migrationFile
@@ -251,11 +258,11 @@ func migrateTo(conn *sql.DB, maxVersion int) error {
 		parts := strings.SplitN(e.Name(), "_", 2)
 		ver, err := strconv.Atoi(parts[0])
 		if err != nil {
-			return fmt.Errorf("invalid migration filename %q: %w", e.Name(), err)
+			return nil, fmt.Errorf("invalid migration filename %q: %w", e.Name(), err)
 		}
 		content, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("read migration %s: %w", e.Name(), err)
 		}
 		migrations = append(migrations, migrationFile{
 			version: ver,
@@ -266,16 +273,153 @@ func migrateTo(conn *sql.DB, maxVersion int) error {
 	sort.Slice(migrations, func(i, j int) bool {
 		return migrations[i].version < migrations[j].version
 	})
+	return migrations, nil
+}
+
+func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int) error {
+	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
+		return fmt.Errorf("ensure schema_migrations: %w", err)
+	}
+
+	migrations, err := loadMigrations()
+	if err != nil {
+		return err
+	}
+
+	applied := make(map[int]bool)
+	currentVer := 0
+	rows, err := conn.Query(`SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("query schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan schema_migrations: %w", err)
+		}
+		applied[v] = true
+		if v > currentVer {
+			currentVer = v
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate schema_migrations: %w", err)
+	}
+	_ = rows.Close()
+
+	if maxVersion == 0 && len(migrations) > 0 {
+		highestEmbedded := migrations[len(migrations)-1].version
+		if currentVer > highestEmbedded && !allowNewerSchema() {
+			return fmt.Errorf(
+				"database schema version %d is newer than this ptm binary (supports up to %d); upgrade ptm or set PTM_ALLOW_NEWER_SCHEMA=1 to override",
+				currentVer, highestEmbedded,
+			)
+		}
+	}
+
+	hasPending := false
+	for _, m := range migrations {
+		if maxVersion > 0 && m.version > maxVersion {
+			break
+		}
+		if !applied[m.version] {
+			hasPending = true
+			break
+		}
+	}
+
+	if hasPending && currentVer > 0 {
+		if err := backupBeforeMigrate(conn, dbPath, currentVer); err != nil {
+			return err
+		}
+	}
 
 	for _, m := range migrations {
 		if maxVersion > 0 && m.version > maxVersion {
 			break
+		}
+		if applied[m.version] {
+			continue
 		}
 		if err := applyMigration(conn, m); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func cleanBackupDBPath(dbPath string) string {
+	p := strings.TrimSpace(dbPath)
+	if p == "" || p == ":memory:" || strings.HasPrefix(p, "file:") {
+		return ""
+	}
+	if idx := strings.IndexByte(p, '?'); idx >= 0 {
+		p = p[:idx]
+	}
+	return p
+}
+
+func backupBeforeMigrate(conn *sql.DB, dbPath string, oldVersion int) error {
+	cleanPath := cleanBackupDBPath(dbPath)
+	if cleanPath == "" {
+		return nil
+	}
+	// Skip empty/0-byte databases.
+	info, err := os.Stat(cleanPath)
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+
+	backupPath := fmt.Sprintf("%s.bak-v%d", cleanPath, oldVersion)
+	tmpPath := backupPath + ".tmp"
+	_ = os.Remove(tmpPath)
+
+	escaped := strings.ReplaceAll(tmpPath, "'", "''")
+	if _, err := conn.Exec(fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("backup database before migration: %w", err)
+	}
+	if err := os.Rename(tmpPath, backupPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("finalize migration backup %s: %w", backupPath, err)
+	}
+	pruneMigrationBackups(cleanPath, maxMigrationBackups)
+	return nil
+}
+
+func pruneMigrationBackups(cleanPath string, keep int) {
+	if keep <= 0 {
+		return
+	}
+	prefix := cleanPath + ".bak-v"
+	matches, err := filepath.Glob(prefix + "*")
+	if err != nil || len(matches) <= keep {
+		return
+	}
+	type bakEntry struct {
+		path string
+		ver  int
+	}
+	var entries []bakEntry
+	for _, m := range matches {
+		verStr := strings.TrimPrefix(m, prefix)
+		v, err := strconv.Atoi(verStr)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, bakEntry{path: m, ver: v})
+	}
+	if len(entries) <= keep {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ver > entries[j].ver
+	})
+	for _, e := range entries[keep:] {
+		_ = os.Remove(e.path)
+	}
 }
 
 // foreignKeysOffMarker as the first line of a migration runs it with foreign_keys=OFF, which

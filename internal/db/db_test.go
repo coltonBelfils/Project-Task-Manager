@@ -1,7 +1,9 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -480,6 +482,140 @@ func TestOpenSwitchesExistingWALDatabaseToDelete(t *testing.T) {
 	if _, err := os.Stat(dbPath + "-wal"); err == nil {
 		if info, _ := os.Stat(dbPath + "-wal"); info.Size() > 0 {
 			t.Fatalf("expected no leftover WAL content after switching to delete mode")
+		}
+	}
+}
+
+func TestFutureSchemaVersionRejectedAndOverridable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "future.db")
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	if _, err := conn.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (999, '2026-12-02T00:00:00Z')`); err != nil {
+		t.Fatalf("insert future migration: %v", err)
+	}
+	_ = conn.Close()
+
+	_, err = Open(dbPath)
+	if err == nil {
+		t.Fatal("expected error opening database with future schema version")
+	}
+	if !strings.Contains(err.Error(), "999") || !strings.Contains(err.Error(), "newer") || !strings.Contains(err.Error(), "PTM_ALLOW_NEWER_SCHEMA") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	t.Setenv("PTM_ALLOW_NEWER_SCHEMA", "1")
+	conn2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("expected Open with PTM_ALLOW_NEWER_SCHEMA=1 to succeed, got: %v", err)
+	}
+	_ = conn2.Close()
+}
+
+func TestMigrationBackupWALAndDeleteMode(t *testing.T) {
+	for _, mode := range []string{JournalWAL, JournalDelete} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "ptm.db")
+
+			rawConn, err := sql.Open("sqlite", buildDSN(dbPath, mode))
+			if err != nil {
+				t.Fatalf("sql.Open: %v", err)
+			}
+			if err := applyPragmas(rawConn, mode); err != nil {
+				t.Fatalf("applyPragmas: %v", err)
+			}
+			if err := migrateTo(rawConn, 5); err != nil {
+				t.Fatalf("migrateTo(5): %v", err)
+			}
+			now := "2026-12-02T00:00:00Z"
+			if _, err := rawConn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'BAK', 'bak', 'Backup Test', ?, ?)`, now, now); err != nil {
+				t.Fatalf("insert project: %v", err)
+			}
+			if _, err := rawConn.Exec(`INSERT INTO tasks(project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 'BAK-1', 'Before migration', ?, ?)`, now, now); err != nil {
+				t.Fatalf("insert task: %v", err)
+			}
+			if err := rawConn.Close(); err != nil {
+				t.Fatalf("close rawConn: %v", err)
+			}
+
+			// Reopen with full migrations; should back up v5 before applying 6+.
+			conn, err := OpenWithOptions(dbPath, Options{JournalMode: mode})
+			if err != nil {
+				t.Fatalf("OpenWithOptions: %v", err)
+			}
+			_ = conn.Close()
+
+			bakPath := dbPath + ".bak-v5"
+			if _, err := os.Stat(bakPath); err != nil {
+				t.Fatalf("expected backup file %s: %v", bakPath, err)
+			}
+
+			bakConn, err := sql.Open("sqlite", bakPath)
+			if err != nil {
+				t.Fatalf("open backup: %v", err)
+			}
+			defer bakConn.Close()
+
+			var title string
+			if err := bakConn.QueryRow(`SELECT title FROM tasks WHERE key = 'BAK-1'`).Scan(&title); err != nil {
+				t.Fatalf("read task from backup: %v", err)
+			}
+			if title != "Before migration" {
+				t.Fatalf("backup task title = %q, want %q", title, "Before migration")
+			}
+			var maxVer int
+			if err := bakConn.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); err != nil {
+				t.Fatalf("read schema_migrations from backup: %v", err)
+			}
+			if maxVer != 5 {
+				t.Fatalf("backup schema version = %d, want 5", maxVer)
+			}
+		})
+	}
+}
+
+func TestMigrationSkipsBackupForNewAndMemoryDBAndPrunesOld(t *testing.T) {
+	// 1. Fresh DB creates no .bak-v* files.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fresh.db")
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if matches, _ := filepath.Glob(dbPath + ".bak-v*"); len(matches) != 0 {
+		t.Fatalf("expected no backup for fresh DB, got %v", matches)
+	}
+
+	// 2. :memory: creates no files.
+	memConn, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = memConn.Close()
+
+	// 3. pruneMigrationBackups keeps only maxMigrationBackups newest versions.
+	pruneDir := t.TempDir()
+	base := filepath.Join(pruneDir, "prune.db")
+	for v := 1; v <= 8; v++ {
+		p := fmt.Sprintf("%s.bak-v%d", base, v)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneMigrationBackups(base, maxMigrationBackups)
+	remaining, err := filepath.Glob(base + ".bak-v*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != maxMigrationBackups {
+		t.Fatalf("expected %d backups remaining, got %d (%v)", maxMigrationBackups, len(remaining), remaining)
+	}
+	for _, removed := range []int{1, 2, 3} {
+		if _, err := os.Stat(fmt.Sprintf("%s.bak-v%d", base, removed)); !os.IsNotExist(err) {
+			t.Fatalf("expected old backup v%d to be pruned", removed)
 		}
 	}
 }

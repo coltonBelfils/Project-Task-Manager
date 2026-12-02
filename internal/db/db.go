@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
@@ -228,6 +229,11 @@ type migrationFile struct {
 
 // Migrate runs all embedded SQL migrations that have not yet been recorded in schema_migrations.
 func Migrate(conn *sql.DB) error {
+	return migrateTo(conn, 0)
+}
+
+// migrateTo applies pending migrations up to and including maxVersion (0 means all).
+func migrateTo(conn *sql.DB, maxVersion int) error {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
@@ -262,34 +268,103 @@ func Migrate(conn *sql.DB) error {
 	})
 
 	for _, m := range migrations {
-		// BEGIN IMMEDIATE (via _txlock) serializes concurrent first-run migrations across
-		// processes; the applied check happens inside the transaction so a second process
-		// skips a migration the first one just committed.
-		tx, err := conn.Begin()
+		if maxVersion > 0 && m.version > maxVersion {
+			break
+		}
+		if err := applyMigration(conn, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// foreignKeysOffMarker as the first line of a migration runs it with foreign_keys=OFF, which
+// SQLite requires to rebuild a table that other tables reference. PRAGMA foreign_keys is a
+// no-op inside a transaction, so it is switched on a pinned connection around the transaction,
+// and PRAGMA foreign_key_check must come back clean before the migration commits.
+const foreignKeysOffMarker = "-- ptm:foreign-keys-off"
+
+func applyMigration(conn *sql.DB, m migrationFile) (err error) {
+	ctx := context.Background()
+	c, err := conn.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration %s: acquire connection: %w", m.name, err)
+	}
+	defer c.Close()
+
+	fkOff := strings.HasPrefix(strings.TrimSpace(m.sql), foreignKeysOffMarker)
+	if fkOff {
+		if _, err := c.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+			return fmt.Errorf("migration %s: disable foreign keys: %w", m.name, err)
+		}
+		defer func() {
+			if _, onErr := c.ExecContext(ctx, `PRAGMA foreign_keys = ON`); onErr != nil && err == nil {
+				err = fmt.Errorf("migration %s: re-enable foreign keys: %w", m.name, onErr)
+			}
+		}()
+	}
+
+	// BEGIN IMMEDIATE (via _txlock) serializes concurrent first-run migrations across
+	// processes; the applied check happens inside the transaction so a second process
+	// skips a migration the first one just committed.
+	tx, err := c.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", m.name, err)
+	}
+	defer func() {
 		if err != nil {
-			return fmt.Errorf("begin migration %s: %w", m.name, err)
-		}
-		var exists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("check migration %d: %w", m.version, err)
 		}
-		if exists > 0 {
-			_ = tx.Rollback()
-			continue
+	}()
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
+		return fmt.Errorf("check migration %d: %w", m.version, err)
+	}
+	if exists > 0 {
+		return tx.Rollback()
+	}
+	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+		return fmt.Errorf("execute migration %s: %w", m.name, err)
+	}
+	if fkOff {
+		if err := foreignKeyCheckTx(ctx, tx); err != nil {
+			return fmt.Errorf("migration %s: %w", m.name, err)
 		}
-		if _, err := tx.Exec(m.sql); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("execute migration %s: %w", m.name, err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, now); err != nil {
+		return fmt.Errorf("record migration %s: %w", m.name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", m.name, err)
+	}
+	return nil
+}
+
+func foreignKeyCheckTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("foreign_key_check: %w", err)
+	}
+	defer rows.Close()
+	var problems []string
+	for rows.Next() {
+		var table, parent string
+		var rowid sql.NullInt64
+		var fkid int
+		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			return fmt.Errorf("foreign_key_check: %w", err)
 		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, m.version, now); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", m.name, err)
+		problems = append(problems, fmt.Sprintf("%s row %d -> %s", table, rowid.Int64, parent))
+		if len(problems) >= 10 {
+			break
 		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", m.name, err)
-		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("foreign key violations after migration: %s", strings.Join(problems, "; "))
 	}
 	return nil
 }

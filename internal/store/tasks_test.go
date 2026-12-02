@@ -18,7 +18,7 @@ func newTestStore(t *testing.T) *Store {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return New(conn)
+	return NewLocal(conn)
 }
 
 func TestMultiProjectAndCWDDetection(t *testing.T) {

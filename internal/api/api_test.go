@@ -47,7 +47,7 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	st := store.New(conn)
+	st := store.NewLocal(conn)
 
 	srv := NewServer(st, nil)
 	pollCtx, cancelPoll := context.WithCancel(context.Background())
@@ -153,7 +153,7 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer extConn.Close()
-	extStore := store.New(extConn)
+	extStore := store.NewLocal(extConn)
 	if _, err := extStore.CreateTask(context.Background(), store.CreateTaskInput{
 		ProjectKey: "LOW",
 		Title:      "External CLI task",

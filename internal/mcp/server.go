@@ -32,6 +32,9 @@ type Options struct {
 	ActorRole      model.OwnerRole
 	ActorName      string
 	Version        string
+	// NoWorkingDirFallback stops project auto-detection from falling back to the server
+	// process's working directory, which means nothing to a remote client.
+	NoWorkingDirFallback bool
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
@@ -377,7 +380,7 @@ func (s *Server) resolveProjectOptional(ctx context.Context, explicitProject, ex
 		return p
 	}
 	fallbackCWD := strings.TrimSpace(s.opts.DefaultCWD)
-	if fallbackCWD == "" {
+	if fallbackCWD == "" && !s.opts.NoWorkingDirFallback {
 		if wd, err := os.Getwd(); err == nil {
 			fallbackCWD = wd
 		}
@@ -480,6 +483,8 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 				model.ErrCodeValidation,
 				model.ErrCodeNotFound,
 				model.ErrCodeForbidden,
+				model.ErrCodeUnauthorized,
+				model.ErrCodeAccessDenied,
 				model.ErrCodeConflict,
 				model.ErrCodeCycle,
 				model.ErrCodeVersionMismatch,

@@ -236,7 +236,7 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 	actorRole, actorName := normalizeActor(in.ActorRole, in.ActorName)
 
 	var outKey string
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		var proj model.Project
 		var parentID any
 		var parentTask *model.Task
@@ -403,7 +403,7 @@ func normalizeInlineRefs(refs []InlineRefInput) ([]normalizedInlineRef, error) {
 	return out, nil
 }
 
-func upsertReferenceTx(ctx context.Context, tx *sql.Tx, fromID, toID int64, fromKey string, rt model.RelationType, note, now string) error {
+func upsertReferenceTx(ctx context.Context, tx *Tx, fromID, toID int64, fromKey string, rt model.RelationType, note, now string) error {
 	if fromID == toID {
 		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot reference itself", fromKey), "")
 	}
@@ -436,7 +436,7 @@ func validateTmpID(raw string, seen map[string]bool) (string, error) {
 	return tmpID, nil
 }
 
-func resolveSymbolicRefTx(ctx context.Context, tx *sql.Tx, projKey, ref string, tmpMap map[string]batchRefTarget) (int64, string, model.Status, error) {
+func resolveSymbolicRefTx(ctx context.Context, tx *Tx, projKey, ref string, tmpMap map[string]batchRefTarget) (int64, string, model.Status, error) {
 	trimmed := strings.TrimSpace(ref)
 	if strings.HasPrefix(trimmed, "@") {
 		sym := strings.TrimSpace(strings.TrimPrefix(trimmed, "@"))
@@ -461,7 +461,7 @@ func (s *Store) loadTasksByIDsOrdered(ctx context.Context, ids []int64) ([]model
 		return []model.Task{}, nil
 	}
 	var ordered []model.Task
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		placeholders := make([]string, len(ids))
 		args := make([]any, len(ids))
 		for i, id := range ids {
@@ -571,7 +571,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 	createdKeys := make([]string, len(items))
 	idMap := make(map[string]string)
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		proj, err := resolveProjectTx(ctx, tx, in.ProjectKey)
 		if err != nil {
 			return err
@@ -737,7 +737,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 // GetTask returns a task and its direct children, dependencies, dependents, references, and comments.
 func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.TaskDetail, error) {
 	var detail model.TaskDetail
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -802,9 +802,9 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 // ListTasks returns tasks matching the provided filter criteria.
 func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task, error) {
 	var out []model.Task
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		var where []string
-		var args []any
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := []string{ownedBy}
+		args := []any{tx.userID}
 
 		inferredParent := false
 		if !f.AllProjects {
@@ -926,7 +926,7 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 	}
 
 	var roots []*model.TaskNode
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		var tasks []model.Task
 		var rootParentID *int64
 
@@ -1039,7 +1039,7 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 	actorRole, actorName := normalizeActor(in.ActorRole, in.ActorName)
 	var updatedKey string
 
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1204,7 +1204,7 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale bool, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1293,7 +1293,7 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 	var res model.CompleteResult
 	var targetKey string
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1498,7 +1498,7 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1542,7 +1542,7 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1580,7 +1580,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 	var key string
 	var impacted []model.TaskRef
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1668,7 +1668,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1722,7 +1722,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade 
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var deletedKey string
 	var impacted []model.TaskRef
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1795,7 +1795,7 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -1937,7 +1937,7 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 	createdIDs := make([]int64, len(validated))
 	createdKeys := make([]string, len(validated))
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		parent, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -2107,16 +2107,16 @@ func (s *Store) AddComment(ctx context.Context, projectKey, ref, body string, au
 	roleStr, nameStr := normalizeActor(authorRole, authorName)
 	var out model.Comment
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-			VALUES (?, ?, ?, ?, ?)
-		`, t.ID, roleStr, nameStr, clean, now)
+			INSERT INTO task_comments(task_id, author_user_id, author_role, author_name, body, created_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, t.ID, tx.userID, roleStr, nameStr, clean, now)
 		if err != nil {
 			return err
 		}
@@ -2143,18 +2143,18 @@ func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects
 		limit = 50
 	}
 	var out []model.ActivityEvent
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		where := ""
-		var args []any
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := "WHERE" + ownedBy
+		args := []any{tx.userID}
 		if !allProjects {
 			p, err := resolveProjectTx(ctx, tx, projectKey)
 			if err != nil {
 				return err
 			}
-			where = "WHERE a.project_id = ?"
+			where += " AND a.project_id = ?"
 			args = append(args, p.ID)
 		} else {
-			where = "WHERE p.archived = 0"
+			where += " AND p.archived = 0"
 		}
 		args = append(args, limit)
 		rows, err := tx.QueryContext(ctx, `
@@ -2201,12 +2201,19 @@ func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects
 //   - Any child is 'in_progress' & parent is 'todo' => bubble up 'in_progress'
 //
 // Returns auto-completed keys and IDs.
-func syncAncestorsTx(ctx context.Context, tx *sql.Tx, startParentID *int64, actorRole, actorName string) ([]string, []int64, error) {
+func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRole, actorName string) ([]string, []int64, error) {
 	var autoKeys []string
 	var autoIDs []int64
 
 	curID := startParentID
+	seen := map[int64]bool{}
 	for curID != nil {
+		// Defense in depth: the parent graph is acyclic by construction (MoveTask and the
+		// ancestor checks refuse cycles), but never loop forever if that is ever violated.
+		if seen[*curID] {
+			return nil, nil, fmt.Errorf("store: parent cycle detected at task id %d", *curID)
+		}
+		seen[*curID] = true
 		var parent model.Task
 		var nextParent sql.NullInt64
 		var nu int
@@ -2298,11 +2305,11 @@ func syncAncestorsTx(ctx context.Context, tx *sql.Tx, startParentID *int64, acto
 	return autoKeys, autoIDs, nil
 }
 
-func maybeAutoCompleteTaskTx(ctx context.Context, tx *sql.Tx, taskID int64, actorRole, actorName string) ([]string, []int64, error) {
+func maybeAutoCompleteTaskTx(ctx context.Context, tx *Tx, taskID int64, actorRole, actorName string) ([]string, []int64, error) {
 	return syncAncestorsTx(ctx, tx, &taskID, actorRole, actorName)
 }
 
-func getDescendantIDsTx(ctx context.Context, tx *sql.Tx, rootID int64, includeTerminal bool) ([]int64, error) {
+func getDescendantIDsTx(ctx context.Context, tx *Tx, rootID int64, includeTerminal bool) ([]int64, error) {
 	q := `
 		WITH RECURSIVE desc_tree(id, status) AS (
 			SELECT id, status FROM tasks WHERE parent_id = ?
@@ -2330,7 +2337,7 @@ func getDescendantIDsTx(ctx context.Context, tx *sql.Tx, rootID int64, includeTe
 	return ids, rows.Err()
 }
 
-func loadDirectDependenciesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.TaskRef, error) {
+func loadDirectDependenciesTx(ctx context.Context, tx *Tx, taskID int64) ([]model.TaskRef, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty, d.resolution
 		FROM task_dependencies td
@@ -2360,7 +2367,7 @@ func loadDirectDependenciesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]
 	return out, rows.Err()
 }
 
-func loadDirectDependentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.TaskRef, error) {
+func loadDirectDependentsTx(ctx context.Context, tx *Tx, taskID int64) ([]model.TaskRef, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty, d.resolution
 		FROM task_dependencies td
@@ -2390,7 +2397,7 @@ func loadDirectDependentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]mo
 	return out, rows.Err()
 }
 
-func loadReferencesForTaskTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.Reference, []model.Reference, error) {
+func loadReferencesForTaskTx(ctx context.Context, tx *Tx, taskID int64) ([]model.Reference, []model.Reference, error) {
 	queryRefs := func(where string) ([]model.Reference, error) {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT f.key, f.title, f.status, t.key, t.title, t.status, r.relation_type, r.note, r.created_at
@@ -2429,7 +2436,7 @@ func loadReferencesForTaskTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]m
 	return refs, refBy, nil
 }
 
-func loadCommentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.Comment, error) {
+func loadCommentsTx(ctx context.Context, tx *Tx, taskID int64) ([]model.Comment, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, task_id, author_role, author_name, body, created_at
 		FROM task_comments
@@ -2453,7 +2460,7 @@ func loadCommentsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]model.Comm
 	return out, rows.Err()
 }
 
-func findNewlyUnblockedTx(ctx context.Context, tx *sql.Tx, completedIDs []int64) ([]model.TaskRef, error) {
+func findNewlyUnblockedTx(ctx context.Context, tx *Tx, completedIDs []int64) ([]model.TaskRef, error) {
 	if len(completedIDs) == 0 {
 		return nil, nil
 	}
@@ -2528,7 +2535,7 @@ func findNewlyUnblockedTx(ctx context.Context, tx *sql.Tx, completedIDs []int64)
 	return out, nil
 }
 
-func findImpactedDependentsForSetTx(ctx context.Context, tx *sql.Tx, rootSet []int64) ([]model.TaskRef, error) {
+func findImpactedDependentsForSetTx(ctx context.Context, tx *Tx, rootSet []int64) ([]model.TaskRef, error) {
 	if len(rootSet) == 0 {
 		return nil, nil
 	}
@@ -2572,7 +2579,7 @@ func findImpactedDependentsForSetTx(ctx context.Context, tx *sql.Tx, rootSet []i
 	return out, rows.Err()
 }
 
-func hasBlockedAncestorOrSelfTx(ctx context.Context, tx *sql.Tx, taskID int64) (bool, error) {
+func hasBlockedAncestorOrSelfTx(ctx context.Context, tx *Tx, taskID int64) (bool, error) {
 	cur := sql.NullInt64{Int64: taskID, Valid: true}
 	for cur.Valid {
 		var status string
@@ -2592,7 +2599,7 @@ func hasBlockedAncestorOrSelfTx(ctx context.Context, tx *sql.Tx, taskID int64) (
 	return false, nil
 }
 
-func validateSubtreeForCompletionTx(ctx context.Context, tx *sql.Tx, rootID int64, descIDs []int64, actorRole model.OwnerRole, ackStale bool) error {
+func validateSubtreeForCompletionTx(ctx context.Context, tx *Tx, rootID int64, descIDs []int64, actorRole model.OwnerRole, ackStale bool) error {
 	placeholders := make([]string, len(descIDs))
 	args := make([]any, len(descIDs))
 	subtreeSet := make(map[int64]bool, len(descIDs)+1)
@@ -2654,7 +2661,7 @@ func validateSubtreeForCompletionTx(ctx context.Context, tx *sql.Tx, rootID int6
 	return nil
 }
 
-func ensureNoUserOwnedInIDsTx(ctx context.Context, tx *sql.Tx, ids []int64, parentKey, action string) error {
+func ensureNoUserOwnedInIDsTx(ctx context.Context, tx *Tx, ids []int64, parentKey, action string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -2681,7 +2688,7 @@ func ensureNoUserOwnedInIDsTx(ctx context.Context, tx *sql.Tx, ids []int64, pare
 	)
 }
 
-func promoteOrphanedStaleOriginsTx(ctx context.Context, tx *sql.Tx, deletedIDs []int64) error {
+func promoteOrphanedStaleOriginsTx(ctx context.Context, tx *Tx, deletedIDs []int64) error {
 	if len(deletedIDs) == 0 {
 		return nil
 	}
@@ -2717,7 +2724,7 @@ func jsonRawOrString(s string) any {
 }
 
 // cancelledAncestorTx returns the key of the nearest cancelled ancestor, or "".
-func cancelledAncestorTx(ctx context.Context, tx *sql.Tx, parentID *int64) (string, error) {
+func cancelledAncestorTx(ctx context.Context, tx *Tx, parentID *int64) (string, error) {
 	cur := parentID
 	for cur != nil {
 		var key, st string
@@ -2742,7 +2749,7 @@ func cancelledAncestorTx(ctx context.Context, tx *sql.Tx, parentID *int64) (stri
 }
 
 // flagSubtreeTx flags rootID as needs_update ('direct') and its descendants as 'propagated'.
-func flagSubtreeTx(ctx context.Context, tx *sql.Tx, rootID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
+func flagSubtreeTx(ctx context.Context, tx *Tx, rootID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
 	root, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, rootID)
 	if err != nil {
 		return model.FlagUpdateResult{}, err

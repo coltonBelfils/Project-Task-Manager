@@ -115,6 +115,7 @@ CLI exit codes:
 - `3`: Not found (project or task key)
 - `4`: Conflict (dependency cycle, duplicate key, or `--expected-version` mismatch). Reopening a cancelled task is also rejected if it would bring back a cycle.
 - `5`: Workflow guardrail triggered (`GUARDRAIL_USER_TASK`, `GUARDRAIL_NEEDS_UPDATE`, `GUARDRAIL_COMPOSITE_TASK`, `GUARDRAIL_BLOCKED_TASK`)
+- `6`: Authentication or permission (`UNAUTHORIZED`: missing, invalid, revoked or expired API token, or a disabled user; `ACCESS_DENIED`: an admin-only action), from `ptm user` / `ptm token` and the HTTP server
 
 ---
 
@@ -127,7 +128,8 @@ CLI exit codes:
 - **Tools, resources & prompts**: All CLI workflows are available as `ptm_*` tools (`ptm_status`, `ptm_next`, `ptm_ready`, `ptm_tree` with `compact`/`max_depth`/`status`, `ptm_context`, `ptm_why_blocked`, `ptm_add`, `ptm_batch_add`, `ptm_split`, `ptm_start`, `ptm_done`, `ptm_batch_done`, `ptm_update`, `ptm_batch_update`, `ptm_resolve`, `ptm_flag_update`, etc.), alongside `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, and `ptm://task/{key}` resources, plus `ptm_session_start` and `ptm_guide` prompts.
 - **Reply sizes**: write tools reply with a short summary and side effects, and list tools return compact, paged results. See §8.
 - **Rebuilds**: After `make install`, refresh/restart `ptm` in your MCP host settings so the running `ptm mcp` process picks up the new binary.
-- **Remote (HTTP) servers**: `ptm mcp --http ADDR` (or the AWS Lambda deployment in `deploy/aws`) serves the same tools over MCP Streamable HTTP at `POST /mcp`, with bearer-token auth (`$PTM_MCP_TOKENS` / `--token-file`). The tools, guardrails and replies are identical. The server cannot see your filesystem, so `cwd` only resolves when it exactly matches a registered project path: on a hosted server, prefer passing `project`.
+- **Remote (HTTP) servers**: `ptm mcp --http ADDR` (or the AWS Lambda deployment in `deploy/aws`) serves the same tools over MCP Streamable HTTP at `POST /mcp`. The tools, guardrails and replies are identical. The server cannot see your filesystem, so `cwd` only resolves when it exactly matches a registered project path: on a hosted server, prefer passing `project`.
+- **Users and isolation**: every project belongs to one user, and a server shows each caller only their own projects. Remote requests authenticate with a per-user API token (`Authorization: Bearer ptm_...`; a bad token gets HTTP 401 `UNAUTHORIZED`). Another user's project or task is reported as `NOT_FOUND`, exactly like one that does not exist, and `all_projects` covers only your own. Two users can use the same project key, so a key names *your* project. Your actions are attributed to your user, and the actor name defaults to your handle. Locally, everything runs as the built-in `local` user. People (not agents) manage accounts with `ptm user` and `ptm token` (`--remote URL` for a hosted server). If a tool says a project you expect does not exist on a remote server, check which user your token belongs to (`ptm user me --remote URL`) rather than creating a duplicate.
 
 Example MCP client configuration (e.g., Antigravity `~/.gemini/config/mcp_config.json`; use the full path to `~/.local/bin/ptm` so GUI hosts find it reliably):
 
@@ -142,7 +144,7 @@ Example MCP client configuration (e.g., Antigravity `~/.gemini/config/mcp_config
 }
 ```
 
-Remote HTTP client configuration (the token comes from whoever deployed the server):
+Remote HTTP client configuration (a per-user token: `ptm token create`, or ask the server's admin):
 
 ```json
 {

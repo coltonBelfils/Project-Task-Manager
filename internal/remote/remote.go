@@ -1,22 +1,21 @@
-// Package remote serves ptm's MCP tools over HTTP for hosted deployments (ptm mcp --http,
-// AWS Lambda): bearer-token auth, an Origin allowlist, a health check, and admin endpoints to
-// download a snapshot of the database or replace it with an uploaded one.
+// Package remote serves ptm over HTTP for hosted deployments (ptm mcp --http, AWS Lambda).
+//
+// Every request except the health check authenticates with a per-user API token
+// ("Authorization: Bearer ptm_..."), checked against the database. The request then runs as
+// that user: MCP tools see only that user's projects, the /v1 account API applies the
+// account policy (see store.Accounts), and the database backup and restore endpoints are
+// admin only.
 package remote
 
 import (
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,53 +23,53 @@ import (
 
 	"ptm/internal/db"
 	"ptm/internal/mcp"
+	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
-const (
-	// MinTokenLength is the shortest bearer token New accepts.
-	MinTokenLength = 16
-	// MaxUploadBytes caps a compressed PUT /admin/db body. AWS Lambda Function URLs reject
-	// payloads above 6 MB anyway; SQLite files compress well, so this covers large databases.
-	MaxUploadBytes = 64 << 20
-	// MaxRestoredDBBytes caps the decompressed size of an uploaded database.
-	MaxRestoredDBBytes = 512 << 20
-)
+// Bootstrap names the first admin of a hosted deployment and the SHA-256 digest of their
+// token, so a new deployment is usable without a plaintext token stored anywhere on the
+// server. See store.Accounts.EnsureBootstrapAdmin.
+type Bootstrap struct {
+	Handle      string
+	TokenSHA256 string
+}
 
 // Config configures a remote App.
 type Config struct {
 	DBPath      string
 	JournalMode string
-	// Tokens are the accepted bearer tokens (several allow rotation). Required unless AllowNoAuth.
-	Tokens []string
-	// AllowNoAuth disables bearer auth: only for loopback-only listeners.
+	// Bootstrap, if set, is applied every time the database is opened.
+	Bootstrap *Bootstrap
+	// AllowNoAuth skips authentication and runs every request as the built-in local user:
+	// only for loopback-only listeners.
 	AllowNoAuth bool
 	// AllowedOrigins lists browser Origins allowed to call the server. Requests without an
 	// Origin header (CLIs, agents, server-side connectors) are always allowed.
 	AllowedOrigins []string
-	MCP            mcp.Options
-	// Logger receives one line per request; nil disables request logging.
+	// MCP is the template for each request's MCP server. An empty ActorName defaults to the
+	// authenticated user's handle.
+	MCP mcp.Options
+	// Logger receives one line per request and non-fatal errors; nil disables logging.
 	Logger *log.Logger
 }
 
 // App is the HTTP application. It owns the database connection and reopens it when the file
 // is replaced (by a restore here or on another instance sharing the same filesystem).
 type App struct {
-	cfg       Config
-	tokenSums [][sha256.Size]byte
+	cfg Config
 
-	mu     sync.RWMutex
-	conn   *sql.DB
-	srv    *mcp.Server
-	dbFile os.FileInfo
+	mu       sync.RWMutex
+	conn     *sql.DB
+	accounts *store.Accounts
+	dbFile   os.FileInfo
 }
 
-// ParseTokens splits a comma- or whitespace-separated token list, dropping empty entries.
-func ParseTokens(raw string) []string {
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
+// SplitList splits a comma- or whitespace-separated list, dropping empty entries.
+func SplitList(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\n' || r == '\t' || r == '\r'
 	})
-	return slices.DeleteFunc(fields, func(s string) bool { return s == "" })
 }
 
 // New validates cfg and opens the database.
@@ -78,22 +77,25 @@ func New(cfg Config) (*App, error) {
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return nil, errors.New("remote: DBPath is required")
 	}
-	if len(cfg.Tokens) == 0 && !cfg.AllowNoAuth {
-		return nil, errors.New("remote: at least one bearer token is required (set PTM_MCP_TOKENS)")
+	if b := cfg.Bootstrap; b != nil {
+		h, err := store.NormalizeHandle(b.Handle)
+		if err != nil {
+			return nil, fmt.Errorf("remote: bootstrap admin: %w", err)
+		}
+		sum := strings.ToLower(strings.TrimSpace(b.TokenSHA256))
+		if !store.ValidTokenHash(sum) {
+			return nil, errors.New("remote: the bootstrap token digest must be 64 hex characters (the SHA-256 of the token)")
+		}
+		cfg.Bootstrap = &Bootstrap{Handle: h, TokenSHA256: sum}
 	}
 	a := &App{cfg: cfg}
-	for _, tok := range cfg.Tokens {
-		if len(tok) < MinTokenLength {
-			return nil, fmt.Errorf("remote: bearer tokens must be at least %d characters", MinTokenLength)
-		}
-		a.tokenSums = append(a.tokenSums, sha256.Sum256([]byte(tok)))
-	}
 	if err := a.open(); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
 
+// open opens the database at DBPath and applies the bootstrap. The caller holds mu (or is New).
 func (a *App) open() error {
 	conn, err := db.OpenWithOptions(a.cfg.DBPath, db.Options{JournalMode: a.cfg.JournalMode})
 	if err != nil {
@@ -104,9 +106,22 @@ func (a *App) open() error {
 		_ = conn.Close()
 		return fmt.Errorf("stat database %s: %w", a.cfg.DBPath, err)
 	}
-	a.conn = conn
-	a.dbFile = info
-	a.srv = mcp.NewServer(store.New(conn), a.cfg.MCP)
+	accounts := store.NewAccounts(conn)
+	if err := applyBootstrap(context.Background(), accounts, a.cfg.Bootstrap); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	a.conn, a.accounts, a.dbFile = conn, accounts, info
+	return nil
+}
+
+func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap) error {
+	if b == nil {
+		return nil
+	}
+	if _, err := accounts.EnsureBootstrapAdmin(ctx, b.Handle, b.TokenSHA256); err != nil {
+		return fmt.Errorf("bootstrap admin %q: %w", b.Handle, err)
+	}
 	return nil
 }
 
@@ -125,19 +140,19 @@ func (a *App) Close() error {
 // refreshIfReplaced reopens the database when the file at DBPath is no longer the one this
 // App has open, so a warm instance never keeps serving a database another instance replaced.
 func (a *App) refreshIfReplaced() error {
-	info, err := os.Stat(a.cfg.DBPath)
-	if err != nil {
-		return fmt.Errorf("stat database: %w", err)
+	current := func() bool {
+		info, err := os.Stat(a.cfg.DBPath)
+		return err == nil && a.conn != nil && a.dbFile != nil && os.SameFile(info, a.dbFile)
 	}
 	a.mu.RLock()
-	same := a.dbFile != nil && os.SameFile(info, a.dbFile)
+	same := current()
 	a.mu.RUnlock()
 	if same {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if info2, err := os.Stat(a.cfg.DBPath); err == nil && a.dbFile != nil && os.SameFile(info2, a.dbFile) {
+	if current() {
 		return nil
 	}
 	if a.conn != nil {
@@ -149,222 +164,135 @@ func (a *App) refreshIfReplaced() error {
 
 // Handler returns the HTTP routes:
 //
-//	GET  /healthz   unauthenticated liveness check
-//	POST /mcp       MCP Streamable HTTP endpoint (auth)
-//	GET  /admin/db  gzip-compressed consistent snapshot of the database (auth)
-//	PUT  /admin/db  replace the database with a gzip-compressed SQLite file (auth;
-//	                ?replace=1 is required when the current database has projects)
+//	GET    /healthz                         liveness check (no auth)
+//	POST   /mcp                             MCP Streamable HTTP endpoint
+//	GET    /v1/me                           the authenticated user
+//	GET    /v1/users                        list users (admin)
+//	POST   /v1/users                        create a user (admin)
+//	GET    /v1/users/{user}                 show a user ("me" for yourself)
+//	PATCH  /v1/users/{user}                 update a user
+//	GET    /v1/users/{user}/tokens          list a user's tokens
+//	POST   /v1/users/{user}/tokens          create a token (the secret is returned once)
+//	DELETE /v1/users/{user}/tokens/{token}  revoke a token by ID or prefix
+//	GET    /v1/admin/db                     gzip snapshot of the whole database (admin)
+//	PUT    /v1/admin/db                     replace the whole database (admin; ?replace=1
+//	                                        when the current one has data)
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-	mux.Handle("/mcp", a.guard(http.HandlerFunc(a.serveMCP)))
-	mux.Handle("GET /admin/db", a.guard(http.HandlerFunc(a.serveBackup)))
-	mux.Handle("PUT /admin/db", a.guard(http.HandlerFunc(a.serveRestore)))
+	mux.Handle("/mcp", a.guard(false, a.serveMCP))
+	mux.Handle("GET /v1/me", a.guard(false, a.serveMe))
+	mux.Handle("GET /v1/users", a.guard(false, a.serveListUsers))
+	mux.Handle("POST /v1/users", a.guard(false, a.serveCreateUser))
+	mux.Handle("GET /v1/users/{user}", a.guard(false, a.serveGetUser))
+	mux.Handle("PATCH /v1/users/{user}", a.guard(false, a.serveUpdateUser))
+	mux.Handle("GET /v1/users/{user}/tokens", a.guard(false, a.serveListTokens))
+	mux.Handle("POST /v1/users/{user}/tokens", a.guard(false, a.serveCreateToken))
+	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(false, a.serveRevokeToken))
+	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
+	// Restore swaps the database file, so it takes the locks it needs itself.
+	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusNotFound, "not found: the MCP endpoint is POST /mcp")
+		writeError(w, model.NewAppError(model.ErrCodeNotFound,
+			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
 	})
 	return a.logRequests(mux)
 }
 
-func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
-	if err := a.refreshIfReplaced(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	a.srv.HTTPHandler().ServeHTTP(w, r)
+type principalKey struct{}
+
+// principal returns the user a guarded request runs as.
+func principal(ctx context.Context) model.User {
+	u, _ := ctx.Value(principalKey{}).(model.User)
+	return u
 }
 
-// guard enforces the Origin allowlist and bearer-token auth.
-func (a *App) guard(next http.Handler) http.Handler {
+// bearerToken extracts the token from "Authorization: Bearer <token>".
+func bearerToken(r *http.Request) string {
+	scheme, tok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(tok)
+}
+
+// guard enforces the Origin allowlist, makes sure the current database is open, and
+// authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
+// request uses the same database it authenticated against; an exclusive handler (the
+// restore) takes the locks it needs itself.
+func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
-			writeError(w, http.StatusForbidden, fmt.Sprintf("origin %q is not allowed", origin))
+			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
 			return
 		}
-		if !a.cfg.AllowNoAuth && !a.authorized(r) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="ptm"`)
-			writeError(w, http.StatusUnauthorized, "missing or invalid bearer token")
+		if err := a.refreshIfReplaced(); err != nil {
+			a.logf("database unavailable: %v", err)
+			writeJSON(w, http.StatusServiceUnavailable, errorBody(model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")))
 			return
 		}
-		next.ServeHTTP(w, r)
+		a.mu.RLock()
+		locked := true
+		defer func() {
+			if locked {
+				a.mu.RUnlock()
+			}
+		}()
+		user, err := a.authenticate(r)
+		if err != nil {
+			if isCode(err, model.ErrCodeUnauthorized) {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="ptm"`)
+			}
+			a.writeErr(w, err)
+			return
+		}
+		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
+			*who = user.Handle
+		}
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, user))
+		if exclusive {
+			a.mu.RUnlock()
+			locked = false
+		}
+		next(w, r)
 	})
 }
 
-func (a *App) authorized(r *http.Request) bool {
-	scheme, tok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return false
+func (a *App) authenticate(r *http.Request) (model.User, error) {
+	if a.cfg.AllowNoAuth {
+		return a.accounts.UserByID(r.Context(), store.LocalUserID)
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(tok)))
-	match := 0
-	for _, want := range a.tokenSums {
-		match |= subtle.ConstantTimeCompare(sum[:], want[:])
+	tok := bearerToken(r)
+	if tok == "" {
+		return model.User{}, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
+			`send "Authorization: Bearer ptm_..."`)
 	}
-	return match == 1
+	return a.accounts.Authenticate(r.Context(), tok)
 }
 
-func (a *App) serveBackup(w http.ResponseWriter, r *http.Request) {
-	if err := a.refreshIfReplaced(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
+// serveMCP runs the MCP request as the authenticated user, with a server scoped to them.
+func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
+	user := principal(r.Context())
+	opts := a.cfg.MCP
+	if strings.TrimSpace(opts.ActorName) == "" {
+		opts.ActorName = user.Handle
 	}
-	tmpDir, err := os.MkdirTemp("", "ptm-backup-")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer os.RemoveAll(tmpDir)
-	snap := filepath.Join(tmpDir, "ptm.db")
-
-	a.mu.RLock()
-	_, err = a.conn.ExecContext(r.Context(), `VACUUM INTO ?`, snap)
-	a.mu.RUnlock()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("snapshot database: %v", err))
-		return
-	}
-	f, err := os.Open(snap)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer f.Close()
-
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="ptm.db.gz"`)
-	w.WriteHeader(http.StatusOK)
-	zw := gzip.NewWriter(w)
-	if _, err := io.Copy(zw, f); err != nil {
-		return
-	}
-	_ = zw.Close()
+	opts.DefaultCWD = ""
+	opts.NoWorkingDirFallback = true
+	mcp.NewServer(store.ForUser(a.conn, user.ID), opts).HTTPHandler().ServeHTTP(w, r)
 }
 
-func (a *App) serveRestore(w http.ResponseWriter, r *http.Request) {
-	zr, err := gzip.NewReader(http.MaxBytesReader(w, r.Body, MaxUploadBytes))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("body must be a gzip-compressed SQLite database: %v", err))
-		return
-	}
-	defer zr.Close()
-
-	// Write next to the live database so the final rename is atomic on the same filesystem.
-	dir := filepath.Dir(a.cfg.DBPath)
-	tmp, err := os.CreateTemp(dir, ".ptm-restore-*.db")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		for _, p := range []string{tmpPath, tmpPath + "-wal", tmpPath + "-shm", tmpPath + "-journal"} {
-			_ = os.Remove(p)
-		}
-	}()
-	n, err := io.Copy(tmp, io.LimitReader(zr, MaxRestoredDBBytes+1))
-	closeErr := tmp.Close()
-	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload exceeds %d bytes", MaxUploadBytes))
-			return
-		}
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("read upload: %v", err))
-		return
-	}
-	if closeErr != nil {
-		writeError(w, http.StatusInternalServerError, closeErr.Error())
-		return
-	}
-	if n > MaxRestoredDBBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("database exceeds %d bytes", MaxRestoredDBBytes))
-		return
-	}
-
-	counts, err := validateUpload(r.Context(), tmpPath, a.cfg.JournalMode)
-	if err != nil {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
-		return
-	}
-
-	if err := a.refreshIfReplaced(); err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	var existing int
-	if err := a.conn.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM projects`).Scan(&existing); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing > 0 && r.URL.Query().Get("replace") != "1" {
-		writeError(w, http.StatusConflict, fmt.Sprintf("the hosted database already has %d project(s); retry with ?replace=1 to overwrite it (download a backup first with GET /admin/db)", existing))
-		return
-	}
-
-	_ = a.conn.Close()
-	a.conn = nil
-	if err := os.Rename(tmpPath, a.cfg.DBPath); err != nil {
-		openErr := a.open()
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("replace database: %v (reopen: %v)", err, openErr))
-		return
-	}
-	// Journal files belonged to the old database; a stale one must never be applied to the new file.
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		_ = os.Remove(a.cfg.DBPath + suffix)
-	}
-	if err := a.open(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "projects": counts.projects, "tasks": counts.tasks, "replaced_projects": existing})
+func isCode(err error, code string) bool {
+	var appErr *model.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
 }
 
-type dbCounts struct{ projects, tasks int }
-
-// validateUpload checks that path is an intact ptm database, then opens it with the normal
-// options so pending migrations run and the configured journal mode is applied before it goes live.
-func validateUpload(ctx context.Context, path, journalMode string) (dbCounts, error) {
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		return dbCounts{}, fmt.Errorf("open upload: %w", err)
+func (a *App) logf(format string, args ...any) {
+	if a.cfg.Logger != nil {
+		a.cfg.Logger.Printf(format, args...)
 	}
-	var integrity string
-	err = raw.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity)
-	if err != nil {
-		_ = raw.Close()
-		return dbCounts{}, fmt.Errorf("upload is not a readable SQLite database: %w", err)
-	}
-	if integrity != "ok" {
-		_ = raw.Close()
-		return dbCounts{}, fmt.Errorf("upload failed integrity_check: %s", integrity)
-	}
-	var tables int
-	err = raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'tasks', 'schema_migrations')`).Scan(&tables)
-	_ = raw.Close()
-	if err != nil {
-		return dbCounts{}, err
-	}
-	if tables != 3 {
-		return dbCounts{}, errors.New("upload is not a ptm database (missing projects, tasks or schema_migrations tables)")
-	}
-
-	conn, err := db.OpenWithOptions(path, db.Options{JournalMode: journalMode})
-	if err != nil {
-		return dbCounts{}, fmt.Errorf("migrate upload: %w", err)
-	}
-	defer conn.Close()
-	var c dbCounts
-	if err := conn.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM tasks)`).Scan(&c.projects, &c.tasks); err != nil {
-		return dbCounts{}, err
-	}
-	return c, nil
 }
 
 type statusRecorder struct {
@@ -377,24 +305,70 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// logWhoKey carries a slot that guard fills with the authenticated handle for the access log.
+type logWhoKey struct{}
+
 func (a *App) logRequests(next http.Handler) http.Handler {
 	if a.cfg.Logger == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		who := "-"
+		r = r.WithContext(context.WithValue(r.Context(), logWhoKey{}, &who))
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		a.cfg.Logger.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+		a.cfg.Logger.Printf("%s %s %d %s user=%s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond), who)
 	})
 }
 
+// writeJSON writes v as the response body.
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+// writeData writes the CLI-style success envelope {"ok": true, "data": ...}.
+func writeData(w http.ResponseWriter, status int, data any) {
+	writeJSON(w, status, map[string]any{"ok": true, "data": data})
+}
+
+func errorBody(appErr *model.AppError) map[string]any {
+	return map[string]any{"ok": false, "error": appErr}
+}
+
+// writeError writes the CLI-style error envelope with the HTTP status for err's code.
+// Errors that are not AppErrors are reported as a generic internal error.
+func writeError(w http.ResponseWriter, err error) {
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) {
+		appErr = model.NewAppError(model.ErrCodeGeneral, "internal error", "")
+	}
+	writeJSON(w, model.HTTPStatusFor(appErr), errorBody(appErr))
+}
+
+// writeErr is writeError that also logs internal errors, whose details are not returned.
+func (a *App) writeErr(w http.ResponseWriter, err error) {
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) {
+		a.logf("internal error: %v", err)
+	}
+	writeError(w, err)
+}
+
+// ActiveTokenCount returns how many unrevoked, unexpired tokens of enabled users exist, so
+// callers can warn when nobody could authenticate.
+func (a *App) ActiveTokenCount(ctx context.Context) (int, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var n int
+	err := a.conn.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.user_id
+		WHERE t.revoked_at IS NULL AND u.disabled_at IS NULL
+		  AND (t.expires_at IS NULL OR julianday(t.expires_at) > julianday('now'))`).Scan(&n)
+	return n, err
 }

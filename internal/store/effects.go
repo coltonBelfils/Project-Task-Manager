@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io/fs"
 	"os"
@@ -138,7 +137,7 @@ type effectsTaskState struct {
 
 type effectsSnapshot map[int64]effectsTaskState
 
-func snapshotForEffectsTx(ctx context.Context, tx *sql.Tx) (effectsSnapshot, error) {
+func snapshotForEffectsTx(ctx context.Context, tx *Tx) (effectsSnapshot, error) {
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return nil, err

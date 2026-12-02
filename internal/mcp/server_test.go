@@ -29,7 +29,7 @@ func newTestStore(t *testing.T) *store.Store {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return store.New(conn)
+	return store.NewLocal(conn)
 }
 
 type rpcEnvelope struct {

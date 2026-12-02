@@ -100,7 +100,7 @@ func (a *App) ensureStore() (*store.Store, error) {
 		return nil, err
 	}
 	a.conn = conn
-	a.store = store.New(conn)
+	a.store = store.NewLocal(conn)
 	return a.store, nil
 }
 
@@ -214,6 +214,8 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 		a.newInitAgentDocsCmd(),
 		a.newServeCmd(),
 		a.newMCPCmd(),
+		a.newUserCmd(),
+		a.newTokenCmd(),
 	)
 
 	// Map unknown command / flag errors to exit code 2 cleanly.

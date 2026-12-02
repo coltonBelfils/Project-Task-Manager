@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   ptm remote MCP server: a Go Lambda (arm64, provided.al2023) behind a Lambda Function URL, with
-  the SQLite database on EFS. Bearer-token auth happens in the app. Free-tier friendly: no NAT
+  the SQLite database on EFS. Multi-user: per-user API tokens are checked against the database,
+  and each user sees only their own projects. Free-tier friendly: no NAT
   gateway, no API Gateway, no Secrets Manager. Deploy with deploy/aws/ptm-aws.sh.
 
 Parameters:
@@ -11,11 +12,22 @@ Parameters:
   CodeKey:
     Type: String
     Description: S3 key of the Lambda zip (content-addressed, so a new build updates the function).
-  McpTokens:
+  BootstrapTokenSha256:
     Type: String
-    NoEcho: true
-    MinLength: 16
-    Description: Accepted bearer tokens, comma separated, at least 16 characters each.
+    AllowedPattern: "^[0-9a-f]{64}$"
+    ConstraintDescription: the lowercase SHA-256 hex digest of the bootstrap admin's API token
+    Description: >-
+      SHA-256 hex digest of the first admin's API token. On start the function creates that admin
+      if missing and registers the token. Only the digest is stored in AWS; ptm-aws.sh keeps the
+      token itself in deploy/aws/.state/.
+  BootstrapAdmin:
+    Type: String
+    Default: admin
+    AllowedPattern: "^[a-z][a-z0-9_-]{1,31}$"
+    ConstraintDescription: 2-32 characters, a lowercase letter then lowercase letters, digits, - or _
+    Description: >-
+      Handle of the bootstrap admin. Use "local" to give the token to the built-in local user, who
+      owns the projects in a database restored from a local single-user install.
   ReservedConcurrency:
     Type: Number
     Default: 1
@@ -228,7 +240,8 @@ Resources:
         Variables:
           PTM_DB: /mnt/ptm/ptm.db
           PTM_JOURNAL_MODE: delete
-          PTM_MCP_TOKENS: !Ref McpTokens
+          PTM_BOOTSTRAP_TOKEN_SHA256: !Ref BootstrapTokenSha256
+          PTM_BOOTSTRAP_ADMIN: !Ref BootstrapAdmin
           PTM_MCP_ALLOWED_ORIGINS: !Ref AllowedOrigins
           PTM_PROJECT: !Ref DefaultProject
           PTM_ACTOR: agent

@@ -15,7 +15,7 @@ import (
 func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var taskKey, depKey string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
@@ -75,7 +75,7 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, dependsOnRef string, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var taskKey, depKey string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
@@ -113,7 +113,7 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 	}
 
 	var root *model.DepTreeNode
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -180,7 +180,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var fromKey, toKey string
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
@@ -216,7 +216,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef string, relType model.RelationType, actorRole model.OwnerRole, actorName string) (string, string, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var fromKey, toKey string
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
@@ -258,7 +258,7 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 // included as a node with External set so the UI can draw and label it instead of dropping the edge.
 func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.GraphData, error) {
 	var data model.GraphData
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, projectKey)
 		if err != nil {
 			return err
@@ -350,13 +350,14 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 			}
 		}
 		if len(extKeys) > 0 {
-			args := make([]any, len(extKeys))
-			for i, k := range extKeys {
-				args[i] = k
+			// Task keys are unique per owner only, so the lookup must stay inside the owner.
+			args := []any{tx.userID}
+			for _, k := range extKeys {
+				args = append(args, k)
 			}
 			ext, err := queryTasksTx(ctx, tx, `
 				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE t.key IN (?`+strings.Repeat(",?", len(extKeys)-1)+`)
+				WHERE`+ownedBy+`AND t.key IN (?`+strings.Repeat(",?", len(extKeys)-1)+`)
 				ORDER BY p.key ASC, t.task_num ASC
 			`, args...)
 			if err != nil {

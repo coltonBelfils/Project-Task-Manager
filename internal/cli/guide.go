@@ -109,6 +109,7 @@ func (a *App) newSchemaCmd() *cobra.Command {
 					model.ExitNotFound:   "project or task not found",
 					model.ExitConflict:   "dependency cycle, duplicate key, or version conflict",
 					model.ExitGuardrail:  "workflow guardrail (user task, needs_update, composite parent, or blocked)",
+					model.ExitPermission: "authentication or permission (UNAUTHORIZED, ACCESS_DENIED)",
 				},
 			}
 			return a.printJSON(schema)

@@ -667,12 +667,15 @@ const (
 	ExitNotFound   = 3
 	ExitConflict   = 4
 	ExitGuardrail  = 5
+	ExitPermission = 6
 )
 
 const (
 	ErrCodeGeneral            = "INTERNAL_ERROR"
 	ErrCodeValidation         = "VALIDATION_ERROR"
 	ErrCodeNotFound           = "NOT_FOUND"
+	ErrCodeUnauthorized       = "UNAUTHORIZED"
+	ErrCodeAccessDenied       = "ACCESS_DENIED"
 	ErrCodeForbidden          = "FORBIDDEN"
 	ErrCodeConflict           = "CONFLICT"
 	ErrCodeCycle              = "DEPENDENCY_CYCLE"
@@ -718,6 +721,8 @@ func ExitCodeFor(err error) int {
 		return ExitConflict
 	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
 		return ExitGuardrail
+	case ErrCodeUnauthorized, ErrCodeAccessDenied:
+		return ExitPermission
 	default:
 		return ExitGeneral
 	}
@@ -740,6 +745,10 @@ func HTTPStatusFor(err error) int {
 		return http.StatusConflict
 	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
 		return http.StatusUnprocessableEntity
+	case ErrCodeUnauthorized:
+		return http.StatusUnauthorized
+	case ErrCodeAccessDenied:
+		return http.StatusForbidden
 	default:
 		return http.StatusInternalServerError
 	}

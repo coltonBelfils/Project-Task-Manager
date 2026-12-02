@@ -433,7 +433,7 @@ func TestConcurrentWritersAcrossConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	if _, err := New(first).CreateProject(context.Background(), CreateProjectInput{Key: "CC", Name: "C"}); err != nil {
+	if _, err := NewLocal(first).CreateProject(context.Background(), CreateProjectInput{Key: "CC", Name: "C"}); err != nil {
 		t.Fatal(err)
 	}
 	const writers, each = 6, 10
@@ -445,7 +445,7 @@ func TestConcurrentWritersAcrossConnections(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		st := New(conn)
+		st := NewLocal(conn)
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
@@ -461,7 +461,7 @@ func TestConcurrentWritersAcrossConnections(t *testing.T) {
 	for err := range errs {
 		t.Errorf("concurrent write failed: %v", err)
 	}
-	tasks, err := New(first).ListTasks(context.Background(), ListTasksFilter{ProjectKey: "CC"})
+	tasks, err := NewLocal(first).ListTasks(context.Background(), ListTasksFilter{ProjectKey: "CC"})
 	if err != nil {
 		t.Fatal(err)
 	}

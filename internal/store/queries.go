@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"sort"
 	"strconv"
@@ -27,11 +26,12 @@ type ReadyOptions struct {
 // GetReady returns unblocked todo leaf tasks ordered by downstream impact, priority, and sort order.
 func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, error) {
 	var out []model.Task
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		var where []string
 		var args []any
 
-		where = append(where, "t.status = 'todo'")
+		where = append(where, ownedBy, "t.status = 'todo'")
+		args = append(args, tx.userID)
 		var underSet map[int64]bool
 		if !opts.AllProjects {
 			if strings.TrimSpace(opts.ProjectKey) == "" && strings.TrimSpace(opts.UnderRef) != "" {
@@ -145,18 +145,18 @@ func sortTasksForWork(tasks []model.Task) {
 // GetUserQueue returns all open, unblocked user-owned tasks sorted by how many downstream tasks they unblock.
 func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects bool) ([]model.UserQueueItem, error) {
 	var out []model.UserQueueItem
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		var where string
-		var args []any
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := ownedBy + " AND t.owner_role = 'user' AND t.status IN ('todo', 'in_progress')"
+		args := []any{tx.userID}
 		if !allProjects {
 			p, err := resolveProjectTx(ctx, tx, projectKey)
 			if err != nil {
 				return err
 			}
-			where = "t.project_id = ? AND t.owner_role = 'user' AND t.status IN ('todo', 'in_progress')"
+			where += " AND t.project_id = ?"
 			args = append(args, p.ID)
 		} else {
-			where = "p.archived = 0 AND t.owner_role = 'user' AND t.status IN ('todo', 'in_progress')"
+			where += " AND p.archived = 0"
 		}
 
 		tasks, err := queryTasksTx(ctx, tx, `
@@ -353,7 +353,7 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 // GetContext returns a comprehensive single-call dossier for an AI agent about to work on a task.
 func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.ContextDossier, error) {
 	var dossier model.ContextDossier
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -376,7 +376,9 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		// Build ancestor chain from root -> immediate parent.
 		var ancestors []model.TaskRef
 		curParent := t.ParentID
-		for curParent != nil {
+		seenAncestor := map[int64]bool{}
+		for curParent != nil && !seenAncestor[*curParent] { // never loop on a corrupt cycle
+			seenAncestor[*curParent] = true
 			anc, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, *curParent)
 			if err != nil {
 				break
@@ -520,18 +522,18 @@ func (s *Store) SearchWithOptions(ctx context.Context, opts SearchOptions) ([]mo
 	projectKey, allProjects := opts.ProjectKey, opts.AllProjects
 
 	var out []model.Task
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		var projFilter string
-		var projArgs []any
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		projFilter := " AND" + ownedBy
+		projArgs := []any{tx.userID}
 		if !allProjects {
 			p, err := resolveProjectTx(ctx, tx, projectKey)
 			if err != nil {
 				return err
 			}
-			projFilter = " AND t.project_id = ?"
+			projFilter += " AND t.project_id = ?"
 			projArgs = append(projArgs, p.ID)
 		} else {
-			projFilter = " AND p.archived = 0"
+			projFilter += " AND p.archived = 0"
 		}
 
 		seen := make(map[int64]bool)
@@ -739,18 +741,18 @@ func buildSafeFTSQuery(q string, prefix bool) string {
 // Lint audits a project (or all projects) for structural or atomicity issues.
 func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) ([]model.LintIssue, error) {
 	issues := []model.LintIssue{}
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		var where string
-		var args []any
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := "WHERE" + ownedBy
+		args := []any{tx.userID}
 		if !allProjects {
 			p, err := resolveProjectTx(ctx, tx, projectKey)
 			if err != nil {
 				return err
 			}
-			where = "WHERE t.project_id = ?"
+			where += " AND t.project_id = ?"
 			args = append(args, p.ID)
 		} else {
-			where = "WHERE p.archived = 0"
+			where += " AND p.archived = 0"
 		}
 
 		tasks, err := queryTasksTx(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+where+` ORDER BY t.task_num ASC`, args...)

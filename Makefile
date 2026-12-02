@@ -2,7 +2,7 @@ BINARY := bin/ptm
 INSTALL_DIR ?= $(HOME)/.local/bin
 
 .PHONY: build build-lambda test test-unit test-integration test-fuzz test-cover vet install clean \
-	aws-deploy aws-seed aws-backup aws-info aws-destroy
+	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
 
 build:
 	go build -o $(BINARY) ./cmd/ptm
@@ -53,14 +53,22 @@ clean:
 aws-deploy:
 	deploy/aws/ptm-aws.sh deploy $(ARGS)
 
-aws-seed:
-	deploy/aws/ptm-aws.sh seed $(ARGS)
+aws-restore:
+	deploy/aws/ptm-aws.sh restore $(ARGS)
 
 aws-backup:
 	deploy/aws/ptm-aws.sh backup $(ARGS)
 
 aws-info:
 	deploy/aws/ptm-aws.sh info $(ARGS)
+
+# Manage hosted users and tokens as the deployment's admin, e.g.
+#   make aws-user ARGS="add alice"   make aws-token ARGS="create --user alice --name laptop"
+aws-user:
+	deploy/aws/ptm-aws.sh user $(ARGS)
+
+aws-token:
+	deploy/aws/ptm-aws.sh token $(ARGS)
 
 aws-destroy:
 	deploy/aws/ptm-aws.sh destroy $(ARGS)

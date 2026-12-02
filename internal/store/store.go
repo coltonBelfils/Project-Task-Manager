@@ -13,14 +13,47 @@ import (
 	"ptm/internal/model"
 )
 
-// Store encapsulates all SQLite-backed persistence and graph logic for ptm.
+// LocalUserID is the built-in `local` user created by migration 005. It is the identity of the
+// local CLI, stdio MCP server and web UI, and owns every project created before multi-user support.
+const LocalUserID int64 = 1
+
+// Store encapsulates all SQLite-backed persistence and graph logic for ptm, scoped to one
+// principal: every project and task it resolves, lists or creates belongs to that user. There
+// is no unscoped Store; account administration lives in Accounts.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	userID int64
 }
 
-// New creates a Store backed by the given SQLite connection.
-func New(db *sql.DB) *Store {
-	return &Store{db: db}
+// NewLocal returns a Store acting as the built-in local user.
+func NewLocal(db *sql.DB) *Store {
+	return &Store{db: db, userID: LocalUserID}
+}
+
+// ForUser returns a Store acting as (and scoped to) the given user.
+func ForUser(db *sql.DB, userID int64) *Store {
+	if userID <= 0 {
+		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
+	}
+	return &Store{db: db, userID: userID}
+}
+
+// UserID returns the principal this Store acts as.
+func (s *Store) UserID() int64 {
+	return s.userID
+}
+
+// Tx is a store transaction bound to the principal. Every resolver, listing and write inside
+// the store package receives a *Tx, so ownership scoping and attribution travel with the
+// transaction and cannot be skipped by a caller.
+type Tx struct {
+	*sql.Tx
+	userID int64
+}
+
+// UserID returns the principal the transaction acts as.
+func (tx *Tx) UserID() int64 {
+	return tx.userID
 }
 
 // DB returns the underlying *sql.DB handle.
@@ -53,13 +86,13 @@ func normalizeActor(role model.OwnerRole, name string) (string, string) {
 // withTx runs fn in a write transaction. The DSN sets _txlock=immediate, so the write lock
 // is taken at BEGIN and concurrent writers in other processes wait out busy_timeout instead
 // of failing with SQLITE_BUSY when a deferred read lock cannot be upgraded.
-func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+func (s *Store) withTx(ctx context.Context, fn func(*Tx) error) error {
 	return s.runTx(ctx, nil, fn)
 }
 
 // withReadTx runs fn in a deferred (read) transaction for a consistent snapshot without
 // taking the write lock.
-func (s *Store) withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
+func (s *Store) withReadTx(ctx context.Context, fn func(*Tx) error) error {
 	return s.runTx(ctx, &sql.TxOptions{ReadOnly: true}, fn)
 }
 
@@ -67,15 +100,19 @@ func (s *Store) withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
 // with that context join it instead of opening their own (see RunInTx).
 type sharedTxKey struct{}
 
-func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*sql.Tx) error) error {
-	if tx, ok := ctx.Value(sharedTxKey{}).(*sql.Tx); ok && tx != nil {
+func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*Tx) error) error {
+	if tx, ok := ctx.Value(sharedTxKey{}).(*Tx); ok && tx != nil {
 		// Join the caller's transaction; it owns commit and rollback.
+		if tx.userID != s.userID {
+			return fmt.Errorf("store: cannot join a transaction of user %d as user %d", tx.userID, s.userID)
+		}
 		return fn(tx)
 	}
-	tx, err := s.db.BeginTx(ctx, opts)
+	sqlTx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
+	tx := &Tx{Tx: sqlTx, userID: s.userID}
 	rec := effectsRecorderFrom(ctx)
 	var before effectsSnapshot
 	if rec != nil && opts == nil {
@@ -108,7 +145,7 @@ func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*sql.Tx)
 // passed to fn join that transaction, so a sequence of ordinary store calls (each with its own
 // guardrails) commits or rolls back as one unit.
 func (s *Store) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	return s.withTx(ctx, func(tx *Tx) error {
 		return fn(context.WithValue(ctx, sharedTxKey{}, tx))
 	})
 }
@@ -117,7 +154,7 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.Project, error) {
+func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Project, error) {
 	q := strings.TrimSpace(keyOrSlug)
 	if q == "" {
 		return model.Project{}, model.NewAppError(
@@ -132,10 +169,10 @@ func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
 		FROM projects
-		WHERE UPPER(key) = UPPER(?) OR LOWER(slug) = LOWER(?)
+		WHERE owner_id = ? AND (UPPER(key) = UPPER(?) OR LOWER(slug) = LOWER(?))
 		ORDER BY (UPPER(key) = UPPER(?)) DESC
 		LIMIT 1
-	`, q, q, q).Scan(
+	`, tx.userID, q, q, q).Scan(
 		&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &rootPath,
 		&p.NextTaskNum, &archived, &p.CreatedAt, &p.UpdatedAt,
 	)
@@ -159,7 +196,7 @@ func resolveProjectTx(ctx context.Context, tx *sql.Tx, keyOrSlug string) (model.
 func (s *Store) ResolveTaskRef(ctx context.Context, projectKey, ref string) (int64, string, error) {
 	var id int64
 	var key string
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -171,7 +208,7 @@ func (s *Store) ResolveTaskRef(ctx context.Context, projectKey, ref string) (int
 	return id, key, err
 }
 
-func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (model.Task, error) {
+func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.Task, error) {
 	raw := strings.TrimSpace(ref)
 	if raw == "" {
 		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "task reference is required", "Provide a task key such as LOW-12.")
@@ -204,9 +241,9 @@ func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (mod
 		JOIN projects p ON p.id = t.project_id
 		LEFT JOIN tasks par ON par.id = t.parent_id
 		LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
-		WHERE UPPER(t.key) = UPPER(?)
+		WHERE p.owner_id = ? AND UPPER(t.key) = UPPER(?)
 		LIMIT 1
-	`, canonicalKey)
+	`, tx.userID, canonicalKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Task{}, model.NewAppError(
 			model.ErrCodeNotFound,
@@ -228,6 +265,11 @@ const taskSelectCols = `
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
 `
+
+// ownedBy is the SQL predicate restricting projects (alias p) to the transaction's principal;
+// append tx.UserID() to the query arguments. Queries that start from an already-resolved
+// project id are scoped by that resolution and do not need it.
+const ownedBy = ` p.owner_id = ? `
 
 const taskFromJoins = `
 	FROM tasks t
@@ -280,12 +322,12 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	return t, nil
 }
 
-func scanTaskByQuery(ctx context.Context, tx *sql.Tx, query string, args ...any) (model.Task, error) {
+func scanTaskByQuery(ctx context.Context, tx *Tx, query string, args ...any) (model.Task, error) {
 	row := tx.QueryRowContext(ctx, query, args...)
 	return scanTask(row)
 }
 
-func queryTasksTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]model.Task, error) {
+func queryTasksTx(ctx context.Context, tx *Tx, query string, args ...any) ([]model.Task, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -306,7 +348,7 @@ func queryTasksTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([
 	return out, nil
 }
 
-func loadTagsForTasksTx(ctx context.Context, tx *sql.Tx, tasks []model.Task) error {
+func loadTagsForTasksTx(ctx context.Context, tx *Tx, tasks []model.Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
@@ -347,7 +389,7 @@ func loadTagsForTasksTx(ctx context.Context, tx *sql.Tx, tasks []model.Task) err
 	return rows.Err()
 }
 
-func setTaskTagsTx(ctx context.Context, tx *sql.Tx, projectID, taskID int64, rawTags []string) error {
+func setTaskTagsTx(ctx context.Context, tx *Tx, projectID, taskID int64, rawTags []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM task_tags WHERE task_id = ?`, taskID); err != nil {
 		return err
 	}
@@ -382,7 +424,7 @@ func setTaskTagsTx(ctx context.Context, tx *sql.Tx, projectID, taskID int64, raw
 	return nil
 }
 
-func logActivityTx(ctx context.Context, tx *sql.Tx, projectID int64, taskID *int64, actorRole, actorName, action string, payload any) error {
+func logActivityTx(ctx context.Context, tx *Tx, projectID int64, taskID *int64, actorRole, actorName, action string, payload any) error {
 	payloadJSON := "{}"
 	if payload != nil {
 		if b, err := json.Marshal(payload); err == nil {
@@ -394,9 +436,9 @@ func logActivityTx(ctx context.Context, tx *sql.Tx, projectID int64, taskID *int
 		tid = *taskID
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO activity_log(project_id, task_id, actor_role, actor_name, action, payload_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, projectID, tid, actorRole, actorName, action, payloadJSON, nowUTC())
+		INSERT INTO activity_log(project_id, task_id, user_id, actor_role, actor_name, action, payload_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, projectID, tid, tx.userID, actorRole, actorName, action, payloadJSON, nowUTC())
 	return err
 }
 

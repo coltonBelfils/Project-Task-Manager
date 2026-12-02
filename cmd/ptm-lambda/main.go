@@ -6,10 +6,15 @@
 //
 //	PTM_DB                   database path (default /mnt/ptm/ptm.db, the EFS mount)
 //	PTM_JOURNAL_MODE         SQLite journal mode (default delete: WAL does not work on EFS)
-//	PTM_MCP_TOKENS           accepted bearer tokens, comma separated (required)
+//	PTM_BOOTSTRAP_TOKEN_SHA256  SHA-256 hex digest of the first admin's API token; the admin
+//	                         and token are created on start if missing (see remote.Bootstrap)
+//	PTM_BOOTSTRAP_ADMIN      handle of that admin (default "admin")
 //	PTM_MCP_ALLOWED_ORIGINS  browser Origins allowed to call the server, comma separated
 //	PTM_PROJECT              default project key for tools called without project/cwd
-//	PTM_ACTOR, PTM_ACTOR_NAME  actor role (default agent) and display name
+//	PTM_ACTOR, PTM_ACTOR_NAME  actor role (default agent) and display name (default: the
+//	                         authenticated user's handle)
+//
+// Every request authenticates with a per-user API token stored (hashed) in the database.
 package main
 
 import (
@@ -39,9 +44,12 @@ func loadConfig(getenv func(string) string) (remote.Config, error) {
 	if journal == "" {
 		journal = "delete"
 	}
-	tokens := remote.ParseTokens(getenv("PTM_MCP_TOKENS"))
-	if len(tokens) == 0 {
-		return remote.Config{}, errors.New("PTM_MCP_TOKENS is not set: refusing to serve without authentication")
+	if getenv("PTM_MCP_TOKENS") != "" {
+		return remote.Config{}, errors.New("PTM_MCP_TOKENS is no longer supported: tokens are per user and stored in the database; set PTM_BOOTSTRAP_TOKEN_SHA256 instead")
+	}
+	bootstrap, err := remote.BootstrapFromEnv(getenv)
+	if err != nil {
+		return remote.Config{}, err
 	}
 	role, err := config.ParseActorRole(firstNonEmpty(getenv("PTM_ACTOR"), "agent"))
 	if err != nil {
@@ -50,8 +58,8 @@ func loadConfig(getenv func(string) string) (remote.Config, error) {
 	return remote.Config{
 		DBPath:         dbPath,
 		JournalMode:    journal,
-		Tokens:         tokens,
-		AllowedOrigins: remote.ParseTokens(getenv("PTM_MCP_ALLOWED_ORIGINS")),
+		Bootstrap:      bootstrap,
+		AllowedOrigins: remote.SplitList(getenv("PTM_MCP_ALLOWED_ORIGINS")),
 		MCP: mcp.Options{
 			DefaultProject: strings.TrimSpace(getenv("PTM_PROJECT")),
 			ActorRole:      role,

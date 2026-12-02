@@ -162,8 +162,8 @@ func (e *cliTestEnv) assertDBIntegrity(t *testing.T) {
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 4 {
-		t.Fatalf("expected 4 schema migrations, got %d", migCount)
+	if migCount != 5 {
+		t.Fatalf("expected 5 schema migrations, got %d", migCount)
 	}
 }
 
@@ -393,9 +393,19 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"stale",
 		"start",
 		"status",
+		"token", // token and user commands: accounts_test.go
+		"token create",
+		"token list",
+		"token revoke",
 		"tree",
 		"unblock",
 		"update",
+		"user",
+		"user add",
+		"user list",
+		"user me",
+		"user show",
+		"user update",
 		"user-queue",
 		"why-blocked",
 	}
@@ -467,7 +477,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

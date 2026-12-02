@@ -20,7 +20,7 @@ func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason str
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var out model.FlagUpdateResult
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		root, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -83,7 +83,7 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var out model.ClearUpdateResult
 
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -146,9 +146,9 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 
 		if strings.TrimSpace(note) != "" {
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-				VALUES (?, ?, ?, ?, ?)
-			`, t.ID, roleStr, nameStr, "Cleared needs_update: "+strings.TrimSpace(note), now); err != nil {
+				INSERT INTO task_comments(task_id, author_user_id, author_role, author_name, body, created_at)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`, t.ID, tx.userID, roleStr, nameStr, "Cleared needs_update: "+strings.TrimSpace(note), now); err != nil {
 				return err
 			}
 		}
@@ -172,11 +172,12 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 // ListStale returns all tasks flagged needs_update, grouped by their originating root task.
 func (s *Store) ListStale(ctx context.Context, projectKey string, allProjects, directOnly bool) ([]model.StaleGroup, error) {
 	var groups []model.StaleGroup
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		var where []string
 		var args []any
 
-		where = append(where, "t.needs_update = 1")
+		where = append(where, ownedBy, "t.needs_update = 1")
+		args = append(args, tx.userID)
 		if directOnly {
 			where = append(where, "t.needs_update_source = 'direct'")
 		}

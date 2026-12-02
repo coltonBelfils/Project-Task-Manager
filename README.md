@@ -5,14 +5,14 @@
 ## Key Features
 
 - **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 40 `ptm_*` tools (including atomic `ptm_batch_add` graph creation, `ptm_batch_done` / `ptm_batch_update` for many tasks at once, `ptm_why_blocked`, rich `ptm_split` subtasks, compact/depth-limited `ptm_tree`, and inline `refs`), resources, and prompts with full guardrails. Replies are kept small: write tools return a short summary plus side effects on other tasks (auto-completed or reopened parents, newly unblocked or blocked tasks), and list tools return compact, paged results (`verbose`, `compact: false`, `fields`, `limit`/`offset` when you need more). Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
-- **Remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP with bearer-token auth, and `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
+- **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
 - **Deferral without a forgotten-tasks bin**: postpone work by depending on a milestone, or by blocking it with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), after which it shows up in `ptm next` as due for review.
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_flag_update` / `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
-- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm_context` / `ptm context <id> --json`, and deterministic CLI exit codes (`0`–`5`).
+- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm_context` / `ptm context <id> --json`, and deterministic CLI exit codes (`0`–`6`).
 - **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite.
 - **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
@@ -42,13 +42,30 @@ Because your AI host spawns `ptm mcp` outside per-command terminal sandboxes, ag
 
 ### Remote MCP over HTTP (optional)
 
-`ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can use one shared database. Clients send `Authorization: Bearer <token>`; tokens come from `$PTM_MCP_TOKENS` or `--token-file` (comma/newline separated, ≥16 characters; generate one with `openssl rand -hex 32`). `--no-auth` is only accepted on loopback addresses, and `--allow-origin` allowlists browser Origins (requests without an `Origin` header are always allowed). The HTTP server also exposes `GET /healthz`, `GET /admin/db` (gzip snapshot of the database) and `PUT /admin/db` (replace it with a gzip upload; `?replace=1` is required when the database already has projects). Set `PTM_JOURNAL_MODE=delete` when the database lives on a network filesystem, where SQLite's WAL mode does not work.
+`ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can share one server.
+
+**Users, ownership and tokens.** A ptm database can hold many users. Every project belongs to exactly one user, and a user can see and change only their own projects. Keys, slugs and root paths are unique per user, so two users can both have a `PTM` project. Another user's project or task looks exactly like one that does not exist (`NOT_FOUND`). The database itself enforces that tasks, dependencies and references never cross owners. Clients authenticate with `Authorization: Bearer ptm_...`, a per-user API token checked against the database; only its SHA-256 digest is stored. Each request then runs as that user, and activity and comments record who did what (the actor name defaults to the user's handle). The built-in **`local`** user (an admin) owns everything created by the local CLI, the stdio MCP server and the web UI, so single-user setups work as before.
+
+```sh
+ptm user add alice --name "Alice"            # admins only
+ptm token create --user alice --name laptop  # prints the token once; store it safely
+ptm token create --name my-laptop            # a token for yourself ("local" on a local DB)
+ptm token list --user alice
+ptm token revoke ptm_1a2b3c4d --user alice   # by prefix or ID
+ptm user update alice --disable              # rejects all of alice's tokens at once
+```
+
+`ptm user` and `ptm token` act on the local database as `local` by default. With `--remote URL` (or `$PTM_REMOTE_URL`) and a token in `$PTM_REMOTE_TOKEN`, `$PTM_REMOTE_TOKEN_FILE` or `--token-file`, they manage a hosted server through its `/v1` API as that token's user. Admins can manage everyone. Other users can see themselves, rename themselves and manage their own tokens. Nobody can demote or disable themselves.
+
+A server needs at least one token before anyone can connect: create one with `ptm token create`, or start it with `PTM_BOOTSTRAP_TOKEN_SHA256=<sha256 of a ptm_ token>` (and optionally `PTM_BOOTSTRAP_ADMIN=<handle>`, default `admin`) to create a first admin without storing a plaintext token on the server. `--no-auth` runs every request as `local` and is only accepted on loopback addresses. `--allow-origin` allowlists browser Origins (requests without an `Origin` header are always allowed). Set `PTM_JOURNAL_MODE=delete` when the database lives on a network filesystem, where SQLite's WAL mode does not work.
+
+HTTP endpoints: `GET /healthz`; `POST /mcp`; `GET /v1/me`; `GET|POST /v1/users`; `GET|PATCH /v1/users/{user}`; `GET|POST /v1/users/{user}/tokens`; `DELETE /v1/users/{user}/tokens/{id-or-prefix}` (`me` works wherever a user is expected); and, for admins only, `GET /v1/admin/db` (gzip snapshot of the whole database) and `PUT /v1/admin/db` (replace it with a gzip upload; `?replace=1` is required when it has projects or other users). JSON responses use the CLI envelope `{"ok": ..., "data" | "error": ...}`.
 
 ```bash
 claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authorization: Bearer $(cat ~/.config/ptm/token)"
 ```
 
-**Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-seed` uploads your local database, and `make aws-backup` downloads a snapshot. See [deploy/aws/README.md](deploy/aws/README.md).
+**Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-user` and `make aws-token` manage users and tokens, `make aws-backup` downloads a snapshot, and `make aws-restore` replaces the hosted database with a local one. See [deploy/aws/README.md](deploy/aws/README.md).
 
 ## CLI Quickstart & Web UI
 
@@ -105,4 +122,4 @@ ptm init-agent-docs --format agents-md
 ptm init-agent-docs --format skill
 ```
 
-Run `ptm guide` (or call `ptm_guide` via MCP) or `ptm schema` anytime for the full contract and CLI exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail).
+Run `ptm guide` (or call `ptm_guide` via MCP) or `ptm schema` anytime for the full contract and CLI exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail, `6`=authentication or permission: `UNAUTHORIZED` / `ACCESS_DENIED`).

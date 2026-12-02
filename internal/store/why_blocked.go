@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 
@@ -17,7 +16,7 @@ const maxRootBlockers = 25
 // means waiting for all of its open descendants, so the walk descends into those.
 func (s *Store) WhyBlocked(ctx context.Context, projectKey, ref string) (model.BlockExplanation, error) {
 	var out model.BlockExplanation
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err

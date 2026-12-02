@@ -18,7 +18,7 @@ func newTestAPI(t *testing.T) (*httptest.Server, *store.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	st := store.New(conn)
+	st := store.NewLocal(conn)
 	ts := httptest.NewServer(NewServer(st, nil).Handler())
 	t.Cleanup(ts.Close)
 	return ts, st

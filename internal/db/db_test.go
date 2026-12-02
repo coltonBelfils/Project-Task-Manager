@@ -51,8 +51,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("expected 4 migrations applied, got %d", count)
+	if count != 5 {
+		t.Fatalf("expected 5 migrations applied, got %d", count)
 	}
 }
 
@@ -65,7 +65,7 @@ func TestDifficultyColumnConstraint(t *testing.T) {
 	defer conn.Close()
 
 	now := "2026-11-28T00:00:00Z"
-	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('LOW', 'lowlight', 'Lowlight', ?, ?)`, now, now); err != nil {
+	if _, err := conn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'LOW', 'lowlight', 'Lowlight', ?, ?)`, now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(`
@@ -97,7 +97,7 @@ func TestFTS5TriggersSync(t *testing.T) {
 	defer conn.Close()
 
 	now := "2026-11-28T00:00:00Z"
-	_, err = conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('LOW', 'lowlight', 'Lowlight', ?, ?)`, now, now)
+	_, err = conn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'LOW', 'lowlight', 'Lowlight', ?, ?)`, now, now)
 	if err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestInvalidationRulesTableConstraints(t *testing.T) {
 	defer conn.Close()
 
 	now := "2026-11-30T00:00:00Z"
-	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('PTM', 'ptm', 'PTM', ?, ?)`, now, now); err != nil {
+	if _, err := conn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'PTM', 'ptm', 'PTM', ?, ?)`, now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(`
@@ -206,9 +206,14 @@ type fakeFileInfo struct {
 	isDir bool
 }
 
-func (f fakeFileInfo) Name() string       { return f.name }
-func (f fakeFileInfo) Size() int64        { return 0 }
-func (f fakeFileInfo) Mode() fs.FileMode  { if f.isDir { return fs.ModeDir | 0o755 }; return 0o644 }
+func (f fakeFileInfo) Name() string { return f.name }
+func (f fakeFileInfo) Size() int64  { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode {
+	if f.isDir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o644
+}
 func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
 func (f fakeFileInfo) IsDir() bool        { return f.isDir }
 func (f fakeFileInfo) Sys() any           { return nil }
@@ -451,7 +456,7 @@ func TestOpenSwitchesExistingWALDatabaseToDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('SW', 'sw', 'Switch', 'now', 'now')`); err != nil {
+	if _, err := conn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'SW', 'sw', 'Switch', 'now', 'now')`); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.Close()

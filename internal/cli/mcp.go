@@ -18,7 +18,7 @@ import (
 )
 
 func (a *App) newMCPCmd() *cobra.Command {
-	var cwdFlag, httpAddr, tokenFile string
+	var cwdFlag, httpAddr string
 	var allowOrigins []string
 	var noAuth bool
 
@@ -32,14 +32,17 @@ Respects global --db ($PTM_DB), -p/--project, --actor ($PTM_ACTOR), --actor-name
 and --cwd for default project auto-detection. Writes strictly JSON-RPC frames to stdout.
 
 With --http ADDR it serves the MCP Streamable HTTP transport at POST /mcp instead (stateless,
-JSON responses), plus GET /healthz and the GET/PUT /admin/db backup and restore endpoints. Clients
-authenticate with "Authorization: Bearer <token>"; tokens come from $PTM_MCP_TOKENS or --token-file
-(comma or newline separated, at least 16 characters each). --no-auth is only allowed on a loopback
-address. $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesystem.`,
+JSON responses), plus GET /healthz, the /v1 account API and the admin-only GET/PUT /v1/admin/db
+backup and restore endpoints. Every request authenticates with "Authorization: Bearer <token>"
+using a per-user API token from the database (create one with ` + "`ptm token create`" + `) and runs
+as that user, seeing only that user's projects. $PTM_BOOTSTRAP_TOKEN_SHA256 (and optionally
+$PTM_BOOTSTRAP_ADMIN, default "admin") creates a first admin holding the token with that SHA-256
+digest. --no-auth runs every request as the local user and is only allowed on a loopback address.
+$PTM_JOURNAL_MODE=delete is required when the database lives on a network filesystem.`,
 		Example: `  ptm mcp
   ptm mcp --cwd ~/Developer/Lowlight
   ptm --db ~/.local/share/ptm/ptm.db mcp -p LOW
-  PTM_MCP_TOKENS=$(cat ~/.config/ptm/token) ptm mcp --http 127.0.0.1:8788
+  ptm token create --name laptop && ptm mcp --http 127.0.0.1:8788
   ptm mcp --http 127.0.0.1:8788 --no-auth`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -58,8 +61,8 @@ address. $PTM_JOURNAL_MODE=delete is required when the database lives on a netwo
 			}
 
 			if httpAddr == "" {
-				if noAuth || tokenFile != "" || len(allowOrigins) > 0 {
-					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --token-file and --allow-origin require --http", "")
+				if noAuth || len(allowOrigins) > 0 {
+					return model.NewAppError(model.ErrCodeValidation, "--no-auth and --allow-origin require --http", "")
 				}
 				st, err := a.ensureStore()
 				if err != nil {
@@ -72,23 +75,21 @@ address. $PTM_JOURNAL_MODE=delete is required when the database lives on a netwo
 				return mcp.NewServer(st, opts).Serve(ctx, in, a.Out)
 			}
 
-			tokens := remote.ParseTokens(os.Getenv("PTM_MCP_TOKENS"))
-			if tokenFile != "" {
-				b, err := os.ReadFile(tokenFile)
-				if err != nil {
-					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("read --token-file: %v", err), "")
-				}
-				tokens = append(tokens, remote.ParseTokens(string(b))...)
+			if os.Getenv("PTM_MCP_TOKENS") != "" {
+				return model.NewAppError(model.ErrCodeValidation, "$PTM_MCP_TOKENS is no longer supported",
+					"Tokens are per user and stored in the database: unset it and create one with `ptm token create`.")
+			}
+			bootstrap, err := remote.BootstrapFromEnv(os.Getenv)
+			if err != nil {
+				return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
 			}
 			if noAuth {
-				if len(tokens) > 0 {
-					return model.NewAppError(model.ErrCodeValidation, "--no-auth conflicts with configured tokens", "Unset $PTM_MCP_TOKENS or drop --token-file.")
+				if bootstrap != nil {
+					return model.NewAppError(model.ErrCodeValidation, "--no-auth conflicts with $PTM_BOOTSTRAP_TOKEN_SHA256", "")
 				}
 				if !remote.IsLoopbackAddr(httpAddr) {
-					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("--no-auth is only allowed on a loopback address, not %q", httpAddr), "Bind 127.0.0.1:<port>, or configure a bearer token.")
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("--no-auth is only allowed on a loopback address, not %q", httpAddr), "Bind 127.0.0.1:<port>, or use API tokens.")
 				}
-			} else if len(tokens) == 0 {
-				return model.NewAppError(model.ErrCodeValidation, "--http requires a bearer token", "Set $PTM_MCP_TOKENS or --token-file (generate one with `openssl rand -hex 32`), or pass --no-auth on a loopback address.")
 			}
 
 			dbPath, err := config.ResolveDBPath(a.DBPathFlag)
@@ -98,7 +99,7 @@ address. $PTM_JOURNAL_MODE=delete is required when the database lives on a netwo
 			app, err := remote.New(remote.Config{
 				DBPath:         dbPath,
 				JournalMode:    config.ResolveJournalMode(),
-				Tokens:         tokens,
+				Bootstrap:      bootstrap,
 				AllowNoAuth:    noAuth,
 				AllowedOrigins: allowOrigins,
 				MCP:            opts,
@@ -113,9 +114,11 @@ address. $PTM_JOURNAL_MODE=delete is required when the database lives on a netwo
 			if err != nil {
 				return model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("listen on %s: %v", httpAddr, err), "")
 			}
-			authNote := "bearer token required"
+			authNote := "per-user API tokens"
 			if noAuth {
-				authNote = "NO AUTH (loopback only)"
+				authNote = "NO AUTH: every request runs as the local user (loopback only)"
+			} else if n, err := app.ActiveTokenCount(ctx); err == nil && n == 0 {
+				fmt.Fprintln(a.ErrOut, "ptm mcp: warning: no active API tokens yet, so every request will be rejected; create one with `ptm token create`")
 			}
 			fmt.Fprintf(a.ErrOut, "ptm MCP server listening on http://%s/mcp (%s, db %s)\n", displayAddr(ln.Addr()), authNote, dbPath)
 			return remote.Serve(ctx, ln, app.Handler())
@@ -124,9 +127,8 @@ address. $PTM_JOURNAL_MODE=delete is required when the database lives on a netwo
 
 	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Default workspace directory for project auto-detection")
 	cmd.Flags().StringVar(&httpAddr, "http", "", "Serve MCP over HTTP on this address (e.g. 127.0.0.1:8788) instead of stdio")
-	cmd.Flags().StringVar(&tokenFile, "token-file", "", "File with accepted bearer tokens (adds to $PTM_MCP_TOKENS)")
 	cmd.Flags().StringSliceVar(&allowOrigins, "allow-origin", nil, "Browser Origin allowed to call the HTTP server (repeatable)")
-	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Disable bearer auth for --http (loopback addresses only)")
+	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Skip auth for --http and act as the local user (loopback addresses only)")
 	return cmd
 }
 

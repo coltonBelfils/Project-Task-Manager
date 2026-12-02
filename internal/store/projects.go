@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -63,12 +62,12 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 	}
 
 	var out model.Project
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO projects(key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
-		`, key, slug, name, strings.TrimSpace(in.Description), rootPath, now, now)
+			INSERT INTO projects(owner_id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+		`, tx.userID, key, slug, name, strings.TrimSpace(in.Description), rootPath, now, now)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
 				return projectConflictError(ctx, tx, key, slug, canonRoot)
@@ -103,7 +102,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 // GetProject retrieves a project by key or slug, along with summary counters.
 func (s *Store) GetProject(ctx context.Context, keyOrSlug string) (model.ProjectSummary, error) {
 	var out model.ProjectSummary
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
 			return err
@@ -121,17 +120,17 @@ func (s *Store) GetProject(ctx context.Context, keyOrSlug string) (model.Project
 // ListProjects returns all projects (optionally including archived ones) with task health counters.
 func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model.ProjectSummary, error) {
 	var out []model.ProjectSummary
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
-		where := "WHERE archived = 0"
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := "WHERE owner_id = ? AND archived = 0"
 		if includeArchived {
-			where = ""
+			where = "WHERE owner_id = ?"
 		}
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
 			FROM projects
 			`+where+`
 			ORDER BY archived ASC, name ASC
-		`)
+		`, tx.userID)
 		if err != nil {
 			return err
 		}
@@ -169,7 +168,7 @@ func (s *Store) ListProjects(ctx context.Context, includeArchived bool) ([]model
 	return out, err
 }
 
-func summarizeProjectTx(ctx context.Context, tx *sql.Tx, p model.Project) (model.ProjectSummary, error) {
+func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.ProjectSummary, error) {
 	tasks, err := queryTasksTx(ctx, tx, `
 		SELECT `+taskSelectCols+taskFromJoins+`
 		WHERE t.project_id = ?
@@ -233,7 +232,7 @@ func summarizeProjectTx(ctx context.Context, tx *sql.Tx, p model.Project) (model
 // UpdateProject updates mutable metadata on a project.
 func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdateProjectInput) (model.Project, error) {
 	var out model.Project
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
 			return err
@@ -307,12 +306,12 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 // DetectProject resolves the active project for a given working directory.
 func (s *Store) DetectProject(ctx context.Context, cwd string) (*model.Project, error) {
 	var projects []model.Project
-	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
 			FROM projects
-			WHERE archived = 0
-		`)
+			WHERE owner_id = ? AND archived = 0
+		`, tx.userID)
 		if err != nil {
 			return err
 		}
@@ -341,48 +340,53 @@ func (s *Store) DetectProject(ctx context.Context, cwd string) (*model.Project, 
 
 // ListProjectsRaw returns non-archived projects without summary counts (fast path for CWD detection).
 func (s *Store) ListProjectsRaw(ctx context.Context) ([]model.Project, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
-		FROM projects
-		WHERE archived = 0
-		ORDER BY name ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	var out []model.Project
-	for rows.Next() {
-		var p model.Project
-		var rootPath sql.NullString
-		var archived int
-		if err := rows.Scan(
-			&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &rootPath,
-			&p.NextTaskNum, &archived, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, err
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at
+			FROM projects
+			WHERE owner_id = ? AND archived = 0
+			ORDER BY name ASC
+		`, tx.userID)
+		if err != nil {
+			return err
 		}
-		p.RootPath = rootPath.String
-		p.Archived = archived != 0
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	return out, nil
+		defer rows.Close()
+		for rows.Next() {
+			var p model.Project
+			var rootPath sql.NullString
+			var archived int
+			if err := rows.Scan(
+				&p.ID, &p.Key, &p.Slug, &p.Name, &p.Description, &rootPath,
+				&p.NextTaskNum, &archived, &p.CreatedAt, &p.UpdatedAt,
+			); err != nil {
+				return err
+			}
+			p.RootPath = rootPath.String
+			p.Archived = archived != 0
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // projectConflictError names the existing project that already holds the key, slug or
 // root_path, including whether it is archived (archived projects keep their root_path).
-func projectConflictError(ctx context.Context, tx *sql.Tx, key, slug, root string) error {
+func projectConflictError(ctx context.Context, tx *Tx, key, slug, root string) error {
 	var otherKey, field string
 	var archived int
-	checks := []struct{ col, val string }{{"key", key}, {"slug", slug}, {"root_path", root}}
+	// Uniqueness is per owner and case-insensitive for key and slug (see migration 005).
+	checks := []struct{ col, expr, val string }{
+		{"key", "UPPER(key) = UPPER(?)", key},
+		{"slug", "LOWER(slug) = LOWER(?)", slug},
+		{"root_path", "root_path = ?", root},
+	}
 	for _, c := range checks {
 		if c.val == "" {
 			continue
 		}
-		err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE `+c.col+` = ? LIMIT 1`, c.val).Scan(&otherKey, &archived)
+		err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE owner_id = ? AND `+c.expr+` LIMIT 1`, tx.userID, c.val).Scan(&otherKey, &archived)
 		if err == nil {
 			field = c.col
 			break

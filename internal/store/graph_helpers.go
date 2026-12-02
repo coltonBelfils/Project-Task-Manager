@@ -24,11 +24,16 @@ type lightTask struct {
 	resolution  string
 }
 
-func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, map[int64][]int64, map[int64][]int64, map[int64][]int64, error) {
+// loadAllTasksLightTx loads the principal's whole task graph (every project they own). Parents,
+// dependencies and references never cross owners (enforced by triggers), so this graph is
+// closed: graph walks over it cannot reach or reveal another user's tasks.
+func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[int64][]int64, map[int64][]int64, map[int64][]int64, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, key, title, status, owner_role, kind, priority, difficulty, parent_id, needs_update, resolution
-		FROM tasks
-	`)
+		SELECT t.id, t.key, t.title, t.status, t.owner_role, t.kind, t.priority, t.difficulty, t.parent_id, t.needs_update, t.resolution
+		FROM tasks t
+		JOIN projects p ON p.id = t.project_id
+		WHERE p.owner_id = ?
+	`, tx.userID)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -64,7 +69,13 @@ func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, 
 
 	depsOf := make(map[int64][]int64)       // task_id -> []depends_on_id
 	dependentsOf := make(map[int64][]int64) // depends_on_id -> []task_id
-	depRows, err := tx.QueryContext(ctx, `SELECT task_id, depends_on_id FROM task_dependencies`)
+	depRows, err := tx.QueryContext(ctx, `
+		SELECT td.task_id, td.depends_on_id
+		FROM task_dependencies td
+		JOIN tasks t ON t.id = td.task_id
+		JOIN projects p ON p.id = t.project_id
+		WHERE p.owner_id = ?
+	`, tx.userID)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -86,7 +97,7 @@ func loadAllTasksLightTx(ctx context.Context, tx *sql.Tx) (map[int64]lightTask, 
 
 // computeEffectiveStatesTx populates IsLeaf, ChildrenTotal/Done/Open, BlockingDeps,
 // EffectiveState, and UnblocksCount for every task in the slice.
-func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Task) error {
+func computeEffectiveStatesTx(ctx context.Context, tx *Tx, tasks []model.Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
@@ -158,7 +169,7 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 				}
 				blockers = append(blockers, ref)
 			}
-			if cur.parentID == nil {
+			if cur.parentID == nil || depth > len(byID) { // depth bound: never loop on a corrupt cycle
 				break
 			}
 			curID = *cur.parentID
@@ -333,7 +344,7 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 // waits-for graph:
 //   - For every parent/child (p, c): p waits on c (p -> c)
 //   - For every dependency (u depends_on v) and every x in {u} U descendants(u): x waits on v (x -> v)
-func validateCombinedGraphTx(ctx context.Context, tx *sql.Tx, proposedDep *[2]int64, proposedReparent *[2]int64) error {
+func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64, proposedReparent *[2]int64) error {
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return err
@@ -427,7 +438,7 @@ func validateCombinedGraphTx(ctx context.Context, tx *sql.Tx, proposedDep *[2]in
 
 // validateReopenTx checks that reopening a cancelled/done task does not bring back a
 // cycle that was ignored while the task was cancelled. Call it after the status update.
-func validateReopenTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
+func validateReopenTx(ctx context.Context, tx *Tx, taskID int64) error {
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return err
@@ -440,7 +451,7 @@ func validateReopenTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
 }
 
 // validateBatchGraphTx validates parent-child links and dependency edges after batch inserts/updates in tx.
-func validateBatchGraphTx(ctx context.Context, tx *sql.Tx, touchedIDs []int64, newDeps [][2]int64) error {
+func validateBatchGraphTx(ctx context.Context, tx *Tx, touchedIDs []int64, newDeps [][2]int64) error {
 	if len(touchedIDs) == 0 && len(newDeps) == 0 {
 		return nil
 	}
@@ -580,7 +591,7 @@ func findCycleThrough(adj map[int64][]int64, starts []int64, byID map[int64]ligh
 }
 
 // findAnyCycleTx reports any cycle in the whole waits-for graph (used by lint).
-func findAnyCycleTx(ctx context.Context, tx *sql.Tx) ([]string, error) {
+func findAnyCycleTx(ctx context.Context, tx *Tx) ([]string, error) {
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return nil, err

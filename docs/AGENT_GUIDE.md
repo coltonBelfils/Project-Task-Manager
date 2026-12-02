@@ -151,6 +151,9 @@ ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --acc
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
+ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
+ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
+ptm setup codex                         # install skill, MCP config, AGENTS.md
 ```
 
 Exit codes:
@@ -169,3 +172,4 @@ Exit codes:
 - `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token.
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
+- Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.

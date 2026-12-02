@@ -1,0 +1,288 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ptm/internal/db"
+	"ptm/internal/mcp"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+func TestSetupClaudeIdempotentAndPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "unused.db")
+
+	// Pre-populate .mcp.json, .claude/settings.json, and AGENTS.md.
+	if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), []byte(`{"mcpServers":{"other":{"command":"echo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude", "settings.json"), []byte(`{
+  "permissions": {"allow": ["Bash(make test)"]},
+  "hooks": {
+    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "echo hi"}]}]
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("# My Repo\n\nExisting rules.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "claude", "--dir", dir)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup claude failed: code=%d raw=%s", code, raw)
+	}
+
+	mcp1, err := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mcpObj map[string]any
+	if err := json.Unmarshal(mcp1, &mcpObj); err != nil {
+		t.Fatal(err)
+	}
+	servers := mcpObj["mcpServers"].(map[string]any)
+	if servers["other"] == nil || servers["ptm"] == nil {
+		t.Fatalf("expected both other and ptm in .mcp.json: %s", mcp1)
+	}
+
+	settings1, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settingsObj map[string]any
+	if err := json.Unmarshal(settings1, &settingsObj); err != nil {
+		t.Fatal(err)
+	}
+	if settingsObj["permissions"] == nil {
+		t.Fatalf("lost existing permissions in settings.json: %s", settings1)
+	}
+	hooks := settingsObj["hooks"].(map[string]any)
+	ss := hooks["SessionStart"].([]any)
+	pc := hooks["PreCompact"].([]any)
+	if len(ss) != 2 || len(pc) != 1 {
+		t.Fatalf("expected 2 SessionStart (existing + ptm) and 1 PreCompact, got %d and %d: %s", len(ss), len(pc), settings1)
+	}
+	if !strings.Contains(string(settings1), "ptm prime -p LOW") {
+		t.Fatalf("expected prime command with -p LOW in settings.json: %s", settings1)
+	}
+
+	agents1, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agents1), "Existing rules.") || !strings.Contains(string(agents1), agentsStartMarker) || !strings.Contains(string(agents1), "ptm_next") {
+		t.Fatalf("unexpected AGENTS.md content:\n%s", agents1)
+	}
+
+	// Re-run and verify byte-identical idempotency.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "claude", "--dir", dir)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("second setup claude failed: code=%d raw=%s", code, raw)
+	}
+	mcp2, _ := os.ReadFile(filepath.Join(dir, ".mcp.json"))
+	settings2, _ := os.ReadFile(filepath.Join(dir, ".claude", "settings.json"))
+	agents2, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if !bytes.Equal(mcp1, mcp2) {
+		t.Fatalf(".mcp.json not idempotent:\n%s\n---\n%s", mcp1, mcp2)
+	}
+	if !bytes.Equal(settings1, settings2) {
+		t.Fatalf("settings.json not idempotent:\n%s\n---\n%s", settings1, settings2)
+	}
+	if !bytes.Equal(agents1, agents2) {
+		t.Fatalf("AGENTS.md not idempotent:\n%s\n---\n%s", agents1, agents2)
+	}
+}
+
+func TestSetupCodexIdempotentAndPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "unused.db")
+
+	if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".codex", "config.toml"), []byte("model = \"gpt-5\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("# Existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, env, raw := runCLI(t, dbPath, "--json", "setup", "codex", "--dir", dir)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup codex failed: code=%d raw=%s", code, raw)
+	}
+
+	skill1, err := os.ReadFile(filepath.Join(dir, ".codex", "skills", "ptm", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(skill1), "name: ptm") {
+		t.Fatalf("unexpected SKILL.md:\n%s", skill1)
+	}
+
+	cfg1, err := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfg1), `model = "gpt-5"`) || !strings.Contains(string(cfg1), "[mcp_servers.ptm]") {
+		t.Fatalf("unexpected config.toml:\n%s", cfg1)
+	}
+
+	agents1, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if !strings.Contains(string(agents1), "# Existing") || !strings.Contains(string(agents1), agentsStartMarker) {
+		t.Fatalf("unexpected AGENTS.md:\n%s", agents1)
+	}
+
+	// Re-run and verify idempotency.
+	code, env, raw = runCLI(t, dbPath, "--json", "setup", "codex", "--dir", dir)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("second setup codex failed: code=%d raw=%s", code, raw)
+	}
+	skill2, _ := os.ReadFile(filepath.Join(dir, ".codex", "skills", "ptm", "SKILL.md"))
+	cfg2, _ := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
+	agents2, _ := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if !bytes.Equal(skill1, skill2) || !bytes.Equal(cfg1, cfg2) || !bytes.Equal(agents1, agents2) {
+		t.Fatalf("codex setup not idempotent")
+	}
+}
+
+func TestPrimeOutputBudgetAndSections(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prime.db")
+	projDir := t.TempDir()
+
+	code, _, raw := runCLI(t, dbPath, "project", "create", "Busy Project", "--key", "BUSY", "--path", projDir)
+	if code != model.ExitOK {
+		t.Fatalf("project create: %s", raw)
+	}
+
+	// Add pinned notes, blocking user decision, stale task, in-progress task, and 25 ready tasks.
+	for i := 1; i <= 6; i++ {
+		code, _, raw = runCLI(t, dbPath, "-p", "BUSY", "note", "add", fmt.Sprintf("Convention %d", i), "--body", "Keep tests fast", "--pin")
+		if code != model.ExitOK {
+			t.Fatalf("note add: %s", raw)
+		}
+	}
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "BUSY", "add", "Pick auth method", "--for", "user", "--kind", "decision")
+	if code != model.ExitOK {
+		t.Fatalf("add user dec: %s", raw)
+	}
+	var dec model.Task
+	_ = json.Unmarshal(env.Data, &dec)
+
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "BUSY", "add", "Build login", "--depends-on", dec.Key)
+	if code != model.ExitOK {
+		t.Fatalf("add blocked: %s", raw)
+	}
+
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "BUSY", "add", "Stale task")
+	if code != model.ExitOK {
+		t.Fatalf("add stale: %s", raw)
+	}
+	var staleTask model.Task
+	_ = json.Unmarshal(env.Data, &staleTask)
+	code, _, raw = runCLI(t, dbPath, "-p", "BUSY", "flag-update", staleTask.Key, "--reason", "API changed")
+	if code != model.ExitOK {
+		t.Fatalf("flag-update: %s", raw)
+	}
+
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "BUSY", "add", "Active work")
+	if code != model.ExitOK {
+		t.Fatalf("add wip: %s", raw)
+	}
+	var wipTask model.Task
+	_ = json.Unmarshal(env.Data, &wipTask)
+	code, _, raw = runCLI(t, dbPath, "-p", "BUSY", "start", wipTask.Key)
+	if code != model.ExitOK {
+		t.Fatalf("start wip: %s", raw)
+	}
+
+	for i := 1; i <= 25; i++ {
+		code, _, raw = runCLI(t, dbPath, "-p", "BUSY", "add", fmt.Sprintf("Ready task number %d with extra descriptive text", i))
+		if code != model.ExitOK {
+			t.Fatalf("add ready %d: %s", i, raw)
+		}
+	}
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	var out, errOut bytes.Buffer
+	code = Execute([]string{"--db", dbPath, "prime"}, &out, &errOut, nil)
+	if code != model.ExitOK {
+		t.Fatalf("prime failed (%d): %s", code, errOut.String())
+	}
+	text := out.String()
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	if len(lines) > maxPrimeLines {
+		t.Fatalf("prime output exceeded %d lines (%d lines):\n%s", maxPrimeLines, len(lines), text)
+	}
+	for _, want := range []string{"PTM [BUSY]", "Pinned notes:", "Blocking user decisions", "Needs update", "In progress:", "Ready tasks:"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("prime output missing %q:\n%s", want, text)
+		}
+	}
+
+	// Unregistered directory exits 0 with a short hint.
+	unregDir := t.TempDir()
+	_ = os.Chdir(unregDir)
+	out.Reset()
+	errOut.Reset()
+	code = Execute([]string{"--db", dbPath, "prime"}, &out, &errOut, nil)
+	if code != model.ExitOK || !strings.Contains(out.String(), "no project registered") {
+		t.Fatalf("expected unregistered dir prime to exit 0 with hint, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestPrimeRemote(t *testing.T) {
+	conn, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	st := store.NewLocal(conn)
+	ctx := t.Context()
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "REM", Name: "Remote Project"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "REM", Title: "Remote task"}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := mcp.NewServer(st, mcp.Options{})
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if gotAuth != "Bearer ptm_secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		srv.HTTPHandler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	var out, errOut bytes.Buffer
+	code := Execute([]string{"-p", "REM", "prime", "--remote", ts.URL, "--token", "ptm_secret"}, &out, &errOut, nil)
+	if code != model.ExitOK {
+		t.Fatalf("remote prime failed (%d): %s %s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "PTM [REM]") || !strings.Contains(out.String(), "Remote task") {
+		t.Fatalf("unexpected remote prime output:\n%s", out.String())
+	}
+}

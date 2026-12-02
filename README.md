@@ -133,7 +133,18 @@ API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents c
 
 ## Agent Integration
 
-Drop MCP-first `ptm` instructions into any repository's `AGENTS.md` or skill file:
+Configure Claude Code or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
+
+```sh
+ptm setup claude                        # .mcp.json, SessionStart/PreCompact `ptm prime` hooks, AGENTS.md
+ptm setup codex                         # .codex/skills/ptm/SKILL.md, .codex/config.toml, AGENTS.md
+ptm setup claude --remote https://<host>  # hosted MCP + remote `ptm prime` hook (reads $PTM_REMOTE_TOKEN)
+ptm prime                               # compact <= 40-line orientation used by session hooks
+```
+
+Claude Code `SessionStart` and `PreCompact` hooks run outside the per-command agent sandbox, so local `ptm prime` can read `~/.local/share/ptm/ptm.db` directly.
+
+Or output the raw snippets manually for any repository's `AGENTS.md` or skill file:
 
 ```sh
 ptm init-agent-docs --format agents-md

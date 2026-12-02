@@ -20,6 +20,10 @@ var GuideTopics = []string{
 	"json",
 	"projects",
 	"mcp",
+	"replies",
+	"blocking",
+	"deferring",
+	"replanning",
 }
 
 // SelectGuideTopic returns the full AgentGuide (when topic is empty) or the
@@ -38,6 +42,10 @@ func SelectGuideTopic(topic string) (string, bool) {
 		"atomicity":    "## 5. Atomicity Best Practices",
 		"json":         "## 6. JSON Envelope & Exit Codes",
 		"mcp":          "## 7. MCP Server Mode",
+		"replies":      "## 8. Keeping Replies Small",
+		"blocking":     "## 9. Inherited Blocks & `ptm_why_blocked`",
+		"deferring":    "## 10. Deferring Work & Partial Decisions",
+		"replanning":   "## 11. Replanning Many Tasks",
 	}
 	header, ok := sectionMap[t]
 	if !ok {

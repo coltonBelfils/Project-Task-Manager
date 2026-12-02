@@ -162,8 +162,8 @@ func (e *cliTestEnv) assertDBIntegrity(t *testing.T) {
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 3 {
-		t.Fatalf("expected 3 schema migrations, got %d", migCount)
+	if migCount != 4 {
+		t.Fatalf("expected 4 schema migrations, got %d", migCount)
 	}
 }
 
@@ -397,6 +397,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"unblock",
 		"update",
 		"user-queue",
+		"why-blocked",
 	}
 
 	coveredAliases := []string{

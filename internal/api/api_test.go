@@ -214,4 +214,57 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 	if srv.Broadcaster().ClientCount() != 0 {
 		t.Fatalf("expected 0 SSE clients after Broadcaster.Close(), got %d", srv.Broadcaster().ClientCount())
 	}
+
+	// Ergonomics: batch create, rich split, compact/depth-limited tree, and project summary leaf counts.
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/projects/LOW/tasks/batch", map[string]any{
+		"tasks": []map[string]any{
+			{"tmp_id": "ep", "title": "API Epic", "kind": "epic"},
+			{"tmp_id": "ch", "parent": "@ep", "title": "API Child", "refs": []map[string]any{{"to": "@ep"}}},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated || out["ok"] != true {
+		t.Fatalf("batch create API failed: %d %v", resp.StatusCode, out)
+	}
+	batchData := out["data"].(map[string]any)
+	idMap := batchData["id_map"].(map[string]any)
+	chKey := idMap["ch"].(string)
+
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tasks/"+chKey+"/split", map[string]any{
+		"chain": true,
+		"into": []any{
+			map[string]any{"title": "Rich sub 1", "difficulty": "easy"},
+			"Plain sub 2",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated || out["ok"] != true {
+		t.Fatalf("rich split API failed: %d %v", resp.StatusCode, out)
+	}
+
+	resp, out = doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/projects/LOW/tree?compact=true&max_depth=1", nil)
+	if resp.StatusCode != http.StatusOK || out["ok"] != true {
+		t.Fatalf("compact tree API failed: %d %v", resp.StatusCode, out)
+	}
+
+	resp, out = doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/projects/LOW", nil)
+	if resp.StatusCode != http.StatusOK || out["ok"] != true {
+		t.Fatalf("get project summary failed: %d %v", resp.StatusCode, out)
+	}
+	projData := out["data"].(map[string]any)
+	if projData["total_leaves"] == nil || projData["composite_tasks"] == nil {
+		t.Fatalf("expected leaf/composite summary fields, got %v", projData)
+	}
+
+	// Block with a review date, then explain the block.
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tasks/"+chKey+"/block", map[string]any{"reason": "vendor", "review_after": "2031-02-03"})
+	if resp.StatusCode != http.StatusOK || out["data"].(map[string]any)["review_after"] != "2031-02-03" {
+		t.Fatalf("block with review_after failed: %d %v", resp.StatusCode, out)
+	}
+	resp, out = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/tasks/"+chKey+"/block", map[string]any{"reason": "vendor", "review_after": "soon"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid review_after should be 400, got %d %v", resp.StatusCode, out)
+	}
+	resp, out = doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/tasks/"+chKey+"/why-blocked", nil)
+	if resp.StatusCode != http.StatusOK || out["data"].(map[string]any)["blocked"] != true {
+		t.Fatalf("why-blocked API failed: %d %v", resp.StatusCode, out)
+	}
 }

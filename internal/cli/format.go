@@ -23,8 +23,8 @@ func (a *App) renderProjectSummaries(projects []model.ProjectSummary) {
 		if p.Archived {
 			arch = " [ARCHIVED]"
 		}
-		fmt.Fprintf(a.Out, "%-8s %-24s open:%d ready(agent):%d user:%d(blk:%d) stale:%d wip:%d done:%d%s\n",
-			p.Key, p.Name, p.OpenTasks, p.ReadyAgent, p.ReadyUser, p.UserBlocking, p.NeedsUpdateCount, p.InProgressCount, p.DoneCount, arch)
+		fmt.Fprintf(a.Out, "%-8s %-24s open:%d leaves:%d/%d(ready:%d) ready(agent):%d user:%d(blk:%d) stale:%d wip:%d done:%d%s\n",
+			p.Key, p.Name, p.OpenTasks, p.OpenLeaves, p.TotalLeaves, p.ReadyLeaves, p.ReadyAgent, p.ReadyUser, p.UserBlocking, p.NeedsUpdateCount, p.InProgressCount, p.DoneCount, arch)
 		if p.RootPath != "" {
 			fmt.Fprintf(a.Out, "         path: %s\n", p.RootPath)
 		}
@@ -152,6 +152,9 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 	}
 	if t.BlockedReason != "" {
 		fmt.Fprintf(a.Out, "External Blocker: %s\n", t.BlockedReason)
+	}
+	if t.ReviewAfter != "" {
+		fmt.Fprintf(a.Out, "Review After: %s\n", t.ReviewAfter)
 	}
 	if t.Description != "" {
 		fmt.Fprintf(a.Out, "\nDescription:\n%s\n", t.Description)
@@ -302,6 +305,13 @@ func (a *App) renderNextReport(r model.NextReport) {
 	if len(r.InProgress) > 0 {
 		fmt.Fprintln(a.Out, "IN PROGRESS:")
 		a.renderTaskList(r.InProgress)
+		fmt.Fprintln(a.Out)
+	}
+	if len(r.DueForReview) > 0 {
+		fmt.Fprintln(a.Out, "DUE FOR REVIEW (blocked; unblock, push the review date, or cancel):")
+		for _, t := range r.DueForReview {
+			fmt.Fprintf(a.Out, "  %-8s %s (review after %s: %s)\n", t.Key, t.Title, t.ReviewAfter, t.BlockedReason)
+		}
 		fmt.Fprintln(a.Out)
 	}
 	fmt.Fprintln(a.Out, "READY FOR AGENT:")

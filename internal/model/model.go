@@ -249,6 +249,12 @@ type ProjectSummary struct {
 	NeedsUpdateCount int `json:"needs_update_count"`
 	InProgressCount  int `json:"in_progress_count"`
 	DoneCount        int `json:"done_count"`
+	TotalLeaves      int `json:"total_leaves"`
+	OpenLeaves       int `json:"open_leaves"`
+	ReadyLeaves      int `json:"ready_leaves"`
+	DoneLeaves       int `json:"done_leaves"`
+	CompositeTasks   int `json:"composite_tasks"`
+	DueForReview     int `json:"due_for_review"`
 }
 
 // Task is the core atomic or composite work item.
@@ -271,6 +277,7 @@ type Task struct {
 	FileRefs             []string    `json:"file_refs"`
 	Resolution           string      `json:"resolution"`
 	BlockedReason        string      `json:"blocked_reason"`
+	ReviewAfter          string      `json:"review_after,omitempty"`
 	NeedsUpdate          bool        `json:"needs_update"`
 	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64      `json:"needs_update_origin_id,omitempty"`
@@ -313,6 +320,94 @@ type TaskRef struct {
 type TaskNode struct {
 	Task
 	Children []*TaskNode `json:"children"`
+}
+
+// CompactTaskNode is a lightweight representation of a TaskNode for compact tree views.
+type CompactTaskNode struct {
+	Key            string             `json:"key"`
+	Title          string             `json:"title"`
+	Kind           Kind               `json:"kind"`
+	Status         Status             `json:"status"`
+	EffectiveState EffectiveState     `json:"effective_state"`
+	OwnerRole      OwnerRole          `json:"owner_role"`
+	Priority       Priority           `json:"priority"`
+	Difficulty     Difficulty         `json:"difficulty,omitempty"`
+	NeedsUpdate    bool               `json:"needs_update,omitempty"`
+	ChildrenTotal  int                `json:"children_total,omitempty"`
+	ChildrenDone   int                `json:"children_done,omitempty"`
+	Children       []*CompactTaskNode `json:"children"`
+}
+
+// CompactTree converts a full TaskNode tree into a lightweight CompactTaskNode tree.
+func CompactTree(nodes []*TaskNode) []*CompactTaskNode {
+	out := make([]*CompactTaskNode, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		out = append(out, &CompactTaskNode{
+			Key:            n.Key,
+			Title:          n.Title,
+			Kind:           n.Kind,
+			Status:         n.Status,
+			EffectiveState: n.EffectiveState,
+			OwnerRole:      n.OwnerRole,
+			Priority:       n.Priority,
+			Difficulty:     n.Difficulty,
+			NeedsUpdate:    n.NeedsUpdate,
+			ChildrenTotal:  n.ChildrenTotal,
+			ChildrenDone:   n.ChildrenDone,
+			Children:       CompactTree(n.Children),
+		})
+	}
+	return out
+}
+
+// CompactTask is a lightweight list representation of a Task without long text fields.
+type CompactTask struct {
+	Key            string         `json:"key"`
+	Title          string         `json:"title"`
+	Kind           Kind           `json:"kind"`
+	Status         Status         `json:"status"`
+	EffectiveState EffectiveState `json:"effective_state"`
+	OwnerRole      OwnerRole      `json:"owner_role"`
+	Priority       Priority       `json:"priority"`
+	Difficulty     Difficulty     `json:"difficulty,omitempty"`
+	ParentKey      string         `json:"parent_key,omitempty"`
+	BlockedBy      []string       `json:"blocked_by,omitempty"`
+	ReviewAfter    string         `json:"review_after,omitempty"`
+	NeedsUpdate    bool           `json:"needs_update,omitempty"`
+	UnblocksCount  int            `json:"unblocks_count,omitempty"`
+	ChildrenTotal  int            `json:"children_total,omitempty"`
+	ChildrenDone   int            `json:"children_done,omitempty"`
+}
+
+// CompactTaskOf converts a Task into its compact list form.
+func CompactTaskOf(t Task) CompactTask {
+	c := CompactTask{
+		Key:            t.Key,
+		Title:          t.Title,
+		Kind:           t.Kind,
+		Status:         t.Status,
+		EffectiveState: t.EffectiveState,
+		OwnerRole:      t.OwnerRole,
+		Priority:       t.Priority,
+		Difficulty:     t.Difficulty,
+		ParentKey:      t.ParentKey,
+		ReviewAfter:    t.ReviewAfter,
+		NeedsUpdate:    t.NeedsUpdate,
+		UnblocksCount:  t.UnblocksCount,
+		ChildrenTotal:  t.ChildrenTotal,
+		ChildrenDone:   t.ChildrenDone,
+	}
+	for _, b := range t.BlockingDeps {
+		if b.Inherited && b.ViaKey != "" {
+			c.BlockedBy = append(c.BlockedBy, b.Key+" (via "+b.ViaKey+")")
+		} else {
+			c.BlockedBy = append(c.BlockedBy, b.Key)
+		}
+	}
+	return c
 }
 
 // Reference links two tasks without blocking execution.
@@ -394,6 +489,9 @@ type NextReport struct {
 	OtherUser    []UserQueueItem `json:"other_user"`
 	NeedsUpdate  []Task          `json:"needs_update"`
 	InProgress   []Task          `json:"in_progress"`
+	// DueForReview lists blocked tasks whose review_after date has arrived: unblock them,
+	// push the date, or cancel them.
+	DueForReview []Task `json:"due_for_review"`
 }
 
 // UserQueueItem highlights a user-owned task and the downstream work waiting on it.
@@ -448,6 +546,67 @@ type CompleteResult struct {
 	AutoCompleted  []string  `json:"auto_completed,omitempty"`
 	NewlyUnblocked []TaskRef `json:"newly_unblocked,omitempty"`
 	FlaggedStale   []string  `json:"flagged_stale,omitempty"`
+	// MissingFileRefs lists file_refs that do not exist under the project's root_path.
+	MissingFileRefs []string `json:"missing_file_refs,omitempty"`
+}
+
+// EffectRef is a minimal task pointer used in write side-effect reports.
+type EffectRef struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+}
+
+// WriteEffects lists changes a write made to tasks other than the one(s) it named.
+type WriteEffects struct {
+	AutoCompleted  []string    `json:"auto_completed,omitempty"`
+	Reopened       []string    `json:"reopened,omitempty"`
+	Cancelled      []string    `json:"cancelled,omitempty"`
+	NewlyUnblocked []EffectRef `json:"newly_unblocked,omitempty"`
+	NewlyBlocked   []EffectRef `json:"newly_blocked,omitempty"`
+	FlaggedStale   []string    `json:"flagged_stale,omitempty"`
+}
+
+// BlockReason is one direct reason a task cannot be worked on now.
+type BlockReason struct {
+	// Kind is dependency, inherited_dependency, external_block, ancestor_external_block,
+	// or needs_update.
+	Kind      string    `json:"kind"`
+	Key       string    `json:"key"`
+	Title     string    `json:"title"`
+	Status    Status    `json:"status,omitempty"`
+	OwnerRole OwnerRole `json:"owner_role,omitempty"`
+	// Via is the ancestor that carries an inherited dependency or external block.
+	Via    string `json:"via,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// RootBlocker is a task at the bottom of a blocking chain: nothing else stands in its way,
+// so acting on it (or on the user's answer for it) is what eventually unblocks the target.
+type RootBlocker struct {
+	Key       string    `json:"key"`
+	Title     string    `json:"title"`
+	Status    Status    `json:"status"`
+	OwnerRole OwnerRole `json:"owner_role"`
+	// Kind is ready, in_progress, for_user, external_block, needs_update or cancelled.
+	Kind string `json:"kind"`
+	// Path is the chain from the target to this task.
+	Path   []string `json:"path"`
+	Detail string   `json:"detail,omitempty"`
+}
+
+// BlockExplanation answers "why can't I work on this task?".
+type BlockExplanation struct {
+	Key            string         `json:"key"`
+	Title          string         `json:"title"`
+	Status         Status         `json:"status"`
+	EffectiveState EffectiveState `json:"effective_state"`
+	Blocked        bool           `json:"blocked"`
+	Reasons        []BlockReason  `json:"reasons"`
+	RootBlockers   []RootBlocker  `json:"root_blockers"`
+	// OnlyInherited is true when every blocker comes from an ancestor, i.e. the task is
+	// blocked only because of where it sits in the tree.
+	OnlyInherited bool   `json:"only_inherited,omitempty"`
+	Summary       string `json:"summary"`
 }
 
 // DepTreeNode represents a node in an upstream/downstream dependency tree.

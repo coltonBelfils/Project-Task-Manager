@@ -63,16 +63,54 @@ func (s *Store) withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return s.runTx(ctx, &sql.TxOptions{ReadOnly: true}, fn)
 }
 
+// sharedTxKey carries an outer write transaction in a context so that store calls made
+// with that context join it instead of opening their own (see RunInTx).
+type sharedTxKey struct{}
+
 func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*sql.Tx) error) error {
+	if tx, ok := ctx.Value(sharedTxKey{}).(*sql.Tx); ok && tx != nil {
+		// Join the caller's transaction; it owns commit and rollback.
+		return fn(tx)
+	}
 	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
+	}
+	rec := effectsRecorderFrom(ctx)
+	var before effectsSnapshot
+	if rec != nil && opts == nil {
+		if before, err = snapshotForEffectsTx(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	var after effectsSnapshot
+	if rec != nil && opts == nil {
+		if after, err = snapshotForEffectsTx(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if rec != nil && opts == nil {
+		rec.add(diffEffects(before, after))
+	}
+	return nil
+}
+
+// RunInTx runs fn inside a single write transaction. Store methods called with the context
+// passed to fn join that transaction, so a sequence of ordinary store calls (each with its own
+// guardrails) commits or rolls back as one unit.
+func (s *Store) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		return fn(context.WithValue(ctx, sharedTxKey{}, tx))
+	})
 }
 
 type rowScanner interface {
@@ -158,7 +196,7 @@ func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (mod
 	t, err := scanTaskByQuery(ctx, tx, `
 		SELECT t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
 		       t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-		       t.file_refs, t.resolution, t.blocked_reason,
+		       t.file_refs, t.resolution, t.blocked_reason, t.review_after,
 		       t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 		       COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 		       t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
@@ -185,7 +223,7 @@ func resolveTaskTx(ctx context.Context, tx *sql.Tx, projectKey, ref string) (mod
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
 	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-	t.file_refs, t.resolution, t.blocked_reason,
+	t.file_refs, t.resolution, t.blocked_reason, t.review_after,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
@@ -210,7 +248,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
 		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
-		&fileRefsJSON, &t.Resolution, &t.BlockedReason,
+		&fileRefsJSON, &t.Resolution, &t.BlockedReason, &t.ReviewAfter,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -260,11 +261,16 @@ func (a *App) newListCmd() *cobra.Command {
 }
 
 func (a *App) newTreeCmd() *cobra.Command {
-	return &cobra.Command{
+	var compact bool
+	var maxDepth int
+	var statusStr string
+
+	cmd := &cobra.Command{
 		Use:   "tree [root-id]",
 		Short: "Display hierarchical task tree with progress and badges",
 		Example: `  ptm tree
-  ptm tree LOW-10`,
+  ptm tree LOW-10
+  ptm tree --compact --max-depth 2 --json`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
@@ -282,17 +288,38 @@ func (a *App) newTreeCmd() *cobra.Command {
 					return err
 				}
 			}
-			tree, err := st.GetTree(cmd.Context(), projKey, rootRef)
+			opts := store.TreeOptions{
+				ProjectKey: projKey,
+				RootRef:    rootRef,
+			}
+			if cmd.Flags().Changed("max-depth") {
+				opts.MaxDepth = &maxDepth
+			}
+			if cmd.Flags().Changed("status") {
+				s := model.Status(strings.TrimSpace(statusStr))
+				if !s.Valid() {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", statusStr), "Valid: todo, in_progress, blocked, done, cancelled.")
+				}
+				opts.Status = &s
+			}
+			tree, err := st.GetTreeWithOptions(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
+				if compact {
+					return a.printJSON(model.CompactTree(tree))
+				}
 				return a.printJSON(tree)
 			}
 			a.renderTree(tree)
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&compact, "compact", false, "Emit lightweight tree nodes in --json output")
+	cmd.Flags().IntVar(&maxDepth, "max-depth", -1, "Maximum tree depth to return (0 = roots only)")
+	cmd.Flags().StringVar(&statusStr, "status", "", "Filter to tasks with status: todo|in_progress|blocked|done|cancelled")
+	return cmd
 }
 
 func (a *App) newUpdateCmd() *cobra.Command {
@@ -301,6 +328,7 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	var expectedVer int64
 	var files, tags []string
 	var clearUpdate bool
+	var reviewAfter string
 
 	cmd := &cobra.Command{
 		Use:   "update <id>",
@@ -362,6 +390,9 @@ func (a *App) newUpdateCmd() *cobra.Command {
 			if cmd.Flags().Changed("expected-version") {
 				in.ExpectedVersion = &expectedVer
 			}
+			if cmd.Flags().Changed("review-after") {
+				in.ReviewAfter = &reviewAfter
+			}
 
 			t, err := st.UpdateTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], in)
 			if err != nil {
@@ -391,6 +422,7 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Update resolution text")
 	cmd.Flags().BoolVar(&clearUpdate, "clear-update", false, "Atomically clear needs_update flag on this task")
 	cmd.Flags().Int64Var(&expectedVer, "expected-version", 0, "Optimistic concurrency version check")
+	cmd.Flags().StringVar(&reviewAfter, "review-after", "", "Review date (YYYY-MM-DD) for a blocked task; empty string clears it")
 	return cmd
 }
 
@@ -520,12 +552,18 @@ func (a *App) newStartCmd() *cobra.Command {
 func (a *App) newDoneCmd() *cobra.Command {
 	var resolution string
 	var byUser, completeChildren, ackStale bool
+	var fileRefs []string
 	cmd := &cobra.Command{
-		Use:     "done <id>",
-		Short:   "Mark a task complete and record its resolution",
-		Long:    "Completes a task, auto-completes eligible parents, and reports newly unblocked downstream tasks.",
-		Example: `  ptm done LOW-42 --resolution "Added IEEE-754 fcmp une handling; parity tests pass"`,
-		Args:    cobra.ExactArgs(1),
+		Use:   "done <id> [<id>...]",
+		Short: "Mark one or more tasks complete and record the resolution",
+		Long: `Completes tasks, auto-completes eligible parents, and reports newly unblocked downstream tasks.
+Works from todo or in_progress: unfinished dependencies, external blocks, needs_update, open
+children and for:user ownership are enforced either way. With several ids, all are completed in one
+transaction (in order) with the same resolution, or none are.`,
+		Example: `  ptm done LOW-42 --resolution "Added IEEE-754 fcmp une handling; parity tests pass"
+  ptm done LOW-40 --file-ref internal/export/export.ts --resolution "Exporters landed in export.ts"
+  ptm done LOW-50 LOW-51 LOW-52 --resolution "Covered by the parser rewrite"`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
 			if err != nil {
@@ -535,27 +573,55 @@ func (a *App) newDoneCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := st.CompleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], resolution, byUser, completeChildren, ackStale, role, name)
+			projKey := a.optionalProjectKey(cmd.Context())
+			var results []model.CompleteResult
+			err = st.RunInTx(cmd.Context(), func(ctx context.Context) error {
+				for _, id := range args {
+					if cmd.Flags().Changed("file-ref") {
+						refs := fileRefs
+						if _, err := st.UpdateTask(ctx, projKey, id, store.UpdateTaskInput{FileRefs: &refs, ActorRole: role, ActorName: name}); err != nil {
+							return err
+						}
+					}
+					res, err := st.CompleteTask(ctx, projKey, id, resolution, byUser, completeChildren, ackStale, role, name)
+					if err != nil {
+						if len(args) > 1 {
+							return fmt.Errorf("%s: %w (nothing was completed)", id, err)
+						}
+						return err
+					}
+					results = append(results, res)
+				}
+				return nil
+			})
 			if err != nil {
 				return err
 			}
 			if a.JSONOutput {
-				return a.printJSON(res)
-			}
-			if a.Quiet {
-				fmt.Fprintln(a.Out, res.Task.Key)
-				return nil
-			}
-			fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
-			if len(res.AutoCompleted) > 0 {
-				fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
-			}
-			if len(res.NewlyUnblocked) > 0 {
-				var keys []string
-				for _, u := range res.NewlyUnblocked {
-					keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
+				if len(results) == 1 {
+					return a.printJSON(results[0])
 				}
-				fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
+				return a.printJSON(results)
+			}
+			for _, res := range results {
+				if a.Quiet {
+					fmt.Fprintln(a.Out, res.Task.Key)
+					continue
+				}
+				fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
+				if len(res.AutoCompleted) > 0 {
+					fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
+				}
+				if len(res.NewlyUnblocked) > 0 {
+					var keys []string
+					for _, u := range res.NewlyUnblocked {
+						keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
+					}
+					fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
+				}
+				if len(res.MissingFileRefs) > 0 {
+					fmt.Fprintf(a.Out, "Warning: listed file refs not found in the project folder: %s (pass --file-ref to record where the work landed)\n", strings.Join(res.MissingFileRefs, ", "))
+				}
 			}
 			return nil
 		},
@@ -564,6 +630,7 @@ func (a *App) newDoneCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&byUser, "by-user", false, "Confirm completion on behalf of the user (required for for:user tasks)")
 	cmd.Flags().BoolVar(&completeChildren, "complete-children", false, "Also mark all open descendant subtasks done")
 	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow completing even if marked needs_update")
+	cmd.Flags().StringArrayVar(&fileRefs, "file-ref", nil, "Replace the task's file references before completing (repeatable)")
 	return cmd
 }
 
@@ -621,7 +688,7 @@ func (a *App) newResolveCmd() *cobra.Command {
 }
 
 func (a *App) newBlockCmd() *cobra.Command {
-	var reason string
+	var reason, reviewAfter string
 	cmd := &cobra.Command{
 		Use:   "block <id> --reason \"...\"",
 		Short: "Mark a task externally blocked",
@@ -635,7 +702,7 @@ func (a *App) newBlockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := st.BlockTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], reason, role, name)
+			t, err := st.BlockTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], store.BlockOptions{Reason: reason, ReviewAfter: reviewAfter}, role, name)
 			if err != nil {
 				return err
 			}
@@ -647,10 +714,14 @@ func (a *App) newBlockCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Blocked %s: %s\n", t.Key, t.BlockedReason)
+			if t.ReviewAfter != "" {
+				fmt.Fprintf(a.Out, "Review after: %s\n", t.ReviewAfter)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required)")
+	cmd.Flags().StringVar(&reviewAfter, "review-after", "", "Date (YYYY-MM-DD) after which the block shows up in `ptm next` as due for review")
 	_ = cmd.MarkFlagRequired("reason")
 	return cmd
 }

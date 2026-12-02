@@ -75,15 +75,40 @@ func (s *Server) registerTool(def Tool, handler toolHandler) {
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes compact
 // single-line JSON-RPC 2.0 responses to out until EOF or ctx cancellation.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
+	// Read in a goroutine so a cancelled context (SIGTERM/SIGINT) ends the server even while
+	// stdin is idle; a blocked ReadBytes would otherwise keep it alive until the next line.
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	lines := make(chan readResult)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		reader := bufio.NewReader(in)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case lines <- readResult{line: line, err: err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	for {
-		if err := ctx.Err(); err != nil {
+		var r readResult
+		select {
+		case <-ctx.Done():
 			return nil
+		case r = <-lines:
 		}
 
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
+		if len(r.line) > 0 {
+			trimmed := bytes.TrimSpace(r.line)
 			if len(trimmed) > 0 {
 				if resp := s.processLine(ctx, trimmed); resp != nil {
 					if writeErr := s.writeResponse(out, resp); writeErr != nil {
@@ -93,14 +118,14 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			}
 		}
 
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		if r.err != nil {
+			if errors.Is(r.err, io.EOF) {
 				return nil
 			}
 			if ctx.Err() != nil {
 				return nil
 			}
-			return err
+			return r.err
 		}
 	}
 }
@@ -306,7 +331,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 }
 
 func toolSuccessResult(data any) CallToolResult {
-	b, err := json.MarshalIndent(data, "", "  ")
+	b, err := json.Marshal(data)
 	if err != nil {
 		return toolErrorResult(err)
 	}
@@ -562,7 +587,8 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 1. Call ptm_status and ptm_next to review project health, blocking_user tasks, needs_update items, and ready_agent tasks.
 2. If blocking_user is non-empty, present those for: user decisions/questions clearly to the human user and wait for their answer (record answers later with ptm_resolve and by_user=true).
 3. Before working on any task, call ptm_context on it to inspect ancestors, subtasks, dependencies (including resolved decisions), references, and comments.
-4. Call ptm_start before editing code, break large tasks down with ptm_split, flag invalidated plans with ptm_flag_update, and finish with ptm_done.`, scope)
+4. Call ptm_start before editing code, break large tasks down with ptm_split, flag invalidated plans with ptm_flag_update, and finish with ptm_done.
+5. Handle any due_for_review items from ptm_next (unblock, push review_after, or cancel). Use ptm_why_blocked when a task is unexpectedly blocked, and ptm_batch_done / ptm_batch_update for many tasks at once.`, scope)
 		return GetPromptResult{
 			Description: "ptm AI agent session startup workflow",
 			Messages: []PromptMessage{

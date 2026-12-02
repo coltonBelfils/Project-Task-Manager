@@ -124,6 +124,18 @@ func strArrayProp(desc string) map[string]any {
 	}
 }
 
+func refsArrayProp(desc string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": desc,
+		"items": objSchema(map[string]any{
+			"to":            strProp("Target task key (or @tmp_id in batch/split)."),
+			"relation_type": strProp("Reference type (default 'related').", relEnums...),
+			"note":          strProp("Optional note describing the link."),
+		}, "to"),
+	}
+}
+
 func projectProp() map[string]any {
 	return strProp("Project key or slug (optional when cwd or server default resolves the project).")
 }
@@ -164,6 +176,7 @@ func (s *Server) registerTools() {
 	s.registerProjectTools()
 	s.registerTaskMutationTools()
 	s.registerRelationAndStaleTools()
+	s.registerBatchTools()
 }
 
 func (s *Server) registerQueryTools() {
@@ -206,12 +219,13 @@ func (s *Server) registerQueryTools() {
 	// 2. ptm_next
 	s.registerTool(Tool{
 		Name:        "ptm_next",
-		Description: "Primary entry point for AI agent sessions: returns blocking_user items, needs_update tasks, in_progress tasks, and top ready_agent leaf tasks.",
+		Description: "Primary entry point for AI agent sessions: returns blocking_user items, needs_update tasks, in_progress tasks, blocked tasks due_for_review, and top ready_agent leaf tasks.",
 		InputSchema: objSchema(map[string]any{
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
 			"limit":        intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
+			"compact":      boolProp("Return compact tasks (default true). User items keep their description so options can be shown to the user. Pass false for full tasks."),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -220,6 +234,7 @@ func (s *Server) registerQueryTools() {
 			CWD         string `json:"cwd"`
 			AllProjects bool   `json:"all_projects"`
 			Limit       int    `json:"limit"`
+			Compact     *bool  `json:"compact"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -236,7 +251,14 @@ func (s *Server) registerQueryTools() {
 				return nil, err
 			}
 		}
-		return s.store.GetNext(ctx, projKey, in.AllProjects, limit)
+		rep, err := s.store.GetNext(ctx, projKey, in.AllProjects, limit)
+		if err != nil {
+			return nil, err
+		}
+		if in.Compact != nil && !*in.Compact {
+			return rep, nil
+		}
+		return compactNextReport(rep), nil
 	})
 
 	// 3. ptm_ready
@@ -252,18 +274,26 @@ func (s *Server) registerQueryTools() {
 			"under":           strProp("Restrict to descendants under a parent task key."),
 			"include_stale":   boolProp("Include tasks flagged needs_update."),
 			"include_parents": boolProp("Include composite parent tasks."),
+			"compact":         compactProp(),
+			"fields":          fieldsProp(),
+			"limit":           limitProp(50, 500),
+			"offset":          offsetProp(),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project        string `json:"project"`
-			CWD            string `json:"cwd"`
-			AllProjects    bool   `json:"all_projects"`
-			OwnerRole      string `json:"owner_role"`
-			Difficulty     string `json:"difficulty"`
-			Under          string `json:"under"`
-			IncludeStale   bool   `json:"include_stale"`
-			IncludeParents bool   `json:"include_parents"`
+			Project        string   `json:"project"`
+			CWD            string   `json:"cwd"`
+			AllProjects    bool     `json:"all_projects"`
+			OwnerRole      string   `json:"owner_role"`
+			Difficulty     string   `json:"difficulty"`
+			Under          string   `json:"under"`
+			IncludeStale   bool     `json:"include_stale"`
+			IncludeParents bool     `json:"include_parents"`
+			Compact        *bool    `json:"compact"`
+			Fields         []string `json:"fields"`
+			Limit          int      `json:"limit"`
+			Offset         int      `json:"offset"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -304,7 +334,7 @@ func (s *Server) registerQueryTools() {
 		if err != nil {
 			return nil, err
 		}
-		return nonNilTasks(tasks), nil
+		return shapedPage(tasks, in.Offset, clampLimit(in.Limit, 50, 500), in.Compact, in.Fields)
 	})
 
 	// 4. ptm_user_queue
@@ -391,7 +421,7 @@ func (s *Server) registerQueryTools() {
 	// 7. ptm_list
 	s.registerTool(Tool{
 		Name:        "ptm_list",
-		Description: "List tasks with filters for status, owner_role, kind, priority, difficulty, parent, tag, staleness, and readiness.",
+		Description: "List tasks with filters for status, owner_role, kind, priority, difficulty, parent, tag, staleness, and readiness. Returns compact tasks by default (pass fields or compact=false for more), paged with limit/offset.",
 		InputSchema: objSchema(map[string]any{
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
@@ -408,25 +438,33 @@ func (s *Server) registerQueryTools() {
 			"ready_only":   boolProp("Only unblocked ready leaf tasks."),
 			"blocked_only": boolProp("Only blocked tasks."),
 			"leaves_only":  boolProp("Only leaf tasks."),
+			"compact":      compactProp(),
+			"fields":       fieldsProp(),
+			"limit":        limitProp(100, 1000),
+			"offset":       offsetProp(),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project     string  `json:"project"`
-			CWD         string  `json:"cwd"`
-			AllProjects bool    `json:"all_projects"`
-			Status      *string `json:"status"`
-			OwnerRole   *string `json:"owner_role"`
-			Kind        *string `json:"kind"`
-			Priority    *int    `json:"priority"`
-			Difficulty  *string `json:"difficulty"`
-			Parent      string  `json:"parent"`
-			TopLevel    bool    `json:"top_level"`
-			Tag         string  `json:"tag"`
-			NeedsUpdate *bool   `json:"needs_update"`
-			ReadyOnly   bool    `json:"ready_only"`
-			BlockedOnly bool    `json:"blocked_only"`
-			LeavesOnly  bool    `json:"leaves_only"`
+			Project     string   `json:"project"`
+			CWD         string   `json:"cwd"`
+			AllProjects bool     `json:"all_projects"`
+			Status      *string  `json:"status"`
+			OwnerRole   *string  `json:"owner_role"`
+			Kind        *string  `json:"kind"`
+			Priority    *int     `json:"priority"`
+			Difficulty  *string  `json:"difficulty"`
+			Parent      string   `json:"parent"`
+			TopLevel    bool     `json:"top_level"`
+			Tag         string   `json:"tag"`
+			NeedsUpdate *bool    `json:"needs_update"`
+			ReadyOnly   bool     `json:"ready_only"`
+			BlockedOnly bool     `json:"blocked_only"`
+			LeavesOnly  bool     `json:"leaves_only"`
+			Compact     *bool    `json:"compact"`
+			Fields      []string `json:"fields"`
+			Limit       int      `json:"limit"`
+			Offset      int      `json:"offset"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -498,24 +536,30 @@ func (s *Server) registerQueryTools() {
 		if err != nil {
 			return nil, err
 		}
-		return nonNilTasks(tasks), nil
+		return shapedPage(tasks, in.Offset, clampLimit(in.Limit, 100, 1000), in.Compact, in.Fields)
 	})
 
 	// 8. ptm_tree
 	s.registerTool(Tool{
 		Name:        "ptm_tree",
-		Description: "Return hierarchical task tree for a project or rooted under a specific task.",
+		Description: "Return hierarchical task tree for a project or rooted under a specific task (supports compact, max_depth, and status filters).",
 		InputSchema: objSchema(map[string]any{
-			"project": projectProp(),
-			"cwd":     cwdProp(),
-			"root":    strProp("Optional root task key to restrict the subtree."),
+			"project":   projectProp(),
+			"cwd":       cwdProp(),
+			"root":      strProp("Optional root task key to restrict the subtree."),
+			"compact":   boolProp("Return compact nodes ({key, title, kind, status, effective_state, owner_role, priority, children}) without descriptions or timestamps. Default true; pass false for full tasks (can be very large)."),
+			"max_depth": intProp("Maximum tree depth to return (0 = roots only).", intPtr(0), nil),
+			"status":    strProp("Filter to tasks with this status (preserving ancestors that have matching descendants).", statusEnums...),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project string `json:"project"`
-			CWD     string `json:"cwd"`
-			Root    string `json:"root"`
+			Project  string  `json:"project"`
+			CWD      string  `json:"cwd"`
+			Root     string  `json:"root"`
+			Compact  *bool   `json:"compact"`
+			MaxDepth *int    `json:"max_depth"`
+			Status   *string `json:"status"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -528,12 +572,28 @@ func (s *Server) registerQueryTools() {
 				return nil, err
 			}
 		}
-		tree, err := s.store.GetTree(ctx, projKey, in.Root)
+		var statusPtr *model.Status
+		if in.Status != nil {
+			st := model.Status(strings.TrimSpace(*in.Status))
+			if !st.Valid() {
+				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *in.Status), "Valid: todo, in_progress, blocked, done, cancelled.")
+			}
+			statusPtr = &st
+		}
+		tree, err := s.store.GetTreeWithOptions(ctx, store.TreeOptions{
+			ProjectKey: projKey,
+			RootRef:    in.Root,
+			MaxDepth:   in.MaxDepth,
+			Status:     statusPtr,
+		})
 		if err != nil {
 			return nil, err
 		}
 		if tree == nil {
 			tree = []*model.TaskNode{}
+		}
+		if in.Compact == nil || *in.Compact {
+			return model.CompactTree(tree), nil
 		}
 		return tree, nil
 	})
@@ -541,20 +601,30 @@ func (s *Server) registerQueryTools() {
 	// 9. ptm_search
 	s.registerTool(Tool{
 		Name:        "ptm_search",
-		Description: "Full-text search across task keys, titles, descriptions, and resolutions.",
+		Description: "Search tasks by key, text (titles ranked first), file refs and tags. Default match is whole-word: 'go' does not match 'good' or every '*.go' path. Returns compact tasks, paged.",
 		InputSchema: objSchema(map[string]any{
 			"query":        strProp("Search query string or task key."),
+			"match":        strProp("Match mode: word (default; whole words, exact tags, file refs by path segment or file name), prefix (words/tags/segments starting with the query), or substring (anywhere, like the old behavior).", "word", "prefix", "substring"),
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
+			"compact":      compactProp(),
+			"fields":       fieldsProp(),
+			"limit":        limitProp(20, 200),
+			"offset":       offsetProp(),
 		}, "query"),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Query       string `json:"query"`
-			Project     string `json:"project"`
-			CWD         string `json:"cwd"`
-			AllProjects bool   `json:"all_projects"`
+			Query       string   `json:"query"`
+			Match       string   `json:"match"`
+			Project     string   `json:"project"`
+			CWD         string   `json:"cwd"`
+			AllProjects bool     `json:"all_projects"`
+			Compact     *bool    `json:"compact"`
+			Fields      []string `json:"fields"`
+			Limit       int      `json:"limit"`
+			Offset      int      `json:"offset"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -570,11 +640,16 @@ func (s *Server) registerQueryTools() {
 				return nil, err
 			}
 		}
-		tasks, err := s.store.Search(ctx, projKey, in.AllProjects, in.Query)
+		tasks, err := s.store.SearchWithOptions(ctx, store.SearchOptions{
+			ProjectKey:  projKey,
+			AllProjects: in.AllProjects,
+			Query:       in.Query,
+			Mode:        in.Match,
+		})
 		if err != nil {
 			return nil, err
 		}
-		return nonNilTasks(tasks), nil
+		return shapedPage(tasks, in.Offset, clampLimit(in.Limit, 20, 200), in.Compact, in.Fields)
 	})
 
 	// 10. ptm_stale
@@ -586,6 +661,7 @@ func (s *Server) registerQueryTools() {
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
 			"direct_only":  boolProp("Only include directly flagged root tasks."),
+			"compact":      boolProp("Return compact tasks (default true); pass false for full tasks."),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -594,6 +670,7 @@ func (s *Server) registerQueryTools() {
 			CWD         string `json:"cwd"`
 			AllProjects bool   `json:"all_projects"`
 			DirectOnly  bool   `json:"direct_only"`
+			Compact     *bool  `json:"compact"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -613,7 +690,10 @@ func (s *Server) registerQueryTools() {
 		if groups == nil {
 			groups = []model.StaleGroup{}
 		}
-		return groups, nil
+		if in.Compact != nil && !*in.Compact {
+			return groups, nil
+		}
+		return compactStaleGroups(groups), nil
 	})
 
 	// 11. ptm_lint
@@ -866,23 +946,27 @@ func (s *Server) registerTaskMutationTools() {
 			"file_refs":           strArrayProp("Relevant file/symbol pointers."),
 			"tags":                strArrayProp("Tags to attach."),
 			"depends_on":          strArrayProp("Blocking prerequisite task keys."),
+			"refs":                refsArrayProp("Non-blocking references to attach to this task."),
+			"verbose":             verboseProp(),
 		}, "title"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Title              string   `json:"title"`
-			Project            string   `json:"project"`
-			CWD                string   `json:"cwd"`
-			Parent             string   `json:"parent"`
-			Description        string   `json:"description"`
-			AcceptanceCriteria string   `json:"acceptance_criteria"`
-			Kind               string   `json:"kind"`
-			OwnerRole          string   `json:"owner_role"`
-			Priority           *int     `json:"priority"`
-			Difficulty         string   `json:"difficulty"`
-			FileRefs           []string `json:"file_refs"`
-			Tags               []string `json:"tags"`
-			DependsOn          []string `json:"depends_on"`
+			Title              string                 `json:"title"`
+			Project            string                 `json:"project"`
+			CWD                string                 `json:"cwd"`
+			Parent             string                 `json:"parent"`
+			Description        string                 `json:"description"`
+			AcceptanceCriteria string                 `json:"acceptance_criteria"`
+			Kind               string                 `json:"kind"`
+			OwnerRole          string                 `json:"owner_role"`
+			Priority           *int                   `json:"priority"`
+			Difficulty         string                 `json:"difficulty"`
+			FileRefs           []string               `json:"file_refs"`
+			Tags               []string               `json:"tags"`
+			DependsOn          []string               `json:"depends_on"`
+			Refs               []store.InlineRefInput `json:"refs"`
+			Verbose            bool                   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -904,21 +988,25 @@ func (s *Server) registerTaskMutationTools() {
 		if err != nil {
 			return nil, err
 		}
-		return s.store.CreateTask(ctx, store.CreateTaskInput{
-			ProjectKey:         projKey,
-			ParentRef:          in.Parent,
-			Title:              in.Title,
-			Description:        in.Description,
-			AcceptanceCriteria: in.AcceptanceCriteria,
-			Kind:               model.Kind(in.Kind),
-			OwnerRole:          model.OwnerRole(in.OwnerRole),
-			Priority:           prioPtr,
-			Difficulty:         diff,
-			FileRefs:           in.FileRefs,
-			Tags:               in.Tags,
-			DependsOn:          in.DependsOn,
-			ActorRole:          s.opts.ActorRole,
-			ActorName:          s.opts.ActorName,
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.CreateTask(ctx, store.CreateTaskInput{
+				ProjectKey:         projKey,
+				ParentRef:          in.Parent,
+				Title:              in.Title,
+				Description:        in.Description,
+				AcceptanceCriteria: in.AcceptanceCriteria,
+				Kind:               model.Kind(in.Kind),
+				OwnerRole:          model.OwnerRole(in.OwnerRole),
+				Priority:           prioPtr,
+				Difficulty:         diff,
+				FileRefs:           in.FileRefs,
+				Tags:               in.Tags,
+				DependsOn:          in.DependsOn,
+				Refs:               in.Refs,
+				ActorRole:          s.opts.ActorRole,
+				ActorName:          s.opts.ActorName,
+			})
+			return writeOutcome{task: t}, err
 		})
 	})
 
@@ -939,64 +1027,33 @@ func (s *Server) registerTaskMutationTools() {
 			"difficulty":          strProp("New difficulty ('none' clears difficulty).", diffFilterEnums...),
 			"file_refs":           strArrayProp("Replace file references."),
 			"tags":                strArrayProp("Replace tags."),
+			"refs":                refsArrayProp("Non-blocking references to add or upsert on this task."),
 			"resolution":          strProp("Update resolution text."),
 			"clear_update":        boolProp("Atomically clear needs_update flag on this task."),
 			"expected_version":    intProp("Optimistic concurrency version check.", intPtr(1), nil),
+			"review_after":        strProp("Review date (YYYY-MM-DD) for a blocked task; empty string clears it."),
+			"verbose":             verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task               string    `json:"task"`
-			Project            string    `json:"project"`
-			CWD                string    `json:"cwd"`
-			Title              *string   `json:"title"`
-			Description        *string   `json:"description"`
-			AcceptanceCriteria *string   `json:"acceptance_criteria"`
-			Kind               *string   `json:"kind"`
-			OwnerRole          *string   `json:"owner_role"`
-			Priority           *int      `json:"priority"`
-			Difficulty         *string   `json:"difficulty"`
-			FileRefs           *[]string `json:"file_refs"`
-			Tags               *[]string `json:"tags"`
-			Resolution         *string   `json:"resolution"`
-			ClearUpdate        bool      `json:"clear_update"`
-			ExpectedVersion    *int64    `json:"expected_version"`
+			updateArgs
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
+			Verbose bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		upd := store.UpdateTaskInput{
-			Title:              in.Title,
-			Description:        in.Description,
-			AcceptanceCriteria: in.AcceptanceCriteria,
-			FileRefs:           in.FileRefs,
-			Tags:               in.Tags,
-			Resolution:         in.Resolution,
-			ClearUpdate:        in.ClearUpdate,
-			ExpectedVersion:    in.ExpectedVersion,
-			ActorRole:          s.opts.ActorRole,
-			ActorName:          s.opts.ActorName,
+		upd, err := s.updateInput(in.updateArgs)
+		if err != nil {
+			return nil, err
 		}
-		if in.Kind != nil {
-			k := model.Kind(*in.Kind)
-			upd.Kind = &k
-		}
-		if in.OwnerRole != nil {
-			o := model.OwnerRole(*in.OwnerRole)
-			upd.OwnerRole = &o
-		}
-		if in.Priority != nil {
-			p := model.Priority(*in.Priority)
-			upd.Priority = &p
-		}
-		if in.Difficulty != nil {
-			d, err := model.NormalizeDifficulty(*in.Difficulty)
-			if err != nil {
-				return nil, err
-			}
-			upd.Difficulty = &d
-		}
-		return s.store.UpdateTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, upd)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.UpdateTask(ctx, projKey, in.Task, upd)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 20. ptm_move
@@ -1008,6 +1065,7 @@ func (s *Server) registerTaskMutationTools() {
 			"parent":  strProp("Target parent task key, or 'none' to promote to top-level."),
 			"project": projectProp(),
 			"cwd":     cwdProp(),
+			"verbose": verboseProp(),
 		}, "task", "parent"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1016,6 +1074,7 @@ func (s *Server) registerTaskMutationTools() {
 			Parent  string `json:"parent"`
 			Project string `json:"project"`
 			CWD     string `json:"cwd"`
+			Verbose bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -1023,30 +1082,58 @@ func (s *Server) registerTaskMutationTools() {
 		if strings.TrimSpace(in.Parent) == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "parent is required", "Pass a parent task key or 'none' for top-level.")
 		}
-		return s.store.MoveTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Parent, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.MoveTask(ctx, projKey, in.Task, in.Parent, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 21. ptm_split
 	s.registerTool(Tool{
 		Name:        "ptm_split",
-		Description: "Decompose a task into 2 or more atomic child subtasks (optionally chained sequentially).",
+		Description: "Decompose a task into 2 or more atomic child subtasks (accepting string titles or rich task objects, optionally chained sequentially).",
 		InputSchema: objSchema(map[string]any{
-			"task":       strProp("Parent task key to split."),
-			"subtasks":   strArrayProp("List of at least 2 subtask titles."),
+			"task": strProp("Parent task key to split."),
+			"subtasks": map[string]any{
+				"type":        "array",
+				"description": "List of at least 2 subtasks (each either a string title or a rich object with title and optional description, acceptance_criteria, difficulty, file_refs, tags, depends_on, refs, tmp_id).",
+				"items": map[string]any{
+					"oneOf": []any{
+						map[string]any{"type": "string"},
+						objSchema(map[string]any{
+							"title":               strProp("Imperative subtask title."),
+							"tmp_id":              strProp("Optional local symbolic ID (referenced as @tmp_id in depends_on or refs)."),
+							"description":         strProp("Detailed Markdown description."),
+							"acceptance_criteria": strProp("Verification criteria / test command proving completion."),
+							"kind":                strProp("Task kind (default 'task').", kindEnums...),
+							"owner_role":          strProp("Owner role (inherits parent/override if omitted).", ownerEnums...),
+							"priority":            intProp("Priority 0-3 (inherits parent if omitted).", intPtr(0), intPtr(3)),
+							"difficulty":          strProp("Estimated difficulty ('none' clears inherited difficulty).", diffFilterEnums...),
+							"file_refs":           strArrayProp("Relevant file/symbol pointers."),
+							"tags":                strArrayProp("Tags to attach."),
+							"depends_on":          strArrayProp("Blocking prerequisite task keys or @tmp_id references."),
+							"refs":                refsArrayProp("Non-blocking references from this subtask."),
+						}, "title"),
+					},
+				},
+			},
 			"chain":      boolProp("Chain created subtasks sequentially via depends_on."),
 			"owner_role": strProp("Override owner role for created subtasks.", ownerEnums...),
 			"project":    projectProp(),
 			"cwd":        cwdProp(),
+			"verbose":    verboseProp(),
 		}, "task", "subtasks"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task      string   `json:"task"`
-			Subtasks  []string `json:"subtasks"`
-			Chain     bool     `json:"chain"`
-			OwnerRole *string  `json:"owner_role"`
-			Project   string   `json:"project"`
-			CWD       string   `json:"cwd"`
+			Task      string                    `json:"task"`
+			Subtasks  []store.SplitSubtaskInput `json:"subtasks"`
+			Chain     bool                      `json:"chain"`
+			OwnerRole *string                   `json:"owner_role"`
+			Project   string                    `json:"project"`
+			CWD       string                    `json:"cwd"`
+			Verbose   bool                      `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -1056,11 +1143,22 @@ func (s *Server) registerTaskMutationTools() {
 			o := model.OwnerRole(*in.OwnerRole)
 			ownerPtr = &o
 		}
-		children, err := s.store.SplitTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Subtasks, in.Chain, ownerPtr, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		ctx, rec := store.WithEffects(ctx)
+		children, err := s.store.SplitTaskRich(ctx, projKey, in.Task, in.Subtasks, in.Chain, ownerPtr, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
 		}
-		return nonNilTasks(children), nil
+		reply := multiWriteReply{Tasks: summarizeTasks(children, nil)}
+		if parent, err := s.store.GetTask(ctx, projKey, in.Task); err == nil {
+			ps := summarizeTask(parent.Task)
+			reply.Parent = &ps
+			reply.WriteEffects = rec.Effects(append(taskKeys(children), parent.Key)...)
+		}
+		if in.Verbose {
+			reply.Full = nonNilTasks(children)
+		}
+		return reply, nil
 	})
 
 	// 22. ptm_start
@@ -1072,6 +1170,7 @@ func (s *Server) registerTaskMutationTools() {
 			"ack_stale": boolProp("Allow starting even if marked needs_update."),
 			"project":   projectProp(),
 			"cwd":       cwdProp(),
+			"verbose":   verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1080,41 +1179,61 @@ func (s *Server) registerTaskMutationTools() {
 			AckStale bool   `json:"ack_stale"`
 			Project  string `json:"project"`
 			CWD      string `json:"cwd"`
+			Verbose  bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.StartTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.StartTask(ctx, projKey, in.Task, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 23. ptm_done
 	s.registerTool(Tool{
 		Name:        "ptm_done",
-		Description: "Mark a task complete, auto-complete eligible parents, and report newly unblocked tasks.",
+		Description: "Mark a task complete (from todo or in_progress; the same dependency, block, needs_update, composite and for:user guardrails apply either way), auto-complete eligible parents, and report side effects. For many tasks use ptm_batch_done.",
 		InputSchema: objSchema(map[string]any{
 			"task":              strProp("Task key to complete."),
 			"resolution":        strProp("Summary of implementation, outcome, or decision."),
 			"by_user":           boolProp("Confirm completion as provided by the human user (for for:user tasks)."),
 			"complete_children": boolProp("Also mark all open descendant subtasks done."),
 			"ack_stale":         boolProp("Allow completing even if marked needs_update."),
+			"file_refs":         strArrayProp("Replace the task's file references before completing (e.g. where the code actually landed)."),
 			"project":           projectProp(),
 			"cwd":               cwdProp(),
+			"verbose":           verboseProp(),
 		}, "task"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task             string `json:"task"`
-			Resolution       string `json:"resolution"`
-			ByUser           bool   `json:"by_user"`
-			CompleteChildren bool   `json:"complete_children"`
-			AckStale         bool   `json:"ack_stale"`
-			Project          string `json:"project"`
-			CWD              string `json:"cwd"`
+			completeArgs
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
+			Verbose bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.CompleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Resolution, in.ByUser, in.CompleteChildren, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			var res model.CompleteResult
+			err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+				var err error
+				res, err = s.completeOne(ctx, projKey, in.completeArgs)
+				return err
+			})
+			if err != nil {
+				return writeOutcome{}, err
+			}
+			t := res.Task
+			if detail, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
+				t = detail.Task
+			}
+			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs)}, nil
+		})
 	})
 
 	// 24. ptm_resolve
@@ -1128,6 +1247,7 @@ func (s *Server) registerTaskMutationTools() {
 			"ack_stale":  boolProp("Allow resolving even if marked needs_update."),
 			"project":    projectProp(),
 			"cwd":        cwdProp(),
+			"verbose":    verboseProp(),
 		}, "task", "resolution"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1138,6 +1258,7 @@ func (s *Server) registerTaskMutationTools() {
 			AckStale   bool   `json:"ack_stale"`
 			Project    string `json:"project"`
 			CWD        string `json:"cwd"`
+			Verbose    bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -1145,7 +1266,11 @@ func (s *Server) registerTaskMutationTools() {
 		if strings.TrimSpace(in.Resolution) == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "resolution is required", "Pass resolution with the user's decision or outcome.")
 		}
-		return s.store.CompleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: res.Task}, err
+		})
 	})
 
 	// 25. ptm_block
@@ -1153,23 +1278,31 @@ func (s *Server) registerTaskMutationTools() {
 		Name:        "ptm_block",
 		Description: "Mark a task externally blocked with a reason.",
 		InputSchema: objSchema(map[string]any{
-			"task":    strProp("Task key to block."),
-			"reason":  strProp("Reason for external blocker (required)."),
-			"project": projectProp(),
-			"cwd":     cwdProp(),
+			"task":         strProp("Task key to block."),
+			"reason":       strProp("Reason for external blocker (required)."),
+			"review_after": strProp("Optional date (YYYY-MM-DD) to revisit the block. Once it passes, the task appears in ptm_next's due_for_review section. Use this to defer work by time."),
+			"project":      projectProp(),
+			"cwd":          cwdProp(),
+			"verbose":      verboseProp(),
 		}, "task", "reason"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task    string `json:"task"`
-			Reason  string `json:"reason"`
-			Project string `json:"project"`
-			CWD     string `json:"cwd"`
+			Task        string `json:"task"`
+			Reason      string `json:"reason"`
+			ReviewAfter string `json:"review_after"`
+			Project     string `json:"project"`
+			CWD         string `json:"cwd"`
+			Verbose     bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.BlockTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Reason, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.BlockTaskWithOptions(ctx, projKey, in.Task, store.BlockOptions{Reason: in.Reason, ReviewAfter: in.ReviewAfter}, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 26. ptm_unblock
@@ -1180,6 +1313,7 @@ func (s *Server) registerTaskMutationTools() {
 			"task":    strProp("Task key to unblock."),
 			"project": projectProp(),
 			"cwd":     cwdProp(),
+			"verbose": verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1187,11 +1321,16 @@ func (s *Server) registerTaskMutationTools() {
 			Task    string `json:"task"`
 			Project string `json:"project"`
 			CWD     string `json:"cwd"`
+			Verbose bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.UnblockTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.UnblockTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 27. ptm_cancel
@@ -1204,6 +1343,7 @@ func (s *Server) registerTaskMutationTools() {
 			"flag_dependents": boolProp("Mark downstream dependents as needs_update."),
 			"project":         projectProp(),
 			"cwd":             cwdProp(),
+			"verbose":         verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1213,31 +1353,27 @@ func (s *Server) registerTaskMutationTools() {
 			FlagDependents bool   `json:"flag_dependents"`
 			Project        string `json:"project"`
 			CWD            string `json:"cwd"`
+			Verbose        bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		t, impacted, err := s.store.CancelTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Reason, in.FlagDependents, s.opts.ActorRole, s.opts.ActorName)
-		if err != nil {
-			return nil, err
-		}
-		var warnings []string
-		if len(impacted) > 0 && !in.FlagDependents {
-			keys := make([]string, 0, len(impacted))
-			for _, imp := range impacted {
-				keys = append(keys, imp.Key)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, impacted, err := s.store.CancelTask(ctx, projKey, in.Task, in.Reason, in.FlagDependents, s.opts.ActorRole, s.opts.ActorName)
+			if err != nil {
+				return writeOutcome{}, err
 			}
-			warnings = append(warnings, fmt.Sprintf("Downstream tasks depend on cancelled %s: %s", t.Key, strings.Join(keys, ", ")))
-		}
-		return struct {
-			Task               model.Task      `json:"task"`
-			ImpactedDependents []model.TaskRef `json:"impacted_dependents"`
-			Warnings           []string        `json:"warnings,omitempty"`
-		}{
-			Task:               t,
-			ImpactedDependents: nonNilTaskRefs(impacted),
-			Warnings:           warnings,
-		}, nil
+			var warnings []string
+			if len(impacted) > 0 && !in.FlagDependents {
+				keys := make([]string, 0, len(impacted))
+				for _, imp := range impacted {
+					keys = append(keys, imp.Key)
+				}
+				warnings = append(warnings, fmt.Sprintf("Downstream tasks depend on cancelled %s and stay blocked until the dependency is removed or %s is reopened: %s", t.Key, t.Key, strings.Join(keys, ", ")))
+			}
+			return writeOutcome{task: t, warnings: warnings}, nil
+		})
 	})
 
 	// 28. ptm_reopen
@@ -1248,6 +1384,7 @@ func (s *Server) registerTaskMutationTools() {
 			"task":    strProp("Task key to reopen."),
 			"project": projectProp(),
 			"cwd":     cwdProp(),
+			"verbose": verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1255,11 +1392,16 @@ func (s *Server) registerTaskMutationTools() {
 			Task    string `json:"task"`
 			Project string `json:"project"`
 			CWD     string `json:"cwd"`
+			Verbose bool   `json:"verbose"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.ReopenTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, s.opts.ActorRole, s.opts.ActorName)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			t, err := s.store.ReopenTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: t}, err
+		})
 	})
 
 	// 29. ptm_delete
@@ -1283,6 +1425,7 @@ func (s *Server) registerTaskMutationTools() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
+		ctx, rec := store.WithEffects(ctx)
 		deletedKey, impacted, err := s.store.DeleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Cascade, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
@@ -1296,13 +1439,13 @@ func (s *Server) registerTaskMutationTools() {
 			warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", deletedKey, strings.Join(keys, ", ")))
 		}
 		return struct {
-			Deleted            string          `json:"deleted"`
-			ImpactedDependents []model.TaskRef `json:"impacted_dependents"`
-			Warnings           []string        `json:"warnings,omitempty"`
+			Deleted string `json:"deleted"`
+			model.WriteEffects
+			Warnings []string `json:"warnings,omitempty"`
 		}{
-			Deleted:            deletedKey,
-			ImpactedDependents: nonNilTaskRefs(impacted),
-			Warnings:           warnings,
+			Deleted:      deletedKey,
+			WriteEffects: rec.Effects(deletedKey),
+			Warnings:     warnings,
 		}, nil
 	})
 
@@ -1329,6 +1472,117 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.store.AddComment(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Body, s.opts.ActorRole, s.opts.ActorName)
 	})
+
+	// 37. ptm_batch_add
+	s.registerTool(Tool{
+		Name:        "ptm_batch_add",
+		Description: "Atomically create a batch of tasks with symbolic local IDs (@tmp_id) for parent, depends_on, and refs in a single transaction.",
+		InputSchema: objSchema(map[string]any{
+			"project": projectProp(),
+			"cwd":     cwdProp(),
+			"tasks": map[string]any{
+				"type":        "array",
+				"description": "Ordered list of tasks to create atomically.",
+				"items": objSchema(map[string]any{
+					"tmp_id":              strProp("Optional symbolic local ID (referenced as @tmp_id in parent, depends_on, or refs within this batch)."),
+					"parent":              strProp("Optional parent task key or @tmp_id symbolic reference."),
+					"title":               strProp("Imperative task title."),
+					"description":         strProp("Detailed Markdown description."),
+					"acceptance_criteria": strProp("Verification criteria / test command proving completion."),
+					"kind":                strProp("Task kind (default 'task').", kindEnums...),
+					"owner_role":          strProp("Owner role (default 'agent').", ownerEnums...),
+					"priority":            intProp("Priority: 0 (critical), 1 (high), 2 (medium, default), 3 (low).", intPtr(0), intPtr(3)),
+					"difficulty":          strProp("Estimated difficulty.", diffEnums...),
+					"file_refs":           strArrayProp("Relevant file/symbol pointers."),
+					"tags":                strArrayProp("Tags to attach."),
+					"depends_on":          strArrayProp("Blocking prerequisite task keys or @tmp_id symbolic references."),
+					"refs":                refsArrayProp("Non-blocking references to task keys or @tmp_id symbolic references."),
+					"sort_order":          map[string]any{"type": "number", "description": "Optional explicit sort order."},
+				}, "title"),
+			},
+			"verbose": verboseProp(),
+		}, "tasks"),
+		Annotations: writeHints(false),
+	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
+			Tasks   []struct {
+				TmpID              string                 `json:"tmp_id"`
+				Parent             string                 `json:"parent"`
+				Title              string                 `json:"title"`
+				Description        string                 `json:"description"`
+				AcceptanceCriteria string                 `json:"acceptance_criteria"`
+				Kind               string                 `json:"kind"`
+				OwnerRole          string                 `json:"owner_role"`
+				Priority           *int                   `json:"priority"`
+				Difficulty         string                 `json:"difficulty"`
+				FileRefs           []string               `json:"file_refs"`
+				Tags               []string               `json:"tags"`
+				DependsOn          []string               `json:"depends_on"`
+				Refs               []store.InlineRefInput `json:"refs"`
+				SortOrder          *float64               `json:"sort_order"`
+			} `json:"tasks"`
+			Verbose bool `json:"verbose"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]store.BatchTaskItem, len(in.Tasks))
+		for i, t := range in.Tasks {
+			var prioPtr *model.Priority
+			if t.Priority != nil {
+				p := model.Priority(*t.Priority)
+				prioPtr = &p
+			}
+			diff, err := model.NormalizeDifficulty(t.Difficulty)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = store.BatchTaskItem{
+				TmpID:              t.TmpID,
+				ParentRef:          t.Parent,
+				Title:              t.Title,
+				Description:        t.Description,
+				AcceptanceCriteria: t.AcceptanceCriteria,
+				Kind:               model.Kind(t.Kind),
+				OwnerRole:          model.OwnerRole(t.OwnerRole),
+				Priority:           prioPtr,
+				Difficulty:         diff,
+				FileRefs:           t.FileRefs,
+				Tags:               t.Tags,
+				DependsOn:          t.DependsOn,
+				Refs:               t.Refs,
+				SortOrder:          t.SortOrder,
+			}
+		}
+		ctx, rec := store.WithEffects(ctx)
+		res, err := s.store.BatchCreateTasks(ctx, store.BatchCreateTasksInput{
+			ProjectKey: projKey,
+			Tasks:      items,
+			ActorRole:  s.opts.ActorRole,
+			ActorName:  s.opts.ActorName,
+		})
+		if err != nil {
+			return nil, err
+		}
+		tmpByKey := make(map[string]string, len(res.IDMap))
+		for tmp, key := range res.IDMap {
+			tmpByKey[key] = tmp
+		}
+		reply := multiWriteReply{
+			Tasks:        summarizeTasks(res.Tasks, tmpByKey),
+			WriteEffects: rec.Effects(taskKeys(res.Tasks)...),
+		}
+		if in.Verbose {
+			reply.Full = nonNilTasks(res.Tasks)
+		}
+		return reply, nil
+	})
 }
 
 func (s *Server) registerRelationAndStaleTools() {
@@ -1353,11 +1607,16 @@ func (s *Server) registerRelationAndStaleTools() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
+		ctx, rec := store.WithEffects(ctx)
 		taskKey, depKey, err := s.store.AddDependency(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.DependsOn, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"task": taskKey, "depends_on": depKey}, nil
+		return struct {
+			Task      string `json:"task"`
+			DependsOn string `json:"depends_on"`
+			model.WriteEffects
+		}{taskKey, depKey, rec.Effects()}, nil
 	})
 
 	// 32. ptm_dep_remove
@@ -1381,11 +1640,17 @@ func (s *Server) registerRelationAndStaleTools() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
+		ctx, rec := store.WithEffects(ctx)
 		taskKey, depKey, err := s.store.RemoveDependency(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.DependsOn, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"removed": true, "task": taskKey, "depends_on": depKey}, nil
+		return struct {
+			Removed   bool   `json:"removed"`
+			Task      string `json:"task"`
+			DependsOn string `json:"depends_on"`
+			model.WriteEffects
+		}{true, taskKey, depKey, rec.Effects()}, nil
 	})
 
 	// 33. ptm_ref_add
@@ -1502,12 +1767,12 @@ func (s *Server) registerRelationAndStaleTools() {
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task     string `json:"task"`
-			Recursive bool  `json:"recursive"`
-			ForceAll bool   `json:"force_all"`
-			Note     string `json:"note"`
-			Project  string `json:"project"`
-			CWD      string `json:"cwd"`
+			Task      string `json:"task"`
+			Recursive bool   `json:"recursive"`
+			ForceAll  bool   `json:"force_all"`
+			Note      string `json:"note"`
+			Project   string `json:"project"`
+			CWD       string `json:"cwd"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err

@@ -176,6 +176,7 @@ func (s *Server) registerRoutes() {
 	// Project-scoped queries & task creation
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/tasks", s.handleListProjectTasks)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/tasks", s.handleCreateTask)
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/tasks/batch", s.handleBatchCreateTasks)
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/tree", s.handleGetProjectTree)
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/graph", s.handleGetProjectGraph)
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/next", s.handleGetProjectNext)
@@ -187,6 +188,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/tasks/{key}", s.handleUpdateTask)
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{key}", s.handleDeleteTask)
 	s.mux.HandleFunc("GET /api/v1/tasks/{key}/context", s.handleGetTaskContext)
+	s.mux.HandleFunc("GET /api/v1/tasks/{key}/why-blocked", s.handleWhyBlocked)
 
 	// Task actions
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/start", s.handleStartTask)

@@ -4,10 +4,11 @@
 
 ## Key Features
 
-- **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 36 `ptm_*` tools, resources, and prompts with full guardrails. Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
+- **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 40 `ptm_*` tools (including atomic `ptm_batch_add` graph creation, `ptm_batch_done` / `ptm_batch_update` for many tasks at once, `ptm_why_blocked`, rich `ptm_split` subtasks, compact/depth-limited `ptm_tree`, and inline `refs`), resources, and prompts with full guardrails. Replies are kept small: write tools return a short summary plus side effects on other tasks (auto-completed or reopened parents, newly unblocked or blocked tasks), and list tools return compact, paged results (`verbose`, `compact: false`, `fields`, `limit`/`offset` when you need more). Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
-- **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks.
+- **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
+- **Deferral without a forgotten-tasks bin**: postpone work by depending on a milestone, or by blocking it with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), after which it shows up in `ptm next` as due for review.
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_flag_update` / `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
 - **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm_context` / `ptm context <id> --json`, and deterministic CLI exit codes (`0`–`5`).
@@ -57,6 +58,9 @@ ptm next --json
 ptm context LOW-2 --json
 ptm start LOW-2
 ptm done LOW-2 --resolution "Implemented ThreadPool"
+ptm done LOW-5 LOW-6 --resolution "Covered by the pool rewrite"   # several at once, atomically
+ptm why-blocked LOW-7                                                 # explain inherited blocks
+ptm search "pool" --match word                                        # word (default) | prefix | substring
 
 # User answers decision in chat (or in Web UI); --by-user is required when an agent records it
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"

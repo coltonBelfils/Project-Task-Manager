@@ -975,10 +975,14 @@ func TestMCPCLICommand(t *testing.T) {
 	if readyResp.Result.IsError {
 		t.Fatalf("ptm_ready failed: %+v", readyResp)
 	}
-	var readyTasks []model.Task
-	if err := json.Unmarshal([]byte(readyResp.Result.Content[0].Text), &readyTasks); err != nil {
+	var readyPage struct {
+		Tasks []model.CompactTask `json:"tasks"`
+		Total int                 `json:"total"`
+	}
+	if err := json.Unmarshal([]byte(readyResp.Result.Content[0].Text), &readyPage); err != nil {
 		t.Fatal(err)
 	}
+	readyTasks := readyPage.Tasks
 	if len(readyTasks) != 1 || readyTasks[0].Key != "LOW-1" {
 		t.Fatalf("expected only trivial task LOW-1, got %+v", readyTasks)
 	}

@@ -85,13 +85,56 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	rootRef := r.URL.Query().Get("root")
-	tree, err := s.store.GetTree(r.Context(), key, rootRef)
+	q := r.URL.Query()
+	opts := store.TreeOptions{
+		ProjectKey: key,
+		RootRef:    q.Get("root"),
+	}
+	if v := strings.TrimSpace(q.Get("max_depth")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid max_depth %q", v), "max_depth must be an integer >= 0.")
+			return
+		}
+		opts.MaxDepth = &n
+	}
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		st := model.Status(v)
+		if !st.Valid() {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+			return
+		}
+		opts.Status = &st
+	}
+	tree, err := s.store.GetTreeWithOptions(r.Context(), opts)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
+	if q.Get("compact") == "1" || q.Get("compact") == "true" {
+		writeJSON(w, http.StatusOK, model.CompactTree(tree))
+		return
+	}
 	writeJSON(w, http.StatusOK, tree)
+}
+
+func (s *Server) handleBatchCreateTasks(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	var in store.BatchCreateTasksInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	in.ProjectKey = key
+	in.ActorRole, in.ActorName = actorFromRequest(r)
+
+	res, err := s.store.BatchCreateTasks(r.Context(), in)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "tasks_batch_created", Key: key})
+	writeJSON(w, http.StatusCreated, res)
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
@@ -243,14 +286,15 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var body struct {
-		Reason string `json:"reason"`
+		Reason      string `json:"reason"`
+		ReviewAfter string `json:"review_after"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, err := s.store.BlockTask(r.Context(), "", key, body.Reason, role, name)
+	t, err := s.store.BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -328,16 +372,16 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var body struct {
-		Into      []string         `json:"into"`
-		Chain     bool             `json:"chain"`
-		OwnerRole *model.OwnerRole `json:"owner_role"`
+		Into      []store.SplitSubtaskInput `json:"into"`
+		Chain     bool                      `json:"chain"`
+		OwnerRole *model.OwnerRole          `json:"owner_role"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	role, name := actorFromRequest(r)
-	children, err := s.store.SplitTask(r.Context(), "", key, body.Into, body.Chain, body.OwnerRole, role, name)
+	children, err := s.store.SplitTaskRich(r.Context(), "", key, body.Into, body.Chain, body.OwnerRole, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -405,4 +449,13 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "cleared_needs_update", Key: key})
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWhyBlocked(w http.ResponseWriter, r *http.Request) {
+	exp, err := s.store.WhyBlocked(r.Context(), "", r.PathValue("key"))
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, exp)
 }

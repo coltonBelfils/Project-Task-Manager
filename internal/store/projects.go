@@ -185,9 +185,13 @@ func summarizeProjectTx(ctx context.Context, tx *sql.Tx, p model.Project) (model
 		Project:    p,
 		TotalTasks: len(tasks),
 	}
+	today := Today()
 	for _, t := range tasks {
 		if !t.Status.IsTerminal() {
 			sum.OpenTasks++
+		}
+		if t.Status == model.StatusBlocked && t.ReviewAfter != "" && t.ReviewAfter <= today {
+			sum.DueForReview++
 		}
 		if t.Status == model.StatusDone {
 			sum.DoneCount++
@@ -197,6 +201,20 @@ func summarizeProjectTx(ctx context.Context, tx *sql.Tx, p model.Project) (model
 		}
 		if t.NeedsUpdate && !t.Status.IsTerminal() {
 			sum.NeedsUpdateCount++
+		}
+		if t.IsLeaf {
+			sum.TotalLeaves++
+			if !t.Status.IsTerminal() {
+				sum.OpenLeaves++
+			}
+			if t.Status == model.StatusDone {
+				sum.DoneLeaves++
+			}
+			if t.EffectiveState == model.EffectiveReady {
+				sum.ReadyLeaves++
+			}
+		} else {
+			sum.CompositeTasks++
 		}
 		if t.EffectiveState == model.EffectiveReady {
 			if t.OwnerRole == model.OwnerAgent {

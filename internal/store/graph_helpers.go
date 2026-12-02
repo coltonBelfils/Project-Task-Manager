@@ -179,7 +179,7 @@ func computeEffectiveStatesTx(ctx context.Context, tx *sql.Tx, tasks []model.Tas
 			t.EffectiveState = model.EffectiveBlockedByDeps
 		case t.NeedsUpdate:
 			t.EffectiveState = model.EffectiveNeedsUpdate
-		case !t.IsLeaf:
+		case !t.IsLeaf && t.ChildrenOpen > 0:
 			if t.Status == model.StatusInProgress {
 				t.EffectiveState = model.EffectiveInProgress
 			} else {
@@ -434,6 +434,62 @@ func validateReopenTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
 	}
 	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
 	if cycle := findCycleThrough(adj, []int64{taskID}, byID); cycle != nil {
+		return cycleError(cycle)
+	}
+	return nil
+}
+
+// validateBatchGraphTx validates parent-child links and dependency edges after batch inserts/updates in tx.
+func validateBatchGraphTx(ctx context.Context, tx *sql.Tx, touchedIDs []int64, newDeps [][2]int64) error {
+	if len(touchedIDs) == 0 && len(newDeps) == 0 {
+		return nil
+	}
+	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	// Check parent-child cycles starting from touched nodes.
+	for _, id := range touchedIDs {
+		seen := make(map[int64]bool)
+		cur := id
+		for {
+			lt, ok := byID[cur]
+			if !ok || lt.parentID == nil {
+				break
+			}
+			if seen[cur] {
+				return model.NewAppError(model.ErrCodeCycle, "parent-child cycle detected in batch", "")
+			}
+			seen[cur] = true
+			cur = *lt.parentID
+		}
+	}
+
+	// Validate each newly added dependency edge against self-dependency and ancestor/descendant deadlocks.
+	for _, edge := range newDeps {
+		taskID, depID := edge[0], edge[1]
+		if taskID == depID {
+			return model.NewAppError(model.ErrCodeCycle, "a task cannot depend on itself", "")
+		}
+		if isAncestorInMap(depID, taskID, byID) {
+			return model.NewAppError(
+				model.ErrCodeCycle,
+				fmt.Sprintf("deadlock: %s cannot depend on its ancestor %s", byID[taskID].key, byID[depID].key),
+				"A parent task already waits on its children to finish.",
+			)
+		}
+		if isAncestorInMap(taskID, depID, byID) {
+			return model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("%s already waits on its descendant %s", byID[taskID].key, byID[depID].key),
+				"Subtasks already gate parent completion; no explicit dependency is needed.",
+			)
+		}
+	}
+
+	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	if cycle := findCycleThrough(adj, touchedIDs, byID); cycle != nil {
 		return cycleError(cycle)
 	}
 	return nil

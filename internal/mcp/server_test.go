@@ -13,6 +13,14 @@ import (
 	"ptm/internal/store"
 )
 
+// compactPage decodes the paged compact list replies of ptm_list, ptm_ready and ptm_search.
+type compactPage struct {
+	Tasks     []model.CompactTask `json:"tasks"`
+	Total     int                 `json:"total"`
+	Returned  int                 `json:"returned"`
+	Truncated bool                `json:"truncated"`
+}
+
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "mcp.db")
@@ -218,7 +226,7 @@ func TestProtocolLifecycleErrorsAndFraming(t *testing.T) {
 		t.Fatalf("expected -32602 for unknown tool, got %+v", env.Error)
 	}
 
-	// tools/list returns all 36 tools with schemas.
+	// tools/list returns all 37 tools with schemas.
 	listResps := runMessages(t, srv, `{"jsonrpc":"2.0","id":11,"method":"tools/list"}`)
 	var listRes struct {
 		Tools []Tool `json:"tools"`
@@ -226,8 +234,8 @@ func TestProtocolLifecycleErrorsAndFraming(t *testing.T) {
 	if err := json.Unmarshal(listResps[0].Result, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 36 {
-		t.Fatalf("expected 36 registered tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 40 {
+		t.Fatalf("expected 40 registered tools, got %d", len(listRes.Tools))
 	}
 
 	// tools/call with null arguments works for zero-arg tool ptm_project_list.
@@ -246,14 +254,15 @@ func TestLargePayloadOverStdio(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_project_create", map[string]any{"key": "BIG", "name": "Big"}, nil)
 
 	largeDesc := strings.Repeat("x", 150*1024)
-	var created model.Task
+	var created writeReply
 	mustToolJSON(t, srv, "ptm_add", map[string]any{
 		"project":     "BIG",
 		"title":       "Large description task",
 		"description": largeDesc,
+		"verbose":     true,
 	}, &created)
-	if len(created.Description) != len(largeDesc) {
-		t.Fatalf("description truncated: got %d, want %d", len(created.Description), len(largeDesc))
+	if created.Task == nil || len(created.Task.Description) != len(largeDesc) {
+		t.Fatalf("description truncated or missing in verbose reply")
 	}
 }
 
@@ -322,7 +331,7 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	}
 
 	// 2. Tasks: ptm_add (including user decision), ptm_split, ptm_move, ptm_update, ptm_show, ptm_context, ptm_list, ptm_tree.
-	var parent, dec, leaf1, leaf2 model.Task
+	var parent, dec, leaf1, leaf2 writeReply
 	mustToolJSON(t, srv, "ptm_add", map[string]any{
 		"cwd":        projDir,
 		"title":      "Concurrency epic",
@@ -357,39 +366,41 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	}, &leaf2)
 
 	// Move leaf2 under parent, then back to top-level.
-	var moved model.Task
-	mustToolJSON(t, srv, "ptm_move", map[string]any{"cwd": projDir, "task": leaf2.Key, "parent": parent.Key}, &moved)
-	if moved.ParentKey != parent.Key {
-		t.Fatalf("expected parent %s, got %s", parent.Key, moved.ParentKey)
+	var moved writeReply
+	mustToolJSON(t, srv, "ptm_move", map[string]any{"cwd": projDir, "task": leaf2.Key, "parent": parent.Key, "verbose": true}, &moved)
+	if moved.Task == nil || moved.Task.ParentKey != parent.Key {
+		t.Fatalf("expected parent %s, got %+v", parent.Key, moved.Task)
 	}
-	var movedTop model.Task
-	mustToolJSON(t, srv, "ptm_move", map[string]any{"cwd": projDir, "task": leaf2.Key, "parent": "none"}, &movedTop)
-	if movedTop.ParentKey != "" {
-		t.Fatalf("expected top-level after move to none, got %q", movedTop.ParentKey)
+	var movedTop writeReply
+	mustToolJSON(t, srv, "ptm_move", map[string]any{"cwd": projDir, "task": leaf2.Key, "parent": "none", "verbose": true}, &movedTop)
+	if movedTop.Task == nil || movedTop.Task.ParentKey != "" {
+		t.Fatalf("expected top-level after move to none, got %+v", movedTop.Task)
 	}
 
 	// Split leaf2 into 2 chained subtasks.
-	var splitChildren []model.Task
+	var splitRes multiWriteReply
 	mustToolJSON(t, srv, "ptm_split", map[string]any{
 		"cwd":      projDir,
 		"task":     leaf2.Key,
 		"subtasks": []string{"Step A", "Step B"},
 		"chain":    true,
-	}, &splitChildren)
-	if len(splitChildren) != 2 {
-		t.Fatalf("expected 2 split children, got %d", len(splitChildren))
+	}, &splitRes)
+	splitChildren := splitRes.Tasks
+	if len(splitChildren) != 2 || splitRes.Parent == nil || splitRes.Parent.Key != leaf2.Key {
+		t.Fatalf("expected 2 split children under %s, got %+v", leaf2.Key, splitRes)
 	}
 
 	// Update leaf1 difficulty to none and check optimistic version conflict.
-	var updatedTask model.Task
+	var updatedTask writeReply
 	mustToolJSON(t, srv, "ptm_update", map[string]any{
 		"cwd":              projDir,
 		"task":             leaf1.Key,
 		"difficulty":       "none",
 		"expected_version": leaf1.Version,
+		"verbose":          true,
 	}, &updatedTask)
-	if updatedTask.Difficulty != model.DifficultyNone {
-		t.Fatalf("expected cleared difficulty, got %q", updatedTask.Difficulty)
+	if updatedTask.Task == nil || updatedTask.Task.Difficulty != model.DifficultyNone {
+		t.Fatalf("expected cleared difficulty, got %+v", updatedTask.Task)
 	}
 	expectToolAppError(t, srv, "ptm_update", map[string]any{
 		"cwd":              projDir,
@@ -419,10 +430,11 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 
 	// List & conflicting filters.
 	expectToolAppError(t, srv, "ptm_list", map[string]any{"cwd": projDir, "ready_only": true, "blocked_only": true}, model.ErrCodeValidation)
-	var listed []model.Task
-	mustToolJSON(t, srv, "ptm_list", map[string]any{"cwd": projDir, "difficulty": "trivial"}, &listed)
-	if len(listed) != 1 || listed[0].Key != leaf1.Key {
-		t.Fatalf("unexpected ptm_list difficulty filter result: %+v", listed)
+	var listedPage compactPage
+	mustToolJSON(t, srv, "ptm_list", map[string]any{"cwd": projDir, "difficulty": "trivial"}, &listedPage)
+	listed := listedPage.Tasks
+	if len(listed) != 1 || listed[0].Key != leaf1.Key || listedPage.Total != 1 || listedPage.Truncated {
+		t.Fatalf("unexpected ptm_list difficulty filter result: %+v", listedPage)
 	}
 
 	// Tree.
@@ -444,46 +456,47 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 		t.Fatalf("unexpected user_queue: %+v", uq)
 	}
 
-	var resolveRes model.CompleteResult
+	var resolveRes writeReply
 	mustToolJSON(t, srv, "ptm_resolve", map[string]any{
 		"cwd":        projDir,
 		"task":       dec.Key,
 		"resolution": "Use 1:1 OS threads",
 		"by_user":    true,
 	}, &resolveRes)
-	if resolveRes.Task.Status != model.StatusDone || len(resolveRes.NewlyUnblocked) != 1 || resolveRes.NewlyUnblocked[0].Key != leaf1.Key {
+	if resolveRes.Status != model.StatusDone || len(resolveRes.NewlyUnblocked) != 1 || resolveRes.NewlyUnblocked[0].Key != leaf1.Key {
 		t.Fatalf("unexpected resolve result: %+v", resolveRes)
 	}
 
 	// 4. Ready, Next, Block, Unblock, Start, Done, Reopen, Comment.
-	var ready []model.Task
+	var readyPage compactPage
 	mustToolJSON(t, srv, "ptm_ready", map[string]any{
 		"cwd":        projDir,
 		"owner_role": "agent",
 		"difficulty": "trivial",
-	}, &ready)
+	}, &readyPage)
+	ready := readyPage.Tasks
 	if len(ready) != 1 || ready[0].Key != leaf1.Key {
 		t.Fatalf("unexpected ready result: %+v", ready)
 	}
 
-	var nextRep model.NextReport
+	var nextRep compactNext
 	mustToolJSON(t, srv, "ptm_next", map[string]any{"cwd": projDir, "limit": 5}, &nextRep)
 	if len(nextRep.ReadyAgent) == 0 {
 		t.Fatalf("expected ready_agent in next report: %+v", nextRep)
 	}
 
-	var blocked model.Task
+	var blocked writeReply
 	mustToolJSON(t, srv, "ptm_block", map[string]any{"cwd": projDir, "task": leaf1.Key, "reason": "Waiting on ABI"}, &blocked)
 	if blocked.Status != model.StatusBlocked {
 		t.Fatalf("expected blocked status, got %s", blocked.Status)
 	}
-	var unblocked model.Task
+	var unblocked writeReply
 	mustToolJSON(t, srv, "ptm_unblock", map[string]any{"cwd": projDir, "task": leaf1.Key}, &unblocked)
 	if unblocked.Status != model.StatusTodo {
 		t.Fatalf("expected todo status after unblock, got %s", unblocked.Status)
 	}
 
-	var started model.Task
+	var started writeReply
 	mustToolJSON(t, srv, "ptm_start", map[string]any{"cwd": projDir, "task": leaf1.Key}, &started)
 	if started.Status != model.StatusInProgress {
 		t.Fatalf("expected in_progress, got %s", started.Status)
@@ -495,13 +508,13 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 		t.Fatalf("unexpected comment: %+v", comment)
 	}
 
-	var doneRes model.CompleteResult
+	var doneRes writeReply
 	mustToolJSON(t, srv, "ptm_done", map[string]any{"cwd": projDir, "task": leaf1.Key, "resolution": "Implemented"}, &doneRes)
-	if doneRes.Task.Status != model.StatusDone || len(doneRes.AutoCompleted) != 1 {
+	if doneRes.Status != model.StatusDone || len(doneRes.AutoCompleted) != 1 || doneRes.AutoCompleted[0] != parent.Key || doneRes.Task != nil {
 		t.Fatalf("unexpected done result: %+v", doneRes)
 	}
 
-	var reopened model.Task
+	var reopened writeReply
 	mustToolJSON(t, srv, "ptm_reopen", map[string]any{"cwd": projDir, "task": leaf1.Key}, &reopened)
 	if reopened.Status != model.StatusTodo {
 		t.Fatalf("expected reopened todo, got %s", reopened.Status)
@@ -561,20 +574,15 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	}
 
 	// 7. Cancel & Delete (with impacted dependents warning).
-	var cancelOut struct {
-		Task               model.Task      `json:"task"`
-		ImpactedDependents []model.TaskRef `json:"impacted_dependents"`
-		Warnings           []string        `json:"warnings"`
-	}
+	var cancelOut writeReply
 	mustToolJSON(t, srv, "ptm_cancel", map[string]any{"cwd": projDir, "task": stepA, "reason": "No longer needed"}, &cancelOut)
-	if cancelOut.Task.Status != model.StatusCancelled || len(cancelOut.Warnings) == 0 {
+	if cancelOut.Status != model.StatusCancelled || len(cancelOut.Warnings) == 0 {
 		t.Fatalf("expected cancelled task and warning, got %+v", cancelOut)
 	}
 
 	var delOut struct {
-		Deleted            string          `json:"deleted"`
-		ImpactedDependents []model.TaskRef `json:"impacted_dependents"`
-		Warnings           []string        `json:"warnings"`
+		Deleted  string   `json:"deleted"`
+		Warnings []string `json:"warnings"`
 	}
 	mustToolJSON(t, srv, "ptm_delete", map[string]any{"cwd": projDir, "task": stepA}, &delOut)
 	if delOut.Deleted != stepA || len(delOut.Warnings) == 0 {
@@ -582,9 +590,9 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	}
 
 	// 8. Search, Lint, Activity, Guide.
-	var searchRes []model.Task
+	var searchRes compactPage
 	mustToolJSON(t, srv, "ptm_search", map[string]any{"cwd": projDir, "query": "pool"}, &searchRes)
-	if len(searchRes) == 0 {
+	if len(searchRes.Tasks) == 0 {
 		t.Fatal("expected search hit for 'pool'")
 	}
 
@@ -690,5 +698,214 @@ func TestResourcesAndPrompts(t *testing.T) {
 	}
 	if resps[12].Error == nil || resps[12].Error.Code != codeInvalidParams {
 		t.Fatalf("expected -32602 for unknown prompt, got %+v", resps[12].Error)
+	}
+}
+
+func TestErgonomicFeatures(t *testing.T) {
+	st := newTestStore(t)
+	srv := NewServer(st, Options{ActorRole: model.OwnerAgent, ActorName: "ergo-agent"})
+
+	mustToolJSON(t, srv, "ptm_project_create", map[string]any{"key": "NG", "name": "NextGen"}, nil)
+
+	// 1. Inline refs on ptm_add and ptm_update.
+	var baseTask, specTask writeReply
+	mustToolJSON(t, srv, "ptm_add", map[string]any{
+		"project": "NG",
+		"title":   "Define spec",
+	}, &specTask)
+	mustToolJSON(t, srv, "ptm_add", map[string]any{
+		"project": "NG",
+		"title":   "Implement base",
+		"refs": []map[string]any{
+			{"to": specTask.Key, "relation_type": "informed_by", "note": "Follows spec"},
+		},
+	}, &baseTask)
+
+	var baseDetail model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": baseTask.Key}, &baseDetail)
+	if len(baseDetail.References) != 1 || baseDetail.References[0].ToKey != specTask.Key || baseDetail.References[0].RelationType != model.RelInformedBy {
+		t.Fatalf("expected inline ref on ptm_add, got %+v", baseDetail.References)
+	}
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"task": baseTask.Key,
+		"refs": []map[string]any{
+			{"to": specTask.Key, "relation_type": "related", "note": "Added on update"},
+		},
+	}, &baseTask)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": baseTask.Key}, &baseDetail)
+	if len(baseDetail.References) != 2 {
+		t.Fatalf("expected 2 refs after ptm_update inline ref, got %+v", baseDetail.References)
+	}
+
+	// 2. ptm_batch_add with symbolic @tmp_id forward/backward references across parent, depends_on, and refs.
+	var batchRes multiWriteReply
+	mustToolJSON(t, srv, "ptm_batch_add", map[string]any{
+		"project": "NG",
+		"tasks": []map[string]any{
+			{
+				"tmp_id":     "service",
+				"parent":     "@epic", // forward reference to epic defined later in batch
+				"title":      "Build service",
+				"depends_on": []string{"@store_iface"},
+				"refs":       []map[string]any{{"to": "@epic", "relation_type": "see_also", "note": "Parent context"}},
+			},
+			{
+				"tmp_id":              "store_iface",
+				"parent":              "@epic",
+				"title":               "Define store interface",
+				"acceptance_criteria": "go test ./store passes",
+				"difficulty":          "easy",
+				"tags":                []string{"storage"},
+			},
+			{
+				"tmp_id": "epic",
+				"title":  "Storage Epic",
+				"kind":   "epic",
+			},
+		},
+	}, &batchRes)
+	if len(batchRes.Tasks) != 3 {
+		t.Fatalf("expected 3 batch tasks, got %d", len(batchRes.Tasks))
+	}
+	idMap := map[string]string{}
+	for _, it := range batchRes.Tasks {
+		idMap[it.TmpID] = it.Key
+	}
+	epicKey := idMap["epic"]
+	ifaceKey := idMap["store_iface"]
+	serviceKey := idMap["service"]
+	if epicKey == "" || ifaceKey == "" || serviceKey == "" {
+		t.Fatalf("missing tmp_id entries: %+v", batchRes.Tasks)
+	}
+
+	var serviceDetail model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": serviceKey}, &serviceDetail)
+	if serviceDetail.ParentKey != epicKey {
+		t.Fatalf("expected service parent %s, got %s", epicKey, serviceDetail.ParentKey)
+	}
+	if len(serviceDetail.Dependencies) != 1 || serviceDetail.Dependencies[0].Key != ifaceKey {
+		t.Fatalf("expected service depends_on %s, got %+v", ifaceKey, serviceDetail.Dependencies)
+	}
+	if len(serviceDetail.References) != 1 || serviceDetail.References[0].ToKey != epicKey {
+		t.Fatalf("expected service ref -> %s, got %+v", epicKey, serviceDetail.References)
+	}
+
+	// Cycle in ptm_batch_add rolls back atomically.
+	expectToolAppError(t, srv, "ptm_batch_add", map[string]any{
+		"project": "NG",
+		"tasks": []map[string]any{
+			{"tmp_id": "a", "title": "Cycle A", "depends_on": []string{"@b"}},
+			{"tmp_id": "b", "title": "Cycle B", "depends_on": []string{"@a"}},
+		},
+	}, model.ErrCodeCycle)
+
+	// Unknown tmp_id fails validation atomically.
+	expectToolAppError(t, srv, "ptm_batch_add", map[string]any{
+		"project": "NG",
+		"tasks": []map[string]any{
+			{"title": "Bad ref", "depends_on": []string{"@missing"}},
+		},
+	}, model.ErrCodeValidation)
+
+	// 3. ptm_split with mixed string + rich objects, tmp_id, difficulty:"none", and chain:true.
+	var splitOut multiWriteReply
+	mustToolJSON(t, srv, "ptm_split", map[string]any{
+		"task":    serviceKey,
+		"chain":   true,
+		"verbose": true,
+		"subtasks": []any{
+			map[string]any{
+				"tmp_id":              "s1",
+				"title":               "Implement SQLite store",
+				"description":         "Write queries",
+				"acceptance_criteria": "go test passes",
+				"difficulty":          "hard",
+				"file_refs":           []string{"store.go"},
+				"tags":                []string{"db"},
+			},
+			"Add unit tests",
+			map[string]any{
+				"title":      "Document store API",
+				"difficulty": "none",
+				"depends_on": []string{"@s1"},
+				"refs":       []map[string]any{{"to": "@s1", "relation_type": "informed_by"}},
+			},
+		},
+	}, &splitOut)
+	splitKids := splitOut.Full
+	if len(splitKids) != 3 {
+		t.Fatalf("expected 3 split children, got %d", len(splitKids))
+	}
+	if splitKids[0].Description != "Write queries" || splitKids[0].Difficulty != model.DifficultyHard || len(splitKids[0].Tags) != 1 || splitKids[0].Tags[0] != "db" {
+		t.Fatalf("unexpected rich split child[0]: %+v", splitKids[0])
+	}
+	if splitKids[1].Title != "Add unit tests" || len(splitKids[1].BlockingDeps) != 2 || splitKids[1].BlockingDeps[0].Key != splitKids[0].Key {
+		t.Fatalf("expected chained string child[1] depending on %s (plus inherited %s), got %+v", splitKids[0].Key, ifaceKey, splitKids[1])
+	}
+	if splitKids[2].Difficulty != model.DifficultyNone {
+		t.Fatalf("expected difficulty cleared to none on child[2], got %q", splitKids[2].Difficulty)
+	}
+
+	// 4. Compact & depth-limited ptm_tree + status filter.
+	var compactTree []*model.CompactTaskNode
+	mustToolJSON(t, srv, "ptm_tree", map[string]any{
+		"project":   "NG",
+		"compact":   true,
+		"max_depth": 1,
+	}, &compactTree)
+	// Check raw JSON has no "description" or "created_at".
+	_, rawTreeCtr := callTool(t, srv, 99, "ptm_tree", map[string]any{"project": "NG", "compact": true, "max_depth": 0})
+	if strings.Contains(rawTreeCtr.Content[0].Text, `"description"`) || strings.Contains(rawTreeCtr.Content[0].Text, `"created_at"`) {
+		t.Fatalf("compact tree should omit description and created_at, got %s", rawTreeCtr.Content[0].Text)
+	}
+	// Find epic in compactTree (depth 1): service child should exist, but service's split children (depth 2) should be trimmed.
+	var foundEpic *model.CompactTaskNode
+	for _, n := range compactTree {
+		if n.Key == epicKey {
+			foundEpic = n
+			break
+		}
+	}
+	if foundEpic == nil || len(foundEpic.Children) != 2 {
+		t.Fatalf("expected epic with 2 children at max_depth=1, got %+v", foundEpic)
+	}
+	for _, c := range foundEpic.Children {
+		if len(c.Children) != 0 {
+			t.Fatalf("expected depth-2 grandchildren trimmed at max_depth=1, got %+v", c.Children)
+		}
+	}
+
+	// Mark specTask done, then filter tree by status=done.
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"task": specTask.Key, "resolution": "done"}, nil)
+	var doneTree []*model.CompactTaskNode
+	mustToolJSON(t, srv, "ptm_tree", map[string]any{"project": "NG", "compact": true, "status": "done"}, &doneTree)
+	if len(doneTree) != 1 || doneTree[0].Key != specTask.Key {
+		t.Fatalf("expected only done specTask in status=done tree, got %+v", doneTree)
+	}
+
+	// 5. Summary leaf vs composite counts on ptm_status and ptm_project_list.
+	var sum model.ProjectSummary
+	mustToolJSON(t, srv, "ptm_status", map[string]any{"project": "NG"}, &sum)
+	// Tasks in NG:
+	// - specTask (leaf, done)
+	// - baseTask (leaf, todo, ready)
+	// - epic (composite: children service, store_iface)
+	// - store_iface (leaf, todo, ready)
+	// - service (composite: children splitKids[0..2])
+	// - splitKids[0] (leaf, todo, blocked by store_iface via parent service? No, service depends_on store_iface -> inherited!)
+	// - splitKids[1] (leaf, todo, blocked)
+	// - splitKids[2] (leaf, todo, blocked)
+	// Total = 8; Composite = 2 (epic, service); Leaves = 6; DoneLeaves = 1; OpenLeaves = 5; ReadyLeaves = 2 (baseTask, store_iface).
+	if sum.TotalTasks != 8 || sum.CompositeTasks != 2 || sum.TotalLeaves != 6 || sum.OpenLeaves != 5 || sum.DoneLeaves != 1 || sum.ReadyLeaves != 2 {
+		t.Fatalf("unexpected leaf/composite summary counts: %+v", sum)
+	}
+	if sum.ReadyLeaves != sum.ReadyAgent+sum.ReadyUser {
+		t.Fatalf("expected ReadyLeaves (%d) == ReadyAgent (%d) + ReadyUser (%d)", sum.ReadyLeaves, sum.ReadyAgent, sum.ReadyUser)
+	}
+	var listSums []model.ProjectSummary
+	mustToolJSON(t, srv, "ptm_project_list", map[string]any{}, &listSums)
+	if len(listSums) != 1 || listSums[0].TotalLeaves != 6 || listSums[0].CompositeTasks != 2 {
+		t.Fatalf("expected matching leaf counts in ptm_project_list, got %+v", listSums)
 	}
 }

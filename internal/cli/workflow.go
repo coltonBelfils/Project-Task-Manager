@@ -164,11 +164,15 @@ func (a *App) newUserQueueCmd() *cobra.Command {
 }
 
 func (a *App) newSearchCmd() *cobra.Command {
-	return &cobra.Command{
+	var match string
+	var limit int
+	cmd := &cobra.Command{
 		Use:   "search <query>",
-		Short: "Full-text search across task titles, descriptions, resolutions, and keys",
+		Short: "Search tasks by key, text, file refs and tags (whole words by default)",
 		Example: `  ptm search "arena" --json
-  ptm search LOW-42`,
+  ptm search LOW-42
+  ptm search pars --match prefix
+  ptm search "go" --match substring --limit 200`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
@@ -182,7 +186,13 @@ func (a *App) newSearchCmd() *cobra.Command {
 					return err
 				}
 			}
-			tasks, err := st.Search(cmd.Context(), projKey, a.AllProjects, args[0])
+			tasks, err := st.SearchWithOptions(cmd.Context(), store.SearchOptions{
+				ProjectKey:  projKey,
+				AllProjects: a.AllProjects,
+				Query:       args[0],
+				Mode:        match,
+				MaxResults:  limit,
+			})
 			if err != nil {
 				return err
 			}
@@ -190,6 +200,56 @@ func (a *App) newSearchCmd() *cobra.Command {
 				return a.printJSON(tasks)
 			}
 			a.renderTaskList(tasks)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&match, "match", "word", "Match mode: word|prefix|substring")
+	cmd.Flags().IntVar(&limit, "limit", 100, "Maximum results")
+	return cmd
+}
+
+func (a *App) newWhyBlockedCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "why-blocked <id>",
+		Short: "Explain why a task is blocked, including blocks inherited from ancestors",
+		Long: `Lists a task's direct blockers (own dependencies, dependencies inherited from ancestors,
+external blocks on it or an ancestor) and the root blockers at the bottom of each chain: the work
+that has to happen first, with the path that leads to it. A dependency on a composite task waits for
+all of its open descendants, so the chain descends into them.`,
+		Example: `  ptm why-blocked LOW-42`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			exp, err := st.WhyBlocked(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0])
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(exp)
+			}
+			fmt.Fprintln(a.Out, exp.Summary)
+			if len(exp.Reasons) > 0 {
+				fmt.Fprintln(a.Out, "\nDirect reasons:")
+				for _, r := range exp.Reasons {
+					line := fmt.Sprintf("  %-24s %s %s", r.Kind, r.Key, r.Title)
+					if r.Via != "" {
+						line += " (via " + r.Via + ")"
+					}
+					if r.Detail != "" {
+						line += " — " + r.Detail
+					}
+					fmt.Fprintln(a.Out, line)
+				}
+			}
+			if len(exp.RootBlockers) > 0 {
+				fmt.Fprintln(a.Out, "\nRoot blockers:")
+				for _, rb := range exp.RootBlockers {
+					fmt.Fprintf(a.Out, "  %-14s %s %s\n      path: %s\n", rb.Kind, rb.Key, rb.Title, strings.Join(rb.Path, " -> "))
+				}
+			}
 			return nil
 		},
 	}

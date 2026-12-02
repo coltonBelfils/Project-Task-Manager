@@ -58,6 +58,16 @@ export async function openInspector(taskKey, state, cb) {
     }),
   ]));
 
+  // External block (with optional review date)
+  if (detail.status === 'blocked') {
+    const due = detail.review_after && detail.review_after <= new Date().toISOString().slice(0, 10);
+    frag.append(el('div', { class: 'stale-banner' }, [
+      el('strong', { text: due ? 'Blocked (due for review)' : 'Blocked' }),
+      el('div', { style: 'margin-top:4px;', text: detail.blocked_reason || 'No reason given' }),
+      detail.review_after ? el('div', { class: 'muted', text: `Review after ${detail.review_after}` }) : null,
+    ]));
+  }
+
   // Staleness banner
   if (detail.needs_update) {
     frag.append(el('div', { class: 'stale-banner' }, [

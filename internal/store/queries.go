@@ -431,10 +431,10 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		}
 		dossier.Ancestors = ancestors
 
-		// Direct children.
+		// Direct children (excluding subtasks that have been rolled up into this task).
 		children, err := queryTasksTx(ctx, tx, `
 			SELECT `+taskSelectCols+taskFromJoins+`
-			WHERE t.parent_id = ?
+			WHERE t.parent_id = ? AND t.rolled_up_into_id IS NULL
 			ORDER BY t.sort_order ASC, t.task_num ASC
 		`, t.ID)
 		if err != nil {

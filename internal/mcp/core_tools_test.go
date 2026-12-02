@@ -383,3 +383,32 @@ func TestSelfClearingWaitMCP(t *testing.T) {
 		t.Fatalf("expected %s to auto-clear and appear in ptm_find ready, got %+v", task.Key, found.Tasks)
 	}
 }
+
+func TestRollupMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	c1 := addTask(t, srv, map[string]any{"title": "Child 1", "parent": epic.Key})
+	c2 := addTask(t, srv, map[string]any{"title": "Child 2", "parent": epic.Key})
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": c1.Key, "resolution": "did 1"}, nil)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": c2.Key, "resolution": "did 2"}, nil)
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": epic.Key, "action": "rollup"}, nil)
+
+	var d model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": epic.Key}, &d)
+	if !strings.Contains(d.Resolution, c1.Key) || !strings.Contains(d.Resolution, c2.Key) {
+		t.Fatalf("expected rolled-up summary on epic, got %q", d.Resolution)
+	}
+
+	var defList, allList struct {
+		Tasks []taskSummary `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB"}, &defList)
+	if len(defList.Tasks) != 1 || defList.Tasks[0].Key != epic.Key {
+		t.Fatalf("expected only epic in default ptm_find, got %+v", defList.Tasks)
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB", "include_rolled_up": true}, &allList)
+	if len(allList.Tasks) != 3 {
+		t.Fatalf("expected 3 tasks with include_rolled_up:true, got %+v", allList.Tasks)
+	}
+}

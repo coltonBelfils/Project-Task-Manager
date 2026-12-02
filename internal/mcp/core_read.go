@@ -237,9 +237,10 @@ func (s *Server) registerCoreReadTools() {
 			"priority":     intProp("Filter by priority (0=critical … 3=low).", intPtr(0), intPtr(3)),
 			"difficulty":   strProp("Filter by difficulty ('none' = unset).", "trivial", "easy", "medium", "hard", "expert", "none"),
 			"tag":          strProp("Filter by tag."),
-			"leaves_only":  boolProp("Only leaf tasks."),
-			"top_level":    boolProp("Only tasks without a parent."),
-			"blocked_only": boolProp("Only blocked tasks."),
+			"leaves_only":       boolProp("Only leaf tasks."),
+			"top_level":         boolProp("Only tasks without a parent."),
+			"blocked_only":      boolProp("Only blocked tasks."),
+			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
 			"max_depth":    intProp("Tree depth (view tree).", intPtr(0), nil),
 			"limit":        limitProp(50, 1000),
 			"offset":       offsetProp(),
@@ -270,7 +271,7 @@ func (s *Server) registerCoreReadTools() {
 		}
 		switch {
 		case rawString(m, "view") == "tree":
-			return s.forward(ctx, "ptm_tree", m, append(scope, "parent>root", "max_depth", "status", "compact")...)
+			return s.forward(ctx, "ptm_tree", m, append(scope, "parent>root", "max_depth", "status", "include_rolled_up", "compact")...)
 		case rawBool(m, "stale"):
 			return s.forward(ctx, "ptm_stale", m, append(scope, "all_projects", "compact")...)
 		case rawString(m, "query") != "":
@@ -279,7 +280,7 @@ func (s *Server) registerCoreReadTools() {
 			return s.forward(ctx, "ptm_ready", m, append(scope, "all_projects", "owner_role", "difficulty", "parent>under", "limit", "offset", "fields", "compact")...)
 		default:
 			return s.forward(ctx, "ptm_list", m, append(scope, "all_projects", "parent", "status", "owner_role", "kind", "priority",
-				"difficulty", "tag", "leaves_only", "top_level", "blocked_only", "limit", "offset", "fields", "compact")...)
+				"difficulty", "tag", "leaves_only", "top_level", "blocked_only", "include_rolled_up", "limit", "offset", "fields", "compact")...)
 		}
 	})
 

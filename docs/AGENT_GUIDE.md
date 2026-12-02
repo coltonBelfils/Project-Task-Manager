@@ -66,7 +66,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 ## Planning
 
 - **Plan for the next week or two.** Detailed leaf tasks rot when they sit for weeks while the code changes under them. Keep later work as coarse parent tasks (`kind: "epic"`) and split them when you get there. `ptm_audit` reports ready tasks untouched for 21 days (`STALE_READY`): update, flag or cancel them.
-- **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes.
+- **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes. Once an epic is finished and its list grows large, `ptm_update {task, action: "rollup"}` (or `ptm rollup <id>`) summarizes its subtasks into the epic's resolution and hides the leaves from default listings (`include_rolled_up: true` shows them again).
 - **A good leaf** is one change you can verify in one pass: an imperative `title`, `acceptance_criteria` with the command or check that proves it, and `file_refs` naming the files or symbols involved. If a leaf has several deliverables or touches many unrelated files, `ptm_add {split: "KEY", tasks: [...], chain: true}`.
 - **Three kinds of link.**
   - `parent`: decomposition.

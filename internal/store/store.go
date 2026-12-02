@@ -255,6 +255,7 @@ const taskSelectCols = `
 	t.file_refs, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
+	t.rolled_up_into_id, COALESCE(roll.key, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
 `
 
@@ -268,11 +269,12 @@ const taskFromJoins = `
 	JOIN projects p ON p.id = t.project_id
 	LEFT JOIN tasks par ON par.id = t.parent_id
 	LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
+	LEFT JOIN tasks roll ON roll.id = t.rolled_up_into_id
 `
 
 func scanTask(sc rowScanner) (model.Task, error) {
 	var t model.Task
-	var parentID, originID sql.NullInt64
+	var parentID, originID, rolledUpIntoID sql.NullInt64
 	var fileRefsJSON string
 	var needsUpdate int
 	var staleSrc string
@@ -285,6 +287,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 		&fileRefsJSON, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
+		&rolledUpIntoID, &t.RolledUpIntoKey,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
 	)
 	if err != nil {
@@ -297,6 +300,10 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	if originID.Valid {
 		v := originID.Int64
 		t.NeedsUpdateOriginID = &v
+	}
+	if rolledUpIntoID.Valid {
+		v := rolledUpIntoID.Int64
+		t.RolledUpIntoID = &v
 	}
 	t.Kind = model.Kind(kindStr)
 	t.Status = model.Status(statusStr)

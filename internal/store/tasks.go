@@ -174,28 +174,30 @@ func (s *SplitSubtaskInput) UnmarshalJSON(data []byte) error {
 
 // TreeOptions configures GetTreeWithOptions filtering and depth trimming.
 type TreeOptions struct {
-	ProjectKey string
-	RootRef    string
-	MaxDepth   *int
-	Status     *model.Status
+	ProjectKey      string
+	RootRef         string
+	MaxDepth        *int
+	Status          *model.Status
+	IncludeRolledUp bool
 }
 
 // ListTasksFilter defines filters for ListTasks.
 type ListTasksFilter struct {
-	ProjectKey  string
-	AllProjects bool
-	Status      *model.Status
-	OwnerRole   *model.OwnerRole
-	Kind        *model.Kind
-	ParentRef   string
-	TopLevel    bool
-	Tag         string
-	NeedsUpdate *bool
-	ReadyOnly   bool
-	BlockedOnly bool
-	LeavesOnly  bool
-	Priority    *model.Priority
-	Difficulty  *model.Difficulty
+	ProjectKey      string
+	AllProjects     bool
+	Status          *model.Status
+	OwnerRole       *model.OwnerRole
+	Kind            *model.Kind
+	ParentRef       string
+	TopLevel        bool
+	Tag             string
+	NeedsUpdate     *bool
+	ReadyOnly       bool
+	BlockedOnly     bool
+	LeavesOnly      bool
+	Priority        *model.Priority
+	Difficulty      *model.Difficulty
+	IncludeRolledUp bool
 }
 
 // CreateTask creates a new task (and optional tags/dependencies), reopening any done ancestors.
@@ -923,6 +925,9 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 			where = append(where, "t.parent_id = ?")
 			args = append(args, par.ID)
 		}
+		if !f.IncludeRolledUp && strings.TrimSpace(f.ParentRef) == "" {
+			where = append(where, "t.rolled_up_into_id IS NULL")
+		}
 		if strings.TrimSpace(f.Tag) != "" {
 			where = append(where, `EXISTS (
 				SELECT 1 FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id
@@ -1008,9 +1013,13 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 			if err != nil {
 				return err
 			}
+			extra := ""
+			if !opts.IncludeRolledUp {
+				extra = " AND t.rolled_up_into_id IS NULL"
+			}
 			tasks, err = queryTasksTx(ctx, tx, `
 				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE t.project_id = ?
+				WHERE t.project_id = ?`+extra+`
 				ORDER BY t.sort_order ASC, t.task_num ASC
 			`, p.ID)
 			if err != nil {
@@ -1798,7 +1807,7 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '',
+			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', rolled_up_into_id = NULL,
 			       version = version + 1, updated_at = ?
 			WHERE id = ?
 		`, now, t.ID); err != nil {

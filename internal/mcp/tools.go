@@ -444,8 +444,9 @@ func (s *Server) registerQueryTools() {
 			"tag":          strProp("Filter by tag name."),
 			"needs_update": boolProp("True for only stale tasks, false to exclude stale tasks."),
 			"ready_only":   boolProp("Only unblocked ready leaf tasks."),
-			"blocked_only": boolProp("Only blocked tasks."),
-			"leaves_only":  boolProp("Only leaf tasks."),
+			"blocked_only":    boolProp("Only blocked tasks."),
+			"leaves_only":     boolProp("Only leaf tasks."),
+			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
 			"compact":      compactProp(),
 			"fields":       fieldsProp(),
 			"limit":        limitProp(100, 1000),
@@ -467,8 +468,9 @@ func (s *Server) registerQueryTools() {
 			Tag         string   `json:"tag"`
 			NeedsUpdate *bool    `json:"needs_update"`
 			ReadyOnly   bool     `json:"ready_only"`
-			BlockedOnly bool     `json:"blocked_only"`
-			LeavesOnly  bool     `json:"leaves_only"`
+			BlockedOnly     bool     `json:"blocked_only"`
+			LeavesOnly      bool     `json:"leaves_only"`
+			IncludeRolledUp bool     `json:"include_rolled_up"`
 			Compact     *bool    `json:"compact"`
 			Fields      []string `json:"fields"`
 			Limit       int      `json:"limit"`
@@ -502,8 +504,9 @@ func (s *Server) registerQueryTools() {
 			Tag:         in.Tag,
 			NeedsUpdate: in.NeedsUpdate,
 			ReadyOnly:   in.ReadyOnly,
-			BlockedOnly: in.BlockedOnly,
-			LeavesOnly:  in.LeavesOnly,
+			BlockedOnly:     in.BlockedOnly,
+			LeavesOnly:      in.LeavesOnly,
+			IncludeRolledUp: in.IncludeRolledUp,
 		}
 		if in.Status != nil {
 			st := model.Status(*in.Status)
@@ -556,18 +559,20 @@ func (s *Server) registerQueryTools() {
 			"cwd":       cwdProp(),
 			"root":      strProp("Optional root task key to restrict the subtree."),
 			"compact":   boolProp("Return compact nodes ({key, title, kind, status, effective_state, owner_role, priority, children}) without descriptions or timestamps. Default true; pass false for full tasks (can be very large)."),
-			"max_depth": intProp("Maximum tree depth to return (0 = roots only).", intPtr(0), nil),
-			"status":    strProp("Filter to tasks with this status (preserving ancestors that have matching descendants).", statusEnums...),
+			"max_depth":         intProp("Maximum tree depth to return (0 = roots only).", intPtr(0), nil),
+			"status":            strProp("Filter to tasks with this status (preserving ancestors that have matching descendants).", statusEnums...),
+			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project  string  `json:"project"`
-			CWD      string  `json:"cwd"`
-			Root     string  `json:"root"`
-			Compact  *bool   `json:"compact"`
-			MaxDepth *int    `json:"max_depth"`
-			Status   *string `json:"status"`
+			Project         string  `json:"project"`
+			CWD             string  `json:"cwd"`
+			Root            string  `json:"root"`
+			Compact         *bool   `json:"compact"`
+			MaxDepth        *int    `json:"max_depth"`
+			Status          *string `json:"status"`
+			IncludeRolledUp bool    `json:"include_rolled_up"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -589,10 +594,11 @@ func (s *Server) registerQueryTools() {
 			statusPtr = &st
 		}
 		tree, err := s.store.GetTreeWithOptions(ctx, store.TreeOptions{
-			ProjectKey: projKey,
-			RootRef:    in.Root,
-			MaxDepth:   in.MaxDepth,
-			Status:     statusPtr,
+			ProjectKey:      projKey,
+			RootRef:         in.Root,
+			MaxDepth:        in.MaxDepth,
+			Status:          statusPtr,
+			IncludeRolledUp: in.IncludeRolledUp,
 		})
 		if err != nil {
 			return nil, err

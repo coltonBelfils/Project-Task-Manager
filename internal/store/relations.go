@@ -272,18 +272,37 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 
 		tasks, err := queryTasksTx(ctx, tx, `
 			SELECT `+taskSelectCols+taskFromJoins+`
-			WHERE t.project_id = ?
+			WHERE t.project_id = ? AND t.rolled_up_into_id IS NULL
 			ORDER BY t.sort_order ASC, t.task_num ASC
 		`, p.ID)
 		if err != nil {
 			return err
 		}
 
+		rolledUp := map[string]bool{}
+		rollRows, err := tx.QueryContext(ctx, `SELECT key FROM tasks WHERE project_id = ? AND rolled_up_into_id IS NOT NULL`, p.ID)
+		if err != nil {
+			return err
+		}
+		for rollRows.Next() {
+			var k string
+			if err := rollRows.Scan(&k); err != nil {
+				rollRows.Close()
+				return err
+			}
+			rolledUp[k] = true
+		}
+		if err := rollRows.Err(); err != nil {
+			rollRows.Close()
+			return err
+		}
+		rollRows.Close()
+
 		known := make(map[string]bool, len(tasks))
 		data.Edges = []model.GraphEdge{}
 		for _, t := range tasks {
 			known[t.Key] = true
-			if t.ParentKey != "" {
+			if t.ParentKey != "" && !rolledUp[t.ParentKey] {
 				data.Edges = append(data.Edges, model.GraphEdge{From: t.ParentKey, To: t.Key, Type: "parent"})
 			}
 		}
@@ -304,6 +323,9 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 			if err := depRows.Scan(&taskKey, &depKey); err != nil {
 				depRows.Close()
 				return err
+			}
+			if rolledUp[taskKey] || rolledUp[depKey] {
+				continue
 			}
 			// Edge direction for graph readability: prerequisite -> dependent (depKey -> taskKey).
 			data.Edges = append(data.Edges, model.GraphEdge{From: depKey, To: taskKey, Type: "depends_on"})
@@ -330,6 +352,9 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 			if err := refRows.Scan(&fk, &tk, &rt, &note); err != nil {
 				refRows.Close()
 				return err
+			}
+			if rolledUp[fk] || rolledUp[tk] {
+				continue
 			}
 			label := rt
 			if note != "" {

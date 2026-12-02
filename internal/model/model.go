@@ -311,6 +311,8 @@ type Task struct {
 	NeedsUpdateOriginKey string      `json:"needs_update_origin_key,omitempty"`
 	NeedsUpdateReason    string      `json:"needs_update_reason,omitempty"`
 	NeedsUpdateAt        string      `json:"needs_update_at,omitempty"`
+	RolledUpIntoID       *int64      `json:"rolled_up_into_id,omitempty"`
+	RolledUpIntoKey      string      `json:"rolled_up_into_key,omitempty"`
 	SortOrder            float64     `json:"sort_order"`
 	Version              int64       `json:"version"`
 	CreatedAt            string      `json:"created_at"`
@@ -444,6 +446,13 @@ type ClearedWait struct {
 	WaitKind   WaitKind `json:"wait_kind"`
 	WaitTarget string   `json:"wait_target"`
 	Note       string   `json:"note,omitempty"`
+}
+
+// RollupResult reports the outcome of rolling up a completed epic's subtasks.
+type RollupResult struct {
+	Task          Task     `json:"task"`
+	RolledUpCount int      `json:"rolled_up_count"`
+	RolledUpKeys  []string `json:"rolled_up_keys"`
 }
 
 // Reference links two tasks without blocking execution.

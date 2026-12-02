@@ -154,6 +154,8 @@ ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
 ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
 ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
 ptm setup codex                         # install skill, MCP config, AGENTS.md
+ptm export                              # snapshot project to deterministic .ptm/ JSONL files
+ptm import --force                      # recreate project from .ptm/ (local or --remote URL)
 ```
 
 Exit codes:

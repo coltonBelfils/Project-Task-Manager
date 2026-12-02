@@ -1,0 +1,644 @@
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"ptm/internal/config"
+	"ptm/internal/model"
+)
+
+// ImportOptions configures ImportProject behavior.
+type ImportOptions struct {
+	Force    bool
+	RootPath *string
+}
+
+// ExportProject snapshots one owned project (all tasks including rolled-up ones, dependencies,
+// references, comments, and notes) into a deterministic, key-based structure.
+func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.ProjectExport, error) {
+	var exp model.ProjectExport
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		proj, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return err
+		}
+		exp.Project = model.ExportProjectMeta{
+			Key:         proj.Key,
+			Slug:        proj.Slug,
+			Name:        proj.Name,
+			Description: proj.Description,
+			RootPath:    proj.RootPath,
+			NextTaskNum: proj.NextTaskNum,
+			Archived:    proj.Archived,
+			CreatedAt:   proj.CreatedAt,
+			UpdatedAt:   proj.UpdatedAt,
+		}
+
+		tasks, err := queryTasksTx(ctx, tx, `
+			SELECT `+taskSelectCols+taskFromJoins+`
+			WHERE t.project_id = ?
+			ORDER BY t.task_num ASC
+		`, proj.ID)
+		if err != nil {
+			return err
+		}
+		if err := loadTagsForTasksTx(ctx, tx, tasks); err != nil {
+			return err
+		}
+
+		exp.Tasks = make([]model.ExportTask, 0, len(tasks))
+		for _, t := range tasks {
+			tags := append([]string(nil), t.Tags...)
+			sort.Strings(tags)
+			fileRefs := append([]string(nil), t.FileRefs...)
+			exp.Tasks = append(exp.Tasks, model.ExportTask{
+				Key:                  t.Key,
+				TaskNum:              t.TaskNum,
+				ParentKey:            t.ParentKey,
+				Title:                t.Title,
+				Description:          t.Description,
+				AcceptanceCriteria:   t.AcceptanceCriteria,
+				Kind:                 t.Kind,
+				Status:               t.Status,
+				OwnerRole:            t.OwnerRole,
+				Priority:             t.Priority,
+				Difficulty:           t.Difficulty,
+				FileRefs:             fileRefs,
+				Resolution:           t.Resolution,
+				BlockedReason:        t.BlockedReason,
+				ReviewAfter:          t.ReviewAfter,
+				WaitKind:             t.WaitKind,
+				WaitTarget:           t.WaitTarget,
+				NeedsUpdate:          t.NeedsUpdate,
+				NeedsUpdateSource:    t.NeedsUpdateSource,
+				NeedsUpdateOriginKey: t.NeedsUpdateOriginKey,
+				NeedsUpdateReason:    t.NeedsUpdateReason,
+				NeedsUpdateAt:        t.NeedsUpdateAt,
+				RolledUpIntoKey:      t.RolledUpIntoKey,
+				SortOrder:            t.SortOrder,
+				Version:              t.Version,
+				CreatedAt:            t.CreatedAt,
+				UpdatedAt:            t.UpdatedAt,
+				CompletedAt:          t.CompletedAt,
+				Tags:                 tags,
+			})
+		}
+
+		depRows, err := tx.QueryContext(ctx, `
+			SELECT t.key, d.key, td.created_at
+			FROM task_dependencies td
+			JOIN tasks t ON t.id = td.task_id
+			JOIN tasks d ON d.id = td.depends_on_id
+			WHERE t.project_id = ?
+			ORDER BY t.task_num ASC, d.key ASC
+		`, proj.ID)
+		if err != nil {
+			return err
+		}
+		exp.Dependencies = []model.ExportDependency{}
+		for depRows.Next() {
+			var ed model.ExportDependency
+			if err := depRows.Scan(&ed.Task, &ed.DependsOn, &ed.CreatedAt); err != nil {
+				depRows.Close()
+				return err
+			}
+			exp.Dependencies = append(exp.Dependencies, ed)
+		}
+		if err := depRows.Err(); err != nil {
+			depRows.Close()
+			return err
+		}
+		depRows.Close()
+
+		refRows, err := tx.QueryContext(ctx, `
+			SELECT f.key, t.key, r.relation_type, r.note, r.created_at
+			FROM task_references r
+			JOIN tasks f ON f.id = r.from_task_id
+			JOIN tasks t ON t.id = r.to_task_id
+			WHERE f.project_id = ?
+			ORDER BY f.task_num ASC, t.key ASC, r.relation_type ASC
+		`, proj.ID)
+		if err != nil {
+			return err
+		}
+		exp.References = []model.ExportReference{}
+		for refRows.Next() {
+			var er model.ExportReference
+			var rt string
+			if err := refRows.Scan(&er.From, &er.To, &rt, &er.Note, &er.CreatedAt); err != nil {
+				refRows.Close()
+				return err
+			}
+			er.RelationType = model.RelationType(rt)
+			exp.References = append(exp.References, er)
+		}
+		if err := refRows.Err(); err != nil {
+			refRows.Close()
+			return err
+		}
+		refRows.Close()
+
+		comRows, err := tx.QueryContext(ctx, `
+			SELECT t.key, c.author_role, c.author_name, c.body, c.created_at
+			FROM task_comments c
+			JOIN tasks t ON t.id = c.task_id
+			WHERE t.project_id = ?
+			ORDER BY t.task_num ASC, c.created_at ASC, c.id ASC
+		`, proj.ID)
+		if err != nil {
+			return err
+		}
+		exp.Comments = []model.ExportComment{}
+		for comRows.Next() {
+			var ec model.ExportComment
+			var role string
+			if err := comRows.Scan(&ec.Task, &role, &ec.AuthorName, &ec.Body, &ec.CreatedAt); err != nil {
+				comRows.Close()
+				return err
+			}
+			ec.AuthorRole = model.OwnerRole(role)
+			exp.Comments = append(exp.Comments, ec)
+		}
+		if err := comRows.Err(); err != nil {
+			comRows.Close()
+			return err
+		}
+		comRows.Close()
+
+		notes, err := listNotesTx(ctx, tx, proj.ID, NoteFilter{IncludeArchived: true})
+		if err != nil {
+			return err
+		}
+		sort.Slice(notes, func(i, j int) bool {
+			if notes[i].CreatedAt != notes[j].CreatedAt {
+				return notes[i].CreatedAt < notes[j].CreatedAt
+			}
+			if notes[i].Title != notes[j].Title {
+				return notes[i].Title < notes[j].Title
+			}
+			return notes[i].ID < notes[j].ID
+		})
+		exp.Notes = make([]model.ExportNote, 0, len(notes))
+		for _, n := range notes {
+			tags := append([]string(nil), n.Tags...)
+			sort.Strings(tags)
+			fileRefs := append([]string(nil), n.FileRefs...)
+			exp.Notes = append(exp.Notes, model.ExportNote{
+				Title:      n.Title,
+				Body:       n.Body,
+				Tags:       tags,
+				FileRefs:   fileRefs,
+				Pinned:     n.Pinned,
+				Archived:   n.Archived,
+				AuthorRole: n.AuthorRole,
+				CreatedAt:  n.CreatedAt,
+				UpdatedAt:  n.UpdatedAt,
+			})
+		}
+		return nil
+	})
+	return exp, err
+}
+
+// ImportProject recreates an exported project for the Store's principal, keeping task keys
+// and refusing to overwrite an existing project unless opts.Force is true.
+func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts ImportOptions) (model.Project, error) {
+	key, err := model.NormalizeProjectKey(exp.Project.Key)
+	if err != nil {
+		return model.Project{}, err
+	}
+	name := strings.TrimSpace(exp.Project.Name)
+	if name == "" {
+		return model.Project{}, model.NewAppError(model.ErrCodeValidation, "export project name is required", "")
+	}
+	slug := strings.TrimSpace(exp.Project.Slug)
+	if slug == "" {
+		slug = model.Slugify(name)
+		if slug == "" {
+			slug = strings.ToLower(key)
+		}
+	}
+
+	rootPath := strings.TrimSpace(exp.Project.RootPath)
+	if opts.RootPath != nil {
+		rootPath = strings.TrimSpace(*opts.RootPath)
+	}
+	if rootPath != "" {
+		if canon, err := config.CanonicalPath(rootPath); err == nil {
+			rootPath = canon
+		}
+	}
+
+	var outProj model.Project
+	err = s.withTx(ctx, func(tx *Tx) error {
+		// Check for existing project owned by this user with matching key or slug.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, key FROM projects
+			WHERE owner_id = ? AND (UPPER(key) = UPPER(?) OR LOWER(slug) = LOWER(?))
+		`, tx.userID, key, slug)
+		if err != nil {
+			return err
+		}
+		var existingIDs []int64
+		var existingKeys []string
+		for rows.Next() {
+			var id int64
+			var ek string
+			if err := rows.Scan(&id, &ek); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			existingIDs = append(existingIDs, id)
+			existingKeys = append(existingKeys, ek)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		if len(existingIDs) > 0 {
+			if !opts.Force {
+				return model.NewAppError(
+					model.ErrCodeConflict,
+					fmt.Sprintf("project %s already exists", strings.Join(existingKeys, ", ")),
+					"Pass --force to overwrite the existing project.",
+				)
+			}
+			for _, id := range existingIDs {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id); err != nil {
+					return err
+				}
+			}
+		}
+
+		maxTaskNum := int64(0)
+		for _, t := range exp.Tasks {
+			if t.TaskNum > maxTaskNum {
+				maxTaskNum = t.TaskNum
+			}
+		}
+		nextTaskNum := exp.Project.NextTaskNum
+		if nextTaskNum <= maxTaskNum {
+			nextTaskNum = maxTaskNum + 1
+		}
+		if nextTaskNum < 1 {
+			nextTaskNum = 1
+		}
+
+		now := nowUTC()
+		createdAt := nonEmptyOr(exp.Project.CreatedAt, now)
+		updatedAt := nonEmptyOr(exp.Project.UpdatedAt, now)
+		archived := 0
+		if exp.Project.Archived {
+			archived = 1
+		}
+
+		var rootArg any
+		if rootPath != "" {
+			rootArg = rootPath
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO projects(owner_id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, tx.userID, key, slug, name, exp.Project.Description, rootArg, nextTaskNum, archived, createdAt, updatedAt)
+		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("cannot import %s: project root_path %q is already used by another project", key, rootPath), "Pass --path \"\" or a different directory.")
+			}
+			return err
+		}
+		projID, _ := res.LastInsertId()
+
+		keyToID := make(map[string]int64, len(exp.Tasks))
+		for _, t := range exp.Tasks {
+			kind := t.Kind
+			if kind == "" {
+				kind = model.KindTask
+			}
+			if !kind.Valid() {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid kind %q", t.Key, t.Kind), "")
+			}
+			status := t.Status
+			if status == "" {
+				status = model.StatusTodo
+			}
+			if !status.Valid() {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid status %q", t.Key, t.Status), "")
+			}
+			owner := t.OwnerRole
+			if owner == "" {
+				owner = model.OwnerAgent
+			}
+			if !owner.Valid() {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid owner_role %q", t.Key, t.OwnerRole), "")
+			}
+			if !t.Priority.Valid() {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid priority %d", t.Key, t.Priority), "")
+			}
+			diff, err := model.NormalizeDifficulty(string(t.Difficulty))
+			if err != nil {
+				return err
+			}
+			wk, wt, err := normalizeWait(t.WaitKind, t.WaitTarget)
+			if err != nil {
+				return err
+			}
+			needsUpdate := 0
+			if t.NeedsUpdate {
+				needsUpdate = 1
+			}
+			ver := t.Version
+			if ver < 1 {
+				ver = 1
+			}
+			tCreated := nonEmptyOr(t.CreatedAt, createdAt)
+			tUpdated := nonEmptyOr(t.UpdatedAt, tCreated)
+
+			insRes, err := tx.ExecContext(ctx, `
+				INSERT INTO tasks(
+					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
+					kind, status, owner_role, priority, difficulty, file_refs, resolution, blocked_reason,
+					review_after, wait_kind, wait_target,
+					needs_update, needs_update_source, needs_update_origin_id, needs_update_reason, needs_update_at,
+					sort_order, version, created_at, updated_at, completed_at
+				) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+			`, projID, t.TaskNum, t.Key, t.Title, t.Description, t.AcceptanceCriteria,
+				string(kind), string(status), string(owner), int(t.Priority), string(diff),
+				marshalFileRefs(t.FileRefs), t.Resolution, t.BlockedReason,
+				t.ReviewAfter, string(wk), wt,
+				needsUpdate, nullStr(string(t.NeedsUpdateSource)), t.NeedsUpdateReason, nullStr(t.NeedsUpdateAt),
+				t.SortOrder, ver, tCreated, tUpdated, nullStr(t.CompletedAt))
+			if err != nil {
+				return fmt.Errorf("import task %s: %w", t.Key, err)
+			}
+			tid, _ := insRes.LastInsertId()
+			keyToID[strings.ToUpper(t.Key)] = tid
+
+			if len(t.Tags) > 0 {
+				if err := setTaskTagsTx(ctx, tx, projID, tid, t.Tags); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Second pass: wire parent_id, needs_update_origin_id, rolled_up_into_id.
+		for _, t := range exp.Tasks {
+			tid := keyToID[strings.ToUpper(t.Key)]
+			var parentID, originID, rollupID any
+			if t.ParentKey != "" {
+				pid, ok := keyToID[strings.ToUpper(t.ParentKey)]
+				if !ok {
+					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s references missing parent %s", t.Key, t.ParentKey), "")
+				}
+				parentID = pid
+			}
+			if t.NeedsUpdateOriginKey != "" {
+				if oid, ok := keyToID[strings.ToUpper(t.NeedsUpdateOriginKey)]; ok {
+					originID = oid
+				}
+			}
+			if t.RolledUpIntoKey != "" {
+				if rid, ok := keyToID[strings.ToUpper(t.RolledUpIntoKey)]; ok {
+					rollupID = rid
+				}
+			}
+			if parentID != nil || originID != nil || rollupID != nil {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE tasks SET parent_id = ?, needs_update_origin_id = ?, rolled_up_into_id = ? WHERE id = ?
+				`, parentID, originID, rollupID, tid); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Dependencies.
+		for _, d := range exp.Dependencies {
+			tid, ok := keyToID[strings.ToUpper(d.Task)]
+			if !ok {
+				continue
+			}
+			did, ok := keyToID[strings.ToUpper(d.DependsOn)]
+			if !ok {
+				if dt, err := resolveTaskTx(ctx, tx, "", d.DependsOn); err == nil {
+					did = dt.ID
+				} else {
+					continue
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
+			`, tid, did, nonEmptyOr(d.CreatedAt, now)); err != nil {
+				return err
+			}
+		}
+
+		// References.
+		for _, r := range exp.References {
+			fid, ok := keyToID[strings.ToUpper(r.From)]
+			if !ok {
+				continue
+			}
+			tid, ok := keyToID[strings.ToUpper(r.To)]
+			if !ok {
+				if tt, err := resolveTaskTx(ctx, tx, "", r.To); err == nil {
+					tid = tt.ID
+				} else {
+					continue
+				}
+			}
+			rt := r.RelationType
+			if rt == "" {
+				rt = model.RelRelated
+			}
+			if !rt.Valid() {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation_type %q on %s -> %s", r.RelationType, r.From, r.To), "")
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at) VALUES (?, ?, ?, ?, ?)
+			`, fid, tid, string(rt), r.Note, nonEmptyOr(r.CreatedAt, now)); err != nil {
+				return err
+			}
+		}
+
+		// Comments.
+		for _, c := range exp.Comments {
+			tid, ok := keyToID[strings.ToUpper(c.Task)]
+			if !ok {
+				continue
+			}
+			role := c.AuthorRole
+			if !role.Valid() {
+				role = model.OwnerAgent
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO task_comments(task_id, author_user_id, author_role, author_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?)
+			`, tid, tx.userID, string(role), c.AuthorName, c.Body, nonEmptyOr(c.CreatedAt, now)); err != nil {
+				return err
+			}
+		}
+
+		// Notes.
+		for _, n := range exp.Notes {
+			pinned, arch := 0, 0
+			if n.Pinned {
+				pinned = 1
+			}
+			if n.Archived {
+				arch = 1
+			}
+			authorRole := strings.TrimSpace(n.AuthorRole)
+			if authorRole == "" {
+				authorRole = string(model.OwnerAgent)
+			}
+			nCreated := nonEmptyOr(n.CreatedAt, now)
+			nUpdated := nonEmptyOr(n.UpdatedAt, nCreated)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO notes(project_id, title, body, tags, file_refs, pinned, archived, user_id, author_role, author_name, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+			`, projID, n.Title, n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
+				return err
+			}
+		}
+
+		if err := logActivityTx(ctx, tx, projID, nil, string(model.OwnerAgent), "", "project_imported", map[string]any{
+			"key":   key,
+			"tasks": len(exp.Tasks),
+		}); err != nil {
+			return err
+		}
+
+		p, err := resolveProjectTx(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		outProj = p
+		return nil
+	})
+	return outProj, err
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if strings.TrimSpace(s) != "" {
+		return s
+	}
+	return fallback
+}
+
+func nullStr(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
+// WriteExportDir writes a deterministic, diff-friendly JSONL export to dir:
+// project.json plus tasks.jsonl, dependencies.jsonl, references.jsonl, comments.jsonl, and notes.jsonl.
+func WriteExportDir(dir string, exp model.ProjectExport) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	projBytes, err := json.MarshalIndent(exp.Project, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "project.json"), append(projBytes, '\n'), 0o644); err != nil {
+		return err
+	}
+	if err := writeJSONL(filepath.Join(dir, "tasks.jsonl"), exp.Tasks); err != nil {
+		return err
+	}
+	if err := writeJSONL(filepath.Join(dir, "dependencies.jsonl"), exp.Dependencies); err != nil {
+		return err
+	}
+	if err := writeJSONL(filepath.Join(dir, "references.jsonl"), exp.References); err != nil {
+		return err
+	}
+	if err := writeJSONL(filepath.Join(dir, "comments.jsonl"), exp.Comments); err != nil {
+		return err
+	}
+	return writeJSONL(filepath.Join(dir, "notes.jsonl"), exp.Notes)
+}
+
+func writeJSONL[T any](path string, items []T) error {
+	var buf bytes.Buffer
+	for _, it := range items {
+		b, err := json.Marshal(it)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+// ReadExportDir reads a project export directory created by WriteExportDir.
+func ReadExportDir(dir string) (model.ProjectExport, error) {
+	var exp model.ProjectExport
+	projBytes, err := os.ReadFile(filepath.Join(dir, "project.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return model.ProjectExport{}, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("missing %s", filepath.Join(dir, "project.json")), "Run `ptm export` first or pass --dir.")
+		}
+		return model.ProjectExport{}, err
+	}
+	if err := json.Unmarshal(projBytes, &exp.Project); err != nil {
+		return model.ProjectExport{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid project.json: %v", err), "")
+	}
+	if exp.Tasks, err = readJSONL[model.ExportTask](filepath.Join(dir, "tasks.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	if exp.Dependencies, err = readJSONL[model.ExportDependency](filepath.Join(dir, "dependencies.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	if exp.References, err = readJSONL[model.ExportReference](filepath.Join(dir, "references.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	if exp.Comments, err = readJSONL[model.ExportComment](filepath.Join(dir, "comments.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	if exp.Notes, err = readJSONL[model.ExportNote](filepath.Join(dir, "notes.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	return exp, nil
+}
+
+func readJSONL[T any](path string) ([]T, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []T{}, nil
+		}
+		return nil, err
+	}
+	out := []T{}
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var item T
+		if err := json.Unmarshal(line, &item); err != nil {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s line %d: %v", filepath.Base(path), lineNo, err), "")
+		}
+		out = append(out, item)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

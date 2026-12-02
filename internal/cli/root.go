@@ -216,6 +216,8 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 		a.newSchemaCmd(),
 		a.newInitAgentDocsCmd(),
 		a.newSetupCmd(),
+		a.newExportCmd(),
+		a.newImportCmd(),
 		a.newServeCmd(),
 		a.newMCPCmd(),
 		a.newUserCmd(),

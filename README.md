@@ -115,8 +115,19 @@ ptm clear-update LOW-3 --recursive --note "Updated specs"
 ptm note add "Tests use t.TempDir()" --body "Never point tests at the real DB." --tag testing --pin
 ptm note list
 
+# Portable JSONL backup / migration between local and hosted databases
+ptm export                              # writes .ptm/ (project.json + sorted *.jsonl)
+ptm import --dir .ptm                   # recreates project keeping keys (--force to overwrite)
+
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open
+```
+
+Optional git pre-commit hook to keep `.ptm/` synced in git history:
+
+```sh
+# .git/hooks/pre-commit
+ptm export --quiet && git add .ptm/
 ```
 
 ### Web UI security

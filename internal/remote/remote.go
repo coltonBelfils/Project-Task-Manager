@@ -191,6 +191,8 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /v1/users/{user}/tokens", a.guard(false, a.serveListTokens))
 	mux.Handle("POST /v1/users/{user}/tokens", a.guard(false, a.serveCreateToken))
 	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(false, a.serveRevokeToken))
+	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
+	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
 	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
 	// Restore swaps the database file, so it takes the locks it needs itself.
 	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
@@ -284,6 +286,41 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
+}
+
+func (a *App) serveExportProject(w http.ResponseWriter, r *http.Request) {
+	user := principal(r.Context())
+	st := store.ForUser(a.conn, user.ID)
+	exp, err := st.ExportProject(r.Context(), r.PathValue("project"))
+	if err != nil {
+		a.writeErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, exp)
+}
+
+func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
+	user := principal(r.Context())
+	var body struct {
+		Export   model.ProjectExport `json:"export"`
+		Force    bool                `json:"force"`
+		RootPath *string             `json:"root_path,omitempty"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid JSON body: %v", err), ""))
+		return
+	}
+	st := store.ForUser(a.conn, user.ID)
+	proj, err := st.ImportProject(r.Context(), body.Export, store.ImportOptions{
+		Force:    body.Force,
+		RootPath: body.RootPath,
+	})
+	if err != nil {
+		a.writeErr(w, err)
+		return
+	}
+	writeData(w, http.StatusOK, proj)
 }
 
 func isCode(err error, code string) bool {

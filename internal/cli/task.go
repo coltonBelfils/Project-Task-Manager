@@ -726,12 +726,34 @@ func (a *App) newResolveCmd() *cobra.Command {
 }
 
 func (a *App) newBlockCmd() *cobra.Command {
-	var reason, reviewAfter string
+	var reason, reviewAfter, waitDate, waitPR, waitRun string
 	cmd := &cobra.Command{
-		Use:   "block <id> --reason \"...\"",
-		Short: "Mark a task externally blocked",
+		Use:   "block <id> [--reason \"...\"] [--wait-date YYYY-MM-DD | --wait-pr <num> | --wait-run <id>]",
+		Short: "Mark a task externally blocked (optionally with a self-clearing wait)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var waitKind model.WaitKind
+			var waitTarget string
+			waitCount := 0
+			if strings.TrimSpace(waitDate) != "" {
+				waitKind, waitTarget = model.WaitDate, waitDate
+				waitCount++
+			}
+			if strings.TrimSpace(waitPR) != "" {
+				waitKind, waitTarget = model.WaitGHPR, waitPR
+				waitCount++
+			}
+			if strings.TrimSpace(waitRun) != "" {
+				waitKind, waitTarget = model.WaitGHRun, waitRun
+				waitCount++
+			}
+			if waitCount > 1 {
+				return model.NewAppError(model.ErrCodeValidation, "pass at most one of --wait-date, --wait-pr, or --wait-run", "")
+			}
+			if strings.TrimSpace(reason) == "" && waitCount == 0 {
+				return model.NewAppError(model.ErrCodeValidation, "required flag(s) \"reason\" not set", "Pass --reason \"...\" or one of --wait-date, --wait-pr, --wait-run.")
+			}
+
 			st, err := a.ensureStore()
 			if err != nil {
 				return err
@@ -740,7 +762,12 @@ func (a *App) newBlockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := st.BlockTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], store.BlockOptions{Reason: reason, ReviewAfter: reviewAfter}, role, name)
+			t, err := st.BlockTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], store.BlockOptions{
+				Reason:      reason,
+				ReviewAfter: reviewAfter,
+				WaitKind:    waitKind,
+				WaitTarget:  waitTarget,
+			}, role, name)
 			if err != nil {
 				return err
 			}
@@ -752,15 +779,20 @@ func (a *App) newBlockCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Blocked %s: %s\n", t.Key, t.BlockedReason)
+			if t.WaitKind != "" {
+				fmt.Fprintf(a.Out, "Wait: %s (%s)\n", t.WaitKind, t.WaitTarget)
+			}
 			if t.ReviewAfter != "" {
 				fmt.Fprintf(a.Out, "Review after: %s\n", t.ReviewAfter)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required)")
+	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required unless a --wait-* flag is set)")
 	cmd.Flags().StringVar(&reviewAfter, "review-after", "", "Date (YYYY-MM-DD) after which the block shows up in `ptm next` as due for review")
-	_ = cmd.MarkFlagRequired("reason")
+	cmd.Flags().StringVar(&waitDate, "wait-date", "", "Self-clear wait once date (YYYY-MM-DD) is reached")
+	cmd.Flags().StringVar(&waitPR, "wait-pr", "", "Self-clear wait once GitHub PR (<num> or owner/repo#<num>) is merged")
+	cmd.Flags().StringVar(&waitRun, "wait-run", "", "Self-clear wait once GitHub Actions run (<id> or owner/repo#<id>) passes")
 	return cmd
 }
 

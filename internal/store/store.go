@@ -21,13 +21,14 @@ const LocalUserID int64 = 1
 // principal: every project and task it resolves, lists or creates belongs to that user. There
 // is no unscoped Store; account administration lives in Accounts.
 type Store struct {
-	db     *sql.DB
-	userID int64
+	db          *sql.DB
+	userID      int64
+	waitChecker WaitChecker
 }
 
 // NewLocal returns a Store acting as the built-in local user.
 func NewLocal(db *sql.DB) *Store {
-	return &Store{db: db, userID: LocalUserID}
+	return &Store{db: db, userID: LocalUserID, waitChecker: LocalWaitChecker{}}
 }
 
 // ForUser returns a Store acting as (and scoped to) the given user.
@@ -35,7 +36,7 @@ func ForUser(db *sql.DB, userID int64) *Store {
 	if userID <= 0 {
 		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
 	}
-	return &Store{db: db, userID: userID}
+	return &Store{db: db, userID: userID, waitChecker: LocalWaitChecker{}}
 }
 
 // UserID returns the principal this Store acts as.
@@ -231,16 +232,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 	}
 
 	t, err := scanTaskByQuery(ctx, tx, `
-		SELECT t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
-		       t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-		       t.file_refs, t.resolution, t.blocked_reason, t.review_after,
-		       t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
-		       COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
-		       t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
-		FROM tasks t
-		JOIN projects p ON p.id = t.project_id
-		LEFT JOIN tasks par ON par.id = t.parent_id
-		LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
+		SELECT `+taskSelectCols+taskFromJoins+`
 		WHERE p.owner_id = ? AND UPPER(t.key) = UPPER(?)
 		LIMIT 1
 	`, tx.userID, canonicalKey)
@@ -260,7 +252,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
 	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-	t.file_refs, t.resolution, t.blocked_reason, t.review_after,
+	t.file_refs, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
@@ -284,13 +276,13 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	var fileRefsJSON string
 	var needsUpdate int
 	var staleSrc string
-	var kindStr, statusStr, ownerStr, diffStr string
+	var kindStr, statusStr, ownerStr, diffStr, waitKindStr string
 	var prio int
 
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
 		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
-		&fileRefsJSON, &t.Resolution, &t.BlockedReason, &t.ReviewAfter,
+		&fileRefsJSON, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
@@ -311,6 +303,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	t.OwnerRole = model.OwnerRole(ownerStr)
 	t.Priority = model.Priority(prio)
 	t.Difficulty = model.Difficulty(diffStr)
+	t.WaitKind = model.WaitKind(waitKindStr)
 	t.NeedsUpdate = needsUpdate != 0
 	t.NeedsUpdateSource = model.StaleSource(staleSrc)
 	if fileRefsJSON != "" {

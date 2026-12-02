@@ -263,6 +263,7 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 	if limit <= 0 {
 		limit = 10
 	}
+	_, _ = s.EvaluateWaits(ctx, projectKey, allProjects)
 	report := model.NextReport{
 		ProjectKey:   strings.ToUpper(strings.TrimSpace(projectKey)),
 		ReadyAgent:   []model.Task{},

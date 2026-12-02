@@ -281,7 +281,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
-	mcp.NewServer(store.ForUser(a.conn, user.ID), opts).HTTPHandler().ServeHTTP(w, r)
+	st := store.ForUser(a.conn, user.ID)
+	st.SetWaitChecker(store.DateOnlyWaitChecker{})
+	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
 }
 
 func isCode(err error, code string) bool {

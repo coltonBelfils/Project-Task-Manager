@@ -1548,6 +1548,9 @@ type BlockOptions struct {
 	Reason string
 	// ReviewAfter is an optional YYYY-MM-DD date after which the block is due for review.
 	ReviewAfter string
+	// WaitKind and WaitTarget configure an optional self-clearing wait (date, gh_pr, gh_run).
+	WaitKind   model.WaitKind
+	WaitTarget string
 }
 
 // NormalizeReviewDate validates a YYYY-MM-DD review date ("" means none).
@@ -1571,12 +1574,29 @@ func (s *Store) BlockTask(ctx context.Context, projectKey, ref, reason string, a
 	return s.BlockTaskWithOptions(ctx, projectKey, ref, BlockOptions{Reason: reason}, actorRole, actorName)
 }
 
-// BlockTaskWithOptions marks a task externally blocked with a reason and optional review date.
+// BlockTaskWithOptions marks a task externally blocked with a reason and optional review date / self-clearing wait.
 func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string, opts BlockOptions, actorRole model.OwnerRole, actorName string) (model.Task, error) {
-	reason := opts.Reason
+	reason := strings.TrimSpace(opts.Reason)
 	reviewAfter, err := NormalizeReviewDate(opts.ReviewAfter)
 	if err != nil {
 		return model.Task{}, err
+	}
+	waitKind, waitTarget, err := normalizeWait(opts.WaitKind, opts.WaitTarget)
+	if err != nil {
+		return model.Task{}, err
+	}
+	if waitKind != "" && reason == "" {
+		switch waitKind {
+		case model.WaitDate:
+			reason = fmt.Sprintf("Waiting until %s", waitTarget)
+		case model.WaitGHPR:
+			reason = fmt.Sprintf("Waiting for GitHub PR %s to merge", waitTarget)
+		case model.WaitGHRun:
+			reason = fmt.Sprintf("Waiting for GitHub Actions run %s to pass", waitTarget)
+		}
+	}
+	if waitKind == model.WaitDate && reviewAfter == "" {
+		reviewAfter = waitTarget
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
@@ -1593,8 +1613,8 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, version = version + 1, updated_at = ? WHERE id = ?
-		`, strings.TrimSpace(reason), reviewAfter, now, t.ID); err != nil {
+			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, wait_kind = ?, wait_target = ?, version = version + 1, updated_at = ? WHERE id = ?
+		`, reason, reviewAfter, string(waitKind), waitTarget, now, t.ID); err != nil {
 			return err
 		}
 		if t.ParentID != nil {
@@ -1605,10 +1625,14 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		}
 		payload := map[string]any{
 			"key":    t.Key,
-			"reason": strings.TrimSpace(reason),
+			"reason": reason,
 		}
 		if reviewAfter != "" {
 			payload["review_after"] = reviewAfter
+		}
+		if waitKind != "" {
+			payload["wait_kind"] = waitKind
+			payload["wait_target"] = waitTarget
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_blocked", payload); err != nil {
 			return err
@@ -1640,7 +1664,7 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', version = version + 1, updated_at = ? WHERE id = ?
+			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', version = version + 1, updated_at = ? WHERE id = ?
 		`, now, t.ID); err != nil {
 			return err
 		}
@@ -1704,7 +1728,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 		for _, id := range allIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
-				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '',
+				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
 				    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
 				    needs_update_reason = '', needs_update_at = NULL,
 				    version = version + 1, updated_at = ?

@@ -263,6 +263,11 @@ func (s *Server) registerCoreReadTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "query, ready, stale and view:\"tree\" are separate modes",
 				"Pick one; combine the other filters with a plain list instead.")
 		}
+		if rawBool(m, "all_projects") {
+			_, _ = s.store.EvaluateWaits(ctx, "", true)
+		} else if projKey, err := s.resolveProjectRequired(ctx, rawString(m, "project"), rawString(m, "cwd")); err == nil {
+			_, _ = s.store.EvaluateWaits(ctx, projKey, false)
+		}
 		switch {
 		case rawString(m, "view") == "tree":
 			return s.forward(ctx, "ptm_tree", m, append(scope, "parent>root", "max_depth", "status", "compact")...)

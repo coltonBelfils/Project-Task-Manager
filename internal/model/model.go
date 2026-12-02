@@ -178,6 +178,30 @@ const (
 	StalePropagated StaleSource = "propagated"
 )
 
+// WaitKind classifies self-clearing external waits attached to blocked tasks.
+type WaitKind string
+
+const (
+	WaitNone  WaitKind = ""
+	WaitDate  WaitKind = "date"
+	WaitGHPR  WaitKind = "gh_pr"
+	WaitGHRun WaitKind = "gh_run"
+)
+
+var ValidWaitKinds = []WaitKind{WaitDate, WaitGHPR, WaitGHRun}
+
+func (w WaitKind) Valid() bool {
+	if w == WaitNone {
+		return true
+	}
+	for _, v := range ValidWaitKinds {
+		if w == v {
+			return true
+		}
+	}
+	return false
+}
+
 // EffectiveState represents computed schedulability of a task.
 type EffectiveState string
 
@@ -279,6 +303,8 @@ type Task struct {
 	Resolution           string      `json:"resolution"`
 	BlockedReason        string      `json:"blocked_reason"`
 	ReviewAfter          string      `json:"review_after,omitempty"`
+	WaitKind             WaitKind    `json:"wait_kind,omitempty"`
+	WaitTarget           string      `json:"wait_target,omitempty"`
 	NeedsUpdate          bool        `json:"needs_update"`
 	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64      `json:"needs_update_origin_id,omitempty"`
@@ -409,6 +435,15 @@ func CompactTaskOf(t Task) CompactTask {
 		}
 	}
 	return c
+}
+
+// ClearedWait describes a self-clearing wait that unblocked a task.
+type ClearedWait struct {
+	Key        string   `json:"key"`
+	Title      string   `json:"title"`
+	WaitKind   WaitKind `json:"wait_kind"`
+	WaitTarget string   `json:"wait_target"`
+	Note       string   `json:"note,omitempty"`
 }
 
 // Reference links two tasks without blocking execution.

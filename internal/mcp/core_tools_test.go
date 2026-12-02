@@ -362,3 +362,24 @@ func TestDiscoveredFromMCP(t *testing.T) {
 		t.Fatalf("expected explicit discovered_from -> %s, got %+v", t2.Key, d.References)
 	}
 }
+
+func TestSelfClearingWaitMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	task := addTask(t, srv, map[string]any{"title": "Wait on date"})
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":     "FB",
+		"task":        task.Key,
+		"action":      "block",
+		"wait_kind":   "date",
+		"wait_target": "2020-01-01",
+	}, nil)
+
+	var found struct {
+		Tasks []taskSummary `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB", "ready": true}, &found)
+	if len(found.Tasks) != 1 || found.Tasks[0].Key != task.Key {
+		t.Fatalf("expected %s to auto-clear and appear in ptm_find ready, got %+v", task.Key, found.Tasks)
+	}
+}

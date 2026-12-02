@@ -102,6 +102,7 @@ func (a *App) newSchemaCmd() *cobra.Command {
 					"difficulty":    model.ValidDifficulties,
 					"relation_type": model.ValidRelationTypes,
 					"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
+					"wait_kind":     model.ValidWaitKinds,
 				},
 				"exit_codes": map[int]string{
 					model.ExitOK:         "success",

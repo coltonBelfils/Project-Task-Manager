@@ -284,7 +284,7 @@ func TestEnsureDBDirEdgeCasesAndSandboxSimulation(t *testing.T) {
 
 	// Also verify openDB succeeds when DB file is actually openable despite stat(dir) returning EPERM.
 	realDBPath := filepath.Join(t.TempDir(), "openable.db")
-	connFallback, err := openDB(realDBPath, func(string, os.FileMode) (error, error) {
+	connFallback, err := openDB(realDBPath, JournalWAL, func(string, os.FileMode) (error, error) {
 		return &os.PathError{Op: "stat", Path: filepath.Dir(realDBPath), Err: syscall.EPERM}, nil
 	})
 	if err != nil {
@@ -398,5 +398,83 @@ func TestOpenPermissionDeniedRealFS(t *testing.T) {
 	}
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("expected fs.ErrPermission for locked DB file, got %v", err)
+	}
+}
+
+func TestOpenWithJournalModes(t *testing.T) {
+	cases := map[string]struct {
+		mode        string
+		wantJournal string
+		wantSync    int // 1 = NORMAL, 2 = FULL
+	}{
+		"default":  {"", "wal", 1},
+		"wal":      {"WAL", "wal", 1},
+		"delete":   {"delete", "delete", 2},
+		"truncate": {" Truncate ", "truncate", 2},
+		"persist":  {"persist", "persist", 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			conn, err := OpenWithOptions(filepath.Join(t.TempDir(), "jm.db"), Options{JournalMode: tc.mode})
+			if err != nil {
+				t.Fatalf("OpenWithOptions: %v", err)
+			}
+			defer conn.Close()
+			var jm string
+			if err := conn.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
+				t.Fatal(err)
+			}
+			if jm != tc.wantJournal {
+				t.Fatalf("journal_mode = %q, want %q", jm, tc.wantJournal)
+			}
+			var sync int
+			if err := conn.QueryRow(`PRAGMA synchronous;`).Scan(&sync); err != nil {
+				t.Fatal(err)
+			}
+			if sync != tc.wantSync {
+				t.Fatalf("synchronous = %d, want %d", sync, tc.wantSync)
+			}
+		})
+	}
+}
+
+func TestOpenWithInvalidJournalMode(t *testing.T) {
+	_, err := OpenWithOptions(filepath.Join(t.TempDir(), "bad.db"), Options{JournalMode: "memory"})
+	if err == nil || !strings.Contains(err.Error(), "invalid journal mode") {
+		t.Fatalf("expected invalid journal mode error, got %v", err)
+	}
+}
+
+func TestOpenSwitchesExistingWALDatabaseToDelete(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "switch.db")
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`INSERT INTO projects(key, slug, name, created_at, updated_at) VALUES ('SW', 'sw', 'Switch', 'now', 'now')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+
+	conn2, err := OpenWithOptions(dbPath, Options{JournalMode: JournalDelete})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	var jm string
+	if err := conn2.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
+		t.Fatal(err)
+	}
+	if jm != "delete" {
+		t.Fatalf("journal_mode = %q, want delete", jm)
+	}
+	var n int
+	if err := conn2.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("projects = %d (%v), want 1", n, err)
+	}
+	if _, err := os.Stat(dbPath + "-wal"); err == nil {
+		if info, _ := os.Stat(dbPath + "-wal"); info.Size() > 0 {
+			t.Fatalf("expected no leftover WAL content after switching to delete mode")
+		}
 	}
 }

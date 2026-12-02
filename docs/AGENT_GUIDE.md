@@ -127,6 +127,7 @@ CLI exit codes:
 - **Tools, resources & prompts**: All CLI workflows are available as `ptm_*` tools (`ptm_status`, `ptm_next`, `ptm_ready`, `ptm_tree` with `compact`/`max_depth`/`status`, `ptm_context`, `ptm_why_blocked`, `ptm_add`, `ptm_batch_add`, `ptm_split`, `ptm_start`, `ptm_done`, `ptm_batch_done`, `ptm_update`, `ptm_batch_update`, `ptm_resolve`, `ptm_flag_update`, etc.), alongside `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, and `ptm://task/{key}` resources, plus `ptm_session_start` and `ptm_guide` prompts.
 - **Reply sizes**: write tools reply with a short summary and side effects, and list tools return compact, paged results. See §8.
 - **Rebuilds**: After `make install`, refresh/restart `ptm` in your MCP host settings so the running `ptm mcp` process picks up the new binary.
+- **Remote (HTTP) servers**: `ptm mcp --http ADDR` (or the AWS Lambda deployment in `deploy/aws`) serves the same tools over MCP Streamable HTTP at `POST /mcp`, with bearer-token auth (`$PTM_MCP_TOKENS` / `--token-file`). The tools, guardrails and replies are identical. The server cannot see your filesystem, so `cwd` only resolves when it exactly matches a registered project path: on a hosted server, prefer passing `project`.
 
 Example MCP client configuration (e.g., Antigravity `~/.gemini/config/mcp_config.json`; use the full path to `~/.local/bin/ptm` so GUI hosts find it reliably):
 
@@ -136,6 +137,20 @@ Example MCP client configuration (e.g., Antigravity `~/.gemini/config/mcp_config
     "ptm": {
       "command": "/path/to/.local/bin/ptm",
       "args": ["mcp"]
+    }
+  }
+}
+```
+
+Remote HTTP client configuration (the token comes from whoever deployed the server):
+
+```json
+{
+  "mcpServers": {
+    "ptm-remote": {
+      "type": "http",
+      "url": "https://<host>/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }

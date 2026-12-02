@@ -19,13 +19,55 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+// Journal modes accepted by Options.JournalMode.
+const (
+	JournalWAL      = "wal"
+	JournalDelete   = "delete"
+	JournalTruncate = "truncate"
+	JournalPersist  = "persist"
+)
+
+// ValidJournalModes lists the journal modes Options.JournalMode accepts.
+var ValidJournalModes = []string{JournalWAL, JournalDelete, JournalTruncate, JournalPersist}
+
+// Options tunes how Open configures the SQLite connection.
+type Options struct {
+	// JournalMode is the SQLite journal mode: wal (default), delete, truncate or persist.
+	// WAL needs shared memory between processes on one host, so it does not work on network
+	// filesystems (NFS, Amazon EFS); use a rollback-journal mode such as delete there.
+	JournalMode string
+}
+
+// NormalizeJournalMode lowercases and validates a journal mode; empty means wal.
+func NormalizeJournalMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return JournalWAL, nil
+	}
+	for _, v := range ValidJournalModes {
+		if m == v {
+			return m, nil
+		}
+	}
+	return "", fmt.Errorf("invalid journal mode %q (valid: %s)", mode, strings.Join(ValidJournalModes, ", "))
+}
+
 // Open opens (or creates) the SQLite database with WAL, foreign keys, and busy timeout enabled,
 // and applies any pending embedded migrations.
 func Open(dbPath string) (*sql.DB, error) {
-	return openDB(dbPath, ensureDBDir)
+	return OpenWithOptions(dbPath, Options{})
 }
 
-func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
+// OpenWithOptions is Open with a configurable journal mode.
+func OpenWithOptions(dbPath string, opts Options) (*sql.DB, error) {
+	mode, err := NormalizeJournalMode(opts.JournalMode)
+	if err != nil {
+		return nil, err
+	}
+	return openDB(dbPath, mode, ensureDBDir)
+}
+
+func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
 	var dirPermErr error
 	if dbPath != ":memory:" {
 		var err error
@@ -35,7 +77,7 @@ func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error))
 		}
 	}
 
-	dsn := buildDSN(dbPath)
+	dsn := buildDSN(dbPath, journalMode)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -61,7 +103,7 @@ func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error))
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	if err := applyPragmas(conn); err != nil {
+	if err := applyPragmas(conn, journalMode); err != nil {
 		_ = conn.Close()
 		if dirPermErr != nil {
 			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
@@ -145,27 +187,36 @@ func ensureDBDirWith(
 	return nil, fmt.Errorf("create db directory %s: %w", dir, mkErr)
 }
 
-func buildDSN(dbPath string) string {
+// synchronousFor returns NORMAL for WAL (durable enough there) and FULL for rollback
+// journals, where NORMAL can lose the last transactions on power loss.
+func synchronousFor(journalMode string) string {
+	if journalMode == JournalWAL {
+		return "NORMAL"
+	}
+	return "FULL"
+}
+
+func buildDSN(dbPath, journalMode string) string {
 	sep := "?"
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	return dbPath + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
+	return dbPath + sep + "_pragma=journal_mode(" + strings.ToUpper(journalMode) + ")&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(" + synchronousFor(journalMode) + ")&_txlock=immediate"
 }
 
-func applyPragmas(conn *sql.DB) error {
+func applyPragmas(conn *sql.DB, journalMode string) error {
 	pragmas := []string{
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA synchronous = NORMAL;",
+		"PRAGMA synchronous = " + synchronousFor(journalMode) + ";",
 	}
 	for _, p := range pragmas {
 		if _, err := conn.Exec(p); err != nil {
 			return fmt.Errorf("apply pragma %q: %w", p, err)
 		}
 	}
-	// WAL mode fails silently on :memory:, so run it best-effort for in-memory tests.
-	_, _ = conn.Exec("PRAGMA journal_mode = WAL;")
+	// Journal mode changes fail silently on :memory:, so run it best-effort for in-memory tests.
+	_, _ = conn.Exec("PRAGMA journal_mode = " + strings.ToUpper(journalMode) + ";")
 	return nil
 }
 

@@ -5,3 +5,7 @@ bin/
 *.db-shm
 .DS_Store
 coverage.out
+# AWS deployment: generated bearer tokens, build output, downloaded backups
+deploy/aws/.state/
+deploy/aws/.build/
+ptm-backup-*.db.gz

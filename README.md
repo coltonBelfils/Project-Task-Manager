@@ -5,6 +5,7 @@
 ## Key Features
 
 - **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 40 `ptm_*` tools (including atomic `ptm_batch_add` graph creation, `ptm_batch_done` / `ptm_batch_update` for many tasks at once, `ptm_why_blocked`, rich `ptm_split` subtasks, compact/depth-limited `ptm_tree`, and inline `refs`), resources, and prompts with full guardrails. Replies are kept small: write tools return a short summary plus side effects on other tasks (auto-completed or reopened parents, newly unblocked or blocked tasks), and list tools return compact, paged results (`verbose`, `compact: false`, `fields`, `limit`/`offset` when you need more). Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
+- **Remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP with bearer-token auth, and `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
@@ -38,6 +39,16 @@ Add `ptm mcp` to your MCP client configuration (for Antigravity, `~/.gemini/conf
 ```
 
 Because your AI host spawns `ptm mcp` outside per-command terminal sandboxes, agents working in any repository can call `ptm_*` tools (passing `cwd` or `project`, or configuring defaults via `ptm mcp --cwd /path/to/repo` / `ptm -p LOW mcp`) against the shared `~/.local/share/ptm/ptm.db` without needing terminal sandbox access to `~/.local/share/ptm`. After running `make install` to upgrade `ptm`, restart/refresh the `ptm` server in your MCP client so it picks up the new binary.
+
+### Remote MCP over HTTP (optional)
+
+`ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can use one shared database. Clients send `Authorization: Bearer <token>`; tokens come from `$PTM_MCP_TOKENS` or `--token-file` (comma/newline separated, ≥16 characters; generate one with `openssl rand -hex 32`). `--no-auth` is only accepted on loopback addresses, and `--allow-origin` allowlists browser Origins (requests without an `Origin` header are always allowed). The HTTP server also exposes `GET /healthz`, `GET /admin/db` (gzip snapshot of the database) and `PUT /admin/db` (replace it with a gzip upload; `?replace=1` is required when the database already has projects). Set `PTM_JOURNAL_MODE=delete` when the database lives on a network filesystem, where SQLite's WAL mode does not work.
+
+```bash
+claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authorization: Bearer $(cat ~/.config/ptm/token)"
+```
+
+**Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-seed` uploads your local database, and `make aws-backup` downloads a snapshot. See [deploy/aws/README.md](deploy/aws/README.md).
 
 ## CLI Quickstart & Web UI
 

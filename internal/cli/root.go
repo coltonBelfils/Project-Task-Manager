@@ -88,7 +88,7 @@ func (a *App) ensureStore() (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := db.Open(dbPath)
+	conn, err := db.OpenWithOptions(dbPath, db.Options{JournalMode: config.ResolveJournalMode()})
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			return nil, model.NewAppError(

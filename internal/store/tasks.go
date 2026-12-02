@@ -35,10 +35,11 @@ type CreateTaskInput struct {
 	FileRefs           []string         `json:"file_refs,omitempty"`
 	Tags               []string         `json:"tags,omitempty"`
 	DependsOn          []string         `json:"depends_on,omitempty"`
-	Refs               []InlineRefInput `json:"refs,omitempty"`
-	SortOrder          *float64         `json:"sort_order,omitempty"`
-	ActorRole          model.OwnerRole  `json:"-"`
-	ActorName          string           `json:"-"`
+	Refs                      []InlineRefInput `json:"refs,omitempty"`
+	SortOrder                 *float64         `json:"sort_order,omitempty"`
+	DisableAutoDiscoveredFrom bool             `json:"-"`
+	ActorRole                 model.OwnerRole  `json:"-"`
+	ActorName                 string           `json:"-"`
 }
 
 // UpdateTaskInput defines partial updates for an existing task.
@@ -173,28 +174,30 @@ func (s *SplitSubtaskInput) UnmarshalJSON(data []byte) error {
 
 // TreeOptions configures GetTreeWithOptions filtering and depth trimming.
 type TreeOptions struct {
-	ProjectKey string
-	RootRef    string
-	MaxDepth   *int
-	Status     *model.Status
+	ProjectKey      string
+	RootRef         string
+	MaxDepth        *int
+	Status          *model.Status
+	IncludeRolledUp bool
 }
 
 // ListTasksFilter defines filters for ListTasks.
 type ListTasksFilter struct {
-	ProjectKey  string
-	AllProjects bool
-	Status      *model.Status
-	OwnerRole   *model.OwnerRole
-	Kind        *model.Kind
-	ParentRef   string
-	TopLevel    bool
-	Tag         string
-	NeedsUpdate *bool
-	ReadyOnly   bool
-	BlockedOnly bool
-	LeavesOnly  bool
-	Priority    *model.Priority
-	Difficulty  *model.Difficulty
+	ProjectKey      string
+	AllProjects     bool
+	Status          *model.Status
+	OwnerRole       *model.OwnerRole
+	Kind            *model.Kind
+	ParentRef       string
+	TopLevel        bool
+	Tag             string
+	NeedsUpdate     *bool
+	ReadyOnly       bool
+	BlockedOnly     bool
+	LeavesOnly      bool
+	Priority        *model.Priority
+	Difficulty      *model.Difficulty
+	IncludeRolledUp bool
 }
 
 // CreateTask creates a new task (and optional tags/dependencies), reopening any done ancestors.
@@ -339,12 +342,22 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			}
 		}
 
+		hasDiscoveredFrom := false
 		for _, r := range normRefs {
 			toTask, err := resolveTaskTx(ctx, tx, proj.Key, r.to)
 			if err != nil {
 				return err
 			}
 			if err := upsertReferenceTx(ctx, tx, taskID, toTask.ID, key, r.rt, r.note, now); err != nil {
+				return err
+			}
+			if r.rt == model.RelDiscoveredFrom {
+				hasDiscoveredFrom = true
+			}
+		}
+
+		if !in.DisableAutoDiscoveredFrom && !hasDiscoveredFrom && model.OwnerRole(actorRole) == model.OwnerAgent {
+			if err := autoLinkDiscoveredFromTx(ctx, tx, proj.ID, taskID, parentTask, now); err != nil {
 				return err
 			}
 		}
@@ -399,11 +412,51 @@ func normalizeInlineRefs(refs []InlineRefInput) ([]normalizedInlineRef, error) {
 			rt = model.RelRelated
 		}
 		if !rt.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", r.RelationType), "Valid types: related, see_also, supersedes, informed_by, duplicates.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation type %q", r.RelationType), "Valid types: related, see_also, supersedes, informed_by, duplicates, discovered_from.")
 		}
 		out = append(out, normalizedInlineRef{to: to, rt: rt, note: strings.TrimSpace(r.Note)})
 	}
 	return out, nil
+}
+
+func autoLinkDiscoveredFromTx(ctx context.Context, tx *Tx, projectID, newTaskID int64, parentTask *model.Task, now string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id
+		FROM tasks t
+		WHERE t.project_id = ? AND t.status = 'in_progress' AND t.id != ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'cancelled')
+		  )
+	`, projectID, newTaskID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(ids) != 1 {
+		return nil
+	}
+	if parentTask != nil && parentTask.ID == ids[0] {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at)
+		VALUES (?, ?, 'discovered_from', '', ?)
+	`, newTaskID, ids[0], now)
+	return err
 }
 
 func upsertReferenceTx(ctx context.Context, tx *Tx, fromID, toID int64, fromKey string, rt model.RelationType, note, now string) error {
@@ -872,6 +925,9 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 			where = append(where, "t.parent_id = ?")
 			args = append(args, par.ID)
 		}
+		if !f.IncludeRolledUp && strings.TrimSpace(f.ParentRef) == "" {
+			where = append(where, "t.rolled_up_into_id IS NULL")
+		}
 		if strings.TrimSpace(f.Tag) != "" {
 			where = append(where, `EXISTS (
 				SELECT 1 FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id
@@ -957,9 +1013,13 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 			if err != nil {
 				return err
 			}
+			extra := ""
+			if !opts.IncludeRolledUp {
+				extra = " AND t.rolled_up_into_id IS NULL"
+			}
 			tasks, err = queryTasksTx(ctx, tx, `
 				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE t.project_id = ?
+				WHERE t.project_id = ?`+extra+`
 				ORDER BY t.sort_order ASC, t.task_num ASC
 			`, p.ID)
 			if err != nil {
@@ -1497,6 +1557,9 @@ type BlockOptions struct {
 	Reason string
 	// ReviewAfter is an optional YYYY-MM-DD date after which the block is due for review.
 	ReviewAfter string
+	// WaitKind and WaitTarget configure an optional self-clearing wait (date, gh_pr, gh_run).
+	WaitKind   model.WaitKind
+	WaitTarget string
 }
 
 // NormalizeReviewDate validates a YYYY-MM-DD review date ("" means none).
@@ -1520,12 +1583,29 @@ func (s *Store) BlockTask(ctx context.Context, projectKey, ref, reason string, a
 	return s.BlockTaskWithOptions(ctx, projectKey, ref, BlockOptions{Reason: reason}, actorRole, actorName)
 }
 
-// BlockTaskWithOptions marks a task externally blocked with a reason and optional review date.
+// BlockTaskWithOptions marks a task externally blocked with a reason and optional review date / self-clearing wait.
 func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string, opts BlockOptions, actorRole model.OwnerRole, actorName string) (model.Task, error) {
-	reason := opts.Reason
+	reason := strings.TrimSpace(opts.Reason)
 	reviewAfter, err := NormalizeReviewDate(opts.ReviewAfter)
 	if err != nil {
 		return model.Task{}, err
+	}
+	waitKind, waitTarget, err := normalizeWait(opts.WaitKind, opts.WaitTarget)
+	if err != nil {
+		return model.Task{}, err
+	}
+	if waitKind != "" && reason == "" {
+		switch waitKind {
+		case model.WaitDate:
+			reason = fmt.Sprintf("Waiting until %s", waitTarget)
+		case model.WaitGHPR:
+			reason = fmt.Sprintf("Waiting for GitHub PR %s to merge", waitTarget)
+		case model.WaitGHRun:
+			reason = fmt.Sprintf("Waiting for GitHub Actions run %s to pass", waitTarget)
+		}
+	}
+	if waitKind == model.WaitDate && reviewAfter == "" {
+		reviewAfter = waitTarget
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
@@ -1542,8 +1622,8 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, version = version + 1, updated_at = ? WHERE id = ?
-		`, strings.TrimSpace(reason), reviewAfter, now, t.ID); err != nil {
+			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, wait_kind = ?, wait_target = ?, version = version + 1, updated_at = ? WHERE id = ?
+		`, reason, reviewAfter, string(waitKind), waitTarget, now, t.ID); err != nil {
 			return err
 		}
 		if t.ParentID != nil {
@@ -1554,10 +1634,14 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		}
 		payload := map[string]any{
 			"key":    t.Key,
-			"reason": strings.TrimSpace(reason),
+			"reason": reason,
 		}
 		if reviewAfter != "" {
 			payload["review_after"] = reviewAfter
+		}
+		if waitKind != "" {
+			payload["wait_kind"] = waitKind
+			payload["wait_target"] = waitTarget
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_blocked", payload); err != nil {
 			return err
@@ -1589,7 +1673,7 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', version = version + 1, updated_at = ? WHERE id = ?
+			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', version = version + 1, updated_at = ? WHERE id = ?
 		`, now, t.ID); err != nil {
 			return err
 		}
@@ -1653,7 +1737,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 		for _, id := range allIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
-				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '',
+				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
 				    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
 				    needs_update_reason = '', needs_update_at = NULL,
 				    version = version + 1, updated_at = ?
@@ -1723,7 +1807,7 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '',
+			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', rolled_up_into_id = NULL,
 			       version = version + 1, updated_at = ?
 			WHERE id = ?
 		`, now, t.ID); err != nil {

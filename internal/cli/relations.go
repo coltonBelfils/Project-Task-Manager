@@ -172,7 +172,7 @@ func (a *App) newRefAddCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&relType, "type", "related", "Relation type: related|see_also|supersedes|informed_by|duplicates")
+	cmd.Flags().StringVar(&relType, "type", "related", "Relation type: related|see_also|supersedes|informed_by|duplicates|discovered_from")
 	cmd.Flags().StringVar(&note, "note", "", "Optional note describing the link")
 	return cmd
 }

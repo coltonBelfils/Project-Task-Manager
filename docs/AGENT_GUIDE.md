@@ -66,14 +66,14 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 ## Planning
 
 - **Plan for the next week or two.** Detailed leaf tasks rot when they sit for weeks while the code changes under them. Keep later work as coarse parent tasks (`kind: "epic"`) and split them when you get there. `ptm_audit` reports ready tasks untouched for 21 days (`STALE_READY`): update, flag or cancel them.
-- **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes.
+- **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes. Once an epic is finished and its list grows large, `ptm_update {task, action: "rollup"}` (or `ptm rollup <id>`) summarizes its subtasks into the epic's resolution and hides the leaves from default listings (`include_rolled_up: true` shows them again).
 - **A good leaf** is one change you can verify in one pass: an imperative `title`, `acceptance_criteria` with the command or check that proves it, and `file_refs` naming the files or symbols involved. If a leaf has several deliverables or touches many unrelated files, `ptm_add {split: "KEY", tasks: [...], chain: true}`.
 - **Three kinds of link.**
   - `parent`: decomposition.
   - `depends_on` / `add_deps`: ordering. B waits until A is done; a cancelled A never counts as done.
-  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`).
+  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). When you add a task (`ptm_add`, `ptm_ask`) or log unplanned work (`ptm_done {title}`) while exactly one leaf task is `in_progress`, a `discovered_from` ref to that task is added automatically.
 - **Dependencies are inherited.** If a parent depends on X, every task under it waits for X. Depending on a parent means waiting for everything under it. `ptm_show {detail: "full"}` explains why a task is blocked, including the root blocker at the bottom of each chain. If a task is blocked only by where it sits, move it or move the dependency down.
-- **Deferring.** There is no "someday" status, because deferred work gets forgotten. Either depend on a milestone task, or `ptm_update {action: "block", reason, review_after: "YYYY-MM-DD"}`. After that date the task shows up in `ptm_next` under `due_for_review`.
+- **Deferring & self-clearing waits.** There is no "someday" status, because deferred work gets forgotten. Either depend on a milestone task, or `ptm_update {action: "block", reason, review_after: "YYYY-MM-DD"}` (surfaces under `due_for_review` after that date). For waits that unblock themselves automatically on `ptm_next`/`ptm_find`, pass `wait_kind` (`"date"`, `"gh_pr"`, `"gh_run"`) and `wait_target` (date, PR `#`, or workflow run id — optionally `owner/repo#id`). Hosted servers evaluate `date` waits only.
 - **Many at once.** `ptm_add {tasks: [{tmp_id: "e", title: "...", kind: "epic"}, {title: "...", parent: "@e", depends_on: ["@a"]}]}` creates and wires the whole graph in one transaction.
 
 ## User
@@ -151,6 +151,11 @@ ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --acc
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
+ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
+ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
+ptm setup codex                         # install skill, MCP config, AGENTS.md
+ptm export                              # snapshot project to deterministic .ptm/ JSONL files
+ptm import --force                      # recreate project from .ptm/ (local or --remote URL)
 ```
 
 Exit codes:
@@ -169,3 +174,4 @@ Exit codes:
 - `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token.
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
+- Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.

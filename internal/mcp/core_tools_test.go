@@ -309,3 +309,106 @@ func TestNoteTool(t *testing.T) {
 	expectToolAppError(t, srv, "ptm_note", map[string]any{"action": "show"}, model.ErrCodeValidation)
 	expectToolAppError(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add"}, model.ErrCodeValidation)
 }
+
+func TestDiscoveredFromMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	t1 := addTask(t, srv, map[string]any{"title": "Task one"})
+	t2 := addTask(t, srv, map[string]any{"title": "Task two"})
+
+	// Zero in-progress -> no discovered_from.
+	noInProg := addTask(t, srv, map[string]any{"title": "Added early"})
+	var d model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": noInProg.Key}, &d)
+	if len(d.References) != 0 {
+		t.Fatalf("expected 0 refs with 0 in-progress, got %+v", d.References)
+	}
+
+	// One in-progress -> ptm_add, ptm_ask, ptm_done {title} all auto-link discovered_from.
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": t1.Key, "brief": true}, nil)
+
+	added := addTask(t, srv, map[string]any{"title": "Found mid-task"})
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": added.Key}, &d)
+	if len(d.References) != 1 || d.References[0].RelationType != model.RelDiscoveredFrom || d.References[0].ToKey != t1.Key {
+		t.Fatalf("ptm_add expected discovered_from -> %s, got %+v", t1.Key, d.References)
+	}
+
+	var ask writeReply
+	mustToolJSON(t, srv, "ptm_ask", map[string]any{"project": "FB", "question": "Which flag?", "context": "Found edge case"}, &ask)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": ask.Key}, &d)
+	if len(d.References) != 1 || d.References[0].RelationType != model.RelDiscoveredFrom || d.References[0].ToKey != t1.Key {
+		t.Fatalf("ptm_ask expected discovered_from -> %s, got %+v", t1.Key, d.References)
+	}
+
+	var logged writeReply
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "title": "Quick cleanup", "resolution": "Cleaned up"}, &logged)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": logged.Key}, &d)
+	if len(d.References) != 1 || d.References[0].RelationType != model.RelDiscoveredFrom || d.References[0].ToKey != t1.Key {
+		t.Fatalf("ptm_done{title} expected discovered_from -> %s, got %+v", t1.Key, d.References)
+	}
+
+	// Two in-progress -> no auto-link, explicit still works.
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": t2.Key, "brief": true}, nil)
+	ambig := addTask(t, srv, map[string]any{"title": "Two active"})
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": ambig.Key}, &d)
+	if len(d.References) != 0 {
+		t.Fatalf("expected 0 refs with 2 in-progress, got %+v", d.References)
+	}
+	explicit := addTask(t, srv, map[string]any{
+		"title": "Explicit ref",
+		"refs":  []map[string]any{{"to": t2.Key, "relation_type": "discovered_from"}},
+	})
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": explicit.Key}, &d)
+	if len(d.References) != 1 || d.References[0].RelationType != model.RelDiscoveredFrom || d.References[0].ToKey != t2.Key {
+		t.Fatalf("expected explicit discovered_from -> %s, got %+v", t2.Key, d.References)
+	}
+}
+
+func TestSelfClearingWaitMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	task := addTask(t, srv, map[string]any{"title": "Wait on date"})
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":     "FB",
+		"task":        task.Key,
+		"action":      "block",
+		"wait_kind":   "date",
+		"wait_target": "2020-01-01",
+	}, nil)
+
+	var found struct {
+		Tasks []taskSummary `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB", "ready": true}, &found)
+	if len(found.Tasks) != 1 || found.Tasks[0].Key != task.Key {
+		t.Fatalf("expected %s to auto-clear and appear in ptm_find ready, got %+v", task.Key, found.Tasks)
+	}
+}
+
+func TestRollupMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	c1 := addTask(t, srv, map[string]any{"title": "Child 1", "parent": epic.Key})
+	c2 := addTask(t, srv, map[string]any{"title": "Child 2", "parent": epic.Key})
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": c1.Key, "resolution": "did 1"}, nil)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": c2.Key, "resolution": "did 2"}, nil)
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": epic.Key, "action": "rollup"}, nil)
+
+	var d model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": epic.Key}, &d)
+	if !strings.Contains(d.Resolution, c1.Key) || !strings.Contains(d.Resolution, c2.Key) {
+		t.Fatalf("expected rolled-up summary on epic, got %q", d.Resolution)
+	}
+
+	var defList, allList struct {
+		Tasks []taskSummary `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB"}, &defList)
+	if len(defList.Tasks) != 1 || defList.Tasks[0].Key != epic.Key {
+		t.Fatalf("expected only epic in default ptm_find, got %+v", defList.Tasks)
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "FB", "include_rolled_up": true}, &allList)
+	if len(allList.Tasks) != 3 {
+		t.Fatalf("expected 3 tasks with include_rolled_up:true, got %+v", allList.Tasks)
+	}
+}

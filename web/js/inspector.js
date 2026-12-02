@@ -375,7 +375,7 @@ export async function openInspector(taskKey, state, cb) {
       },
     }, [
       el('input', { name: 'to', placeholder: 'Reference key (e.g. LOW-9)' }),
-      el('select', { name: 'rt', style: 'width:auto;' }, ['related', 'see_also', 'supersedes', 'informed_by', 'duplicates'].map((t) => el('option', { value: t, text: t }))),
+      el('select', { name: 'rt', style: 'width:auto;' }, ['related', 'see_also', 'supersedes', 'informed_by', 'duplicates', 'discovered_from'].map((t) => el('option', { value: t, text: t }))),
       el('button', { type: 'submit', class: 'btn-xs', text: '+ Ref' }),
     ]),
   ]);

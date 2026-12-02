@@ -20,9 +20,9 @@
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
-- **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
-- **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
-- **Deferral without a forgotten-tasks bin**: postpone work by depending on a milestone, or by blocking it with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), after which it shows up in `ptm next` as due for review.
+- **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish. Finished epics can be rolled up (`ptm rollup <id>` / `ptm_update {action: "rollup"}`) to summarize subtasks into the epic's resolution and hide leaves from default listings (`--include-rolled-up` / `include_rolled_up: true`).
+- **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
+- **Deferral & self-clearing waits**: postpone work by depending on a milestone, blocking with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), or attaching a self-clearing wait (`--wait-date YYYY-MM-DD`, `--wait-pr <num>`, `--wait-run <id>`) that unblocks the task automatically on `ptm_next` / `ptm_find` once the date arrives, the PR merges, or CI passes via `gh`.
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_update {flag_stale: "..."}` / `ptm flag-update <id> --reason "..."` flags the task and all its open subtasks, holding them back from `ready`/`next` until refreshed. Tasks added under a stale parent inherit the flag. `ptm_done` reports open tasks whose file refs overlap the completed work, and `ptm_audit` reports ready tasks left untouched for 21 days (`STALE_READY`).
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
 - **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`: a short core guide, plus topics via `--topic` (`planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all`). Also `ptm schema`, `ptm init-agent-docs` (an AGENTS.md section or a SKILL.md), and deterministic CLI exit codes (`0`–`6`).
@@ -115,8 +115,19 @@ ptm clear-update LOW-3 --recursive --note "Updated specs"
 ptm note add "Tests use t.TempDir()" --body "Never point tests at the real DB." --tag testing --pin
 ptm note list
 
+# Portable JSONL backup / migration between local and hosted databases
+ptm export                              # writes .ptm/ (project.json + sorted *.jsonl)
+ptm import --dir .ptm                   # recreates project keeping keys (--force to overwrite)
+
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open
+```
+
+Optional git pre-commit hook to keep `.ptm/` synced in git history:
+
+```sh
+# .git/hooks/pre-commit
+ptm export --quiet && git add .ptm/
 ```
 
 ### Web UI security
@@ -133,7 +144,18 @@ API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents c
 
 ## Agent Integration
 
-Drop MCP-first `ptm` instructions into any repository's `AGENTS.md` or skill file:
+Configure Claude Code or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
+
+```sh
+ptm setup claude                        # .mcp.json, SessionStart/PreCompact `ptm prime` hooks, AGENTS.md
+ptm setup codex                         # .codex/skills/ptm/SKILL.md, .codex/config.toml, AGENTS.md
+ptm setup claude --remote https://<host>  # hosted MCP + remote `ptm prime` hook (reads $PTM_REMOTE_TOKEN)
+ptm prime                               # compact <= 40-line orientation used by session hooks
+```
+
+Claude Code `SessionStart` and `PreCompact` hooks run outside the per-command agent sandbox, so local `ptm prime` can read `~/.local/share/ptm/ptm.db` directly.
+
+Or output the raw snippets manually for any repository's `AGENTS.md` or skill file:
 
 ```sh
 ptm init-agent-docs --format agents-md

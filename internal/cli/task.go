@@ -146,7 +146,7 @@ bidirectional references, and comments.`,
 func (a *App) newListCmd() *cobra.Command {
 	var statusStr, ownerStr, kindStr, parentRef, tag, diffStr string
 	var priority int
-	var topLevel, needsUpdate, noStale, readyOnly, blockedOnly, leavesOnly bool
+	var topLevel, needsUpdate, noStale, readyOnly, blockedOnly, leavesOnly, includeRolledUp bool
 
 	cmd := &cobra.Command{
 		Use:     "list",
@@ -180,14 +180,15 @@ func (a *App) newListCmd() *cobra.Command {
 				}
 			}
 			f := store.ListTasksFilter{
-				ProjectKey:  projKey,
-				AllProjects: a.AllProjects,
-				ParentRef:   parentRef,
-				TopLevel:    topLevel,
-				Tag:         tag,
-				ReadyOnly:   readyOnly,
-				BlockedOnly: blockedOnly,
-				LeavesOnly:  leavesOnly,
+				ProjectKey:      projKey,
+				AllProjects:     a.AllProjects,
+				ParentRef:       parentRef,
+				TopLevel:        topLevel,
+				Tag:             tag,
+				ReadyOnly:       readyOnly,
+				BlockedOnly:     blockedOnly,
+				LeavesOnly:      leavesOnly,
+				IncludeRolledUp: includeRolledUp,
 			}
 			if cmd.Flags().Changed("status") {
 				s := model.Status(statusStr)
@@ -257,11 +258,12 @@ func (a *App) newListCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&readyOnly, "ready", false, "Only unblocked ready leaf tasks")
 	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "Only blocked tasks")
 	cmd.Flags().BoolVar(&leavesOnly, "leaves", false, "Only leaf tasks")
+	cmd.Flags().BoolVar(&includeRolledUp, "include-rolled-up", false, "Include subtasks that were rolled up into a parent")
 	return cmd
 }
 
 func (a *App) newTreeCmd() *cobra.Command {
-	var compact bool
+	var compact, includeRolledUp bool
 	var maxDepth int
 	var statusStr string
 
@@ -289,8 +291,9 @@ func (a *App) newTreeCmd() *cobra.Command {
 				}
 			}
 			opts := store.TreeOptions{
-				ProjectKey: projKey,
-				RootRef:    rootRef,
+				ProjectKey:      projKey,
+				RootRef:         rootRef,
+				IncludeRolledUp: includeRolledUp,
 			}
 			if cmd.Flags().Changed("max-depth") {
 				opts.MaxDepth = &maxDepth
@@ -319,6 +322,7 @@ func (a *App) newTreeCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&compact, "compact", false, "Emit lightweight tree nodes in --json output")
 	cmd.Flags().IntVar(&maxDepth, "max-depth", -1, "Maximum tree depth to return (0 = roots only)")
 	cmd.Flags().StringVar(&statusStr, "status", "", "Filter to tasks with status: todo|in_progress|blocked|done|cancelled")
+	cmd.Flags().BoolVar(&includeRolledUp, "include-rolled-up", false, "Include subtasks that were rolled up into a parent")
 	return cmd
 }
 
@@ -726,12 +730,34 @@ func (a *App) newResolveCmd() *cobra.Command {
 }
 
 func (a *App) newBlockCmd() *cobra.Command {
-	var reason, reviewAfter string
+	var reason, reviewAfter, waitDate, waitPR, waitRun string
 	cmd := &cobra.Command{
-		Use:   "block <id> --reason \"...\"",
-		Short: "Mark a task externally blocked",
+		Use:   "block <id> [--reason \"...\"] [--wait-date YYYY-MM-DD | --wait-pr <num> | --wait-run <id>]",
+		Short: "Mark a task externally blocked (optionally with a self-clearing wait)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var waitKind model.WaitKind
+			var waitTarget string
+			waitCount := 0
+			if strings.TrimSpace(waitDate) != "" {
+				waitKind, waitTarget = model.WaitDate, waitDate
+				waitCount++
+			}
+			if strings.TrimSpace(waitPR) != "" {
+				waitKind, waitTarget = model.WaitGHPR, waitPR
+				waitCount++
+			}
+			if strings.TrimSpace(waitRun) != "" {
+				waitKind, waitTarget = model.WaitGHRun, waitRun
+				waitCount++
+			}
+			if waitCount > 1 {
+				return model.NewAppError(model.ErrCodeValidation, "pass at most one of --wait-date, --wait-pr, or --wait-run", "")
+			}
+			if strings.TrimSpace(reason) == "" && waitCount == 0 {
+				return model.NewAppError(model.ErrCodeValidation, "required flag(s) \"reason\" not set", "Pass --reason \"...\" or one of --wait-date, --wait-pr, --wait-run.")
+			}
+
 			st, err := a.ensureStore()
 			if err != nil {
 				return err
@@ -740,7 +766,12 @@ func (a *App) newBlockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := st.BlockTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], store.BlockOptions{Reason: reason, ReviewAfter: reviewAfter}, role, name)
+			t, err := st.BlockTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], store.BlockOptions{
+				Reason:      reason,
+				ReviewAfter: reviewAfter,
+				WaitKind:    waitKind,
+				WaitTarget:  waitTarget,
+			}, role, name)
 			if err != nil {
 				return err
 			}
@@ -752,15 +783,20 @@ func (a *App) newBlockCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Blocked %s: %s\n", t.Key, t.BlockedReason)
+			if t.WaitKind != "" {
+				fmt.Fprintf(a.Out, "Wait: %s (%s)\n", t.WaitKind, t.WaitTarget)
+			}
 			if t.ReviewAfter != "" {
 				fmt.Fprintf(a.Out, "Review after: %s\n", t.ReviewAfter)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required)")
+	cmd.Flags().StringVar(&reason, "reason", "", "Reason for external blocker (required unless a --wait-* flag is set)")
 	cmd.Flags().StringVar(&reviewAfter, "review-after", "", "Date (YYYY-MM-DD) after which the block shows up in `ptm next` as due for review")
-	_ = cmd.MarkFlagRequired("reason")
+	cmd.Flags().StringVar(&waitDate, "wait-date", "", "Self-clear wait once date (YYYY-MM-DD) is reached")
+	cmd.Flags().StringVar(&waitPR, "wait-pr", "", "Self-clear wait once GitHub PR (<num> or owner/repo#<num>) is merged")
+	cmd.Flags().StringVar(&waitRun, "wait-run", "", "Self-clear wait once GitHub Actions run (<id> or owner/repo#<id>) passes")
 	return cmd
 }
 
@@ -952,4 +988,38 @@ func (a *App) newCommentCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func (a *App) newRollupCmd() *cobra.Command {
+	var summary string
+	cmd := &cobra.Command{
+		Use:   "rollup <id> [--summary \"...\"]",
+		Short: "Roll up a finished parent task's subtasks into its resolution and hide them from default listings",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			res, err := st.RollupTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], summary, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(res)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, res.Task.Key)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Rolled up %d subtask(s) into %s\n", res.RolledUpCount, res.Task.Key)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&summary, "summary", "", "Optional custom summary to replace/set on the parent resolution")
+	return cmd
 }

@@ -54,6 +54,8 @@ type coreUpdateItem struct {
 	RemoveRefs        []refRemoval `json:"remove_refs"`
 	Action            string       `json:"action"`
 	Reason            string       `json:"reason"`
+	WaitKind          string       `json:"wait_kind"`
+	WaitTarget        string       `json:"wait_target"`
 	FlagDependents    bool         `json:"flag_dependents"`
 	FlagStale         string       `json:"flag_stale"`
 	IncludeDone       bool         `json:"include_done"`
@@ -68,7 +70,7 @@ func (it coreUpdateItem) hasFieldEdits() bool {
 	a := it.updateArgs
 	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
 		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.Tags != nil ||
-		len(a.Refs) > 0 || a.Resolution != nil || a.ClearUpdate || a.ExpectedVersion != nil ||
+		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate || a.ExpectedVersion != nil ||
 		(a.ReviewAfter != nil && it.Action != "block")
 }
 
@@ -83,11 +85,13 @@ func coreUpdateItemProps(s *Server) map[string]any {
 			"description": "Remove references ({to, relation_type?}).",
 			"items": objSchema(map[string]any{
 				"to":            strProp("Target task key."),
-				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates"),
+				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action":             strProp("Status change: block (needs reason; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen.", "block", "unblock", "cancel", "reopen"),
+		"action":             strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "rollup"),
 		"reason":             strProp("Reason for block or cancel."),
+		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
+		"wait_target":        strProp("With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run."),
 		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
 		"flag_stale":         strProp("Flag this task and its open subtasks needs_update, with this reason (what changed)."),
 		"include_done":       boolProp("With flag_stale: also flag done subtasks."),
@@ -111,9 +115,9 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		return "", nil, err
 	}
 	switch it.Action {
-	case "", "block", "unblock", "cancel", "reopen":
+	case "", "block", "unblock", "cancel", "reopen", "rollup":
 	default:
-		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel or reopen.")
+		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel, reopen or rollup.")
 	}
 	did := false
 	var warnings []string
@@ -169,12 +173,16 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 	}
 	switch it.Action {
 	case "block":
-		opts := store.BlockOptions{Reason: it.Reason}
+		opts := store.BlockOptions{
+			Reason:     it.Reason,
+			WaitKind:   model.WaitKind(it.WaitKind),
+			WaitTarget: it.WaitTarget,
+		}
 		if it.ReviewAfter != nil {
 			opts.ReviewAfter = *it.ReviewAfter
 		}
-		if strings.TrimSpace(opts.Reason) == "" {
-			return "", nil, model.NewAppError(model.ErrCodeValidation, "block needs a reason", "Say what it is waiting on.")
+		if strings.TrimSpace(opts.Reason) == "" && strings.TrimSpace(string(opts.WaitKind)) == "" {
+			return "", nil, model.NewAppError(model.ErrCodeValidation, "block needs a reason", "Say what it is waiting on, or set wait_kind + wait_target.")
 		}
 		if _, err := s.store.BlockTaskWithOptions(ctx, projKey, key, opts, role, name); err != nil {
 			return "", nil, err
@@ -192,6 +200,15 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 			}
 			warnings = append(warnings, fmt.Sprintf("%s still blocks %s: a cancelled prerequisite never counts as done. Remove those dependencies or reopen %s.",
 				key, strings.Join(keys, ", "), key))
+		}
+		did = true
+	case "rollup":
+		summary := ""
+		if it.Resolution != nil {
+			summary = *it.Resolution
+		}
+		if _, err := s.store.RollupTask(ctx, projKey, key, summary, role, name); err != nil {
+			return "", nil, err
 		}
 		did = true
 	}

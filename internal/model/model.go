@@ -151,14 +151,15 @@ func NormalizeDifficulty(raw string) (Difficulty, error) {
 type RelationType string
 
 const (
-	RelRelated    RelationType = "related"
-	RelSeeAlso    RelationType = "see_also"
-	RelSupersedes RelationType = "supersedes"
-	RelInformedBy RelationType = "informed_by"
-	RelDuplicates RelationType = "duplicates"
+	RelRelated        RelationType = "related"
+	RelSeeAlso        RelationType = "see_also"
+	RelSupersedes     RelationType = "supersedes"
+	RelInformedBy     RelationType = "informed_by"
+	RelDuplicates     RelationType = "duplicates"
+	RelDiscoveredFrom RelationType = "discovered_from"
 )
 
-var ValidRelationTypes = []RelationType{RelRelated, RelSeeAlso, RelSupersedes, RelInformedBy, RelDuplicates}
+var ValidRelationTypes = []RelationType{RelRelated, RelSeeAlso, RelSupersedes, RelInformedBy, RelDuplicates, RelDiscoveredFrom}
 
 func (rt RelationType) Valid() bool {
 	for _, v := range ValidRelationTypes {
@@ -176,6 +177,30 @@ const (
 	StaleDirect     StaleSource = "direct"
 	StalePropagated StaleSource = "propagated"
 )
+
+// WaitKind classifies self-clearing external waits attached to blocked tasks.
+type WaitKind string
+
+const (
+	WaitNone  WaitKind = ""
+	WaitDate  WaitKind = "date"
+	WaitGHPR  WaitKind = "gh_pr"
+	WaitGHRun WaitKind = "gh_run"
+)
+
+var ValidWaitKinds = []WaitKind{WaitDate, WaitGHPR, WaitGHRun}
+
+func (w WaitKind) Valid() bool {
+	if w == WaitNone {
+		return true
+	}
+	for _, v := range ValidWaitKinds {
+		if w == v {
+			return true
+		}
+	}
+	return false
+}
 
 // EffectiveState represents computed schedulability of a task.
 type EffectiveState string
@@ -278,12 +303,16 @@ type Task struct {
 	Resolution           string      `json:"resolution"`
 	BlockedReason        string      `json:"blocked_reason"`
 	ReviewAfter          string      `json:"review_after,omitempty"`
+	WaitKind             WaitKind    `json:"wait_kind,omitempty"`
+	WaitTarget           string      `json:"wait_target,omitempty"`
 	NeedsUpdate          bool        `json:"needs_update"`
 	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64      `json:"needs_update_origin_id,omitempty"`
 	NeedsUpdateOriginKey string      `json:"needs_update_origin_key,omitempty"`
 	NeedsUpdateReason    string      `json:"needs_update_reason,omitempty"`
 	NeedsUpdateAt        string      `json:"needs_update_at,omitempty"`
+	RolledUpIntoID       *int64      `json:"rolled_up_into_id,omitempty"`
+	RolledUpIntoKey      string      `json:"rolled_up_into_key,omitempty"`
 	SortOrder            float64     `json:"sort_order"`
 	Version              int64       `json:"version"`
 	CreatedAt            string      `json:"created_at"`
@@ -408,6 +437,22 @@ func CompactTaskOf(t Task) CompactTask {
 		}
 	}
 	return c
+}
+
+// ClearedWait describes a self-clearing wait that unblocked a task.
+type ClearedWait struct {
+	Key        string   `json:"key"`
+	Title      string   `json:"title"`
+	WaitKind   WaitKind `json:"wait_kind"`
+	WaitTarget string   `json:"wait_target"`
+	Note       string   `json:"note,omitempty"`
+}
+
+// RollupResult reports the outcome of rolling up a completed epic's subtasks.
+type RollupResult struct {
+	Task          Task     `json:"task"`
+	RolledUpCount int      `json:"rolled_up_count"`
+	RolledUpKeys  []string `json:"rolled_up_keys"`
 }
 
 // Reference links two tasks without blocking execution.

@@ -599,8 +599,8 @@ func TestComprehensiveDependencyAndReferenceCommands(t *testing.T) {
 			countT2++
 		}
 	}
-	if countT2 != 4 {
-		t.Fatalf("expected 4 remaining refs to %s after removing duplicates, got %d", t2.Key, countT2)
+	if want := len(model.ValidRelationTypes) - 1; countT2 != want {
+		t.Fatalf("expected %d remaining refs to %s after removing duplicates, got %d", want, t2.Key, countT2)
 	}
 	if q := strings.TrimSpace(env.mustRun("--quiet", "ref", "rm", t1.Key, t2.Key)); q != t1.Key+" "+t2.Key {
 		t.Fatalf("unexpected quiet ref rm: %q", q)

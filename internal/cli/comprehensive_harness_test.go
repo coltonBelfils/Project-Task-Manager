@@ -162,8 +162,8 @@ func (e *cliTestEnv) assertDBIntegrity(t *testing.T) {
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 6 {
-		t.Fatalf("expected 6 schema migrations, got %d", migCount)
+	if migCount != 9 {
+		t.Fatalf("expected 9 schema migrations, got %d", migCount)
 	}
 }
 
@@ -365,14 +365,17 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"dep rm",
 		"dep tree",
 		"done",
+		"export",
 		"flag-update",
 		"guide",
+		"import",
 		"init-agent-docs",
 		"lint",
 		"list",
 		"mcp",
 		"move",
 		"next",
+		"prime",
 		"project",
 		"project archive",
 		"project create",
@@ -385,9 +388,11 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"ref rm",
 		"reopen",
 		"resolve",
+		"rollup",
 		"schema",
 		"search",
 		"serve",
+		"setup", "setup claude", "setup codex", // setup_test.go
 		"show",
 		"split",
 		"stale",
@@ -478,7 +483,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

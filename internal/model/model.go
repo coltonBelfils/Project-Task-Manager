@@ -479,6 +479,8 @@ type ContextDossier struct {
 	References      []Reference `json:"references"`
 	ReferencedBy    []Reference `json:"referenced_by"`
 	Comments        []Comment   `json:"comments"`
+	// Notes are project notes relevant to the task: pinned, or sharing a tag or file.
+	Notes []Note `json:"notes,omitempty"`
 }
 
 // NextReport summarizes what an AI agent should do right now.
@@ -492,6 +494,10 @@ type NextReport struct {
 	// DueForReview lists blocked tasks whose review_after date has arrived: unblock them,
 	// push the date, or cancel them.
 	DueForReview []Task `json:"due_for_review"`
+	// Summary holds the project's counts (single-project reports only).
+	Summary *ProjectSummary `json:"summary,omitempty"`
+	// Notes are the project's pinned notes (single-project reports only).
+	Notes []Note `json:"notes,omitempty"`
 }
 
 // UserQueueItem highlights a user-owned task and the downstream work waiting on it.
@@ -548,6 +554,9 @@ type CompleteResult struct {
 	FlaggedStale   []string  `json:"flagged_stale,omitempty"`
 	// MissingFileRefs lists file_refs that do not exist under the project's root_path.
 	MissingFileRefs []string `json:"missing_file_refs,omitempty"`
+	// PossiblyStale lists open tasks whose file_refs overlap the completed task's: their plans
+	// may no longer match the code. Review them and flag the ones that need it.
+	PossiblyStale []TaskRef `json:"possibly_stale,omitempty"`
 }
 
 // EffectRef is a minimal task pointer used in write side-effect reports.

@@ -84,6 +84,11 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 		if err != nil {
 			return err
 		}
+		if !dep.Status.IsTerminal() {
+			if err := guardUserOwned(dep, actorRole, "bypassed by removing a dependency on it"); err != nil {
+				return err
+			}
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
 		if err != nil {
 			return err

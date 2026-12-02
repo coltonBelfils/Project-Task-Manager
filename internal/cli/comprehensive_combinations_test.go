@@ -202,15 +202,19 @@ func TestComprehensiveFilterCombinationMatrix(t *testing.T) {
 				name:      sc.name + "/no-stale+leaves+ready",
 				scopeArgs: sc.args,
 				args:      []string{"--no-stale", "--leaves", "--ready"},
-				match:     func(tk model.Task) bool { return !tk.NeedsUpdate && tk.IsLeaf && tk.EffectiveState == model.EffectiveReady },
-				base:      sc.base,
+				match: func(tk model.Task) bool {
+					return !tk.NeedsUpdate && tk.IsLeaf && tk.EffectiveState == model.EffectiveReady
+				},
+				base: sc.base,
 			},
 			listFilterCase{
 				name:      sc.name + "/tag+difficulty",
 				scopeArgs: sc.args,
 				args:      []string{"--tag", "cli", "--difficulty", "hard"},
-				match:     func(tk model.Task) bool { return slices.Contains(tk.Tags, "cli") && tk.Difficulty == model.DifficultyHard },
-				base:      sc.base,
+				match: func(tk model.Task) bool {
+					return slices.Contains(tk.Tags, "cli") && tk.Difficulty == model.DifficultyHard
+				},
+				base: sc.base,
 			},
 			listFilterCase{
 				name:      sc.name + "/top+kind",
@@ -233,8 +237,10 @@ func TestComprehensiveFilterCombinationMatrix(t *testing.T) {
 				name:      sc.name + "/status+no-stale+tag",
 				scopeArgs: sc.args,
 				args:      []string{"--status", "done", "--no-stale", "--tag", "cli"},
-				match:     func(tk model.Task) bool { return tk.Status == model.StatusDone && !tk.NeedsUpdate && slices.Contains(tk.Tags, "cli") },
-				base:      sc.base,
+				match: func(tk model.Task) bool {
+					return tk.Status == model.StatusDone && !tk.NeedsUpdate && slices.Contains(tk.Tags, "cli")
+				},
+				base: sc.base,
 			},
 		)
 	}
@@ -529,8 +535,10 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			},
 		},
 		{
-			name:  "done_by_user_ack_stale_complete_children",
-			build: func(k string) []string { return []string{"done", k, "--by-user", "--ack-stale", "--complete-children", "--resolution", "ok"} },
+			name: "done_by_user_ack_stale_complete_children",
+			build: func(k string) []string {
+				return []string{"done", k, "--by-user", "--ack-stale", "--complete-children", "--resolution", "ok"}
+			},
 			check: func(s, _ string) expectation {
 				switch s {
 				case "agent_cancelled", "agent_done", "user_done":
@@ -601,8 +609,10 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			},
 		},
 		{
-			name:  "resolve_by_user_ack_stale",
-			build: func(k string) []string { return []string{"resolve", k, "--by-user", "--ack-stale", "--resolution", "ok"} },
+			name: "resolve_by_user_ack_stale",
+			build: func(k string) []string {
+				return []string{"resolve", k, "--by-user", "--ack-stale", "--resolution", "ok"}
+			},
 			check: func(s, _ string) expectation {
 				switch s {
 				case "agent_cancelled", "agent_done", "user_done":
@@ -619,7 +629,11 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 		{
 			name:  "block",
 			build: func(k string) []string { return []string{"block", k, "--reason", "wait"} },
-			check: func(s, _ string) expectation {
+			check: func(s, actor string) expectation {
+				userOwned := s == "user_todo_decision" || s == "user_todo_stale" || s == "user_done"
+				if userOwned && actor != "user" {
+					return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
+				}
 				if s == "agent_done" || s == "agent_cancelled" || s == "user_done" {
 					return fail(model.ExitValidation, model.ErrCodeValidation)
 				}
@@ -629,7 +643,11 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 		{
 			name:  "unblock",
 			build: func(k string) []string { return []string{"unblock", k} },
-			check: func(s, _ string) expectation {
+			check: func(s, actor string) expectation {
+				userOwned := s == "user_todo_decision" || s == "user_todo_stale" || s == "user_done"
+				if userOwned && actor != "user" {
+					return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
+				}
 				if s == "agent_blocked_external" {
 					return okStatus(model.StatusTodo)
 				}
@@ -661,7 +679,11 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 		{
 			name:  "reopen",
 			build: func(k string) []string { return []string{"reopen", k} },
-			check: func(s, _ string) expectation {
+			check: func(s, actor string) expectation {
+				userOwned := s == "user_todo_decision" || s == "user_todo_stale" || s == "user_done"
+				if userOwned && actor != "user" {
+					return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
+				}
 				if s == "agent_done" || s == "agent_cancelled" || s == "user_done" {
 					return okStatus(model.StatusTodo)
 				}
@@ -725,6 +747,9 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			name:  "flag_update",
 			build: func(k string) []string { return []string{"flag-update", k, "--reason", "drift"} },
 			check: func(s, _ string) expectation {
+				if s == "agent_cancelled" {
+					return fail(model.ExitValidation, model.ErrCodeValidation)
+				}
 				return expectation{exitCode: model.ExitOK}
 			},
 		},

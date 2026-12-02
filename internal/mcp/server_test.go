@@ -226,7 +226,7 @@ func TestProtocolLifecycleErrorsAndFraming(t *testing.T) {
 		t.Fatalf("expected -32602 for unknown tool, got %+v", env.Error)
 	}
 
-	// tools/list returns all 37 tools with schemas.
+	// tools/list returns only the core tools, in order; legacy names stay callable.
 	listResps := runMessages(t, srv, `{"jsonrpc":"2.0","id":11,"method":"tools/list"}`)
 	var listRes struct {
 		Tools []Tool `json:"tools"`
@@ -234,8 +234,13 @@ func TestProtocolLifecycleErrorsAndFraming(t *testing.T) {
 	if err := json.Unmarshal(listResps[0].Result, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 40 {
-		t.Fatalf("expected 40 registered tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != len(coreTools) {
+		t.Fatalf("expected %d listed tools, got %d", len(coreTools), len(listRes.Tools))
+	}
+	for i, tool := range listRes.Tools {
+		if tool.Name != coreTools[i] {
+			t.Fatalf("tools/list[%d] = %s, want %s", i, tool.Name, coreTools[i])
+		}
 	}
 
 	// tools/call with null arguments works for zero-arg tool ptm_project_list.
@@ -689,7 +694,7 @@ func TestResourcesAndPrompts(t *testing.T) {
 	if len(gp0.Messages) != 1 || !strings.Contains(gp0.Messages[0].Content.Text, "PTM") {
 		t.Fatalf("unexpected ptm_session_start prompt: %+v", gp0)
 	}
-	if len(gp1.Messages) != 1 || !strings.Contains(gp1.Messages[0].Content.Text, "Recommended Agent Session Loop") {
+	if len(gp1.Messages) != 1 || !strings.Contains(gp1.Messages[0].Content.Text, "Every session") {
 		t.Fatalf("unexpected ptm_guide prompt: %+v", gp1)
 	}
 

@@ -280,14 +280,11 @@ func TestDepValidationStalePromotionAndSearchFixes(t *testing.T) {
 		t.Fatalf("expected Search('%%') to match literal %% only, got %d hits (err=%v)", len(justPct), err)
 	}
 
-	// PTM-14: deleting stale origin promotes surviving propagated task.
+	// PTM-14: deleting a stale origin promotes surviving propagated tasks. (Moving a task out
+	// from under its stale ancestor clears the inherited flag instead, so use a cascaded dependent.)
 	origParent, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Origin"})
-	propChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", ParentRef: origParent.Key, Title: "Propagated"})
-	if _, err := s.FlagNeedsUpdate(ctx, "LOW", origParent.Key, "spec shifted", false, false, model.OwnerAgent, ""); err != nil {
-		t.Fatal(err)
-	}
-	// Move propChild out to top-level while still pointing to origParent, then delete origParent.
-	if _, err := s.MoveTask(ctx, "LOW", propChild.Key, "none", model.OwnerAgent, ""); err != nil {
+	propChild, _ := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "LOW", Title: "Propagated", DependsOn: []string{origParent.Key}})
+	if _, err := s.FlagNeedsUpdate(ctx, "LOW", origParent.Key, "spec shifted", false, true, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.DeleteTask(ctx, "LOW", origParent.Key, false, model.OwnerAgent, ""); err != nil {

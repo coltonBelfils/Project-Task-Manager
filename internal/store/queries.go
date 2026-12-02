@@ -204,6 +204,11 @@ func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf,
 	visited := make(map[int64]bool)
 	queue := []int64{}
 	var refs []model.TaskRef
+	sources := waitSources(startID, byID)
+	isSource := make(map[int64]bool, len(sources))
+	for _, src := range sources {
+		isSource[src] = true
+	}
 
 	enqueueSubtree := func(root int64) {
 		subQ := []int64{root}
@@ -219,7 +224,7 @@ func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf,
 			}
 			visited[cur] = true
 			queue = append(queue, cur)
-			if cur != startID {
+			if !isSource[cur] {
 				refs = append(refs, model.TaskRef{
 					ID:         lt.id,
 					Key:        lt.key,
@@ -237,8 +242,10 @@ func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf,
 		}
 	}
 
-	for _, dep := range dependentsOf[startID] {
-		enqueueSubtree(dep)
+	for _, src := range sources {
+		for _, dep := range dependentsOf[src] {
+			enqueueSubtree(dep)
+		}
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -347,8 +354,27 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 		report.DueForReview = report.DueForReview[:limit]
 	}
 
+	if !allProjects {
+		summary, err := s.GetProject(ctx, projectKey)
+		if err != nil {
+			return report, err
+		}
+		report.Summary = &summary
+		report.ProjectKey = summary.Key
+		pinned, err := s.ListNotes(ctx, NoteFilter{ProjectKey: projectKey, PinnedOnly: true})
+		if err != nil {
+			return report, err
+		}
+		if len(pinned) > 0 {
+			report.Notes = pinned
+		}
+	}
+
 	return report, nil
 }
+
+// StaleReadyAfter is how long a ready agent leaf can sit untouched before lint reports STALE_READY.
+const StaleReadyAfter = 21 * 24 * time.Hour
 
 // GetContext returns a comprehensive single-call dossier for an AI agent about to work on a task.
 func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.ContextDossier, error) {
@@ -469,6 +495,15 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 			return err
 		}
 		dossier.Comments = comments
+		tags := dossier.Task.Tags
+		if tags == nil {
+			tags = t.Tags
+		}
+		notes, err := relevantNotesTx(ctx, tx, t.ProjectID, tags, t.FileRefs)
+		if err != nil {
+			return err
+		}
+		dossier.Notes = notes
 		return nil
 	})
 	return dossier, err
@@ -887,7 +922,21 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 				})
 			}
 
-			// 5. Long-standing stale task (>7 days).
+			// 5. Ready agent work nobody has touched in a long time: the plan may have drifted.
+			if t.EffectiveState == model.EffectiveReady && t.OwnerRole == model.OwnerAgent && t.IsLeaf {
+				if ts, err := time.Parse(time.RFC3339Nano, t.UpdatedAt); err == nil && now.Sub(ts) > StaleReadyAfter {
+					issues = append(issues, model.LintIssue{
+						Severity: "info",
+						Code:     "STALE_READY",
+						TaskKey:  t.Key,
+						Title:    t.Title,
+						Message:  fmt.Sprintf("Ready task untouched for %d days; its plan may no longer match the code", int(now.Sub(ts).Hours()/24)),
+						Hint:     "Check it against the code, then update it, flag it needs_update, or cancel it.",
+					})
+				}
+			}
+
+			// 6. Long-standing stale task (>7 days).
 			if t.NeedsUpdate && t.NeedsUpdateAt != "" {
 				if ts, err := time.Parse(time.RFC3339Nano, t.NeedsUpdateAt); err == nil {
 					if now.Sub(ts) > 7*24*time.Hour {

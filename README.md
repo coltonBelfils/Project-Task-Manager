@@ -1,18 +1,31 @@
 # `ptm` — Project Todo Manager
 
-`ptm` is a local SQLite-backed task, dependency, and decision manager built for **AI agents** (primarily via its built-in **MCP stdio server** `ptm mcp`, plus a structured `--json` CLI) and the **human developer** (via a local pure HTML/CSS/JS Web UI and chat-driven workflows).
+`ptm` is memory, planning and user hooks for **AI agents** doing development work: tasks with dependencies, durable project notes, and decisions only the user can make. It is a local SQLite-backed manager built for agents (primarily via its built-in **MCP stdio server** `ptm mcp`, plus a structured `--json` CLI) and the **human developer** (via a local pure HTML/CSS/JS Web UI and chat-driven workflows).
 
 ## Key Features
 
-- **MCP Stdio Frontend (Primary Agent Interface)**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio, exposing 40 `ptm_*` tools (including atomic `ptm_batch_add` graph creation, `ptm_batch_done` / `ptm_batch_update` for many tasks at once, `ptm_why_blocked`, rich `ptm_split` subtasks, compact/depth-limited `ptm_tree`, and inline `refs`), resources, and prompts with full guardrails. Replies are kept small: write tools return a short summary plus side effects on other tasks (auto-completed or reopened parents, newly unblocked or blocked tasks), and list tools return compact, paged results (`verbose`, `compact: false`, `fields`, `limit`/`offset` when you need more). Running `ptm` as an MCP server lets agents in any workspace read and update `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
+- **A small MCP surface for agents**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. It lists 14 tools, each covering one job:
+  - Orient and read: `ptm_next`, `ptm_show`, `ptm_find`.
+  - Plan and ask: `ptm_add`, `ptm_ask`.
+  - Work: `ptm_start`, `ptm_done`, `ptm_update`, `ptm_resolve`, `ptm_delete`.
+  - Remember: `ptm_note`.
+  - Manage and check: `ptm_project`, `ptm_audit`, `ptm_guide`.
+
+  It also provides resources and prompts, with full guardrails. The 40 older tool names (`ptm_context`, `ptm_batch_add`, `ptm_flag_update`, …) still work as hidden aliases. Replies are small: write tools return a short summary plus side effects on other tasks (auto-completed parents, newly unblocked tasks, `possibly_stale` tasks touching the same files), and list tools return compact, paged results. Running `ptm` as an MCP server lets agents in any workspace use `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
+- **Three paths for agent work, from lightest to heaviest**:
+  - Log a finished, unplanned fix in one call (`ptm_done {title, resolution}` / `ptm done --title ... --resolution ...`).
+  - Claim and finish a planned task (`ptm_start` → `ptm_done`). Starting a task returns its full context.
+  - Plan multi-step work as an atomic graph (`ptm_add {tasks: [...]}`).
+- **Project notes**: durable facts that are not tasks, such as conventions, gotchas and how to test or release (`ptm_note` / `ptm note add|list|show|edit|archive`). Pinned notes appear in every `ptm next`. Notes that share a tag or file with a task appear in that task's context.
+- **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
 - **Deferral without a forgotten-tasks bin**: postpone work by depending on a milestone, or by blocking it with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), after which it shows up in `ptm next` as due for review.
-- **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_flag_update` / `ptm flag-update <id> --reason "..."` flags the task and all non-terminal children recursively, holding them back from `ready`/`next` until refreshed.
+- **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_update {flag_stale: "..."}` / `ptm flag-update <id> --reason "..."` flags the task and all its open subtasks, holding them back from `ready`/`next` until refreshed. Tasks added under a stale parent inherit the flag. `ptm_done` reports open tasks whose file refs overlap the completed work, and `ptm_audit` reports ready tasks left untouched for 21 days (`STALE_READY`).
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
-- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`, `ptm guide --topic ...`, `ptm schema`, `ptm init-agent-docs`, `ptm_context` / `ptm context <id> --json`, and deterministic CLI exit codes (`0`–`6`).
+- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`: a short core guide, plus topics via `--topic` (`planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all`). Also `ptm schema`, `ptm init-agent-docs` (an AGENTS.md section or a SKILL.md), and deterministic CLI exit codes (`0`–`6`).
 - **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite.
 - **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
@@ -87,6 +100,7 @@ ptm context LOW-2 --json
 ptm start LOW-2
 ptm done LOW-2 --resolution "Implemented ThreadPool"
 ptm done LOW-5 LOW-6 --resolution "Covered by the pool rewrite"   # several at once, atomically
+ptm done --title "Fix README typo" --resolution "Corrected install path"   # log unplanned work in one step
 ptm why-blocked LOW-7                                                 # explain inherited blocks
 ptm search "pool" --match word                                        # word (default) | prefix | substring
 
@@ -96,6 +110,10 @@ ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 # Mark a subtree stale when code changes
 ptm flag-update LOW-3 --reason "Syscall signature changed; update socket bindings"
 ptm clear-update LOW-3 --recursive --note "Updated specs"
+
+# Project notes: durable memory that is not a task
+ptm note add "Tests use t.TempDir()" --body "Never point tests at the real DB." --tag testing --pin
+ptm note list
 
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open
@@ -122,4 +140,4 @@ ptm init-agent-docs --format agents-md
 ptm init-agent-docs --format skill
 ```
 
-Run `ptm guide` (or call `ptm_guide` via MCP) or `ptm schema` anytime for the full contract and CLI exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail, `6`=authentication or permission: `UNAUTHORIZED` / `ACCESS_DENIED`).
+Run `ptm guide` (or call `ptm_guide` via MCP) for the core agent guide, `ptm guide --topic reference` for every parameter, reply field and the old→new tool-name mapping, or `ptm schema` for the CLI contract and CLI exit codes (`0`=ok, `1`=error, `2`=validation, `3`=not found, `4`=conflict/cycle, `5`=workflow guardrail, `6`=authentication or permission: `UNAUTHORIZED` / `ACCESS_DENIED`).

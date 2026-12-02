@@ -550,11 +550,11 @@ func (a *App) newStartCmd() *cobra.Command {
 }
 
 func (a *App) newDoneCmd() *cobra.Command {
-	var resolution string
+	var resolution, title, parent string
 	var byUser, completeChildren, ackStale bool
 	var fileRefs []string
 	cmd := &cobra.Command{
-		Use:   "done <id> [<id>...]",
+		Use:   "done <id> [<id>...] | done --title \"...\" --resolution \"...\"",
 		Short: "Mark one or more tasks complete and record the resolution",
 		Long: `Completes tasks, auto-completes eligible parents, and reports newly unblocked downstream tasks.
 Works from todo or in_progress: unfinished dependencies, external blocks, needs_update, open
@@ -562,8 +562,20 @@ children and for:user ownership are enforced either way. With several ids, all a
 transaction (in order) with the same resolution, or none are.`,
 		Example: `  ptm done LOW-42 --resolution "Added IEEE-754 fcmp une handling; parity tests pass"
   ptm done LOW-40 --file-ref internal/export/export.ts --resolution "Exporters landed in export.ts"
-  ptm done LOW-50 LOW-51 LOW-52 --resolution "Covered by the parser rewrite"`,
-		Args: cobra.MinimumNArgs(1),
+  ptm done LOW-50 LOW-51 LOW-52 --resolution "Covered by the parser rewrite"
+  ptm done --title "Fix README install path" --resolution "Corrected the path" --file-ref README.md`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(title) != "" {
+				if len(args) > 0 {
+					return model.NewAppError(model.ErrCodeValidation, "pass task ids or --title, not both", "--title logs unplanned work as a new, already-done task.")
+				}
+				return nil
+			}
+			if parent != "" {
+				return model.NewAppError(model.ErrCodeValidation, "--parent only applies with --title", "")
+			}
+			return cobra.MinimumNArgs(1)(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
 			if err != nil {
@@ -573,8 +585,21 @@ transaction (in order) with the same resolution, or none are.`,
 			if err != nil {
 				return err
 			}
-			projKey := a.optionalProjectKey(cmd.Context())
 			var results []model.CompleteResult
+			if strings.TrimSpace(title) != "" {
+				projKey, err := a.resolveProjectKey(cmd.Context())
+				if err != nil {
+					return err
+				}
+				res, err := st.LogCompletedTask(cmd.Context(), store.CreateTaskInput{ProjectKey: projKey, ParentRef: parent,
+					Title: title, FileRefs: fileRefs, ActorRole: role, ActorName: name}, resolution)
+				if err != nil {
+					return err
+				}
+				results = append(results, res)
+				return a.printDoneResults(results)
+			}
+			projKey := a.optionalProjectKey(cmd.Context())
 			err = st.RunInTx(cmd.Context(), func(ctx context.Context) error {
 				for _, id := range args {
 					if cmd.Flags().Changed("file-ref") {
@@ -597,33 +622,7 @@ transaction (in order) with the same resolution, or none are.`,
 			if err != nil {
 				return err
 			}
-			if a.JSONOutput {
-				if len(results) == 1 {
-					return a.printJSON(results[0])
-				}
-				return a.printJSON(results)
-			}
-			for _, res := range results {
-				if a.Quiet {
-					fmt.Fprintln(a.Out, res.Task.Key)
-					continue
-				}
-				fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
-				if len(res.AutoCompleted) > 0 {
-					fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
-				}
-				if len(res.NewlyUnblocked) > 0 {
-					var keys []string
-					for _, u := range res.NewlyUnblocked {
-						keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
-					}
-					fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
-				}
-				if len(res.MissingFileRefs) > 0 {
-					fmt.Fprintf(a.Out, "Warning: listed file refs not found in the project folder: %s (pass --file-ref to record where the work landed)\n", strings.Join(res.MissingFileRefs, ", "))
-				}
-			}
-			return nil
+			return a.printDoneResults(results)
 		},
 	}
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Summary of outcome, implementation, or decision")
@@ -631,7 +630,46 @@ transaction (in order) with the same resolution, or none are.`,
 	cmd.Flags().BoolVar(&completeChildren, "complete-children", false, "Also mark all open descendant subtasks done")
 	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow completing even if marked needs_update")
 	cmd.Flags().StringArrayVar(&fileRefs, "file-ref", nil, "Replace the task's file references before completing (repeatable)")
+	cmd.Flags().StringVar(&title, "title", "", "Log unplanned work: create a task with this title, already done (needs --resolution)")
+	cmd.Flags().StringVar(&parent, "parent", "", "With --title: parent task for the logged work")
 	return cmd
+}
+
+func (a *App) printDoneResults(results []model.CompleteResult) error {
+	if a.JSONOutput {
+		if len(results) == 1 {
+			return a.printJSON(results[0])
+		}
+		return a.printJSON(results)
+	}
+	for _, res := range results {
+		if a.Quiet {
+			fmt.Fprintln(a.Out, res.Task.Key)
+			continue
+		}
+		fmt.Fprintf(a.Out, "Completed %s: %s\n", res.Task.Key, res.Task.Title)
+		if len(res.AutoCompleted) > 0 {
+			fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
+		}
+		if len(res.NewlyUnblocked) > 0 {
+			var keys []string
+			for _, u := range res.NewlyUnblocked {
+				keys = append(keys, fmt.Sprintf("%s (%s)", u.Key, u.Title))
+			}
+			fmt.Fprintf(a.Out, "Newly unblocked: %s\n", strings.Join(keys, "; "))
+		}
+		if len(res.MissingFileRefs) > 0 {
+			fmt.Fprintf(a.Out, "Warning: listed file refs not found in the project folder: %s (pass --file-ref to record where the work landed)\n", strings.Join(res.MissingFileRefs, ", "))
+		}
+		if len(res.PossiblyStale) > 0 {
+			var keys []string
+			for _, r := range res.PossiblyStale {
+				keys = append(keys, fmt.Sprintf("%s (%s)", r.Key, r.Title))
+			}
+			fmt.Fprintf(a.Out, "Possibly stale (open tasks touching the same files): %s\n", strings.Join(keys, "; "))
+		}
+	}
+	return nil
 }
 
 func (a *App) newResolveCmd() *cobra.Command {

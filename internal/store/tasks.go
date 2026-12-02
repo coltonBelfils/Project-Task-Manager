@@ -303,6 +303,9 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			return err
 		}
 		taskID, _ := res.LastInsertId()
+		if err := reconcileInheritedStalenessTx(ctx, tx, taskID, nil); err != nil {
+			return err
+		}
 
 		if len(in.Tags) > 0 {
 			if err := setTaskTagsTx(ctx, tx, proj.ID, taskID, in.Tags); err != nil {
@@ -714,6 +717,11 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 			}
 		}
 
+		for _, id := range createdIDs {
+			if err := reconcileInheritedStalenessTx(ctx, tx, id, nil); err != nil {
+				return err
+			}
+		}
 		return logActivityTx(ctx, tx, proj.ID, nil, actorRole, actorName, "tasks_batch_created", map[string]any{
 			"count": len(createdKeys),
 			"keys":  createdKeys,
@@ -1050,6 +1058,11 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 				fmt.Sprintf("version conflict on %s: expected %d, actual %d", t.Key, *in.ExpectedVersion, t.Version),
 				"Fetch the latest task state and retry.",
 			)
+		}
+		if in.Resolution != nil || in.Kind != nil {
+			if err := guardUserOwned(t, in.ActorRole, "have its resolution or kind changed"); err != nil {
+				return err
+			}
 		}
 		if t.OwnerRole == model.OwnerUser && in.OwnerRole != nil && *in.OwnerRole != model.OwnerUser && in.ActorRole != model.OwnerUser {
 			return model.NewAppError(
@@ -1446,6 +1459,11 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			return err
 		}
 		res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
+		stale, err := possiblyStaleTx(ctx, tx, t)
+		if err != nil {
+			return err
+		}
+		res.PossiblyStale = stale
 
 		targetKey = t.Key
 		return nil
@@ -1459,6 +1477,19 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 	}
 	res.Task = detail.Task
 	return res, nil
+}
+
+// guardUserOwned refuses an agent action on a for:user task. verb completes
+// "<key> is assigned to user and cannot be <verb> by an agent".
+func guardUserOwned(t model.Task, actorRole model.OwnerRole, verb string) error {
+	if t.OwnerRole != model.OwnerUser || actorRole == model.OwnerUser {
+		return nil
+	}
+	return model.NewAppError(
+		model.ErrCodeGuardrailUserTask,
+		fmt.Sprintf("%s is assigned to user and cannot be %s by an agent", t.Key, verb),
+		"Present this task to the user; record their answer with ptm_resolve (by_user: true) once they reply.",
+	)
 }
 
 // BlockOptions configures an external block.
@@ -1503,6 +1534,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		if err != nil {
 			return err
 		}
+		if err := guardUserOwned(t, actorRole, "blocked"); err != nil {
+			return err
+		}
 		if t.Status.IsTerminal() {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("cannot block %s because it is %s", t.Key, t.Status), "")
 		}
@@ -1545,6 +1579,9 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardUserOwned(t, actorRole, "unblocked"); err != nil {
 			return err
 		}
 		if t.Status != model.StatusBlocked {
@@ -1636,7 +1673,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 				flagReason += ": " + strings.TrimSpace(reason)
 			}
 			for _, dep := range impacted {
-				if _, err := flagSubtreeTx(ctx, tx, dep.ID, flagReason, false, roleStr, nameStr); err != nil {
+				if _, err := flagSubtreeTx(ctx, tx, dep.ID, dep.ID, flagReason, false, roleStr, nameStr); err != nil {
 					return err
 				}
 			}
@@ -1671,6 +1708,9 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardUserOwned(t, actorRole, "reopened"); err != nil {
 			return err
 		}
 		if t.Status != model.StatusDone && t.Status != model.StatusCancelled {
@@ -1801,6 +1841,10 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 			return err
 		}
 		oldParentID := t.ParentID
+		oldAncestors, err := ancestorIDsTx(ctx, tx, t.ID)
+		if err != nil {
+			return err
+		}
 		var newParentID int64
 		var newParentVal any
 
@@ -1828,6 +1872,9 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?
 		`, newParentVal, now, t.ID); err != nil {
+			return err
+		}
+		if err := reconcileInheritedStalenessTx(ctx, tx, t.ID, oldAncestors); err != nil {
 			return err
 		}
 
@@ -2000,6 +2047,9 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 			}
 			cid, _ := res.LastInsertId()
 			createdIDs[i] = cid
+			if err := reconcileInheritedStalenessTx(ctx, tx, cid, nil); err != nil {
+				return err
+			}
 			createdKeys[i] = key
 			if v.tmpID != "" {
 				tmpMap[v.tmpID] = batchRefTarget{id: cid, key: key, status: model.StatusTodo}
@@ -2748,8 +2798,11 @@ func cancelledAncestorTx(ctx context.Context, tx *Tx, parentID *int64) (string, 
 	return "", nil
 }
 
-// flagSubtreeTx flags rootID as needs_update ('direct') and its descendants as 'propagated'.
-func flagSubtreeTx(ctx context.Context, tx *Tx, rootID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
+// flagSubtreeTx flags rootID and its descendants as needs_update. When originID equals
+// rootID the root is flagged 'direct'; otherwise (a cascaded dependent) the root and its
+// descendants are 'propagated' from originID. Cancelled tasks are never flagged, done
+// descendants only with includeDone, and existing 'direct' flags are never overwritten.
+func flagSubtreeTx(ctx context.Context, tx *Tx, rootID, originID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
 	root, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, rootID)
 	if err != nil {
 		return model.FlagUpdateResult{}, err
@@ -2757,40 +2810,52 @@ func flagSubtreeTx(ctx context.Context, tx *Tx, rootID int64, reason string, inc
 	now := nowUTC()
 	res := model.FlagUpdateResult{RootKey: root.Key}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE tasks
-		SET needs_update = 1, needs_update_source = 'direct', needs_update_origin_id = ?,
-		    needs_update_reason = ?, needs_update_at = ?, version = version + 1, updated_at = ?
-		WHERE id = ?
-	`, root.ID, reason, now, now, root.ID); err != nil {
+	flagOne := func(id int64, key string, status model.Status, nu bool, src string, direct bool) error {
+		if status == model.StatusCancelled || (status == model.StatusDone && !includeDone && id != originID) {
+			return nil
+		}
+		if nu && src == string(model.StaleDirect) && id != originID {
+			res.AlreadyDirectKeys = append(res.AlreadyDirectKeys, key)
+			return nil
+		}
+		source := string(model.StalePropagated)
+		if direct {
+			source = string(model.StaleDirect)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET needs_update = 1, needs_update_source = ?, needs_update_origin_id = ?,
+			    needs_update_reason = ?, needs_update_at = ?, version = version + 1, updated_at = ?
+			WHERE id = ?
+		`, source, originID, reason, now, now, id); err != nil {
+			return err
+		}
+		res.FlaggedKeys = append(res.FlaggedKeys, key)
+		return nil
+	}
+
+	rootSrc := ""
+	if root.NeedsUpdateSource != "" {
+		rootSrc = string(root.NeedsUpdateSource)
+	}
+	if err := flagOne(root.ID, root.Key, root.Status, root.NeedsUpdate, rootSrc, rootID == originID); err != nil {
 		return model.FlagUpdateResult{}, err
 	}
-	res.FlaggedKeys = append(res.FlaggedKeys, root.Key)
 
-	descIDs, err := getDescendantIDsTx(ctx, tx, root.ID, includeDone)
+	descIDs, err := getDescendantIDsTx(ctx, tx, root.ID, true)
 	if err != nil {
 		return model.FlagUpdateResult{}, err
 	}
 	for _, cid := range descIDs {
-		var cKey string
+		var cKey, cStatus string
 		var cNU int
 		var cSrc sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT key, needs_update, needs_update_source FROM tasks WHERE id = ?`, cid).Scan(&cKey, &cNU, &cSrc); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT key, status, needs_update, needs_update_source FROM tasks WHERE id = ?`, cid).Scan(&cKey, &cStatus, &cNU, &cSrc); err != nil {
 			return model.FlagUpdateResult{}, err
 		}
-		if cNU != 0 && cSrc.String == string(model.StaleDirect) {
-			res.AlreadyDirectKeys = append(res.AlreadyDirectKeys, cKey)
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET needs_update = 1, needs_update_source = 'propagated', needs_update_origin_id = ?,
-			    needs_update_reason = ?, needs_update_at = ?, version = version + 1, updated_at = ?
-			WHERE id = ?
-		`, root.ID, reason, now, now, cid); err != nil {
+		if err := flagOne(cid, cKey, model.Status(cStatus), cNU != 0, cSrc.String, false); err != nil {
 			return model.FlagUpdateResult{}, err
 		}
-		res.FlaggedKeys = append(res.FlaggedKeys, cKey)
 	}
 
 	allSub := append([]int64{root.ID}, descIDs...)
@@ -2800,10 +2865,12 @@ func flagSubtreeTx(ctx context.Context, tx *Tx, rootID int64, reason string, inc
 	}
 	res.ImpactedDependents = impacted
 
-	_ = logActivityTx(ctx, tx, root.ProjectID, &root.ID, actorRole, actorName, "flagged_needs_update", map[string]any{
+	if err := logActivityTx(ctx, tx, root.ProjectID, &root.ID, actorRole, actorName, "flagged_needs_update", map[string]any{
 		"key":           root.Key,
 		"reason":        reason,
 		"flagged_count": len(res.FlaggedKeys),
-	})
+	}); err != nil {
+		return model.FlagUpdateResult{}, err
+	}
 	return res, nil
 }

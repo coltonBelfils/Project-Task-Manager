@@ -213,7 +213,7 @@ func (s *Server) registerBatchTools() {
 				t = detail.Task
 			}
 			keys = append(keys, t.Key)
-			reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(t), MissingFileRefs: r.MissingFileRefs})
+			reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(t), MissingFileRefs: r.MissingFileRefs, PossiblyStale: r.PossiblyStale})
 			if in.Verbose {
 				reply.Full = append(reply.Full, t)
 			}

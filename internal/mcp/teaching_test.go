@@ -1,0 +1,93 @@
+package mcp
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+
+	"ptm/docs"
+)
+
+// The text agents learn from must teach only the listed tools; hidden aliases are mentioned
+// only in the guide's reference mapping.
+func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	session, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	texts := map[string]string{
+		"serverInstructions":   serverInstructions,
+		"guide core":           docs.GuideCore(),
+		"AGENTS snippet":       docs.AgentsSnippet,
+		"SKILL.md":             docs.SkillMD,
+		"session_start prompt": session.Messages[0].Content.Text,
+	}
+	for _, topic := range docs.GuideTopics {
+		if topic == "reference" || topic == "all" {
+			continue
+		}
+		content, ok := docs.SelectGuideTopic(topic)
+		if !ok {
+			t.Fatalf("topic %q does not resolve", topic)
+		}
+		texts["guide topic "+topic] = content
+	}
+	if len(srv.replacedBy) < 30 {
+		t.Fatalf("expected the legacy aliases to be hidden, got %d", len(srv.replacedBy))
+	}
+	listed := map[string]bool{}
+	for _, n := range coreTools {
+		listed[n] = true
+	}
+	toolName := regexp.MustCompile(`\bptm_[a-z_]+\b`)
+	for label, text := range texts {
+		for _, name := range toolName.FindAllString(text, -1) {
+			if !listed[name] {
+				t.Errorf("%s mentions %s, which is not a listed tool", label, name)
+			}
+		}
+	}
+	// Every core tool is taught in the core guide.
+	core := docs.GuideCore()
+	for _, n := range coreTools {
+		if !strings.Contains(core, "`"+n) {
+			t.Errorf("guide core does not mention %s", n)
+		}
+	}
+	// The reference topic maps every hidden alias to its replacement.
+	ref, _ := docs.SelectGuideTopic("reference")
+	for old := range srv.replacedBy {
+		if !strings.Contains(ref, "`"+old+"`") {
+			t.Errorf("reference topic lacks the mapping for %s", old)
+		}
+	}
+}
+
+func TestGuideTopicsResolve(t *testing.T) {
+	seen := map[string]bool{}
+	for _, topic := range docs.GuideTopics {
+		content, ok := docs.SelectGuideTopic(topic)
+		if !ok || strings.TrimSpace(content) == "" {
+			t.Fatalf("topic %q: ok=%v empty=%v", topic, ok, content == "")
+		}
+		if seen[content] && topic != "all" {
+			t.Errorf("topic %q returns the same text as another topic", topic)
+		}
+		seen[content] = true
+	}
+	if def, _ := docs.SelectGuideTopic(""); def != docs.GuideCore() {
+		t.Error("default topic is not the core guide")
+	}
+	if n := strings.Count(docs.GuideCore(), "\n"); n > 90 {
+		t.Errorf("core guide is %d lines; keep it short", n)
+	}
+	for _, old := range []string{"workflow", "user-tasks", "needs-update", "mcp", "json", "replanning"} {
+		if _, ok := docs.SelectGuideTopic(old); !ok {
+			t.Errorf("older topic %q no longer resolves", old)
+		}
+	}
+	if _, ok := docs.SelectGuideTopic("bogus"); ok {
+		t.Error("bogus topic resolved")
+	}
+}

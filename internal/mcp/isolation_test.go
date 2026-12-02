@@ -100,6 +100,10 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 	_, err = victim.FlagNeedsUpdate(ctx, "", child2.Key, leakMarker+" stale", false, false, model.OwnerAgent, victimActor)
 	must(err)
 	_ = decision
+	pinned := true
+	_, err = victim.AddNote(ctx, store.NoteInput{ProjectKey: "VIC", Title: strPtr(leakMarker + " note"), Body: strPtr(leakMarker + " body"),
+		Tags: &[]string{"classified"}, FileRefs: &[]string{"victim/" + leakMarker + ".go"}, Pinned: &pinned}, model.OwnerAgent, victimActor)
+	must(err)
 
 	// Attacker: their own SAME and ATK, so keys like SAME-1 and bare numbers resolve to
 	// something real on their side.
@@ -129,6 +133,7 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM tags WHERE project_id IN ` + vp + ` ORDER BY id`,
 		`SELECT * FROM task_tags WHERE task_id IN ` + vt + ` ORDER BY task_id, tag_id`,
 		`SELECT * FROM task_comments WHERE task_id IN ` + vt + ` ORDER BY id`,
+		`SELECT * FROM notes WHERE project_id IN ` + vp + ` ORDER BY id`,
 		`SELECT * FROM activity_log WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 	}
 	h := sha256.New()
@@ -187,13 +192,74 @@ func (f *isolationFixture) targets() []target {
 // taskRefProps name properties that hold a task reference.
 var taskRefProps = map[string]bool{
 	"task": true, "depends_on": true, "parent": true, "from": true, "to": true, "root": true, "under": true,
+	"split": true, "add_deps": true, "remove_deps": true, "blocks": true,
+}
+
+func strPtr(s string) *string { return &s }
+
+// modeVariants lists, for tools whose parameters select mutually exclusive modes, the
+// parameters of each mode. Calls are generated once per mode so every mode is exercised.
+var modeVariants = map[string][][]string{
+	"ptm_add": {
+		{"title", "description", "acceptance_criteria", "kind", "owner_role", "priority", "difficulty", "file_refs", "tags", "depends_on", "refs", "parent"},
+		{"tasks"},
+		{"split", "tasks", "chain"},
+	},
+	"ptm_done": {
+		{"task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs"},
+		{"items"},
+		{"title", "resolution", "parent", "kind", "tags", "description", "file_refs"},
+	},
+	"ptm_find": {
+		{"query", "match", "limit", "offset", "fields", "compact", "all_projects"},
+		{"ready", "parent", "owner_role", "difficulty", "limit", "offset", "fields", "compact", "all_projects"},
+		{"stale", "compact", "all_projects"},
+		{"view", "parent", "max_depth", "status", "compact"},
+		{"parent", "status", "owner_role", "kind", "priority", "difficulty", "tag", "leaves_only", "top_level", "blocked_only", "limit", "offset", "fields", "compact", "all_projects"},
+	},
+}
+
+// toolArgs generates one argument object per mode of the tool.
+func toolArgs(t *testing.T, tool Tool, tg target, i int) []map[string]any {
+	t.Helper()
+	full := genObject(t, tool.Name, tool.InputSchema, tg, i)
+	variants, ok := modeVariants[tool.Name]
+	if tool.Name == "ptm_update" {
+		single := map[string]any{}
+		for k, v := range full {
+			if k != "items" {
+				single[k] = v
+			}
+		}
+		return []map[string]any{single, {"items": full["items"], "project": full["project"], "cwd": full["cwd"]}}
+	}
+	if !ok {
+		return []map[string]any{full}
+	}
+	var out []map[string]any
+	for _, keep := range variants {
+		args := map[string]any{}
+		for _, k := range append(keep, "project", "cwd", "verbose") {
+			if v, ok := full[k]; ok && v != nil {
+				args[k] = v
+			}
+		}
+		if tool.Name == "ptm_find" && keep[0] == "view" {
+			args["view"] = "tree"
+		}
+		if tool.Name == "ptm_find" && (keep[0] == "ready" || keep[0] == "stale") {
+			args[keep[0]] = true
+		}
+		out = append(out, args)
+	}
+	return out
 }
 
 // textProps hold free text; the attacker's value is harmless.
 var textProps = map[string]bool{
 	"title": true, "name": true, "body": true, "reason": true, "resolution": true, "description": true,
 	"acceptance_criteria": true, "note": true, "tmp_id": true, "query": true, "tag": true, "slug": true,
-	"root_path": true, "key": true,
+	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
 }
 
 // genValue builds a value for one schema property. i varies task references across calls.
@@ -250,6 +316,9 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 			obj2 := genObject(t, tool, items, tg, i+1)
 			return []any{obj, obj2}, true
 		case name == "subtasks" || itemType == "string" || itemType == "":
+			if enum, ok := items["enum"].([]string); ok && len(enum) > 0 {
+				return []any{enum[i%len(enum)]}, true
+			}
 			if name == "fields" {
 				return []any{"title", "description", "resolution", "project_key"}, true
 			}
@@ -334,13 +403,14 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 	calls := 0
 	for cfgName, opts := range configs {
 		s := NewServer(store.ForUser(f.conn, attackerID), opts)
-		for _, tool := range s.toolList {
+		for _, tool := range s.AllTools() {
 			for ti, tg := range f.targets() {
 				for rep := 0; rep < 2; rep++ {
-					args := genObject(t, tool.Name, tool.InputSchema, tg, ti+rep*3)
-					reply := call(t, s, "tools/call", map[string]any{"name": tool.Name, "arguments": args})
-					checkNoLeak(t, fmt.Sprintf("[%s] %s %s %v", cfgName, tool.Name, tg.name, args), reply)
-					calls++
+					for _, args := range toolArgs(t, tool, tg, ti+rep*3) {
+						reply := call(t, s, "tools/call", map[string]any{"name": tool.Name, "arguments": args})
+						checkNoLeak(t, fmt.Sprintf("[%s] %s %s %v", cfgName, tool.Name, tg.name, args), reply)
+						calls++
+					}
 				}
 			}
 		}
@@ -414,14 +484,18 @@ func TestIsolationGeneratorReachesRealData(t *testing.T) {
 		return false
 	}
 	var failing []string
-	for _, tool := range victim.toolList {
+	for _, tool := range victim.AllTools() {
 		ok := false
 		var last string
 		for ti, tg := range own {
 			for rep := 0; rep < 3 && !ok; rep++ {
-				args := genObject(t, tool.Name, tool.InputSchema, tg, ti+rep*3)
-				last = call(t, victim, "tools/call", map[string]any{"name": tool.Name, "arguments": args})
-				ok = reached(last)
+				for _, args := range toolArgs(t, tool, tg, ti+rep*3) {
+					last = call(t, victim, "tools/call", map[string]any{"name": tool.Name, "arguments": args})
+					if reached(last) {
+						ok = true
+						break
+					}
+				}
 			}
 		}
 		if !ok {

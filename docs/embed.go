@@ -5,53 +5,89 @@ import (
 	"strings"
 )
 
-// AgentGuide holds the embedded comprehensive AI agent manual.
+// AgentGuide holds the embedded AI agent manual: a short "Core" section followed by topic sections.
 //
 //go:embed AGENT_GUIDE.md
 var AgentGuide string
 
-// GuideTopics lists all valid focused guide topics in display order.
+// AgentsSnippet is the drop-in AGENTS.md / CLAUDE.md section printed by ptm init-agent-docs.
+//
+//go:embed AGENTS_SNIPPET.md
+var AgentsSnippet string
+
+// SkillMD is the agent skill file printed by ptm init-agent-docs --format skill.
+//
+//go:embed skill/SKILL.md
+var SkillMD string
+
+// GuideTopics lists the valid guide topics in display order. "core" (the default) is the short
+// session-loop guide; "all" is the whole manual.
 var GuideTopics = []string{
-	"workflow",
-	"user-tasks",
-	"needs-update",
-	"relations",
-	"atomicity",
-	"json",
-	"projects",
-	"mcp",
-	"replies",
-	"blocking",
-	"deferring",
+	"core",
+	"planning",
+	"user",
+	"notes",
+	"staleness",
 	"replanning",
+	"reference",
+	"cli",
+	"remote",
+	"all",
 }
 
-// SelectGuideTopic returns the full AgentGuide (when topic is empty) or the
-// markdown section matching topic. It returns ("", false) for unknown topics.
+// guideSections maps each topic (and older topic names, kept so existing prompts and scripts
+// still work) to the heading of its section in AgentGuide.
+var guideSections = map[string]string{
+	"core":       "## Core",
+	"planning":   "## Planning",
+	"user":       "## User",
+	"notes":      "## Notes",
+	"staleness":  "## Staleness",
+	"replanning": "## Replanning",
+	"reference":  "## Reference",
+	"cli":        "## CLI",
+	"remote":     "## Remote",
+
+	// Older topic names.
+	"workflow":     "## Core",
+	"user-tasks":   "## User",
+	"needs-update": "## Staleness",
+	"relations":    "## Planning",
+	"projects":     "## Planning",
+	"blocking":     "## Planning",
+	"deferring":    "## Planning",
+	"atomicity":    "## Replanning",
+	"json":         "## Reference",
+	"mcp":          "## Reference",
+	"replies":      "## Reference",
+}
+
+// GuideCore returns the introduction plus the Core section: everything an agent needs for an
+// ordinary session.
+func GuideCore() string {
+	end := strings.Index(AgentGuide, "\n## Planning")
+	if end < 0 {
+		return AgentGuide
+	}
+	return strings.TrimSpace(AgentGuide[:end])
+}
+
+// SelectGuideTopic returns the guide text for topic: the core guide when topic is empty or
+// "core", the whole manual for "all", otherwise the matching section. It returns ("", false)
+// for unknown topics.
 func SelectGuideTopic(topic string) (string, bool) {
 	t := strings.ToLower(strings.TrimSpace(topic))
-	if t == "" {
+	switch t {
+	case "", "core":
+		return GuideCore(), true
+	case "all", "full":
 		return AgentGuide, true
 	}
-	sectionMap := map[string]string{
-		"projects":     "## 1. Mental Model",
-		"relations":    "## 1. Mental Model",
-		"workflow":     "## 2. Recommended Agent Session Loop",
-		"user-tasks":   "## 3. Handling `for: user` Tasks & Decisions",
-		"needs-update": "## 4. Handling `needs_update` Staleness",
-		"atomicity":    "## 5. Atomicity Best Practices",
-		"json":         "## 6. JSON Envelope & Exit Codes",
-		"mcp":          "## 7. MCP Server Mode",
-		"replies":      "## 8. Keeping Replies Small",
-		"blocking":     "## 9. Inherited Blocks & `ptm_why_blocked`",
-		"deferring":    "## 10. Deferring Work & Partial Decisions",
-		"replanning":   "## 11. Replanning Many Tasks",
-	}
-	header, ok := sectionMap[t]
+	header, ok := guideSections[t]
 	if !ok {
 		return "", false
 	}
-	idx := strings.Index(AgentGuide, header)
+	idx := strings.Index(AgentGuide, header+"\n")
 	if idx < 0 {
 		return AgentGuide, true
 	}

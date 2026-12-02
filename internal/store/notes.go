@@ -1,0 +1,412 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"strings"
+
+	"ptm/internal/model"
+)
+
+// NoteInput creates or partially updates a note. Nil fields are left unchanged on update.
+type NoteInput struct {
+	ProjectKey string
+	Title      *string
+	Body       *string
+	Tags       *[]string
+	FileRefs   *[]string
+	Pinned     *bool
+}
+
+// NoteFilter selects notes in one project.
+type NoteFilter struct {
+	ProjectKey      string
+	Query           string // case-insensitive substring over title, body and tags
+	Tag             string
+	PinnedOnly      bool
+	IncludeArchived bool
+	Limit           int
+}
+
+const noteCols = `n.id, p.key, n.title, n.body, n.tags, n.file_refs, n.pinned, n.archived, n.author_role, n.created_at, n.updated_at`
+
+func scanNote(sc interface{ Scan(...any) error }) (model.Note, error) {
+	var n model.Note
+	var tags, refs string
+	var pinned, archived int
+	if err := sc.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt); err != nil {
+		return model.Note{}, err
+	}
+	_ = json.Unmarshal([]byte(tags), &n.Tags)
+	_ = json.Unmarshal([]byte(refs), &n.FileRefs)
+	n.Pinned = pinned != 0
+	n.Archived = archived != 0
+	return n, nil
+}
+
+func normalizeNoteTags(tags []string) string {
+	clean := make([]string, 0, len(tags))
+	seen := map[string]bool{}
+	for _, t := range tags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t != "" && !seen[t] {
+			seen[t] = true
+			clean = append(clean, t)
+		}
+	}
+	b, _ := json.Marshal(clean)
+	return string(b)
+}
+
+// getNoteTx loads a note that belongs to one of the principal's projects (projectKey optional).
+func getNoteTx(ctx context.Context, tx *Tx, projectKey string, id int64) (model.Note, int64, error) {
+	q := `SELECT ` + noteCols + `, p.id FROM notes n JOIN projects p ON p.id = n.project_id WHERE n.id = ? AND` + ownedBy
+	args := []any{id, tx.userID}
+	if strings.TrimSpace(projectKey) != "" {
+		proj, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return model.Note{}, 0, err
+		}
+		q += ` AND p.id = ?`
+		args = append(args, proj.ID)
+	}
+	row := tx.QueryRowContext(ctx, q, args...)
+	var n model.Note
+	var tags, refs string
+	var pinned, archived int
+	var projectID int64
+	err := row.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Note{}, 0, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("note %d not found", id), "List notes with ptm_note (action: list).")
+	}
+	if err != nil {
+		return model.Note{}, 0, err
+	}
+	_ = json.Unmarshal([]byte(tags), &n.Tags)
+	_ = json.Unmarshal([]byte(refs), &n.FileRefs)
+	n.Pinned, n.Archived = pinned != 0, archived != 0
+	return n, projectID, nil
+}
+
+// AddNote creates a note in a project.
+func (s *Store) AddNote(ctx context.Context, in NoteInput, actorRole model.OwnerRole, actorName string) (model.Note, error) {
+	if in.Title == nil || strings.TrimSpace(*in.Title) == "" {
+		return model.Note{}, model.NewAppError(model.ErrCodeValidation, "a note needs a title", "Give it a short, searchable title.")
+	}
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	var id int64
+	err := s.withTx(ctx, func(tx *Tx) error {
+		proj, err := resolveProjectTx(ctx, tx, in.ProjectKey)
+		if err != nil {
+			return err
+		}
+		body, tags, refs, pinned := "", "[]", "[]", 0
+		if in.Body != nil {
+			body = strings.TrimSpace(*in.Body)
+		}
+		if in.Tags != nil {
+			tags = normalizeNoteTags(*in.Tags)
+		}
+		if in.FileRefs != nil {
+			refs = marshalFileRefs(*in.FileRefs)
+		}
+		if in.Pinned != nil && *in.Pinned {
+			pinned = 1
+		}
+		now := nowUTC()
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO notes(project_id, title, body, tags, file_refs, pinned, user_id, author_role, author_name, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			proj.ID, strings.TrimSpace(*in.Title), body, tags, refs, pinned, tx.userID, roleStr, nameStr, now, now)
+		if err != nil {
+			return err
+		}
+		id, _ = res.LastInsertId()
+		return logActivityTx(ctx, tx, proj.ID, nil, roleStr, nameStr, "note_added", map[string]any{"note": id, "title": strings.TrimSpace(*in.Title)})
+	})
+	if err != nil {
+		return model.Note{}, err
+	}
+	return s.GetNote(ctx, in.ProjectKey, id)
+}
+
+// GetNote returns one note.
+func (s *Store) GetNote(ctx context.Context, projectKey string, id int64) (model.Note, error) {
+	var n model.Note
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		n, _, err = getNoteTx(ctx, tx, projectKey, id)
+		return err
+	})
+	return n, err
+}
+
+// UpdateNote applies the non-nil fields of in to a note.
+func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in NoteInput, actorRole model.OwnerRole, actorName string) (model.Note, error) {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	err := s.withTx(ctx, func(tx *Tx) error {
+		_, projectID, err := getNoteTx(ctx, tx, projectKey, id)
+		if err != nil {
+			return err
+		}
+		var sets []string
+		var args []any
+		if in.Title != nil {
+			if strings.TrimSpace(*in.Title) == "" {
+				return model.NewAppError(model.ErrCodeValidation, "a note needs a title", "")
+			}
+			sets, args = append(sets, "title = ?"), append(args, strings.TrimSpace(*in.Title))
+		}
+		if in.Body != nil {
+			sets, args = append(sets, "body = ?"), append(args, strings.TrimSpace(*in.Body))
+		}
+		if in.Tags != nil {
+			sets, args = append(sets, "tags = ?"), append(args, normalizeNoteTags(*in.Tags))
+		}
+		if in.FileRefs != nil {
+			sets, args = append(sets, "file_refs = ?"), append(args, marshalFileRefs(*in.FileRefs))
+		}
+		if in.Pinned != nil {
+			v := 0
+			if *in.Pinned {
+				v = 1
+			}
+			sets, args = append(sets, "pinned = ?"), append(args, v)
+		}
+		if len(sets) == 0 {
+			return model.NewAppError(model.ErrCodeValidation, "nothing to update", "Pass title, body, tags, file_refs or pinned.")
+		}
+		sets, args = append(sets, "updated_at = ?"), append(args, nowUTC())
+		args = append(args, id)
+		if _, err := tx.ExecContext(ctx, `UPDATE notes SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
+			return err
+		}
+		return logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_updated", map[string]any{"note": id})
+	})
+	if err != nil {
+		return model.Note{}, err
+	}
+	return s.GetNote(ctx, projectKey, id)
+}
+
+// ArchiveNote hides a note from listings and context (it stays searchable with IncludeArchived).
+func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, actorRole model.OwnerRole, actorName string) (model.Note, error) {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	err := s.withTx(ctx, func(tx *Tx) error {
+		_, projectID, err := getNoteTx(ctx, tx, projectKey, id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notes SET archived = 1, pinned = 0, updated_at = ? WHERE id = ?`, nowUTC(), id); err != nil {
+			return err
+		}
+		return logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_archived", map[string]any{"note": id})
+	})
+	if err != nil {
+		return model.Note{}, err
+	}
+	return s.GetNote(ctx, projectKey, id)
+}
+
+// ListNotes returns a project's notes, pinned first, then most recently updated.
+func (s *Store) ListNotes(ctx context.Context, f NoteFilter) ([]model.Note, error) {
+	var out []model.Note
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		proj, err := resolveProjectTx(ctx, tx, f.ProjectKey)
+		if err != nil {
+			return err
+		}
+		var err2 error
+		out, err2 = listNotesTx(ctx, tx, proj.ID, f)
+		return err2
+	})
+	return out, err
+}
+
+func listNotesTx(ctx context.Context, tx *Tx, projectID int64, f NoteFilter) ([]model.Note, error) {
+	where := []string{"n.project_id = ?", ownedBy}
+	args := []any{projectID, tx.userID}
+	if !f.IncludeArchived {
+		where = append(where, "n.archived = 0")
+	}
+	if f.PinnedOnly {
+		where = append(where, "n.pinned = 1")
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + escapeLike(strings.ToLower(q)) + "%"
+		where = append(where, `(LOWER(n.title) LIKE ? ESCAPE '\' OR LOWER(n.body) LIKE ? ESCAPE '\' OR LOWER(n.tags) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	if tag := strings.ToLower(strings.TrimSpace(f.Tag)); tag != "" {
+		where = append(where, `EXISTS (SELECT 1 FROM json_each(n.tags) WHERE json_each.value = ?)`)
+		args = append(args, tag)
+	}
+	q := `SELECT ` + noteCols + ` FROM notes n JOIN projects p ON p.id = n.project_id WHERE ` +
+		strings.Join(where, " AND ") + ` ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC`
+	if f.Limit > 0 {
+		q += fmt.Sprintf(" LIMIT %d", f.Limit)
+	}
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Note{}
+	for rows.Next() {
+		n, err := scanNote(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// RelevantNotes returns the notes an agent should see when working on t: pinned notes plus
+// notes that share a tag or a file path with the task.
+func (s *Store) RelevantNotes(ctx context.Context, t model.Task) ([]model.Note, error) {
+	var out []model.Note
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		out, err = relevantNotesTx(ctx, tx, t.ProjectID, t.Tags, t.FileRefs)
+		return err
+	})
+	return out, err
+}
+
+func relevantNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRefs []string) ([]model.Note, error) {
+	all, err := listNotesTx(ctx, tx, projectID, NoteFilter{})
+	if err != nil {
+		return nil, err
+	}
+	tagSet := map[string]bool{}
+	for _, t := range tags {
+		tagSet[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	out := []model.Note{}
+	for _, n := range all {
+		match := n.Pinned || refsOverlap(n.FileRefs, fileRefs)
+		for _, t := range n.Tags {
+			if tagSet[t] {
+				match = true
+			}
+		}
+		if match {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// fileRefPath reduces a file ref ("internal/a.go:Foo", "./web/js/#L3") to a clean path, or ""
+// when it is not a path (a bare symbol, URL or glob).
+func fileRefPath(ref string) string {
+	p := strings.TrimSpace(ref)
+	if p == "" || strings.Contains(p, "://") || strings.ContainsAny(p, "*?[") {
+		return ""
+	}
+	if i := strings.Index(p, ":"); i > 0 {
+		p = p[:i]
+	}
+	if i := strings.Index(p, "#"); i > 0 {
+		p = p[:i]
+	}
+	if !strings.ContainsAny(p, "/.") {
+		return ""
+	}
+	return strings.TrimSuffix(path.Clean(strings.ReplaceAll(p, "\\", "/")), "/")
+}
+
+// refsOverlap reports whether two file-ref lists touch the same file, or one names a
+// directory that contains a file the other names.
+func refsOverlap(a, b []string) bool {
+	for _, x := range a {
+		px := fileRefPath(x)
+		if px == "" || px == "." {
+			continue
+		}
+		for _, y := range b {
+			py := fileRefPath(y)
+			if py == "" || py == "." {
+				continue
+			}
+			if px == py || strings.HasPrefix(py, px+"/") || strings.HasPrefix(px, py+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// possiblyStaleTx lists open, not-yet-flagged tasks in t's project (other than t and its
+// ancestors and descendants) whose file_refs overlap t's. At most 10 are returned.
+func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) ([]model.TaskRef, error) {
+	if len(t.FileRefs) == 0 {
+		return nil, nil
+	}
+	skip := map[int64]bool{t.ID: true}
+	anc, err := ancestorIDsTx(ctx, tx, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	desc, err := getDescendantIDsTx(ctx, tx, t.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range append(anc, desc...) {
+		skip[id] = true
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, key, title, status, owner_role, kind, priority, difficulty, file_refs
+		FROM tasks
+		WHERE project_id = ? AND status IN ('todo', 'in_progress', 'blocked')
+		  AND needs_update = 0 AND file_refs != '[]'
+		ORDER BY task_num`, t.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.TaskRef
+	for rows.Next() {
+		var r model.TaskRef
+		var refsJSON string
+		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &r.Status, &r.OwnerRole, &r.Kind, &r.Priority, &r.Difficulty, &refsJSON); err != nil {
+			return nil, err
+		}
+		if skip[r.ID] {
+			continue
+		}
+		var refs []string
+		_ = json.Unmarshal([]byte(refsJSON), &refs)
+		if refsOverlap(t.FileRefs, refs) {
+			out = append(out, r)
+			if len(out) == 10 {
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// LogCompletedTask records work that was done without a planned task: it creates the task
+// and completes it in one transaction, with the same guardrails as CompleteTask.
+func (s *Store) LogCompletedTask(ctx context.Context, in CreateTaskInput, resolution string) (model.CompleteResult, error) {
+	if strings.TrimSpace(resolution) == "" {
+		return model.CompleteResult{}, model.NewAppError(model.ErrCodeValidation, "a resolution is required when logging completed work",
+			"Say what was done and where, so later sessions can rely on it.")
+	}
+	var res model.CompleteResult
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		t, err := s.CreateTask(ctx, in)
+		if err != nil {
+			return err
+		}
+		res, err = s.CompleteTask(ctx, "", t.Key, resolution, false, false, false, in.ActorRole, in.ActorName)
+		return err
+	})
+	return res, err
+}

@@ -70,14 +70,17 @@ func blockerLabels(refs []model.TaskRef) []string {
 type writeReply struct {
 	taskSummary
 	model.WriteEffects
-	Warnings []string    `json:"warnings,omitempty"`
-	Task     *model.Task `json:"task,omitempty"`
+	// PossiblyStale lists open tasks touching the same files as a task just completed.
+	PossiblyStale []model.TaskRef `json:"possibly_stale,omitempty"`
+	Warnings      []string        `json:"warnings,omitempty"`
+	Task          *model.Task     `json:"task,omitempty"`
 }
 
 // writeOutcome is what a single-task write handler hands back to buildWriteReply.
 type writeOutcome struct {
-	task     model.Task
-	warnings []string
+	task          model.Task
+	warnings      []string
+	possiblyStale []model.TaskRef
 }
 
 // runWrite executes fn with side-effect recording and builds the short (or verbose) reply.
@@ -92,6 +95,7 @@ func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context
 		WriteEffects: rec.Effects(out.task.Key),
 		Warnings:     out.warnings,
 	}
+	reply.PossiblyStale = out.possiblyStale
 	reply.Warnings = append(reply.Warnings, placementWarnings(out.task, reply.WriteEffects)...)
 	if verbose {
 		t := out.task
@@ -132,7 +136,8 @@ type multiWriteReply struct {
 type itemSummary struct {
 	TmpID string `json:"tmp_id,omitempty"`
 	taskSummary
-	MissingFileRefs []string `json:"missing_file_refs,omitempty"`
+	MissingFileRefs []string        `json:"missing_file_refs,omitempty"`
+	PossiblyStale   []model.TaskRef `json:"possibly_stale,omitempty"`
 }
 
 func summarizeTasks(tasks []model.Task, tmpByKey map[string]string) []itemSummary {
@@ -329,13 +334,15 @@ type compactBlockedTask struct {
 }
 
 type compactNext struct {
-	ProjectKey   string               `json:"project_key,omitempty"`
-	ReadyAgent   []model.CompactTask  `json:"ready_agent"`
-	BlockingUser []compactUserItem    `json:"blocking_user"`
-	OtherUser    []compactUserItem    `json:"other_user"`
-	NeedsUpdate  []compactStaleTask   `json:"needs_update"`
-	InProgress   []model.CompactTask  `json:"in_progress"`
-	DueForReview []compactBlockedTask `json:"due_for_review"`
+	ProjectKey   string                `json:"project_key,omitempty"`
+	ReadyAgent   []model.CompactTask   `json:"ready_agent"`
+	BlockingUser []compactUserItem     `json:"blocking_user"`
+	OtherUser    []compactUserItem     `json:"other_user"`
+	NeedsUpdate  []compactStaleTask    `json:"needs_update"`
+	InProgress   []model.CompactTask   `json:"in_progress"`
+	DueForReview []compactBlockedTask  `json:"due_for_review"`
+	Summary      *model.ProjectSummary `json:"summary,omitempty"`
+	Notes        []model.Note          `json:"notes,omitempty"`
 }
 
 const maxWaitingKeys = 10
@@ -372,6 +379,8 @@ func compactNextReport(r model.NextReport) compactNext {
 		NeedsUpdate:  make([]compactStaleTask, 0, len(r.NeedsUpdate)),
 		InProgress:   compactTasks(r.InProgress),
 		DueForReview: make([]compactBlockedTask, 0, len(r.DueForReview)),
+		Summary:      r.Summary,
+		Notes:        r.Notes,
 	}
 	for _, t := range r.NeedsUpdate {
 		out.NeedsUpdate = append(out.NeedsUpdate, compactStaleTask{CompactTask: model.CompactTaskOf(t), NeedsUpdateReason: t.NeedsUpdateReason})

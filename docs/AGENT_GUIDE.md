@@ -1,200 +1,171 @@
-# `ptm` — Project Todo Manager Agent Guide
+# ptm — Agent Guide
 
-`ptm` is the SQLite-backed source of truth for multi-project task tracking across AI agents and the human user.
+ptm is your memory and planning partner across sessions. It does three things:
 
-**Use the `ptm` MCP server (`ptm_*` tools) as your primary interface.** Because the MCP server runs outside per-command terminal sandboxes, agents in any workspace can read and update `~/.local/share/ptm/ptm.db` without filesystem sandbox errors. Always pass `project` (key/slug) or `cwd` (workspace path) on project-scoped MCP calls when not pre-configured on the server. Fall back to the `ptm` CLI with `--json` only when no MCP server is configured.
+1. **Memory.** You start each session knowing nothing. ptm holds what was planned, what was done and why (task resolutions), and what is true about the project (notes).
+2. **Planning.** Tasks, subtasks and dependencies tell you, and any parallel agent, what is ready to work on and what is waiting.
+3. **User hooks.** When something needs the human, you record it as a `for: user` decision. Work that depends on it stays blocked until the user answers.
 
----
+Use the `ptm_*` MCP tools. Pass `cwd` (your workspace path) or `project` (a key like `PTM`) on every call unless the server has a default.
 
-## 1. Mental Model
+## Core
 
-1. **Projects & Short Keys**:
-   - Each project has an uppercase key (e.g., `LOW`, `PTM`), a slug, and an optional `root_path`.
-   - Pass `project` (e.g., `"LOW"`) or `cwd` (workspace root) on MCP calls to target a project, or `all_projects: true` where supported. (When using the CLI inside a registered project directory or a directory with `.ptm-project`, `ptm` auto-detects the active project; override with `-p <KEY>` or `--all-projects`.)
-   - Tasks have globally unique keys like `LOW-42`. Inside an active project, bare numbers like `42` also resolve to `LOW-42`.
-2. **Subtasks (`parent`) vs. Dependencies (`depends_on`) vs. References (`ptm_ref_add`)**:
-   - **Subtasks (`parent_id`)**: Decompose broad goals into small, **atomic leaf tasks**.
-     - **Leaf tasks** (no non-cancelled children) are the only directly actionable tasks.
-     - **Composite parent tasks** (tasks with children) automatically track rollup progress (`children_done / children_total`), bubble `in_progress` up when a child starts, and auto-complete when the last open child finishes (unless flagged `needs_update`, externally blocked, or owned by the user). Adding a child to a `done` parent reopens it. Write replies report both under `auto_completed` and `reopened`.
-   - **Dependencies (`depends_on`)**: Blocking execution order (`B` cannot start until `A` is `done`).
-     - Ancestor dependencies inherit top-down: if a parent depends on `A`, all of its subtasks are blocked until `A` is `done`. Placing a task under a parent therefore also gives it the parent's blockers. And a dependency **on** a composite task means waiting for everything under it. `ptm_why_blocked` explains the chain (see §9).
-     - Only `done` satisfies a dependency. If `A` is **cancelled**, `B` stays blocked until someone removes the dependency (`ptm_dep_remove` / `ptm dep rm B --on A`) or reopens `A`. `ptm_cancel` (`ptm cancel`) lists affected dependents, and `ptm_lint` (`ptm lint`) reports them as `DEPENDENCY_CANCELLED`.
-     - Deleting a task removes its dependency edges, so its dependents may become ready. `ptm_delete` (`ptm delete`) lists them.
-     - Deadlocks/cycles across both subtasks and dependencies are rejected automatically.
-   - **References (`ptm_ref_add` / `ptm ref add` or inline `refs`)**: Non-blocking typed links (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`) with an optional `note`. You can also pass `refs: [{to, relation_type?, note?}]` inline on `ptm_add`, `ptm_update`, `ptm_batch_add`, and rich `ptm_split` subtasks.
-3. **Ownership (`for: agent` vs `for: user`)**:
-   - Every task has `owner_role`: `agent` (default) or `user`.
-   - **`for: user` tasks** (especially `decision` and `question` tasks) belong to the human user. **Never** implement or unilaterally close a `for: user` task. Present it to the user clearly and record their answer once they respond.
-4. **Recursive Staleness (`needs_update`)**:
-   - When code changes invalidate an existing plan or task spec, flag that task with `ptm_flag_update` (or CLI `ptm flag-update <id> --reason "..."`).
-   - Flagging a parent **recursively flags all non-terminal children** (`needs_update_source = propagated`), recording the originating ancestor so the whole affected subtree is held back until refreshed.
+### Every session
 
----
+1. **`ptm_next`** first. Read it in this order:
+   - `notes`: pinned project rules. Follow them.
+   - `blocking_user`: decisions waiting on the user that block work. Bring them up with the user early, with their options.
+   - `needs_update`: plans that no longer match the code. Refresh them before working on them.
+   - `in_progress`: work already claimed. If it was yours from an earlier session, finish it or put it back.
+   - `due_for_review`: blocked tasks whose review date passed. Unblock, re-date or cancel them.
+   - `ready_agent`: what you can start now, most impactful first.
+2. **`ptm_start {task}`** claims the task and returns its context: ancestors, prerequisites with their resolutions, dependents, comments and relevant notes. Read the context before you change code.
+3. Do the work and verify it.
+4. **`ptm_done {task, resolution, file_refs}`**. The resolution is what the next session will rely on. Say what changed, where, and how you verified it. If the reply lists `possibly_stale` tasks (open tasks touching the same files), check each one. If its plan no longer holds, `ptm_update {task, flag_stale: "what changed"}`, or fix its description directly.
 
-## 2. Recommended Agent Session Loop
+### Pick the lightest path that fits
 
-1. **Orient yourself**:
-   - MCP: call `ptm_status` and `ptm_next` (passing `project` or `cwd`). `ptm_status` and `ptm_project_list` include both overall counts (`total_tasks`, `open_tasks`) and leaf-only actionability counts (`total_leaves`, `open_leaves`, `ready_leaves`, `done_leaves`, `composite_tasks`, `due_for_review`).
-   - `ptm_next` returns compact tasks. Its `due_for_review` section lists blocked tasks whose review date has passed. For each one, unblock it, push the date, or cancel it (see §10).
-   - For an overview of the hierarchy, call `ptm_tree` (compact by default; add `max_depth` / `status` filters).
-   - CLI fallback: `ptm status --json && ptm next --json` (and `ptm tree --compact --max-depth 2 --json`).
-2. **Check `blocking_user` and `needs_update` first**:
-   - If `blocking_user` is non-empty, present those `for: user` questions/tasks to the user (include which downstream tasks they unblock and any options from `description`) and wait for their answer—or pick an unblocked `ready_agent` task in parallel if one exists.
-   - If a task you are about to work on (or a parent area affected by recent edits) is flagged `needs_update`, inspect it with `ptm_context` (`ptm context <id>`), update its description/acceptance criteria/subtasks to match the new code, and clear the flag (`ptm_update` with `clear_update: true`, or `ptm_clear_update` with `recursive: true`).
-3. **Load full context in one call**:
-   - MCP: call `ptm_context` with `{"task": "LOW-42"}`.
-   - CLI fallback: `ptm context LOW-42 --json`.
-   - `context` returns the task, ancestor chain, direct subtasks, own + inherited dependencies (including the recorded `resolution` of completed prerequisites/decisions!), downstream dependents, references, and comments.
-4. **Execute atomically**:
-   - MCP: call `ptm_start` (`{"task": "LOW-42"}`), implement and verify, then call `ptm_done` (`{"task": "LOW-42", "resolution": "Implemented X in foo.go; tests pass."}`).
-   - CLI fallback: `ptm start LOW-42` ... `ptm done LOW-42 --resolution "Implemented X in foo.go; tests pass."`.
-   - `start` is recommended because it shows other agents and the user what is in progress, but it is not required. `done` works straight from `todo` and enforces the same checks either way: unfinished dependencies (own or inherited), external blocks on the task or an ancestor, `needs_update` (unless `ack_stale`), open children (unless `complete_children`), and `for: user` ownership.
-   - If the code landed somewhere other than the task's `file_refs`, pass the real paths with `file_refs` on `ptm_done` (CLI `--file-ref`). When the project has a `root_path`, `done` warns about listed files that do not exist.
-   - To close many finished tasks, use `ptm_batch_done` (CLI `ptm done A B C`), not one call per task.
-   - `done` refuses tasks that are already `done` or `cancelled`; use `ptm_update` (`resolution`) to amend a resolution, or `ptm_reopen` first.
-5. **Maintain the graph as you code**:
-   - If your code change breaks assumptions in another planned task, flag it with `ptm_flag_update` (`{"task": "LOW-55", "reason": "Parser AST node changed to SideTable; update lowering plan"}`).
-   - If you discover new bugs/follow-ups, add atomic tasks (`ptm_add`) instead of burying them in comments. When creating a multi-task plan or epic graph at once, use `ptm_batch_add` with symbolic `tmp_id` values (`parent: "@epic"`, `depends_on: ["@step1"]`, `refs: [{to: "@spec"}]`) to create and wire the entire graph in one atomic transaction.
-   - If a task turns out to be too big, break it up immediately with `ptm_split` (`{"task": "LOW-42", "subtasks": ["Step A", "Step B"], "chain": true}` or rich objects `{"title": "Step A", "description": "...", "acceptance_criteria": "...", "difficulty": "easy", "file_refs": [...], "tags": [...], "depends_on": [...], "refs": [...]}`).
+| Work | Calls |
+|---|---|
+| Small, unplanned (a fix you just made, a quick chore) | `ptm_done {title, resolution, file_refs}`: logged in one call |
+| A planned task | `ptm_start` → work → `ptm_done` |
+| Multi-step work | `ptm_add {tasks: [...]}` with `tmp_id` wiring, then the planned path per task |
 
----
+Don't plan what you are about to do in the next few minutes. Log it when it's done.
 
-## 3. Handling `for: user` Tasks & Decisions
+### When you need the user
 
-- Create a user decision or manual user task:
-  - MCP: `ptm_add` with `{"title": "Choose concurrency model", "owner_role": "user", "kind": "decision", "description": "Options: 1) 1:1 OS threads 2) M:N green threads"}`
-- Inspect all open user tasks sorted by downstream impact:
-  - MCP: `ptm_user_queue` (CLI fallback: `ptm user-queue --json`)
-- **Guardrail**: As `agent`, these fail with `GUARDRAIL_USER_TASK` (CLI exit code `5`) on a `for: user` task: `ptm_start`, `ptm_done`, `ptm_resolve` without `by_user: true`, `ptm_cancel`, `ptm_delete`, reassigning via `ptm_update` (`owner_role: "agent"`), and `complete_children` / `cancel` / `delete` with `cascade: true` on a parent whose subtree contains open user tasks.
-- Only pass `by_user: true` (CLI `--by-user` or `--actor user`) after the user has actually answered. The activity log records `recorded_by: agent` when an agent resolves on the user's behalf.
-- **When the user answers in conversation**, record their decision/completion immediately:
-  - MCP: `ptm_resolve` with `{"task": "LOW-12", "by_user": true, "resolution": "Use 1:1 OS threads with structured scope."}`
-  - CLI fallback: `ptm resolve LOW-12 --by-user --resolution "Use 1:1 OS threads with structured scope."`
-  - `resolve` marks the task `done`, saves `resolution`, auto-completes eligible parents, and outputs `newly_unblocked` tasks! (The user can also resolve items directly in the local Web UI via `ptm serve`.)
-- **Partial answers**: there is no partial resolution. If the user answers only part of a decision, split it with `ptm_split` (or add children under it), resolve the parts that were answered with `ptm_resolve` (`by_user: true`), and leave the rest open. A `for: user` parent is never auto-completed when its children finish. It shows up in `ptm_user_queue` until the user resolves it.
+Use `ptm_ask {question, context, options, blocks}`. It creates a `for: user` decision and makes the tasks in `blocks` wait for it. Then ask the user in the conversation. When they answer, record it with `ptm_resolve {task, resolution, by_user: true}`, using their words.
 
----
+Never answer a user decision yourself. Never route around one: don't remove the dependency, cancel it, or reassign it. ptm refuses all of these (`GUARDRAIL_USER_TASK`).
 
-## 4. Handling `needs_update` Staleness
+### Remember for the next session
 
-- **Flag a task + all non-terminal descendants recursively**:
-  - MCP: `ptm_flag_update` with `{"task": "LOW-30", "reason": "Arena moved to std/core/arena.ll"}` (CLI fallback: `ptm flag-update LOW-30 --reason "..."`)
-  - Useful options:
-    - `include_done` (`--include-done`): also flag already-completed descendants that must be revisited.
-    - `cascade_dependents` (`--cascade-dependents`): also flag downstream tasks that depend on this subtree.
-- **View stale work grouped by originating ancestor**:
-  - MCP: `ptm_stale` (CLI fallback: `ptm stale --json`)
-- **Refresh and clear**:
-  - Single task refresh: `ptm_update` with `{"task": "LOW-31", "description": "Updated implementation plan...", "file_refs": ["std/core/arena.ll"], "clear_update": true}`
-  - Clear an entire refreshed subtree (automatically preserves independent `direct` flags on children unless `force_all: true` is passed): `ptm_clear_update` with `{"task": "LOW-30", "recursive": true, "note": "Reviewed and aligned with new Arena API"}`
+- **Resolutions** record what happened to a task.
+- **Notes** (`ptm_note {action: "add", title, body, tags, file_refs, pinned}`) record what is true about the project: conventions, gotchas, how to test or release, decisions that are not tied to one task. Pin the few that apply to every session. Archive a note when it stops being true.
 
----
+### The 14 tools
 
-## 5. Atomicity Best Practices
+| Tool | Use it to |
+|---|---|
+| `ptm_next` | Orient: summary, notes, user decisions, stale, in progress, ready (`section: "user"` for the full user queue) |
+| `ptm_show` | Read one task (`detail: "full"` for its whole context and why it is blocked) |
+| `ptm_find` | Search (`query`), list ready work (`ready`), stale work (`stale`), the tree (`view: "tree"`), or filter |
+| `ptm_add` | Plan: one task, a batch (`tasks`), or `split` an existing task |
+| `ptm_ask` | Ask the user to decide something, blocking the work that waits on it |
+| `ptm_start` | Claim a task and get its context |
+| `ptm_done` | Finish tasks (`task` / `items`) or log unplanned work (`title`) |
+| `ptm_update` | Change tasks: fields, `parent`, deps, refs, `action` (block/unblock/cancel/reopen), `flag_stale`/`clear_stale`, `comment`; `items` for many |
+| `ptm_resolve` | Record the user's answer (`by_user: true`) |
+| `ptm_note` | Project memory that is not a task |
+| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work) |
+| `ptm_project` | List, create or update projects |
+| `ptm_audit` | Health check: lint findings and recent activity |
+| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all` |
 
-Keep every leaf task **as atomic as possible**—ideally one focused change verifiable in a single pass:
-- Write an imperative `title` ("Fix NaN != handling in emitBinaryOp", not "LLVM work").
-- Fill `acceptance_criteria` (`--accept`) with the exact test or command proving completion.
-- Attach exact file/symbol pointers with `file_refs` (`--files "internal/codegen/llvmgen.go:emitBinaryOp"`).
-- Optionally set `difficulty` (`trivial|easy|medium|hard|expert`) when creating/updating tasks, and filter with `ptm_ready` or `ptm_list` (`difficulty: "trivial"`, etc.) to match tasks to the right effort level (pass `difficulty: "none"` on `ptm_update` to clear).
-- If a leaf has >5 files or multiple independent deliverables, split it with `ptm_split` (`chain: true`).
-- Run `ptm_lint` (`ptm lint`) periodically to catch oversized leaves, cancelled dependencies, empty user decisions, leaves blocked only by where they sit (`INHERITED_BLOCK`), and blocks with no review date (`BLOCKED_NO_REVIEW_DATE`) or a passed one (`BLOCK_DUE_FOR_REVIEW`).
+## Planning
 
----
+- **Plan for the next week or two.** Detailed leaf tasks rot when they sit for weeks while the code changes under them. Keep later work as coarse parent tasks (`kind: "epic"`) and split them when you get there. `ptm_audit` reports ready tasks untouched for 21 days (`STALE_READY`): update, flag or cancel them.
+- **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes.
+- **A good leaf** is one change you can verify in one pass: an imperative `title`, `acceptance_criteria` with the command or check that proves it, and `file_refs` naming the files or symbols involved. If a leaf has several deliverables or touches many unrelated files, `ptm_add {split: "KEY", tasks: [...], chain: true}`.
+- **Three kinds of link.**
+  - `parent`: decomposition.
+  - `depends_on` / `add_deps`: ordering. B waits until A is done; a cancelled A never counts as done.
+  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`).
+- **Dependencies are inherited.** If a parent depends on X, every task under it waits for X. Depending on a parent means waiting for everything under it. `ptm_show {detail: "full"}` explains why a task is blocked, including the root blocker at the bottom of each chain. If a task is blocked only by where it sits, move it or move the dependency down.
+- **Deferring.** There is no "someday" status, because deferred work gets forgotten. Either depend on a milestone task, or `ptm_update {action: "block", reason, review_after: "YYYY-MM-DD"}`. After that date the task shows up in `ptm_next` under `due_for_review`.
+- **Many at once.** `ptm_add {tasks: [{tmp_id: "e", title: "...", kind: "epic"}, {title: "...", parent: "@e", depends_on: ["@a"]}]}` creates and wires the whole graph in one transaction.
 
-## 6. JSON Envelope & Exit Codes
+## User
 
-Every CLI `--json` command (and MCP `isError: true` error payload) uses:
-- Success (CLI `--json`): `{"ok": true, "data": ...}`
-- Error: `{"ok": false, "error": {"code": "...", "message": "...", "hint": "..."}}`
+- `ptm_ask` is the hook for anything only the user can do or decide: a product choice, a credential, an account, a manual step, a judgment call about scope. Write the question for the user, not for an agent. Put the trade-offs and your recommendation in `context` and the concrete choices in `options`, and list in `blocks` everything that cannot proceed without the answer.
+- `kind: "question"` is for information you need rather than a choice. Plain `ptm_add {owner_role: "user"}` is for manual tasks the user must do themselves.
+- Ask early. Decisions in `blocking_user` hold up work. You can keep working on other ready tasks while you wait.
+- When the user answers in conversation, record it right away: `ptm_resolve {task, resolution, by_user: true}`. The reply lists `newly_unblocked` work.
+- **Partial answers:** split the decision (`ptm_add {split, tasks}`), resolve the answered part, and leave the rest open.
+- You cannot start, complete, cancel, delete, block, reopen, reassign, or edit the resolution of a `for: user` task, or remove a dependency on an open one. Only the user can (the web UI acts as the user).
 
-CLI exit codes:
-- `0`: Success
-- `1`: General/internal error
-- `2`: Invalid usage or validation error
-- `3`: Not found (project or task key)
-- `4`: Conflict (dependency cycle, duplicate key, or `--expected-version` mismatch). Reopening a cancelled task is also rejected if it would bring back a cycle.
-- `5`: Workflow guardrail triggered (`GUARDRAIL_USER_TASK`, `GUARDRAIL_NEEDS_UPDATE`, `GUARDRAIL_COMPOSITE_TASK`, `GUARDRAIL_BLOCKED_TASK`)
-- `6`: Authentication or permission (`UNAUTHORIZED`: missing, invalid, revoked or expired API token, or a disabled user; `ACCESS_DENIED`: an admin-only action), from `ptm user` / `ptm token` and the HTTP server
+## Notes
 
----
+- A note is for something that stays true across tasks. It is not work to do; that is a task.
+  - Good notes: "Tests must use t.TempDir(); never touch ~/.local/share/ptm/ptm.db", "Release: make test && make install, then restart the MCP server", "The parser is hand-written; don't add a generator dependency".
+- `pinned: true` puts a note in every `ptm_next`. Keep pinned notes few and short.
+- `tags` and `file_refs` surface a note when someone starts a task with a matching tag or file. Use them for area-specific gotchas.
+- Before you add a note, check for an existing one with `ptm_note {query}`. Update it rather than adding a duplicate.
+- `ptm_note {action: "archive", id}` when a note stops being true. Archived notes drop out of `ptm_next` and task context.
 
-## 7. MCP Server Mode
+## Staleness
 
-`ptm mcp` is the **primary agent interface** to `ptm`, exposing a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. Because the host application launches the MCP server outside per-command workspace sandboxes, agents in any workspace can read and update `~/.local/share/ptm/ptm.db` via structured MCP tools without needing filesystem access to `~/.local/share/ptm`.
+- When a code change invalidates a plan, flag it: `ptm_update {task, flag_stale: "Parser AST moved to SideTable"}`. The task and its open subtasks become `needs_update` and drop out of ready work until refreshed. `include_done: true` also flags finished subtasks that need revisiting. `cascade_dependents: true` also flags tasks that depend on the subtree.
+- New tasks added or moved under a stale parent inherit the flag. Tasks moved out of the stale subtree lose it.
+- `ptm_done` lists `possibly_stale` tasks whose `file_refs` overlap what you just changed. That is the cheapest moment to catch drift, so check them.
+- To refresh a flagged task, fix its description, acceptance criteria and file refs to match the code, then clear the flag in the same call: `ptm_update {task, description: "...", clear_stale: true}`. Add `clear_recursive: true` to clear its subtree too. Subtasks that were flagged on their own keep their flag unless you add `force_all: true`.
+- `ptm_find {stale: true}` groups stale tasks by the task the staleness came from.
 
-- **Project resolution**: Pass `project` (key/slug) or `cwd` (workspace path) on tool calls, or start the server with `-p <KEY>` / `--cwd <PATH>`. Precedence is: explicit `project` -> explicit `cwd` -> server `-p` -> server `--cwd` (or process working directory).
-- **Guardrails**: MCP runs with `--actor` (default `agent`) and enforces the exact same `for: user`, `needs_update`, composite-parent, blocked-dependency, and cycle guardrails as the CLI (returning `isError: true` with the structured `error.code` and `hint`).
-- **Tools, resources & prompts**: All CLI workflows are available as `ptm_*` tools (`ptm_status`, `ptm_next`, `ptm_ready`, `ptm_tree` with `compact`/`max_depth`/`status`, `ptm_context`, `ptm_why_blocked`, `ptm_add`, `ptm_batch_add`, `ptm_split`, `ptm_start`, `ptm_done`, `ptm_batch_done`, `ptm_update`, `ptm_batch_update`, `ptm_resolve`, `ptm_flag_update`, etc.), alongside `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, and `ptm://task/{key}` resources, plus `ptm_session_start` and `ptm_guide` prompts.
-- **Reply sizes**: write tools reply with a short summary and side effects, and list tools return compact, paged results. See §8.
-- **Rebuilds**: After `make install`, refresh/restart `ptm` in your MCP host settings so the running `ptm mcp` process picks up the new binary.
-- **Remote (HTTP) servers**: `ptm mcp --http ADDR` (or the AWS Lambda deployment in `deploy/aws`) serves the same tools over MCP Streamable HTTP at `POST /mcp`. The tools, guardrails and replies are identical. The server cannot see your filesystem, so `cwd` only resolves when it exactly matches a registered project path: on a hosted server, prefer passing `project`.
-- **Users and isolation**: every project belongs to one user, and a server shows each caller only their own projects. Remote requests authenticate with a per-user API token (`Authorization: Bearer ptm_...`; a bad token gets HTTP 401 `UNAUTHORIZED`). Another user's project or task is reported as `NOT_FOUND`, exactly like one that does not exist, and `all_projects` covers only your own. Two users can use the same project key, so a key names *your* project. Your actions are attributed to your user, and the actor name defaults to your handle. Locally, everything runs as the built-in `local` user. People (not agents) manage accounts with `ptm user` and `ptm token` (`--remote URL` for a hosted server). If a tool says a project you expect does not exist on a remote server, check which user your token belongs to (`ptm user me --remote URL`) rather than creating a duplicate.
+## Replanning
 
-Example MCP client configuration (e.g., Antigravity `~/.gemini/config/mcp_config.json`; use the full path to `~/.local/bin/ptm` so GUI hosts find it reliably):
+When the plan changes broadly (a stack switch, a redesign):
 
-```json
-{
-  "mcpServers": {
-    "ptm": {
-      "command": "/path/to/.local/bin/ptm",
-      "args": ["mcp"]
-    }
-  }
-}
+1. Flag the affected subtrees with `flag_stale`, adding `cascade_dependents` where dependents are affected.
+2. Rewrite them in one atomic call: `ptm_update {items: [{task, title, description, file_refs, clear_stale: true}, ...]}`. If any item fails, nothing is applied, and the error names the item.
+3. Restructure: `parent` moves tasks, `ptm_add {split}` breaks them up, `ptm_add {tasks}` adds new ones, and `action: "cancel"` drops obsolete ones. After cancelling, check `ptm_audit` for `DEPENDENCY_CANCELLED` and `INHERITED_BLOCK`.
+4. Close work that is already finished with `ptm_done {items: [{task, resolution}, ...]}`. Put a dependency before the tasks that depend on it.
+
+## Reference
+
+**Replies are small by default.** Write tools return `{key, title, status, effective_state, blocked_by, version}` plus side effects on other tasks: `auto_completed`, `reopened`, `newly_unblocked`, `newly_blocked`, `flagged_stale`, `possibly_stale`, `warnings`. Pass `verbose: true` to get the full task. List tools return compact, paged results (`limit`, `offset`, `fields`, `compact: false`). `ptm_find {query}` matches whole words; use `match: "prefix"` or `"substring"` for looser matching.
+
+**Effective states:** `ready`, `in_progress`, `blocked_by_deps`, `blocked_external`, `needs_update`, `composite` (a parent with open subtasks), `done`, `cancelled`.
+
+**Errors** come back as `{ok: false, error: {code, message, hint}}`, and the hint says what to do next:
+- `VALIDATION_ERROR`, `NOT_FOUND`
+- `CYCLE_DETECTED`, `CONFLICT`, `VERSION_MISMATCH`
+- `GUARDRAIL_USER_TASK` (a for:user task), `GUARDRAIL_NEEDS_UPDATE` (refresh first or pass `ack_stale`), `GUARDRAIL_COMPOSITE_TASK` (start a subtask instead), `GUARDRAIL_BLOCKED_TASK`
+- `UNAUTHORIZED`, `ACCESS_DENIED`
+
+**Older tool names** still work but are hidden from the tool list, and their replies say what replaced them:
+
+| Old | Now |
+|---|---|
+| `ptm_status`, `ptm_user_queue` | `ptm_next` (`section: "user"`) |
+| `ptm_context`, `ptm_why_blocked`, `ptm_dep_tree` | `ptm_show` (`detail: "full"`, `deps`) |
+| `ptm_list`, `ptm_ready`, `ptm_search`, `ptm_tree`, `ptm_stale` | `ptm_find` |
+| `ptm_batch_add`, `ptm_split` | `ptm_add` (`tasks`, `split`) |
+| `ptm_batch_done` | `ptm_done` (`items`) |
+| `ptm_batch_update`, `ptm_move`, `ptm_block`, `ptm_unblock`, `ptm_cancel`, `ptm_reopen`, `ptm_dep_add`, `ptm_dep_remove`, `ptm_ref_add`, `ptm_ref_remove`, `ptm_flag_update`, `ptm_clear_update`, `ptm_comment` | `ptm_update` |
+| `ptm_lint`, `ptm_activity` | `ptm_audit` |
+| `ptm_project_list`, `ptm_project_create`, `ptm_project_update` | `ptm_project` |
+
+**Resources:** `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, `ptm://task/{key}`.
+
+## CLI
+
+The CLI is for people, and for agents without MCP. Always pass `--json` from an agent. Inside a registered project directory the project is detected automatically; otherwise pass `-p KEY`.
+
+```sh
+ptm next --json
+ptm context LOW-2 --json && ptm start LOW-2
+ptm done LOW-2 --resolution "..." --file-ref src/pool.go
+ptm done --title "Fix README typo" --resolution "Corrected install path"   # log unplanned work
+ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"
+ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
+ptm flag-update LOW-3 --reason "Syscall signature changed"
+ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
 ```
 
-Remote HTTP client configuration (a per-user token: `ptm token create`, or ask the server's admin):
+Exit codes:
+- `0` ok
+- `1` internal error
+- `2` validation
+- `3` not found
+- `4` conflict or cycle
+- `5` workflow guardrail
+- `6` authentication or permission
 
-```json
-{
-  "mcpServers": {
-    "ptm-remote": {
-      "type": "http",
-      "url": "https://<host>/mcp",
-      "headers": { "Authorization": "Bearer <token>" }
-    }
-  }
-}
-```
+`ptm schema` prints every command, flag and enum.
 
----
+## Remote
 
-## 8. Keeping Replies Small
-
-MCP replies cost context, so ptm returns as little as it can by default:
-- **Write tools** (`ptm_add`, `ptm_update`, `ptm_start`, `ptm_done`, `ptm_resolve`, `ptm_block`, `ptm_unblock`, `ptm_cancel`, `ptm_reopen`, `ptm_move`, `ptm_split`, `ptm_batch_*`) return `{key, title, status, effective_state, blocked_by, version}` plus **side effects** on other tasks: `auto_completed`, `reopened`, `cancelled`, `newly_unblocked`, `newly_blocked`, `flagged_stale`, and `warnings`. They do not echo back the text you just sent. Pass `verbose: true` to get the full task as well.
-- **List tools** (`ptm_list`, `ptm_ready`, `ptm_search`) return compact tasks in `{tasks, total, returned, truncated}`. Page with `limit`/`offset`, pick fields with `fields: ["description", "acceptance_criteria"]` (`key` is always included), or pass `compact: false` for full tasks.
-- `ptm_tree`, `ptm_next` and `ptm_stale` are compact by default (`compact: false` for full tasks). `ptm_next` keeps `description` on user items so you can present the options.
-- `ptm_search` matches whole words by default, so `go` will not match `good` or every `*.go` path. Use `match: "prefix"` or `match: "substring"` when you need looser matching.
-- Use `ptm_context` when you need everything about one task. Don't use list calls for that.
-
----
-
-## 9. Inherited Blocks & `ptm_why_blocked`
-
-A task can be blocked without any dependency of its own:
-- **Inherited from an ancestor**: a parent's `depends_on` applies to every task under it, and so does an external block on the parent. Moving or adding a task under such a parent blocks it; the reply says so in `newly_blocked` and in `warnings`.
-- **Dependency on a composite**: depending on an epic means waiting for all of its open descendants, including any deferred or unrelated work under it.
-
-`ptm_why_blocked` (`ptm why-blocked <id>`) lists the direct reasons (`dependency`, `inherited_dependency` with `via`, `external_block`, `ancestor_external_block`, `needs_update`). It also lists the **root blockers** at the bottom of each chain (kind `ready`, `in_progress`, `for_user`, `external_block`, `needs_update` or `cancelled`), with the path from the task to each. `only_inherited: true` means the task is blocked only because of where it sits in the tree. If that wasn't intended, move it (`ptm_move`), or move the dependency down to the specific subtasks that need it. `ptm_lint` reports such cases once per ancestor dependency as `INHERITED_BLOCK`. `blocked_by` in compact tasks shows inherited blockers as `KEY (via ANCESTOR)`.
-
----
-
-## 10. Deferring Work & Partial Decisions
-
-ptm has no "deferred" status, because deferred work tends to be forgotten. Postponed tasks stay open and visible, and something brings them back:
-- **Deferred until other work is done**: add a dependency on that work (`ptm_dep_add`), for example a milestone or "after launch" task or epic. The task shows as blocked and becomes ready on its own when the milestone is done.
-- **Deferred until a date**: block it with a reason and a review date: `ptm_block` `{"task": "NG-47", "reason": "Postponed until v2 planning", "review_after": "2027-01-15"}` (CLI `ptm block NG-47 --reason "..." --review-after 2027-01-15`). After that date it appears in `ptm_next`'s `due_for_review`. Then unblock it, push the date (`ptm_update` `review_after`), or cancel it. Unblocking clears the date.
-- **Partially answered decisions**: split the decision and resolve the answered part (see §3).
-- `ptm_lint` flags blocks with no review date (`BLOCKED_NO_REVIEW_DATE`) and passed review dates (`BLOCK_DUE_FOR_REVIEW`).
-
----
-
-## 11. Replanning Many Tasks
-
-When a plan changes broadly (a stack switch, a redesign):
-1. Flag the affected subtrees: `ptm_flag_update` `{"task": "NG-10", "reason": "Moving from Go to Workers"}` (add `cascade_dependents: true` to reach dependents). Flagged tasks drop out of `ready` until refreshed.
-2. Rewrite them in one call with `ptm_batch_update`: `{"items": [{"task": "NG-11", "title": "...", "description": "...", "file_refs": [...], "clear_update": true}, ...]}`. The whole batch is atomic, and an error names the failing item (`item 3 (NG-14): ...`).
-3. Restructure with `ptm_move` / `ptm_split`, and add new work with `ptm_batch_add`. Cancel obsolete tasks with `ptm_cancel`, then check `ptm_lint` for `DEPENDENCY_CANCELLED` and `INHERITED_BLOCK`.
-4. Close work that is already finished with `ptm_batch_done` `{"items": [{"task": "NG-20", "resolution": "..."}, ...]}`. Items apply in order, so put a dependency before the tasks that depend on it.
+- `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token.
+- Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
+- The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.

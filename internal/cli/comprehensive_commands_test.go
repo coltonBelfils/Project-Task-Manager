@@ -524,7 +524,7 @@ func TestComprehensiveDependencyAndReferenceCommands(t *testing.T) {
 	env.expectError(model.ExitConflict, model.ErrCodeCycle, "--json", "dep", "add", t1.Key, "--on", t1.Key)
 	env.expectError(model.ExitConflict, model.ErrCodeCycle, "--json", "dep", "add", t1.Key, "--on", t2.Key) // 2-cycle
 	env.expectError(model.ExitConflict, model.ErrCodeCycle, "--json", "dep", "add", t1.Key, "--on", t3.Key) // 3-cycle
-	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "dep", "add", t1.Key)         // missing --on
+	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "dep", "add", t1.Key)          // missing --on
 
 	// Parent-child deadlock: parent depending on child -> ExitValidation (2); child depending on parent -> ExitConflict (4).
 	pDead := decodeTask(t, env.mustJSON("-p", "DA", "add", "Deadlock Parent").Data)
@@ -819,12 +819,14 @@ func TestComprehensiveWorkflowQueryCommands(t *testing.T) {
 func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	env := newCLITestEnv(t)
 
-	// guide & alias `agent-guide`: full + all 7 topics, human & --json, invalid topic -> ExitValidation (2).
+	// guide & alias `agent-guide`: core guide, every topic plus older topic names, human & --json,
+	// invalid topic -> ExitValidation (2).
 	fullGuide := env.mustRun("agent-guide")
-	if !strings.Contains(fullGuide, "Project Todo Manager Agent Guide") {
+	if !strings.Contains(fullGuide, "ptm — Agent Guide") || !strings.Contains(fullGuide, "## Core") {
 		t.Fatalf("unexpected full guide output: %q", fullGuide[:min(len(fullGuide), 120)])
 	}
-	topics := []string{"workflow", "user-tasks", "needs-update", "relations", "atomicity", "json", "projects", "mcp"}
+	topics := []string{"core", "planning", "user", "notes", "staleness", "replanning", "reference", "cli", "remote", "all",
+		"workflow", "user-tasks", "needs-update", "relations", "atomicity", "json", "projects", "mcp"}
 	for _, topic := range topics {
 		gHuman := env.mustRun("guide", "--topic", topic)
 		if strings.TrimSpace(gHuman) == "" {

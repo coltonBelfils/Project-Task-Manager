@@ -271,22 +271,27 @@ func (u *unblockCounter) reachOf(id int64) []uint64 {
 func (u *unblockCounter) count(startID int64) int {
 	if !u.cyclic {
 		acc := make([]uint64, u.words())
-		for _, d := range u.dependentsOf[startID] {
-			lt, ok := u.byID[d]
-			if !ok || lt.status.IsTerminal() {
-				continue
-			}
-			sub := u.reachOf(d)
-			if u.cyclic {
-				break
-			}
-			for w := range acc {
-				acc[w] |= sub[w]
+		sources := waitSources(startID, u.byID)
+		for _, src := range sources {
+			for _, d := range u.dependentsOf[src] {
+				lt, ok := u.byID[d]
+				if !ok || lt.status.IsTerminal() {
+					continue
+				}
+				sub := u.reachOf(d)
+				if u.cyclic {
+					break
+				}
+				for w := range acc {
+					acc[w] |= sub[w]
+				}
 			}
 		}
 		if !u.cyclic {
-			i := u.index[startID]
-			acc[i/64] &^= 1 << (uint(i) % 64)
+			for _, src := range sources {
+				i := u.index[src]
+				acc[i/64] &^= 1 << (uint(i) % 64)
+			}
 			n := 0
 			for _, w := range acc {
 				n += bits.OnesCount64(w)
@@ -295,6 +300,24 @@ func (u *unblockCounter) count(startID int64) int {
 		}
 	}
 	return countTransitiveUnblocked(startID, u.byID, u.childrenOf, u.dependentsOf)
+}
+
+// waitSources returns startID plus its open ancestors. A dependency on a composite task
+// waits for every open descendant, so whatever depends on an ancestor also waits on startID.
+func waitSources(startID int64, byID map[int64]lightTask) []int64 {
+	out := []int64{startID}
+	seen := map[int64]bool{startID: true}
+	cur, ok := byID[startID]
+	for ok && cur.parentID != nil && !seen[*cur.parentID] {
+		pid := *cur.parentID
+		seen[pid] = true
+		cur, ok = byID[pid]
+		if !ok || cur.status.IsTerminal() {
+			break
+		}
+		out = append(out, pid)
+	}
+	return out
 }
 
 func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) int {
@@ -321,9 +344,12 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 		}
 	}
 
-	// Direct dependents of startID (and their open descendants).
-	for _, dep := range dependentsOf[startID] {
-		enqueueSubtree(dep)
+	// Direct dependents of startID and of its open ancestors (and their open descendants).
+	sources := waitSources(startID, byID)
+	for _, src := range sources {
+		for _, dep := range dependentsOf[src] {
+			enqueueSubtree(dep)
+		}
 	}
 
 	// BFS along downstream dependency edges.
@@ -335,7 +361,9 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 		}
 	}
 
-	delete(visited, startID)
+	for _, src := range sources {
+		delete(visited, src)
+	}
 	return len(visited)
 }
 

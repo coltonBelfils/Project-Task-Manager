@@ -17,13 +17,17 @@ import (
 	"ptm/internal/store"
 )
 
-const serverInstructions = `ptm (Project Todo Manager) tracks tasks, subtasks, dependencies, references, and user decisions in a shared SQLite database.
+const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> on calls unless the server has a default.
 
-Session loop:
-1. Orient with ptm_status and ptm_next (pass cwd=<workspace_path> or project=<KEY> when not pre-configured).
-2. Surface any blocking_user items (for: user tasks/decisions) to the human user and wait for their answer; never start, complete, cancel, or delete for: user tasks as an agent. Record user answers via ptm_resolve with by_user=true only after the user answers.
-3. Refresh any needs_update tasks before implementing (ptm_update with clear_update=true or ptm_clear_update).
-4. Load ptm_context before starting work, then call ptm_start and finish with ptm_done.`
+Every session:
+1. ptm_next first. Follow its pinned notes; raise blocking_user decisions with the user early; refresh needs_update tasks before working on them; then pick from ready_agent.
+2. ptm_start {task} claims it and returns its context (prerequisites and their resolutions, relevant notes). Read it before changing code.
+3. ptm_done {task, resolution, file_refs}: write the resolution for the next session (what changed, where, how verified). Check any possibly_stale tasks it lists.
+
+Small unplanned work: ptm_done {title, resolution} logs it in one call. Multi-step work: ptm_add {tasks: [...]}.
+Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
+Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
+Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.`
 
 // Options configures an MCP stdio Server instance.
 type Options struct {
@@ -50,7 +54,12 @@ type Server struct {
 	opts     Options
 	tools    map[string]toolEntry
 	toolList []Tool
-	writeMu  sync.Mutex
+	// legacy holds every pre-consolidation handler by its original name, so the core tools
+	// can delegate to them; hidden lists the old names that stay callable but unlisted.
+	legacy     map[string]toolEntry
+	hidden     []Tool
+	replacedBy map[string]string
+	writeMu    sync.Mutex
 }
 
 // NewServer constructs an MCP Server backed by st and configured with opts.
@@ -71,8 +80,21 @@ func NewServer(st *store.Store, opts Options) *Server {
 }
 
 func (s *Server) registerTool(def Tool, handler toolHandler) {
+	if _, exists := s.tools[def.Name]; exists {
+		for i := range s.toolList {
+			if s.toolList[i].Name == def.Name {
+				s.toolList[i] = def
+			}
+		}
+	} else {
+		s.toolList = append(s.toolList, def)
+	}
 	s.tools[def.Name] = toolEntry{def: def, handler: handler}
-	s.toolList = append(s.toolList, def)
+}
+
+// AllTools returns every callable tool: the listed core tools followed by hidden aliases.
+func (s *Server) AllTools() []Tool {
+	return append(append([]Tool{}, s.toolList...), s.hidden...)
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes compact
@@ -251,17 +273,20 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
 		res, err := entry.handler(ctx, params.Arguments)
+		var result CallToolResult
 		if err != nil {
-			return &jsonRPCResponse{
-				JSONRPC: jsonRPCVersion,
-				ID:      id,
-				Result:  toolErrorResult(err),
-			}
+			result = toolErrorResult(err)
+		} else {
+			result = toolSuccessResult(res)
+		}
+		if repl, ok := s.replacedBy[params.Name]; ok {
+			result.Content = append(result.Content, ContentBlock{Type: "text",
+				Text: fmt.Sprintf("Note: %s is deprecated and hidden from tools/list; use %s instead (see ptm_guide).", params.Name, repl)})
 		}
 		return &jsonRPCResponse{
 			JSONRPC: jsonRPCVersion,
 			ID:      id,
-			Result:  toolSuccessResult(res),
+			Result:  result,
 		}
 
 	case "resources/list":
@@ -572,9 +597,9 @@ var promptList = []Prompt{
 	},
 	{
 		Name:        "ptm_guide",
-		Description: "Load the ptm agent guide (full manual or a focused topic).",
+		Description: "Load the ptm agent guide (the core guide, a focused topic, or all of it).",
 		Arguments: []PromptArgument{
-			{Name: "topic", Description: "Optional topic: workflow, user-tasks, needs-update, relations, atomicity, json, projects, or mcp."},
+			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, or all."},
 		},
 	},
 }
@@ -589,11 +614,11 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 			scope = fmt.Sprintf("with `cwd=%q`", cwd)
 		}
 		text := fmt.Sprintf(`Start your ptm session %s:
-1. Call ptm_status and ptm_next to review project health, blocking_user tasks, needs_update items, and ready_agent tasks.
-2. If blocking_user is non-empty, present those for: user decisions/questions clearly to the human user and wait for their answer (record answers later with ptm_resolve and by_user=true).
-3. Before working on any task, call ptm_context on it to inspect ancestors, subtasks, dependencies (including resolved decisions), references, and comments.
-4. Call ptm_start before editing code, break large tasks down with ptm_split, flag invalidated plans with ptm_flag_update, and finish with ptm_done.
-5. Handle any due_for_review items from ptm_next (unblock, push review_after, or cancel). Use ptm_why_blocked when a task is unexpectedly blocked, and ptm_batch_done / ptm_batch_update for many tasks at once.`, scope)
+1. Call ptm_next. Follow its pinned notes. Present any blocking_user decisions to the user with their options, and record answers with ptm_resolve {by_user: true} once they reply.
+2. Refresh needs_update tasks before working on them (fix the description, then ptm_update {clear_stale: true}). Handle due_for_review items (unblock, re-date, or cancel).
+3. Pick a ready_agent task, call ptm_start on it, and read the context it returns before changing code.
+4. Finish with ptm_done {task, resolution, file_refs}, and check any possibly_stale tasks it lists. Log small unplanned fixes with ptm_done {title, resolution}.
+5. When you need a decision only the user can make, use ptm_ask {question, context, options, blocks}, then ask them.`, scope)
 		return GetPromptResult{
 			Description: "ptm AI agent session startup workflow",
 			Messages: []PromptMessage{

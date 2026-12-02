@@ -1,0 +1,653 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// legacyProps returns a copy of a legacy tool's schema properties.
+func (s *Server) legacyProps(name string, drop ...string) map[string]any {
+	props, _ := s.legacy[name].def.InputSchema["properties"].(map[string]any)
+	out := make(map[string]any, len(props))
+	for k, v := range props {
+		out[k] = v
+	}
+	for _, d := range drop {
+		delete(out, d)
+	}
+	return out
+}
+
+func mergeProps(dst map[string]any, src map[string]any) map[string]any {
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// toMap re-encodes a reply so fields can be added to it.
+func toMap(v any) (map[string]any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	return out, json.Unmarshal(b, &out)
+}
+
+type refRemoval struct {
+	To           string `json:"to"`
+	RelationType string `json:"relation_type"`
+}
+
+// coreUpdateItem is one ptm_update change set: field edits plus structural changes and actions.
+type coreUpdateItem struct {
+	updateArgs
+	Parent            *string      `json:"parent"`
+	AddDeps           []string     `json:"add_deps"`
+	RemoveDeps        []string     `json:"remove_deps"`
+	RemoveRefs        []refRemoval `json:"remove_refs"`
+	Action            string       `json:"action"`
+	Reason            string       `json:"reason"`
+	FlagDependents    bool         `json:"flag_dependents"`
+	FlagStale         string       `json:"flag_stale"`
+	IncludeDone       bool         `json:"include_done"`
+	CascadeDependents bool         `json:"cascade_dependents"`
+	ClearStale        bool         `json:"clear_stale"`
+	ClearRecursive    bool         `json:"clear_recursive"`
+	ForceAll          bool         `json:"force_all"`
+	Comment           string       `json:"comment"`
+}
+
+func (it coreUpdateItem) hasFieldEdits() bool {
+	a := it.updateArgs
+	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
+		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.Tags != nil ||
+		len(a.Refs) > 0 || a.Resolution != nil || a.ClearUpdate || a.ExpectedVersion != nil ||
+		(a.ReviewAfter != nil && it.Action != "block")
+}
+
+func coreUpdateItemProps(s *Server) map[string]any {
+	props := s.legacyProps("ptm_update", "project", "cwd", "verbose")
+	return mergeProps(props, map[string]any{
+		"parent":      strProp("Move the task under this parent; \"none\" makes it top-level."),
+		"add_deps":    strArrayProp("Add prerequisites: this task waits until each of these is done."),
+		"remove_deps": strArrayProp("Remove prerequisites."),
+		"remove_refs": map[string]any{
+			"type":        "array",
+			"description": "Remove references ({to, relation_type?}).",
+			"items": objSchema(map[string]any{
+				"to":            strProp("Target task key."),
+				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates"),
+			}, "to"),
+		},
+		"action":             strProp("Status change: block (needs reason; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen.", "block", "unblock", "cancel", "reopen"),
+		"reason":             strProp("Reason for block or cancel."),
+		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
+		"flag_stale":         strProp("Flag this task and its open subtasks needs_update, with this reason (what changed)."),
+		"include_done":       boolProp("With flag_stale: also flag done subtasks."),
+		"cascade_dependents": boolProp("With flag_stale: also flag tasks that depend on this subtree."),
+		"clear_stale":        boolProp("Clear needs_update after you refreshed the task."),
+		"clear_recursive":    boolProp("With clear_stale: also clear subtasks flagged from here or above."),
+		"force_all":          boolProp("With clear_recursive: also clear subtasks flagged on their own."),
+		"comment":            strProp("Add a comment."),
+	})
+}
+
+// applyUpdateItem performs one change set inside the caller's transaction and returns the
+// task's canonical key plus warnings worth showing the agent.
+func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpdateItem) (string, []string, error) {
+	role, name := s.opts.ActorRole, s.opts.ActorName
+	if strings.TrimSpace(it.Task) == "" {
+		return "", nil, model.NewAppError(model.ErrCodeValidation, "task is required", "")
+	}
+	_, key, err := s.store.ResolveTaskRef(ctx, projKey, it.Task)
+	if err != nil {
+		return "", nil, err
+	}
+	switch it.Action {
+	case "", "block", "unblock", "cancel", "reopen":
+	default:
+		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel or reopen.")
+	}
+	did := false
+	var warnings []string
+
+	switch it.Action {
+	case "reopen":
+		if _, err := s.store.ReopenTask(ctx, projKey, key, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	case "unblock":
+		if _, err := s.store.UnblockTask(ctx, projKey, key, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	if it.hasFieldEdits() {
+		upd, err := s.updateInput(it.updateArgs)
+		if err != nil {
+			return "", nil, err
+		}
+		if it.Action == "block" {
+			upd.ReviewAfter = nil
+		}
+		if _, err := s.store.UpdateTask(ctx, projKey, key, upd); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	if it.Parent != nil {
+		if _, err := s.store.MoveTask(ctx, projKey, key, *it.Parent, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	for _, d := range it.AddDeps {
+		if _, _, err := s.store.AddDependency(ctx, projKey, key, d, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	for _, d := range it.RemoveDeps {
+		if _, _, err := s.store.RemoveDependency(ctx, projKey, key, d, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	for _, r := range it.RemoveRefs {
+		if _, _, err := s.store.RemoveReference(ctx, projKey, key, r.To, model.RelationType(r.RelationType), role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	switch it.Action {
+	case "block":
+		opts := store.BlockOptions{Reason: it.Reason}
+		if it.ReviewAfter != nil {
+			opts.ReviewAfter = *it.ReviewAfter
+		}
+		if strings.TrimSpace(opts.Reason) == "" {
+			return "", nil, model.NewAppError(model.ErrCodeValidation, "block needs a reason", "Say what it is waiting on.")
+		}
+		if _, err := s.store.BlockTaskWithOptions(ctx, projKey, key, opts, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	case "cancel":
+		_, impacted, err := s.store.CancelTask(ctx, projKey, key, it.Reason, it.FlagDependents, role, name)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(impacted) > 0 && !it.FlagDependents {
+			var keys []string
+			for _, r := range impacted {
+				keys = append(keys, r.Key)
+			}
+			warnings = append(warnings, fmt.Sprintf("%s still blocks %s: a cancelled prerequisite never counts as done. Remove those dependencies or reopen %s.",
+				key, strings.Join(keys, ", "), key))
+		}
+		did = true
+	}
+	if strings.TrimSpace(it.FlagStale) != "" {
+		if _, err := s.store.FlagNeedsUpdate(ctx, projKey, key, it.FlagStale, it.IncludeDone, it.CascadeDependents, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	if it.ClearStale {
+		if _, err := s.store.ClearNeedsUpdate(ctx, projKey, key, it.ClearRecursive, it.ForceAll, "", role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	if strings.TrimSpace(it.Comment) != "" {
+		if _, err := s.store.AddComment(ctx, projKey, key, it.Comment, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
+	if !did {
+		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("nothing to change on %s", key),
+			"Pass fields to edit, parent, add_deps/remove_deps, refs/remove_refs, action, flag_stale, clear_stale or comment.")
+	}
+	return key, warnings, nil
+}
+
+func (s *Server) registerCoreWriteTools() {
+	// ptm_add: one task, a batch with @tmp_id wiring, or a split of an existing task.
+	addProps := s.legacyProps("ptm_add")
+	addProps["tasks"] = s.legacyProps("ptm_batch_add")["tasks"]
+	addProps["split"] = strProp("Break this existing task into the given tasks (they become its subtasks).")
+	addProps["chain"] = boolProp("With split: make each subtask depend on the previous one.")
+	addDef := Tool{
+		Name: "ptm_add",
+		Description: "Plan work. One task: title (+ description, acceptance_criteria, file_refs, depends_on, parent …). " +
+			"Many at once: tasks:[…] with tmp_id and @tmp_id references for parent/depends_on/refs, created atomically. " +
+			"Break up an existing task: split:\"KEY\" with tasks (strings or objects) and optional chain. " +
+			"Plan in detail only what is coming soon; keep later work as coarse parent tasks. To ask the user something, use ptm_ask.",
+		InputSchema: objSchema(addProps),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(addDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, addDef)
+		if err != nil {
+			return nil, err
+		}
+		_, hasTasks := m["tasks"]
+		switch {
+		case rawString(m, "split") != "":
+			if !hasTasks {
+				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [\"Step A\", \"Step B\"] or rich objects.")
+			}
+			return s.forward(ctx, "ptm_split", m, "split>task", "tasks>subtasks", "chain", "owner_role", "project", "cwd", "verbose")
+		case hasTasks:
+			if _, ok := m["title"]; ok {
+				return nil, model.NewAppError(model.ErrCodeValidation, "pass either title (one task) or tasks (several), not both", "")
+			}
+			return s.forward(ctx, "ptm_batch_add", m, "tasks", "project", "cwd", "verbose")
+		default:
+			if _, ok := m["chain"]; ok {
+				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
+			}
+			return s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
+				"difficulty", "file_refs", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
+		}
+	})
+
+	// ptm_ask: a decision or question for the user, wired to the work that waits on it.
+	askDef := Tool{
+		Name: "ptm_ask",
+		Description: "Ask the user to decide something. Creates a for:user decision (or question) with your context and options, " +
+			"and makes each task in blocks wait on the answer, so no agent proceeds without it. Then tell the user, in the conversation, " +
+			"what you need and why. Record their answer with ptm_resolve (by_user: true). Never answer it yourself.",
+		InputSchema: objSchema(map[string]any{
+			"question": strProp("The question, phrased for the user (becomes the title)."),
+			"context":  strProp("What the user needs to know to answer: background, trade-offs, your recommendation."),
+			"options":  strArrayProp("Concrete choices, if any (shown numbered)."),
+			"blocks":   strArrayProp("Tasks that must wait for the answer."),
+			"kind":     strProp("decision (default) or question.", "decision", "question"),
+			"parent":   strProp("Optional parent task."),
+			"priority": intProp("Priority: 0 (critical) … 3 (low); default 2.", intPtr(0), intPtr(3)),
+			"project":  projectProp(),
+			"cwd":      cwdProp(),
+			"verbose":  verboseProp(),
+		}, "question"),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(askDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Question string   `json:"question"`
+			Context  string   `json:"context"`
+			Options  []string `json:"options"`
+			Blocks   []string `json:"blocks"`
+			Kind     string   `json:"kind"`
+			Parent   string   `json:"parent"`
+			Priority *int     `json:"priority"`
+			Project  string   `json:"project"`
+			CWD      string   `json:"cwd"`
+			Verbose  bool     `json:"verbose"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Question) == "" {
+			return nil, model.NewAppError(model.ErrCodeValidation, "question is required", "")
+		}
+		kind := model.KindDecision
+		if in.Kind == "question" {
+			kind = model.KindQuestion
+		} else if in.Kind != "" && in.Kind != "decision" {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", in.Kind), "Use decision or question.")
+		}
+		var desc strings.Builder
+		desc.WriteString(strings.TrimSpace(in.Context))
+		if len(in.Options) > 0 {
+			if desc.Len() > 0 {
+				desc.WriteString("\n\n")
+			}
+			desc.WriteString("Options:")
+			for i, o := range in.Options {
+				fmt.Fprintf(&desc, "\n%d) %s", i+1, strings.TrimSpace(o))
+			}
+		}
+		if desc.Len() == 0 {
+			return nil, model.NewAppError(model.ErrCodeValidation, "give the user context or options",
+				"A bare question is hard to answer: say why it matters and what the choices are.")
+		}
+		projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+		if err != nil {
+			return nil, err
+		}
+		create := store.CreateTaskInput{
+			ProjectKey: projKey, ParentRef: in.Parent, Title: strings.TrimSpace(in.Question), Description: desc.String(),
+			Kind: kind, OwnerRole: model.OwnerUser, ActorRole: s.opts.ActorRole, ActorName: s.opts.ActorName,
+		}
+		if in.Priority != nil {
+			p := model.Priority(*in.Priority)
+			create.Priority = &p
+		}
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			var t model.Task
+			err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+				var err error
+				if t, err = s.store.CreateTask(ctx, create); err != nil {
+					return err
+				}
+				for _, b := range in.Blocks {
+					if _, _, err := s.store.AddDependency(ctx, projKey, b, t.Key, s.opts.ActorRole, s.opts.ActorName); err != nil {
+						return fmt.Errorf("blocks %s: %w", b, err)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return writeOutcome{}, err
+			}
+			if d, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
+				t = d.Task
+			}
+			return writeOutcome{task: t}, nil
+		})
+	})
+
+	// ptm_start: claim a task and get everything needed to work on it.
+	startProps := s.legacyProps("ptm_start")
+	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
+	startDef := Tool{
+		Name: "ptm_start",
+		Description: "Claim a ready task (marks it in_progress so others see it) and return its full context: ancestors, dependencies with " +
+			"the resolutions of finished prerequisites, dependents, references, comments and relevant project notes. " +
+			"Refuses for:user tasks, blocked tasks, parents with open subtasks and needs_update tasks (refresh with ptm_update first, or ack_stale).",
+		InputSchema: objSchema(startProps, "task"),
+		Annotations: writeHints(true),
+	}
+	s.registerTool(startDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, startDef)
+		if err != nil {
+			return nil, err
+		}
+		res, err := s.forward(ctx, "ptm_start", m, "task", "ack_stale", "project", "cwd", "verbose")
+		if err != nil || rawBool(m, "brief") {
+			return res, err
+		}
+		out, err := toMap(res)
+		if err != nil {
+			return nil, err
+		}
+		ctxArgs := map[string]json.RawMessage{"task": m["task"]}
+		if k, ok := out["key"].(string); ok && k != "" {
+			ctxArgs["task"], _ = json.Marshal(k)
+		}
+		for _, f := range []string{"project", "cwd"} {
+			if v, ok := m[f]; ok {
+				ctxArgs[f] = v
+			}
+		}
+		dossier, err := s.forward(ctx, "ptm_context", ctxArgs, "task", "project", "cwd")
+		if err != nil {
+			return nil, err
+		}
+		out["context"] = dossier
+		return out, nil
+	})
+
+	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
+	doneProps := s.legacyProps("ptm_done")
+	doneProps["items"] = s.legacyProps("ptm_batch_done")["items"]
+	doneProps["title"] = strProp("Log work done without a planned task: creates it already done (needs resolution; no task).")
+	doneProps["parent"] = strProp("With title: parent task for the logged work.")
+	doneProps["kind"] = strProp("With title: task kind (default task).", "task", "bug", "chore")
+	doneProps["tags"] = strArrayProp("With title: tags.")
+	doneProps["description"] = strProp("With title: optional longer description.")
+	doneDef := Tool{
+		Name: "ptm_done",
+		Description: "Finish work and record what happened (the resolution is what later sessions rely on: say what changed, where, and how it was verified). " +
+			"task: complete one task (from todo or in_progress). items:[…]: complete several atomically. " +
+			"title (no task): log small unplanned work in one call. Pass file_refs with the files you changed: the reply lists open tasks " +
+			"touching the same files (possibly_stale) so you can check whether their plans still hold.",
+		InputSchema: objSchema(doneProps),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(doneDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, doneDef)
+		if err != nil {
+			return nil, err
+		}
+		_, hasItems := m["items"]
+		hasTask := rawString(m, "task") != ""
+		hasTitle := rawString(m, "title") != ""
+		if (hasItems && (hasTask || hasTitle)) || (hasTask && hasTitle) {
+			return nil, model.NewAppError(model.ErrCodeValidation, "pass exactly one of task, items or title", "")
+		}
+		switch {
+		case hasItems:
+			return s.forward(ctx, "ptm_batch_done", m, "items", "project", "cwd", "verbose")
+		case hasTask:
+			return s.forward(ctx, "ptm_done", m, "task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "project", "cwd", "verbose")
+		case hasTitle:
+			var in struct {
+				Title       string    `json:"title"`
+				Resolution  string    `json:"resolution"`
+				Parent      string    `json:"parent"`
+				Kind        string    `json:"kind"`
+				Tags        []string  `json:"tags"`
+				Description string    `json:"description"`
+				FileRefs    *[]string `json:"file_refs"`
+				Project     string    `json:"project"`
+				CWD         string    `json:"cwd"`
+				Verbose     bool      `json:"verbose"`
+			}
+			if err := decodeArgs(raw, &in); err != nil {
+				return nil, model.NewAppError(model.ErrCodeValidation, "with title, only resolution, parent, kind, tags, description, file_refs, project, cwd and verbose apply", "")
+			}
+			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+			if err != nil {
+				return nil, err
+			}
+			create := store.CreateTaskInput{ProjectKey: projKey, ParentRef: in.Parent, Title: in.Title, Description: in.Description,
+				Kind: model.Kind(in.Kind), Tags: in.Tags, ActorRole: s.opts.ActorRole, ActorName: s.opts.ActorName}
+			if in.FileRefs != nil {
+				create.FileRefs = *in.FileRefs
+			}
+			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+				res, err := s.store.LogCompletedTask(ctx, create, in.Resolution)
+				if err != nil {
+					return writeOutcome{}, err
+				}
+				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale}, nil
+			})
+		default:
+			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title logs unplanned work.")
+		}
+	})
+
+	// ptm_update: every change to existing tasks.
+	itemProps := coreUpdateItemProps(s)
+	updProps := mergeProps(map[string]any{}, itemProps)
+	updProps["items"] = map[string]any{
+		"type":        "array",
+		"description": "Several change sets (same fields as above, each with task), applied in order in one transaction.",
+		"items":       objSchema(itemProps, "task"),
+		"minItems":    1,
+	}
+	updProps["project"] = projectProp()
+	updProps["cwd"] = cwdProp()
+	updProps["verbose"] = verboseProp()
+	updDef := Tool{
+		Name: "ptm_update",
+		Description: "Change existing tasks: edit fields; move (parent); add_deps/remove_deps; refs/remove_refs; action block|unblock|cancel|reopen; " +
+			"flag_stale (code changed under a plan: flags the subtree needs_update) and clear_stale (after refreshing it); comment. " +
+			"One call is atomic: if any part fails nothing changes. Use items:[…] to change many tasks at once (replanning).",
+		InputSchema: objSchema(updProps),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(updDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			coreUpdateItem
+			Items   []coreUpdateItem `json:"items"`
+			Project string           `json:"project"`
+			CWD     string           `json:"cwd"`
+			Verbose bool             `json:"verbose"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		if len(in.Items) == 0 {
+			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+				var key string
+				var warnings []string
+				err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+					var err error
+					key, warnings, err = s.applyUpdateItem(ctx, projKey, in.coreUpdateItem)
+					return err
+				})
+				if err != nil {
+					return writeOutcome{}, err
+				}
+				d, err := s.store.GetTask(ctx, projKey, key)
+				return writeOutcome{task: d.Task, warnings: warnings}, err
+			})
+		}
+		if strings.TrimSpace(in.Task) != "" {
+			return nil, model.NewAppError(model.ErrCodeValidation, "pass either task (one change set) or items, not both", "")
+		}
+		ctx, rec := store.WithEffects(ctx)
+		var keys, warnings []string
+		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+			for i, it := range in.Items {
+				k, w, err := s.applyUpdateItem(ctx, projKey, it)
+				if err != nil {
+					return itemError(i, it.Task, err)
+				}
+				keys = append(keys, k)
+				warnings = append(warnings, w...)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		reply := multiWriteReply{Tasks: make([]itemSummary, 0, len(keys)), Warnings: warnings}
+		seen := map[string]bool{}
+		for _, k := range keys {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			d, err := s.store.GetTask(ctx, projKey, k)
+			if err != nil {
+				return nil, err
+			}
+			reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(d.Task)})
+			if in.Verbose {
+				reply.Full = append(reply.Full, d.Task)
+			}
+		}
+		reply.WriteEffects = rec.Effects(keys...)
+		return reply, nil
+	})
+
+	// ptm_note: project memory that is not tied to a task.
+	noteDef := Tool{
+		Name: "ptm_note",
+		Description: "Project notes: durable memory that is not a task — conventions, gotchas, architecture facts, how to test or release. " +
+			"Pinned notes appear in ptm_next; notes sharing a tag or file with a task appear when you start it. " +
+			"action: add (title, body, tags, file_refs, pinned), update (id + fields), archive (id), list (query, tag, pinned_only), show (id). " +
+			"Write a note when you learn something the next session would otherwise rediscover; archive it when it stops being true.",
+		InputSchema: objSchema(map[string]any{
+			"action":           strProp("add, update, archive, list (default) or show.", "add", "update", "archive", "list", "show"),
+			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),
+			"title":            strProp("Short, searchable title."),
+			"body":             strProp("The note (Markdown)."),
+			"tags":             strArrayProp("Tags (match task tags to surface the note on those tasks)."),
+			"file_refs":        strArrayProp("Files or directories the note is about."),
+			"pinned":           boolProp("Show the note in every ptm_next."),
+			"query":            strProp("list: text to look for in title, body or tags."),
+			"tag":              strProp("list: only notes with this tag."),
+			"pinned_only":      boolProp("list: only pinned notes."),
+			"include_archived": boolProp("list: include archived notes."),
+			"limit":            intProp("list: maximum notes (default 50).", intPtr(1), intPtr(500)),
+			"project":          projectProp(),
+			"cwd":              cwdProp(),
+		}),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(noteDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Action          string    `json:"action"`
+			ID              int64     `json:"id"`
+			Title           *string   `json:"title"`
+			Body            *string   `json:"body"`
+			Tags            *[]string `json:"tags"`
+			FileRefs        *[]string `json:"file_refs"`
+			Pinned          *bool     `json:"pinned"`
+			Query           string    `json:"query"`
+			Tag             string    `json:"tag"`
+			PinnedOnly      bool      `json:"pinned_only"`
+			IncludeArchived bool      `json:"include_archived"`
+			Limit           int       `json:"limit"`
+			Project         string    `json:"project"`
+			CWD             string    `json:"cwd"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		role, name := s.opts.ActorRole, s.opts.ActorName
+		needID := func() error {
+			if in.ID <= 0 {
+				return model.NewAppError(model.ErrCodeValidation, "id is required", "Find it with action list.")
+			}
+			return nil
+		}
+		input := store.NoteInput{Title: in.Title, Body: in.Body, Tags: in.Tags, FileRefs: in.FileRefs, Pinned: in.Pinned}
+		switch in.Action {
+		case "", "list":
+			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+			if err != nil {
+				return nil, err
+			}
+			limit := in.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			notes, err := s.store.ListNotes(ctx, store.NoteFilter{ProjectKey: projKey, Query: in.Query, Tag: in.Tag,
+				PinnedOnly: in.PinnedOnly, IncludeArchived: in.IncludeArchived, Limit: limit})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"notes": notes, "returned": len(notes)}, nil
+		case "add":
+			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+			if err != nil {
+				return nil, err
+			}
+			input.ProjectKey = projKey
+			return s.store.AddNote(ctx, input, role, name)
+		case "update":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			return s.store.UpdateNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID, input, role, name)
+		case "archive":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			return s.store.ArchiveNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID, role, name)
+		case "show":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			return s.store.GetNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID)
+		default:
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use add, update, archive, list or show.")
+		}
+	})
+}

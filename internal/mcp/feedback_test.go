@@ -50,9 +50,10 @@ func TestWriteRepliesAreShortUnlessVerbose(t *testing.T) {
 		t.Fatalf("unexpected short add reply: %+v", task)
 	}
 
-	short := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": task.Key})
+	// ptm_start returns the task's context by default (saving a separate call); brief skips it.
+	short := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": task.Key, "brief": true})
 	if strings.Contains(short, "plan detail") || len(short) > 400 {
-		t.Fatalf("default start reply should be short and omit the description, got %d bytes: %s", len(short), short)
+		t.Fatalf("brief start reply should be short and omit the description, got %d bytes: %s", len(short), short)
 	}
 	if strings.Contains(short, "\n") {
 		t.Fatalf("tool output should be compact JSON, got %q", short)

@@ -15,11 +15,12 @@ func (a *App) newGuideCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "guide",
 		Aliases: []string{"agent-guide"},
-		Short:   "Print comprehensive AI agent documentation for using ptm",
-		Long:    "Outputs the full operational manual for AI agents, or a focused section via --topic.",
+		Short:   "Print the AI agent guide for using ptm",
+		Long:    "Outputs the core agent guide, a focused topic via --topic, or the whole manual with --topic all.",
 		Example: `  ptm guide
-  ptm guide --topic user-tasks
-  ptm guide --topic needs-update --json`,
+  ptm guide --topic user
+  ptm guide --topic staleness --json
+  ptm guide --topic all`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			content, err := selectGuideTopic(topic)
 			if err != nil {
@@ -35,7 +36,7 @@ func (a *App) newGuideCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&topic, "topic", "", "Focused topic: workflow|user-tasks|needs-update|relations|atomicity|json|projects|mcp")
+	cmd.Flags().StringVar(&topic, "topic", "", "Topic: "+strings.Join(docs.GuideTopics, "|"))
 	return cmd
 }
 
@@ -129,9 +130,9 @@ func (a *App) newInitAgentDocsCmd() *cobra.Command {
 			var content string
 			switch f {
 			case "", "agents-md", "agents":
-				content = agentsMDSnippet
+				content = strings.TrimSpace(docs.AgentsSnippet)
 			case "skill", "skill-md":
-				content = skillMDSnippet
+				content = strings.TrimSpace(docs.SkillMD)
 			default:
 				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown format %q", format), "Use --format agents-md or --format skill.")
 			}
@@ -145,29 +146,3 @@ func (a *App) newInitAgentDocsCmd() *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", "agents-md", "Output format: agents-md|skill")
 	return cmd
 }
-
-const agentsMDSnippet = `## Project Task Tracking (ptm)
-
-This repository uses ` + "`ptm`" + ` as its task & dependency source of truth.
-- **Always use the ` + "`ptm`" + ` MCP server (` + "`ptm_*`" + ` tools)** instead of running ` + "`ptm`" + ` in the shell (workspace sandboxes block direct CLI access to ` + "`~/.local/share/ptm/ptm.db`" + `). Pass ` + "`project`" + ` or ` + "`cwd`" + ` on project-scoped calls, and fall back to the ` + "`ptm`" + ` CLI (` + "`--json`" + `) only if no MCP server is configured.
-- Call ` + "`ptm_guide`" + ` for the full manual and ` + "`ptm_next`" + ` at the start of each session.
-- Always load ` + "`ptm_context`" + ` before working on a task, call ` + "`ptm_start`" + ` when starting, and ` + "`ptm_done`" + ` when finished.
-- Never execute or close ` + "`for: user`" + ` tasks yourself: present them clearly to the user and record answers via ` + "`ptm_resolve`" + ` (` + "`by_user: true`" + `, ` + "`resolution: \"...\"`" + `; ` + "`ptm_user_queue`" + ` lists them).
-- When code changes invalidate planned tasks, call ` + "`ptm_flag_update`" + ` with ` + "`reason`" + ` (recursively flags all subtasks).`
-
-const skillMDSnippet = `---
-name: ptm-task-manager
-description: Use the ptm MCP server (ptm_* tools) to read, plan, decompose, and update atomic tasks, dependencies, user decisions, and needs_update flags in this project.
----
-
-# ptm Task Management Skill
-
-Use the ` + "`ptm`" + ` MCP server (` + "`ptm_*`" + ` tools, passing ` + "`project`" + ` or ` + "`cwd`" + `) rather than running ` + "`ptm`" + ` in the shell (fall back to the CLI with ` + "`--json`" + ` only if MCP is unavailable).
-
-1. Orient at session start: call ` + "`ptm_status`" + ` and ` + "`ptm_next`" + `.
-2. If ` + "`blocking_user`" + ` items exist, present them to the user and record answers with ` + "`ptm_resolve`" + ` (` + "`by_user: true`" + `, ` + "`resolution: \"...\"`" + `).
-3. Before coding a task, call ` + "`ptm_context`" + ` and ` + "`ptm_start`" + `.
-4. Keep tasks atomic (` + "`ptm_split`" + ` with ` + "`chain: true`" + `).
-5. When code changes invalidate planned tasks, call ` + "`ptm_flag_update`" + ` with ` + "`reason`" + `.
-6. When finished, call ` + "`ptm_done`" + ` with ` + "`resolution`" + `.
-`

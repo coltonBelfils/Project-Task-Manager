@@ -177,6 +177,14 @@ func (s *Server) registerTools() {
 	s.registerTaskMutationTools()
 	s.registerRelationAndStaleTools()
 	s.registerBatchTools()
+
+	s.legacy = make(map[string]toolEntry, len(s.tools))
+	for name, e := range s.tools {
+		s.legacy[name] = e
+	}
+	s.registerCoreReadTools()
+	s.registerCoreWriteTools()
+	s.finalizeToolSurface()
 }
 
 func (s *Server) registerQueryTools() {
@@ -800,9 +808,9 @@ func (s *Server) registerQueryTools() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the embedded ptm AI agent guide (full manual or a focused section).",
+		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, the three task paths, asking the user, notes, the 14 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual.",
 		InputSchema: objSchema(map[string]any{
-			"topic": strProp("Optional topic.", docs.GuideTopics...),
+			"topic": strProp("Optional topic (default core).", docs.GuideTopics...),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1232,7 +1240,7 @@ func (s *Server) registerTaskMutationTools() {
 			if detail, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
 				t = detail.Task
 			}
-			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs)}, nil
+			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale}, nil
 		})
 	})
 

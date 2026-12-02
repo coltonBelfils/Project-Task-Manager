@@ -26,7 +26,10 @@ func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason str
 			return err
 		}
 
-		res, err := flagSubtreeTx(ctx, tx, root.ID, cleanReason, includeDone, roleStr, nameStr)
+		if root.Status == model.StatusCancelled {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is cancelled", root.Key), "Reopen it first if its plan needs revisiting.")
+		}
+		res, err := flagSubtreeTx(ctx, tx, root.ID, root.ID, cleanReason, includeDone, roleStr, nameStr)
 		if err != nil {
 			return err
 		}
@@ -37,34 +40,36 @@ func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason str
 			for _, k := range res.FlaggedKeys {
 				seen[k] = true
 			}
+			visited := map[string]bool{}
 			queue := append([]model.TaskRef(nil), res.ImpactedDependents...)
 			var finalImpacted []model.TaskRef
-			seenImpacted := make(map[string]bool)
-
+			cascadeReason := fmt.Sprintf("Upstream dependency %s marked needs_update: %s", root.Key, cleanReason)
 			for len(queue) > 0 {
 				dep := queue[0]
 				queue = queue[1:]
-				if seen[dep.Key] {
+				if visited[dep.Key] {
 					continue
 				}
-				seen[dep.Key] = true
-				subRes, err := flagSubtreeTx(ctx, tx, dep.ID, fmt.Sprintf("Upstream dependency %s marked needs_update: %s", root.Key, cleanReason), includeDone, roleStr, nameStr)
+				visited[dep.Key] = true
+				finalImpacted = append(finalImpacted, dep)
+				subRes, err := flagSubtreeTx(ctx, tx, dep.ID, root.ID, cascadeReason, includeDone, roleStr, nameStr)
 				if err != nil {
 					return err
 				}
 				for _, fk := range subRes.FlaggedKeys {
 					if !seen[fk] {
 						seen[fk] = true
+						out.FlaggedKeys = append(out.FlaggedKeys, fk)
 					}
-					out.FlaggedKeys = append(out.FlaggedKeys, fk)
 				}
-				out.AlreadyDirectKeys = append(out.AlreadyDirectKeys, subRes.AlreadyDirectKeys...)
-				if !seenImpacted[dep.Key] {
-					seenImpacted[dep.Key] = true
-					finalImpacted = append(finalImpacted, dep)
+				for _, k := range subRes.AlreadyDirectKeys {
+					if !seen[k] {
+						seen[k] = true
+						out.AlreadyDirectKeys = append(out.AlreadyDirectKeys, k)
+					}
 				}
 				for _, nextDep := range subRes.ImpactedDependents {
-					if !seen[nextDep.Key] {
+					if !visited[nextDep.Key] {
 						queue = append(queue, nextDep)
 					}
 				}
@@ -103,7 +108,23 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 			out.ClearedKeys = append(out.ClearedKeys, t.Key)
 		}
 
+		var clearedDesc []int64
 		if recursive {
+			// Propagated flags whose origin is t or one of its ancestors were reviewed with t.
+			// Flags that originate inside the subtree (a descendant flagged on its own) are kept.
+			reviewed := map[int64]bool{t.ID: true}
+			for pid := t.ParentID; pid != nil; {
+				reviewed[*pid] = true
+				var next sql.NullInt64
+				if err := tx.QueryRowContext(ctx, `SELECT parent_id FROM tasks WHERE id = ?`, *pid).Scan(&next); err != nil {
+					return err
+				}
+				if !next.Valid {
+					break
+				}
+				v := next.Int64
+				pid = &v
+			}
 			descIDs, err := getDescendantIDsTx(ctx, tx, t.ID, true)
 			if err != nil {
 				return err
@@ -111,23 +132,17 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 			for _, cid := range descIDs {
 				var cKey string
 				var cNU int
-				var cSrc sql.NullString
 				var cOrig sql.NullInt64
 				if err := tx.QueryRowContext(ctx, `
-					SELECT key, needs_update, needs_update_source, needs_update_origin_id
+					SELECT key, needs_update, needs_update_origin_id
 					FROM tasks WHERE id = ?
-				`, cid).Scan(&cKey, &cNU, &cSrc, &cOrig); err != nil {
+				`, cid).Scan(&cKey, &cNU, &cOrig); err != nil {
 					return err
 				}
 				if cNU == 0 {
 					continue
 				}
-				// Preserve independent direct flags unless forceAll or originated from t.
-				if !forceAll && cSrc.String == string(model.StaleDirect) && (!cOrig.Valid || cOrig.Int64 != t.ID) {
-					out.SkippedDirect = append(out.SkippedDirect, cKey)
-					continue
-				}
-				if !forceAll && cOrig.Valid && cOrig.Int64 != t.ID {
+				if !forceAll && (!cOrig.Valid || !reviewed[cOrig.Int64]) {
 					out.SkippedDirect = append(out.SkippedDirect, cKey)
 					continue
 				}
@@ -141,6 +156,7 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 					return err
 				}
 				out.ClearedKeys = append(out.ClearedKeys, cKey)
+				clearedDesc = append(clearedDesc, cid)
 			}
 		}
 
@@ -153,11 +169,31 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 			}
 		}
 
+		// Cleared composites may now be able to auto-complete; evaluate deepest first.
+		seenAuto := map[string]bool{}
+		for i := len(clearedDesc) - 1; i >= 0; i-- {
+			id := clearedDesc[i]
+			keys, _, err := syncAncestorsTx(ctx, tx, &id, roleStr, nameStr)
+			if err != nil {
+				return err
+			}
+			for _, k := range keys {
+				if !seenAuto[k] {
+					seenAuto[k] = true
+					out.AutoCompleted = append(out.AutoCompleted, k)
+				}
+			}
+		}
 		autoKeys, _, err := syncAncestorsTx(ctx, tx, &t.ID, roleStr, nameStr)
 		if err != nil {
 			return err
 		}
-		out.AutoCompleted = autoKeys
+		for _, k := range autoKeys {
+			if !seenAuto[k] {
+				seenAuto[k] = true
+				out.AutoCompleted = append(out.AutoCompleted, k)
+			}
+		}
 
 		return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "cleared_needs_update", map[string]any{
 			"key":       t.Key,
@@ -243,4 +279,106 @@ func (s *Store) ListStale(ctx context.Context, projectKey string, allProjects, d
 		return nil
 	})
 	return groups, err
+}
+
+// ancestorIDsTx returns the IDs of taskID's ancestors, nearest first.
+func ancestorIDsTx(ctx context.Context, tx *Tx, taskID int64) ([]int64, error) {
+	var out []int64
+	cur := taskID
+	for i := 0; i < 10000; i++ {
+		var parent sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT parent_id FROM tasks WHERE id = ?`, cur).Scan(&parent); err != nil {
+			return nil, err
+		}
+		if !parent.Valid {
+			return out, nil
+		}
+		out = append(out, parent.Int64)
+		cur = parent.Int64
+	}
+	return out, nil
+}
+
+// reconcileInheritedStalenessTx makes taskID's subtree agree with its (new) position:
+// flags it 'propagated' from the nearest stale ancestor, and clears flags that were
+// propagated from an old ancestor (oldAncestors) that is no longer above it. Direct
+// flags and flags cascaded from dependencies are left alone, as are done/cancelled tasks.
+func reconcileInheritedStalenessTx(ctx context.Context, tx *Tx, taskID int64, oldAncestors []int64) error {
+	ancestors, err := ancestorIDsTx(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	current := make(map[int64]bool, len(ancestors))
+	for _, a := range ancestors {
+		current[a] = true
+	}
+
+	var originID int64
+	var reason string
+	for _, a := range ancestors {
+		var nu int
+		var src sql.NullString
+		var orig sql.NullInt64
+		var r, st string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT needs_update, needs_update_source, needs_update_origin_id, needs_update_reason, status
+			FROM tasks WHERE id = ?`, a).Scan(&nu, &src, &orig, &r, &st); err != nil {
+			return err
+		}
+		if nu == 0 || model.Status(st) == model.StatusCancelled {
+			continue
+		}
+		originID, reason = a, r
+		if src.String == string(model.StalePropagated) && orig.Valid {
+			originID = orig.Int64
+		}
+		break
+	}
+
+	stale := make(map[int64]bool, len(oldAncestors))
+	for _, a := range oldAncestors {
+		if !current[a] {
+			stale[a] = true
+		}
+	}
+
+	desc, err := getDescendantIDsTx(ctx, tx, taskID, true)
+	if err != nil {
+		return err
+	}
+	now := nowUTC()
+	for _, id := range append([]int64{taskID}, desc...) {
+		var nu int
+		var src sql.NullString
+		var orig sql.NullInt64
+		var st string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT needs_update, needs_update_source, needs_update_origin_id, status FROM tasks WHERE id = ?`,
+			id).Scan(&nu, &src, &orig, &st); err != nil {
+			return err
+		}
+		if model.Status(st).IsTerminal() || (nu != 0 && src.String == string(model.StaleDirect)) {
+			continue
+		}
+		fromOldAncestor := nu != 0 && orig.Valid && stale[orig.Int64]
+		switch {
+		case originID != 0 && (nu == 0 || fromOldAncestor):
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET needs_update = 1, needs_update_source = 'propagated', needs_update_origin_id = ?,
+				    needs_update_reason = ?, needs_update_at = ?, version = version + 1, updated_at = ?
+				WHERE id = ?`, originID, reason, now, now, id); err != nil {
+				return err
+			}
+		case originID == 0 && fromOldAncestor:
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks
+				SET needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
+				    needs_update_reason = '', needs_update_at = NULL, version = version + 1, updated_at = ?
+				WHERE id = ?`, now, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

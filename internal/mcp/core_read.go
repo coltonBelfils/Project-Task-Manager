@@ -1,0 +1,368 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"ptm/internal/model"
+)
+
+// coreTools is the listed MCP surface, in display order. Every other registered tool stays
+// callable under its old name but is hidden from tools/list (see aliasReplacement).
+var coreTools = []string{
+	"ptm_next", "ptm_show", "ptm_find", "ptm_add", "ptm_ask", "ptm_start", "ptm_done",
+	"ptm_update", "ptm_resolve", "ptm_note", "ptm_delete", "ptm_project", "ptm_audit", "ptm_guide",
+}
+
+// aliasReplacement names the core tool that replaces each hidden legacy tool.
+var aliasReplacement = map[string]string{
+	"ptm_status": "ptm_next", "ptm_user_queue": "ptm_next",
+	"ptm_context": "ptm_show", "ptm_why_blocked": "ptm_show", "ptm_dep_tree": "ptm_show",
+	"ptm_list": "ptm_find", "ptm_ready": "ptm_find", "ptm_search": "ptm_find", "ptm_tree": "ptm_find", "ptm_stale": "ptm_find",
+	"ptm_lint": "ptm_audit", "ptm_activity": "ptm_audit",
+	"ptm_project_list": "ptm_project", "ptm_project_create": "ptm_project", "ptm_project_update": "ptm_project",
+	"ptm_batch_add": "ptm_add", "ptm_split": "ptm_add",
+	"ptm_batch_done":   "ptm_done",
+	"ptm_batch_update": "ptm_update", "ptm_move": "ptm_update", "ptm_block": "ptm_update", "ptm_unblock": "ptm_update",
+	"ptm_cancel": "ptm_update", "ptm_reopen": "ptm_update", "ptm_dep_add": "ptm_update", "ptm_dep_remove": "ptm_update",
+	"ptm_ref_add": "ptm_update", "ptm_ref_remove": "ptm_update", "ptm_flag_update": "ptm_update",
+	"ptm_clear_update": "ptm_update", "ptm_comment": "ptm_update",
+}
+
+// finalizeToolSurface orders the core tools and hides every other tool as a deprecated alias.
+func (s *Server) finalizeToolSurface() {
+	rank := make(map[string]int, len(coreTools))
+	for i, n := range coreTools {
+		rank[n] = i
+	}
+	s.replacedBy = map[string]string{}
+	var listed []Tool
+	for _, t := range s.toolList {
+		if _, ok := rank[t.Name]; ok {
+			listed = append(listed, t)
+			continue
+		}
+		repl := aliasReplacement[t.Name]
+		if repl == "" {
+			repl = "ptm_guide"
+		}
+		s.replacedBy[t.Name] = repl
+		s.hidden = append(s.hidden, t)
+	}
+	sort.SliceStable(listed, func(i, j int) bool { return rank[listed[i].Name] < rank[listed[j].Name] })
+	s.toolList = listed
+}
+
+// argMap decodes tool arguments into raw fields, rejecting keys the tool's schema does not declare.
+func argMap(raw json.RawMessage, def Tool) (map[string]json.RawMessage, error) {
+	m := map[string]json.RawMessage{}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid tool arguments: %v", err),
+				"Pass a single JSON object matching inputSchema.")
+		}
+	}
+	props, _ := def.InputSchema["properties"].(map[string]any)
+	var unknown []string
+	for k := range m {
+		if _, ok := props[k]; !ok {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return nil, model.NewAppError(model.ErrCodeValidation,
+			fmt.Sprintf("invalid tool arguments: unknown field(s) %s for %s", strings.Join(unknown, ", "), def.Name),
+			"Check parameter names against the tool's inputSchema (ptm_guide topic reference lists them all).")
+	}
+	return m, nil
+}
+
+// forward calls a legacy handler with the selected fields. A field spec is "name" (same
+// name) or "new>old" (renamed).
+func (s *Server) forward(ctx context.Context, legacyName string, m map[string]json.RawMessage, fields ...string) (any, error) {
+	out := map[string]json.RawMessage{}
+	for _, f := range fields {
+		from, to := f, f
+		if i := strings.Index(f, ">"); i > 0 {
+			from, to = f[:i], f[i+1:]
+		}
+		if v, ok := m[from]; ok {
+			out[to] = v
+		}
+	}
+	b, _ := json.Marshal(out)
+	return s.legacy[legacyName].handler(ctx, b)
+}
+
+func rawString(m map[string]json.RawMessage, key string) string {
+	var v string
+	if raw, ok := m[key]; ok {
+		_ = json.Unmarshal(raw, &v)
+	}
+	return strings.TrimSpace(v)
+}
+
+func rawBool(m map[string]json.RawMessage, key string) bool {
+	var v bool
+	if raw, ok := m[key]; ok {
+		_ = json.Unmarshal(raw, &v)
+	}
+	return v
+}
+
+func (s *Server) registerCoreReadTools() {
+	scope := []string{"project", "cwd"}
+
+	// ptm_next: orientation.
+	nextDef := Tool{
+		Name: "ptm_next",
+		Description: "Start every session here. Returns the project summary, pinned notes, decisions waiting on the user " +
+			"(blocking_user first), stale tasks to refresh, work in progress, blocked tasks due for review, and the top ready tasks. " +
+			"section:\"user\" returns the full user queue sorted by how much work each item unblocks.",
+		InputSchema: objSchema(map[string]any{
+			"project":      projectProp(),
+			"cwd":          cwdProp(),
+			"all_projects": allProjectsProp(),
+			"section":      strProp("Optional: \"user\" for the full queue of user decisions/tasks.", "user"),
+			"limit":        intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
+			"compact":      boolProp("Compact tasks (default true). Pass false for full tasks."),
+		}),
+		Annotations: roHints(),
+	}
+	s.registerTool(nextDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, nextDef)
+		if err != nil {
+			return nil, err
+		}
+		if rawString(m, "section") == "user" {
+			return s.forward(ctx, "ptm_user_queue", m, "project", "cwd", "all_projects")
+		}
+		next, err := s.forward(ctx, "ptm_next", m, "project", "cwd", "all_projects", "limit", "compact")
+		if err != nil || !rawBool(m, "all_projects") {
+			return next, err
+		}
+		projects, err := s.forward(ctx, "ptm_status", m, "all_projects")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"projects": projects, "next": next}, nil
+	})
+
+	// ptm_show: one task, brief or full.
+	showDef := Tool{
+		Name: "ptm_show",
+		Description: "Show one task. detail:\"brief\" (default) gives the task, children, dependencies, dependents, references and comments. " +
+			"detail:\"full\" adds everything needed to work on it: ancestors, inherited dependencies with the resolutions of finished prerequisites, " +
+			"relevant project notes, and why it is blocked (when it is). deps:\"up\"|\"down\" adds the dependency tree.",
+		InputSchema: objSchema(map[string]any{
+			"task":    strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
+			"detail":  strProp("brief (default) or full.", "brief", "full"),
+			"deps":    strProp("Optional dependency tree: up (prerequisites) or down (dependents).", "up", "down"),
+			"project": projectProp(),
+			"cwd":     cwdProp(),
+		}, "task"),
+		Annotations: roHints(),
+	}
+	s.registerTool(showDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, showDef)
+		if err != nil {
+			return nil, err
+		}
+		detail := rawString(m, "detail")
+		var out map[string]any
+		if detail == "full" {
+			dossier, err := s.forward(ctx, "ptm_context", m, "task", "project", "cwd")
+			if err != nil {
+				return nil, err
+			}
+			out = map[string]any{"context": dossier}
+			if d, ok := dossier.(model.ContextDossier); ok {
+				switch d.Task.EffectiveState {
+				case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
+				default:
+					why, err := s.forward(ctx, "ptm_why_blocked", m, "task", "project", "cwd")
+					if err != nil {
+						return nil, err
+					}
+					out["why_blocked"] = why
+				}
+			}
+		} else if detail == "" || detail == "brief" {
+			if _, ok := m["deps"]; !ok {
+				return s.forward(ctx, "ptm_show", m, "task", "project", "cwd")
+			}
+			task, err := s.forward(ctx, "ptm_show", m, "task", "project", "cwd")
+			if err != nil {
+				return nil, err
+			}
+			out = map[string]any{"task": task}
+		} else {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid detail %q", detail), "Use brief or full.")
+		}
+		if _, ok := m["deps"]; ok {
+			tree, err := s.forward(ctx, "ptm_dep_tree", m, "task", "project", "cwd", "deps>direction")
+			if err != nil {
+				return nil, err
+			}
+			out["dep_tree"] = tree
+		}
+		return out, nil
+	})
+
+	// ptm_find: list, ready, search, tree, stale.
+	findDef := Tool{
+		Name: "ptm_find",
+		Description: "Find tasks. With query: full-text search (whole words by default). ready:true: actionable leaves ordered by impact. " +
+			"stale:true: needs_update tasks grouped by origin. view:\"tree\": the hierarchy (under parent, to max_depth). " +
+			"Otherwise a filtered list. Results are compact and paged; use ptm_show for one task.",
+		InputSchema: objSchema(map[string]any{
+			"project":      projectProp(),
+			"cwd":          cwdProp(),
+			"all_projects": allProjectsProp(),
+			"query":        strProp("Search text."),
+			"match":        strProp("Search matching: word (default), prefix or substring.", "word", "prefix", "substring"),
+			"ready":        boolProp("Only ready, unblocked leaf tasks, ordered by how much they unblock."),
+			"stale":        boolProp("Only needs_update tasks, grouped by the task the staleness came from."),
+			"view":         strProp("list (default) or tree.", "list", "tree"),
+			"parent":       strProp("Only tasks directly under this task (list), everything under it (ready, tree)."),
+			"status":       strProp("Filter by status.", "todo", "in_progress", "blocked", "done", "cancelled"),
+			"owner_role":   strProp("Filter by owner.", "agent", "user"),
+			"kind":         strProp("Filter by kind.", "task", "decision", "question", "bug", "chore", "epic"),
+			"priority":     intProp("Filter by priority (0=critical … 3=low).", intPtr(0), intPtr(3)),
+			"difficulty":   strProp("Filter by difficulty ('none' = unset).", "trivial", "easy", "medium", "hard", "expert", "none"),
+			"tag":          strProp("Filter by tag."),
+			"leaves_only":  boolProp("Only leaf tasks."),
+			"top_level":    boolProp("Only tasks without a parent."),
+			"blocked_only": boolProp("Only blocked tasks."),
+			"max_depth":    intProp("Tree depth (view tree).", intPtr(0), nil),
+			"limit":        limitProp(50, 1000),
+			"offset":       offsetProp(),
+			"fields":       fieldsProp(),
+			"compact":      compactProp(),
+		}),
+		Annotations: roHints(),
+	}
+	s.registerTool(findDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, findDef)
+		if err != nil {
+			return nil, err
+		}
+		modes := 0
+		for _, set := range []bool{rawString(m, "query") != "", rawBool(m, "ready"), rawBool(m, "stale"), rawString(m, "view") == "tree"} {
+			if set {
+				modes++
+			}
+		}
+		if modes > 1 {
+			return nil, model.NewAppError(model.ErrCodeValidation, "query, ready, stale and view:\"tree\" are separate modes",
+				"Pick one; combine the other filters with a plain list instead.")
+		}
+		switch {
+		case rawString(m, "view") == "tree":
+			return s.forward(ctx, "ptm_tree", m, append(scope, "parent>root", "max_depth", "status", "compact")...)
+		case rawBool(m, "stale"):
+			return s.forward(ctx, "ptm_stale", m, append(scope, "all_projects", "compact")...)
+		case rawString(m, "query") != "":
+			return s.forward(ctx, "ptm_search", m, append(scope, "all_projects", "query", "match", "limit", "offset", "fields", "compact")...)
+		case rawBool(m, "ready"):
+			return s.forward(ctx, "ptm_ready", m, append(scope, "all_projects", "owner_role", "difficulty", "parent>under", "limit", "offset", "fields", "compact")...)
+		default:
+			return s.forward(ctx, "ptm_list", m, append(scope, "all_projects", "parent", "status", "owner_role", "kind", "priority",
+				"difficulty", "tag", "leaves_only", "top_level", "blocked_only", "limit", "offset", "fields", "compact")...)
+		}
+	})
+
+	// ptm_audit: lint and activity.
+	auditDef := Tool{
+		Name: "ptm_audit",
+		Description: "Check the plan's health. include:[\"lint\"] (default) reports oversized leaves, cancelled dependencies, stale or long-untouched ready tasks " +
+			"(STALE_READY), placement-only blocks and blocks due for review; include:[\"activity\"] returns the recent audit log.",
+		InputSchema: objSchema(map[string]any{
+			"project":      projectProp(),
+			"cwd":          cwdProp(),
+			"all_projects": allProjectsProp(),
+			"include": map[string]any{
+				"type":        "array",
+				"description": "Sections to return: lint (default) and/or activity.",
+				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity"}},
+			},
+			"limit": intProp("Activity events to return (1-200, default 50).", intPtr(1), intPtr(200)),
+		}),
+		Annotations: roHints(),
+	}
+	s.registerTool(auditDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, auditDef)
+		if err != nil {
+			return nil, err
+		}
+		var include []string
+		if v, ok := m["include"]; ok {
+			if err := json.Unmarshal(v, &include); err != nil {
+				return nil, model.NewAppError(model.ErrCodeValidation, "include must be a list of strings", "")
+			}
+		}
+		if len(include) == 0 {
+			include = []string{"lint"}
+		}
+		out := map[string]any{}
+		for _, sec := range include {
+			switch sec {
+			case "lint":
+				v, err := s.forward(ctx, "ptm_lint", m, "project", "cwd", "all_projects")
+				if err != nil {
+					return nil, err
+				}
+				out["lint"] = v
+			case "activity":
+				v, err := s.forward(ctx, "ptm_activity", m, "project", "cwd", "all_projects", "limit")
+				if err != nil {
+					return nil, err
+				}
+				out["activity"] = v
+			default:
+				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown include %q", sec), "Use lint and/or activity.")
+			}
+		}
+		return out, nil
+	})
+
+	// ptm_project: list, create, update.
+	projectDef := Tool{
+		Name:        "ptm_project",
+		Description: "Manage projects. action:\"list\" (default) lists them with counts; \"create\" needs key and name; \"update\" needs project.",
+		InputSchema: objSchema(map[string]any{
+			"action":           strProp("list (default), create or update.", "list", "create", "update"),
+			"project":          strProp("Project key or slug to update."),
+			"key":              strProp("Short uppercase key for a new project (e.g. LOW)."),
+			"name":             strProp("Project name."),
+			"slug":             strProp("URL-safe slug."),
+			"description":      strProp("Project description."),
+			"root_path":        strProp("Workspace directory linked to the project (enables cwd detection)."),
+			"archived":         boolProp("Archive (true) or unarchive (false) on update."),
+			"include_archived": boolProp("Include archived projects in list."),
+		}),
+		Annotations: writeHints(false),
+	}
+	s.registerTool(projectDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		m, err := argMap(raw, projectDef)
+		if err != nil {
+			return nil, err
+		}
+		switch rawString(m, "action") {
+		case "", "list":
+			return s.forward(ctx, "ptm_project_list", m, "include_archived")
+		case "create":
+			return s.forward(ctx, "ptm_project_create", m, "key", "name", "slug", "description", "root_path")
+		case "update":
+			return s.forward(ctx, "ptm_project_update", m, "project", "name", "slug", "description", "root_path", "archived")
+		default:
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", rawString(m, "action")), "Use list, create or update.")
+		}
+	})
+}

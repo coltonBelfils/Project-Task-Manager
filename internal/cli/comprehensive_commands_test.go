@@ -919,6 +919,9 @@ func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	if code != model.ExitValidation || !strings.Contains(errOut, "ptm project list --help") {
 		t.Fatalf("expected validation exit code and CommandPath hint in stderr, got code=%d stderr=%q", code, errOut)
 	}
+	// Missing required flag and wrong arg count are Cobra errors too: exit 2, VALIDATION_ERROR (PTM-86).
+	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "project", "create", "NoKey")
+	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "project", "create")
 }
 
 func TestMCPCLICommand(t *testing.T) {

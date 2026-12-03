@@ -133,6 +133,8 @@ func TestAppErrorExitAndHTTPStatusMappings(t *testing.T) {
 		{ErrCodeGuardrailComposite, ExitGuardrail, http.StatusUnprocessableEntity},
 		{ErrCodeGuardrailBlocked, ExitGuardrail, http.StatusUnprocessableEntity},
 		{ErrCodeGeneral, ExitGeneral, http.StatusInternalServerError},
+		// FORBIDDEN (DB file permissions, API host/origin guard) keeps CLI exit 1 but is HTTP 403.
+		{ErrCodeForbidden, ExitGeneral, http.StatusForbidden},
 	}
 	for _, tc := range tests {
 		err := NewAppError(tc.code, "msg", "")

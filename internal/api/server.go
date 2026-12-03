@@ -229,13 +229,13 @@ func csrfMiddleware(next http.Handler) http.Handler {
 			r.Method != http.MethodOptions {
 			if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
 				if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-					writeError(w, http.StatusForbidden, model.ErrCodeValidation, "cross-origin API request rejected", "")
+					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
 					return
 				}
 			}
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				if !isSameOrigin(origin, r.Host) {
-					writeError(w, http.StatusForbidden, model.ErrCodeValidation, "cross-origin API request rejected", "")
+					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
 					return
 				}
 			}

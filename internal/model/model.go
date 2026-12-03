@@ -801,7 +801,7 @@ func HTTPStatusFor(err error) int {
 		return http.StatusUnprocessableEntity
 	case ErrCodeUnauthorized:
 		return http.StatusUnauthorized
-	case ErrCodeAccessDenied:
+	case ErrCodeAccessDenied, ErrCodeForbidden:
 		return http.StatusForbidden
 	default:
 		return http.StatusInternalServerError

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -126,5 +127,42 @@ func TestRebindingMutationAndSSERejected(t *testing.T) {
 	}
 	if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"Host": "127.0.0.1:18798"}); code != http.StatusOK {
 		t.Fatalf("127.0.0.1 Host: want 200, got %d", code)
+	}
+}
+
+// PTM-87: every guard rejection carries the FORBIDDEN code, not VALIDATION_ERROR.
+func TestGuardRejectionsUseForbiddenCode(t *testing.T) {
+	ts, _ := newTestAPI(t)
+	cases := []map[string]string{
+		{"Content-Type": "application/json", "Origin": "https://evil.example"},
+		{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+		{"Content-Type": "application/json", "Host": "evil.example:1"},
+	}
+	for _, hdr := range cases {
+		req, err := http.NewRequest("POST", ts.URL+"/api/v1/projects", strings.NewReader(`{"key":"FB","name":"F"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range hdr {
+			if k == "Host" {
+				req.Host = v
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || env.Error.Code != model.ErrCodeForbidden {
+			t.Fatalf("%v: want 403 %s, got %d %q", hdr, model.ErrCodeForbidden, resp.StatusCode, env.Error.Code)
+		}
 	}
 }

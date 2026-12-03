@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"ptm/internal/db"
+	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
@@ -89,5 +91,40 @@ func TestIsLoopbackHost(t *testing.T) {
 		if got := isLoopbackHost(h); got != want {
 			t.Errorf("isLoopbackHost(%q)=%v want %v", h, got, want)
 		}
+	}
+}
+
+// PTM-76: under DNS rebinding the browser sends Host and Origin as the attacker's name with
+// Sec-Fetch-Site: same-origin, so the Origin check alone passes. The Host guard must refuse
+// mutating requests and SSE too, and leave the task untouched.
+func TestRebindingMutationAndSSERejected(t *testing.T) {
+	ts, st := newTestAPI(t)
+	if code := send(t, ts, "POST", "/api/v1/projects", `{"key":"RBD","name":"Rebind"}`, map[string]string{"Content-Type": "application/json"}); code != http.StatusCreated {
+		t.Fatalf("create project: %d", code)
+	}
+	if code := send(t, ts, "POST", "/api/v1/projects/RBD/tasks", `{"title":"Keep me"}`, map[string]string{"Content-Type": "application/json"}); code != http.StatusCreated {
+		t.Fatalf("create task: %d", code)
+	}
+	evil := map[string]string{
+		"Content-Type":   "application/json",
+		"Host":           "evil.example:18798",
+		"Origin":         "http://evil.example:18798",
+		"Sec-Fetch-Site": "same-origin",
+	}
+	if code := send(t, ts, "POST", "/api/v1/tasks/RBD-1/cancel", `{}`, evil); code != http.StatusForbidden {
+		t.Fatalf("rebinding cancel: want 403, got %d", code)
+	}
+	task, err := st.GetTask(context.Background(), "RBD", "RBD-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != model.StatusTodo {
+		t.Fatalf("task status changed under rebinding: %s", task.Status)
+	}
+	if code := send(t, ts, "GET", "/api/v1/events", "", map[string]string{"Host": "evil.example:18798"}); code != http.StatusForbidden {
+		t.Fatalf("rebinding SSE: want 403, got %d", code)
+	}
+	if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"Host": "127.0.0.1:18798"}); code != http.StatusOK {
+		t.Fatalf("127.0.0.1 Host: want 200, got %d", code)
 	}
 }

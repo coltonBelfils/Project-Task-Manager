@@ -248,6 +248,9 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 			if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
 				return err
 			}
+			if err := restoreAfterUnblockTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
 				VALUES (?, 'agent', 'ptm-wait', ?, ?)

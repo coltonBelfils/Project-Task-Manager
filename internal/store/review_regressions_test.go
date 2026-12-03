@@ -497,3 +497,60 @@ func TestUpdateProjectRootPathConflictNamesOtherProject(t *testing.T) {
 		t.Fatalf("BBB root_path changed despite conflict: %q", p.RootPath)
 	}
 }
+
+// PTM-61: unblocking a started leaf puts it back to in_progress (and its parent with it);
+// a leaf that was todo stays todo; re-blocking keeps the original status; a self-clearing
+// wait restores the same way.
+func TestUnblockRestoresPreBlockStatus(t *testing.T) {
+	s, ctx := setupProject(t)
+	p := add(t, s, ctx, CreateTaskInput{Title: "P"})
+	started := add(t, s, ctx, CreateTaskInput{Title: "Started", ParentRef: p.Key})
+	idle := add(t, s, ctx, CreateTaskInput{Title: "Idle"})
+	waiting := add(t, s, ctx, CreateTaskInput{Title: "Waiting"})
+
+	if _, err := s.StartTask(ctx, "", started.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTask(ctx, "", started.Key, "vendor", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTask(ctx, "", started.Key, "still vendor", agent, ""); err != nil { // re-block
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, p.Key).Status; got != model.StatusTodo {
+		t.Fatalf("parent while child blocked: want todo, got %s", got)
+	}
+	if _, err := s.UnblockTask(ctx, "", started.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, started.Key).Status; got != model.StatusInProgress {
+		t.Fatalf("started leaf after unblock: want in_progress, got %s", got)
+	}
+	if got := status(t, s, ctx, p.Key).Status; got != model.StatusInProgress {
+		t.Fatalf("parent after unblock: want in_progress, got %s", got)
+	}
+
+	if _, err := s.BlockTask(ctx, "", idle.Key, "later", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UnblockTask(ctx, "", idle.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, idle.Key).Status; got != model.StatusTodo {
+		t.Fatalf("todo leaf after unblock: want todo, got %s", got)
+	}
+
+	if _, err := s.StartTask(ctx, "", waiting.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "", waiting.Key, BlockOptions{Reason: "date", WaitKind: model.WaitDate, WaitTarget: "2000-01-01"}, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.SetWaitChecker(DateOnlyWaitChecker{})
+	if _, err := s.EvaluateWaits(ctx, "RV", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s, ctx, waiting.Key).Status; got != model.StatusInProgress {
+		t.Fatalf("started leaf after wait cleared: want in_progress, got %s", got)
+	}
+}

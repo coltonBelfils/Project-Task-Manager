@@ -1632,9 +1632,18 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 				return err
 			}
 		}
+		// Remember what the task was doing so unblock can restore it (PTM-61). Re-blocking a
+		// blocked task keeps the status from the original block.
+		prevStatus := t.Status
+		if prevStatus == model.StatusBlocked {
+			if prevStatus, err = preBlockStatusTx(ctx, tx, t.ID); err != nil {
+				return err
+			}
+		}
 		payload := map[string]any{
-			"key":    t.Key,
-			"reason": reason,
+			"key":             t.Key,
+			"reason":          reason,
+			"previous_status": prevStatus,
 		}
 		if reviewAfter != "" {
 			payload["review_after"] = reviewAfter
@@ -1656,7 +1665,62 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	return detail.Task, err
 }
 
-// UnblockTask clears an external block and restores the task to todo (or in_progress if it has active children).
+// preBlockStatusTx returns the status a task had before its most recent block, as recorded
+// in the task_blocked activity payload. Blocks recorded before PTM-61 have none: todo.
+func preBlockStatusTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, error) {
+	var payload string
+	err := tx.QueryRowContext(ctx, `
+		SELECT payload_json FROM activity_log
+		WHERE task_id = ? AND action = 'task_blocked'
+		ORDER BY id DESC LIMIT 1
+	`, taskID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.StatusTodo, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var p struct {
+		PreviousStatus model.Status `json:"previous_status"`
+	}
+	if json.Unmarshal([]byte(payload), &p) != nil || p.PreviousStatus == "" || p.PreviousStatus == model.StatusBlocked {
+		return model.StatusTodo, nil
+	}
+	return p.PreviousStatus, nil
+}
+
+// restoreAfterUnblockTx runs after a block is cleared (status already set to todo): a leaf
+// that was in_progress when blocked goes back to in_progress, and ancestors are re-synced so
+// the parent picks its in_progress state back up.
+func restoreAfterUnblockTx(ctx context.Context, tx *Tx, taskID int64, actorRole, actorName string) error {
+	prev, err := preBlockStatusTx(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	if prev == model.StatusInProgress {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET status = 'in_progress'
+			WHERE id = ? AND status = 'todo'
+			  AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id AND c.status != 'cancelled')
+		`, taskID); err != nil {
+			return err
+		}
+	}
+	var parentID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT parent_id FROM tasks WHERE id = ?`, taskID).Scan(&parentID); err != nil {
+		return err
+	}
+	if parentID.Valid {
+		pid := parentID.Int64
+		if _, _, err := syncAncestorsTx(ctx, tx, &pid, actorRole, actorName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnblockTask clears an external block and restores the status the task had before it was
+// blocked (in_progress for a started leaf, otherwise todo).
 func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
@@ -1678,6 +1742,9 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 			return err
 		}
 		if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, t.ID, roleStr, nameStr); err != nil {
+			return err
+		}
+		if err := restoreAfterUnblockTx(ctx, tx, t.ID, roleStr, nameStr); err != nil {
 			return err
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_unblocked", map[string]any{

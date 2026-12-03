@@ -270,6 +270,9 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			}
 			proj = p
 		}
+		if err := ensureWritableProject(proj); err != nil {
+			return err
+		}
 
 		if parentTask != nil && parentTask.ProjectID != proj.ID {
 			return model.NewAppError(
@@ -320,7 +323,7 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			if strings.TrimSpace(depRef) == "" {
 				continue
 			}
-			depTask, err := resolveTaskTx(ctx, tx, proj.Key, depRef)
+			depTask, err := resolveWritableTaskTx(ctx, tx, proj.Key, depRef)
 			if err != nil {
 				return err
 			}
@@ -628,7 +631,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 	idMap := make(map[string]string)
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		proj, err := resolveProjectTx(ctx, tx, in.ProjectKey)
+		proj, err := resolveWritableProjectTx(ctx, tx, in.ProjectKey)
 		if err != nil {
 			return err
 		}
@@ -1108,7 +1111,7 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 	var updatedKey string
 
 	err = s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1278,7 +1281,7 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1367,7 +1370,7 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 	var targetKey string
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1610,7 +1613,7 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
 	err = s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1725,7 +1728,7 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1769,7 +1772,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 	var impacted []model.TaskRef
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1857,7 +1860,7 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -1917,7 +1920,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 	var deletedKey string
 	var impacted []model.TaskRef
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -2002,7 +2005,7 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 	var key string
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -2016,7 +2019,7 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 
 		np := strings.TrimSpace(newParentRef)
 		if np != "" && !strings.EqualFold(np, "none") && !strings.EqualFold(np, "root") {
-			pTask, err := resolveTaskTx(ctx, tx, projectKey, np)
+			pTask, err := resolveWritableTaskTx(ctx, tx, projectKey, np)
 			if err != nil {
 				return err
 			}
@@ -2151,7 +2154,7 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 	createdKeys := make([]string, len(validated))
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		parent, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		parent, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -2324,7 +2327,7 @@ func (s *Store) AddComment(ctx context.Context, projectKey, ref, body string, au
 	var out model.Comment
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}

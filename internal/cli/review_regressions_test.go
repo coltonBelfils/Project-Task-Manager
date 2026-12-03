@@ -126,3 +126,32 @@ func TestFileRefsKeepCommas(t *testing.T) {
 		t.Fatalf("update: file refs = %q", got)
 	}
 }
+
+// PTM-153: CLI writes to an archived project exit 5 with PROJECT_ARCHIVED; --unarchive restores them.
+func TestArchivedProjectRefusesWritesCLI(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	if code, _, raw := runCLI(t, dbPath, "project", "create", "A", "--key", "AR"); code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	runCLI(t, dbPath, "-p", "AR", "add", "Before")
+	if code, _, raw := runCLI(t, dbPath, "project", "archive", "AR"); code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	for _, args := range [][]string{
+		{"-p", "AR", "add", "After"},
+		{"-p", "AR", "done", "AR-1", "--resolution", "x"},
+		{"-p", "AR", "comment", "AR-1", "hello"},
+		{"-p", "AR", "note", "add", "A note"},
+	} {
+		code, env, raw := runCLI(t, dbPath, append([]string{"--json"}, args...)...)
+		if code != model.ExitGuardrail || env.Error == nil || env.Error.Code != model.ErrCodeProjectArchived || !strings.Contains(env.Error.Hint, "--unarchive") {
+			t.Fatalf("%v: want exit 5 PROJECT_ARCHIVED with unarchive hint, got code=%d %s", args, code, raw)
+		}
+	}
+	if code, _, raw := runCLI(t, dbPath, "project", "archive", "AR", "--unarchive"); code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	if code, _, raw := runCLI(t, dbPath, "-p", "AR", "add", "After unarchive"); code != model.ExitOK {
+		t.Fatalf("add after unarchive: %s", raw)
+	}
+}

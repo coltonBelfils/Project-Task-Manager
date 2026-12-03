@@ -517,6 +517,7 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 				model.ErrCodeGuardrailStaleTask,
 				model.ErrCodeGuardrailComposite,
 				model.ErrCodeGuardrailBlocked,
+				model.ErrCodeProjectArchived,
 			},
 		}
 		b, err := json.MarshalIndent(schema, "", "  ")

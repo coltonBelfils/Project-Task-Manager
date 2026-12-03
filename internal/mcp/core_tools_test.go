@@ -412,3 +412,17 @@ func TestRollupMCP(t *testing.T) {
 		t.Fatalf("expected 3 tasks with include_rolled_up:true, got %+v", allList.Tasks)
 	}
 }
+
+// PTM-153: writes to an archived project fail with PROJECT_ARCHIVED; unarchiving restores them.
+func TestArchivedProjectRefusesWritesOverMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	addTask(t, srv, map[string]any{"title": "Before archive"})
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "archived": true}, nil)
+	ae := expectToolAppError(t, srv, "ptm_add", map[string]any{"project": "FB", "title": "After archive"}, model.ErrCodeProjectArchived)
+	if !strings.Contains(ae.Hint, "archived: false") {
+		t.Fatalf("hint should explain how to unarchive over MCP: %+v", ae)
+	}
+	expectToolAppError(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add", "title": "N"}, model.ErrCodeProjectArchived)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "archived": false}, nil)
+	addTask(t, srv, map[string]any{"title": "After unarchive"})
+}

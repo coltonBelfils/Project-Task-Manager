@@ -192,6 +192,48 @@ func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Proj
 	return p, nil
 }
 
+// ensureWritableProject refuses writes to an archived project (PTM-75). Only the project's
+// own metadata (UpdateProject, including unarchiving) can change while it is archived.
+func ensureWritableProject(p model.Project) error {
+	if !p.Archived {
+		return nil
+	}
+	return model.NewAppError(
+		model.ErrCodeProjectArchived,
+		fmt.Sprintf("project %s is archived and read-only", p.Key),
+		fmt.Sprintf("Unarchive it first: `ptm project archive %s --unarchive` (MCP: ptm_project {action: \"update\", project: %q, archived: false}).", p.Key, p.Key),
+	)
+}
+
+// resolveWritableProjectTx resolves a project that is about to be written to.
+func resolveWritableProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Project, error) {
+	p, err := resolveProjectTx(ctx, tx, keyOrSlug)
+	if err != nil {
+		return model.Project{}, err
+	}
+	return p, ensureWritableProject(p)
+}
+
+// resolveWritableTaskTx resolves a task that is about to be written to (or that a new
+// dependency would point at), refusing tasks in archived projects.
+func resolveWritableTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.Task, error) {
+	t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+	if err != nil {
+		return model.Task{}, err
+	}
+	return t, ensureWritableProjectIDTx(ctx, tx, t.ProjectID)
+}
+
+// ensureWritableProjectIDTx is ensureWritableProject for a project known only by id.
+func ensureWritableProjectIDTx(ctx context.Context, tx *Tx, projectID int64) error {
+	var key string
+	var archived int
+	if err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE id = ?`, projectID).Scan(&key, &archived); err != nil {
+		return err
+	}
+	return ensureWritableProject(model.Project{Key: key, Archived: archived != 0})
+}
+
 // ResolveTaskRef resolves either a full key ("LOW-42") or bare task number ("42" when projectKey is set)
 // to its database task ID and canonical key.
 func (s *Store) ResolveTaskRef(ctx context.Context, projectKey, ref string) (int64, string, error) {

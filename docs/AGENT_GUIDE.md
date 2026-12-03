@@ -121,6 +121,7 @@ When the plan changes broadly (a stack switch, a redesign):
 - `VALIDATION_ERROR`, `NOT_FOUND`
 - `CYCLE_DETECTED`, `CONFLICT`, `VERSION_MISMATCH`
 - `GUARDRAIL_USER_TASK` (a for:user task), `GUARDRAIL_NEEDS_UPDATE` (refresh first or pass `ack_stale`), `GUARDRAIL_COMPOSITE_TASK` (start a subtask instead), `GUARDRAIL_BLOCKED_TASK`
+- `PROJECT_ARCHIVED`: archived projects are read-only (tasks, dependencies, references, comments, notes). Reads, export and the project's own metadata still work. Unarchive with `ptm_project {action: "update", project, archived: false}` (CLI: `ptm project archive KEY --unarchive`), but only if the user wants that project active again.
 - `UNAUTHORIZED`, `ACCESS_DENIED`
 
 **Older tool names** still work but are hidden from the tool list, and their replies say what replaced them:

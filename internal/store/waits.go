@@ -178,6 +178,9 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 			if err != nil {
 				return err
 			}
+			if p.Archived {
+				return nil // archived projects are read-only: their waits stay as they are
+			}
 			where = append(where, "t.project_id = ?")
 			args = append(args, p.ID)
 		} else {

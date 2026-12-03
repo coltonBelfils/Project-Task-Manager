@@ -16,7 +16,7 @@ func (s *Store) RollupTask(ctx context.Context, projectKey, ref, summary string,
 	var targetKey string
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}

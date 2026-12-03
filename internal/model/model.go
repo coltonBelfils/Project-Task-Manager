@@ -746,6 +746,8 @@ const (
 	ErrCodeGuardrailStaleTask = "GUARDRAIL_NEEDS_UPDATE"
 	ErrCodeGuardrailComposite = "GUARDRAIL_COMPOSITE_TASK"
 	ErrCodeGuardrailBlocked   = "GUARDRAIL_BLOCKED_TASK"
+	// ErrCodeProjectArchived refuses writes to an archived project (PTM-75): unarchive it first.
+	ErrCodeProjectArchived = "PROJECT_ARCHIVED"
 )
 
 // AppError provides structured code, message, and hint for both CLI and HTTP API.
@@ -781,7 +783,7 @@ func ExitCodeFor(err error) int {
 		return ExitNotFound
 	case ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch:
 		return ExitConflict
-	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
+	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived:
 		return ExitGuardrail
 	case ErrCodeUnauthorized, ErrCodeAccessDenied:
 		return ExitPermission
@@ -805,7 +807,7 @@ func HTTPStatusFor(err error) int {
 		return http.StatusNotFound
 	case ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch:
 		return http.StatusConflict
-	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked:
+	case ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask, ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived:
 		return http.StatusUnprocessableEntity
 	case ErrCodeUnauthorized:
 		return http.StatusUnauthorized

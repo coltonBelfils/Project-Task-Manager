@@ -100,7 +100,7 @@ func (s *Store) AddNote(ctx context.Context, in NoteInput, actorRole model.Owner
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var id int64
 	err := s.withTx(ctx, func(tx *Tx) error {
-		proj, err := resolveProjectTx(ctx, tx, in.ProjectKey)
+		proj, err := resolveWritableProjectTx(ctx, tx, in.ProjectKey)
 		if err != nil {
 			return err
 		}
@@ -153,6 +153,9 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 		if err != nil {
 			return err
 		}
+		if err := ensureWritableProjectIDTx(ctx, tx, projectID); err != nil {
+			return err
+		}
 		var sets []string
 		var args []any
 		if in.Title != nil {
@@ -199,6 +202,9 @@ func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, ac
 	err := s.withTx(ctx, func(tx *Tx) error {
 		_, projectID, err := getNoteTx(ctx, tx, projectKey, id)
 		if err != nil {
+			return err
+		}
+		if err := ensureWritableProjectIDTx(ctx, tx, projectID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notes SET archived = 1, pinned = 0, updated_at = ? WHERE id = ?`, nowUTC(), id); err != nil {

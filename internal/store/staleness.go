@@ -21,7 +21,7 @@ func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason str
 	var out model.FlagUpdateResult
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		root, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		root, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
@@ -89,7 +89,7 @@ func (s *Store) ClearNeedsUpdate(ctx context.Context, projectKey, ref string, re
 	var out model.ClearUpdateResult
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}

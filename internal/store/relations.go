@@ -16,11 +16,11 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var taskKey, depKey string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
 		}
-		dep, err := resolveTaskTx(ctx, tx, projectKey, dependsOnRef)
+		dep, err := resolveWritableTaskTx(ctx, tx, projectKey, dependsOnRef)
 		if err != nil {
 			return err
 		}
@@ -76,7 +76,7 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var taskKey, depKey string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveTaskTx(ctx, tx, projectKey, taskRef)
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, taskRef)
 		if err != nil {
 			return err
 		}
@@ -186,7 +186,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 	var fromKey, toKey string
 
 	err := s.withTx(ctx, func(tx *Tx) error {
-		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
+		fromTask, err := resolveWritableTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
 		}
@@ -222,7 +222,7 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var fromKey, toKey string
 	err := s.withTx(ctx, func(tx *Tx) error {
-		fromTask, err := resolveTaskTx(ctx, tx, projectKey, fromRef)
+		fromTask, err := resolveWritableTaskTx(ctx, tx, projectKey, fromRef)
 		if err != nil {
 			return err
 		}

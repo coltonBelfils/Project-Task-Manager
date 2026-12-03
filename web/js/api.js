@@ -12,6 +12,8 @@ async function request(method, path, body) {
     const err = new Error(json?.error?.message || `HTTP ${resp.status}`);
     err.code = json?.error?.code;
     err.hint = json?.error?.hint;
+    // Archived projects are read-only: every toast that shows err.message should also say how to undo it.
+    if (err.code === 'PROJECT_ARCHIVED' && err.hint) err.message += `. ${err.hint}`;
     throw err;
   }
   return json.data;

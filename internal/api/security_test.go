@@ -166,3 +166,32 @@ func TestGuardRejectionsUseForbiddenCode(t *testing.T) {
 		}
 	}
 }
+
+// PTM-153: the API reports writes to an archived project as 422 PROJECT_ARCHIVED.
+func TestArchivedProjectWriteIsUnprocessable(t *testing.T) {
+	ts, st := newTestAPI(t)
+	jsonCT := map[string]string{"Content-Type": "application/json"}
+	if code := send(t, ts, "POST", "/api/v1/projects", `{"key":"ARA","name":"Arch"}`, jsonCT); code != http.StatusCreated {
+		t.Fatalf("create project: %d", code)
+	}
+	archived := true
+	if _, err := st.UpdateProject(context.Background(), "ARA", store.UpdateProjectInput{Archived: &archived}); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("POST", ts.URL+"/api/v1/projects/ARA/tasks", strings.NewReader(`{"title":"Nope"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&env)
+	if resp.StatusCode != http.StatusUnprocessableEntity || env.Error.Code != model.ErrCodeProjectArchived {
+		t.Fatalf("want 422 %s, got %d %q", model.ErrCodeProjectArchived, resp.StatusCode, env.Error.Code)
+	}
+}

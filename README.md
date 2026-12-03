@@ -16,6 +16,7 @@
   - Log a finished, unplanned fix in one call (`ptm_done {title, resolution}` / `ptm done --title ... --resolution ...`).
   - Claim and finish a planned task (`ptm_start` → `ptm_done`). Starting a task returns its full context.
   - Plan multi-step work as an atomic graph (`ptm_add {tasks: [...]}`).
+- **Archived projects are read-only**: `ptm project archive KEY` freezes a project. Writes to its tasks, dependencies, references, comments and notes fail with `PROJECT_ARCHIVED` (exit 5, HTTP 422), and a new dependency on one of its tasks is refused too. Reads, export and edits to the project's own metadata still work. `ptm project archive KEY --unarchive` makes it writable again.
 - **Project notes**: durable facts that are not tasks, such as conventions, gotchas and how to test or release (`ptm_note` / `ptm note add|list|show|edit|archive`). Pinned notes appear in every `ptm next`. Notes that share a tag or file with a task appear in that task's context.
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).

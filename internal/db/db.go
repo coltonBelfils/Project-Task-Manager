@@ -70,7 +70,9 @@ func OpenWithOptions(dbPath string, opts Options) (*sql.DB, error) {
 
 func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
 	var dirPermErr error
-	if dbPath != ":memory:" {
+	// SQLite URIs (file:...) and :memory: are not plain paths: filepath.Dir would create a
+	// bogus "file:" directory under the cwd, so leave them to SQLite.
+	if isPlainPath(dbPath) {
 		var err error
 		dirPermErr, err = ensureDirFn(filepath.Dir(dbPath), 0o755)
 		if err != nil {
@@ -86,41 +88,71 @@ func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (e
 	// Serialize writes cleanly within a single process while WAL handles cross-process readers/writers.
 	conn.SetMaxOpenConns(1)
 
+	// fail wraps an open-time error with the underlying permission problem, when there is
+	// one, so the CLI can report FORBIDDEN with a --db hint instead of a bare SQLite error.
+	fail := func(prefix string, err error) (*sql.DB, error) {
+		_ = conn.Close()
+		if cause := permissionCause(dbPath, dirPermErr); cause != nil {
+			return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, cause, err)
+		}
+		if prefix != "" {
+			return nil, fmt.Errorf("%s: %w", prefix, err)
+		}
+		return nil, err
+	}
+
 	if err := pingWithBusyRetry(conn, 5*time.Second); err != nil {
-		_ = conn.Close()
-		if dirPermErr != nil {
-			return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, dirPermErr, err)
-		}
-		if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") && !strings.Contains(dbPath, "?") {
-			if _, statErr := os.Stat(dbPath); errors.Is(statErr, fs.ErrPermission) {
-				return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, statErr, err)
-			}
-			if f, openErr := os.OpenFile(dbPath, os.O_RDWR, 0); openErr == nil {
-				_ = f.Close()
-			} else if errors.Is(openErr, fs.ErrPermission) {
-				return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, openErr, err)
-			}
-		}
-		return nil, fmt.Errorf("ping sqlite: %w", err)
+		return fail("ping sqlite", err)
 	}
-
 	if err := applyPragmas(conn, journalMode); err != nil {
-		_ = conn.Close()
-		if dirPermErr != nil {
-			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
-		}
-		return nil, err
+		return fail("", err)
 	}
-
 	if err := migrateWithBackup(conn, dbPath, 0); err != nil {
-		_ = conn.Close()
-		if dirPermErr != nil {
-			return nil, fmt.Errorf("cannot access db %s: %w (%w)", dbPath, dirPermErr, err)
-		}
-		return nil, err
+		return fail("", err)
 	}
-
 	return conn, nil
+}
+
+// isPlainPath reports whether dbPath is a filesystem path rather than :memory: or a URI.
+func isPlainPath(dbPath string) bool {
+	return dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
+}
+
+// permissionCause returns the permission error behind a failed open, or nil: the directory
+// check from ensureDBDir, an unreadable or read-only database file, or, when the file does
+// not exist yet, a directory we cannot create it in.
+func permissionCause(dbPath string, dirPermErr error) error {
+	if dirPermErr != nil {
+		return dirPermErr
+	}
+	if !isPlainPath(dbPath) || strings.Contains(dbPath, "?") {
+		return nil
+	}
+	_, statErr := os.Stat(dbPath)
+	switch {
+	case errors.Is(statErr, fs.ErrPermission):
+		return statErr
+	case statErr == nil:
+		f, err := os.OpenFile(dbPath, os.O_RDWR, 0)
+		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				return err
+			}
+			return nil
+		}
+		_ = f.Close()
+	case errors.Is(statErr, fs.ErrNotExist):
+		f, err := os.CreateTemp(filepath.Dir(dbPath), ".ptm-access-*")
+		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				return fmt.Errorf("cannot create %s: %w", dbPath, err)
+			}
+			return nil
+		}
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}
+	return nil
 }
 
 // pingWithBusyRetry opens the first connection, retrying while SQLite reports BUSY. The DSN's

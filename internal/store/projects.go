@@ -70,7 +70,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 		`, tx.userID, key, slug, name, strings.TrimSpace(in.Description), rootPath, now, now)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
-				return projectConflictError(ctx, tx, key, slug, canonRoot)
+				return projectConflictError(ctx, tx, 0, key, slug, canonRoot)
 			}
 			return err
 		}
@@ -287,7 +287,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			WHERE id = ?
 		`, p.Slug, p.Name, p.Description, rootVal, archivedInt, p.UpdatedAt, p.ID); err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
-				return projectConflictError(ctx, tx, "", p.Slug, p.RootPath)
+				return projectConflictError(ctx, tx, p.ID, "", p.Slug, p.RootPath)
 			}
 			return err
 		}
@@ -373,7 +373,9 @@ func (s *Store) ListProjectsRaw(ctx context.Context) ([]model.Project, error) {
 
 // projectConflictError names the existing project that already holds the key, slug or
 // root_path, including whether it is archived (archived projects keep their root_path).
-func projectConflictError(ctx context.Context, tx *Tx, key, slug, root string) error {
+// excludeID (non-zero on update) skips the project being updated, whose own unchanged
+// slug would otherwise match first and be reported as the conflict.
+func projectConflictError(ctx context.Context, tx *Tx, excludeID int64, key, slug, root string) error {
 	var otherKey, field string
 	var archived int
 	// Uniqueness is per owner and case-insensitive for key and slug (see migration 005).
@@ -386,7 +388,7 @@ func projectConflictError(ctx context.Context, tx *Tx, key, slug, root string) e
 		if c.val == "" {
 			continue
 		}
-		err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE owner_id = ? AND `+c.expr+` LIMIT 1`, tx.userID, c.val).Scan(&otherKey, &archived)
+		err := tx.QueryRowContext(ctx, `SELECT key, archived FROM projects WHERE owner_id = ? AND id != ? AND `+c.expr+` LIMIT 1`, tx.userID, excludeID, c.val).Scan(&otherKey, &archived)
 		if err == nil {
 			field = c.col
 			break

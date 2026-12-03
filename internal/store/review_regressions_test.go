@@ -469,3 +469,31 @@ func TestConcurrentWritersAcrossConnections(t *testing.T) {
 		t.Fatalf("want %d tasks, got %d", writers*each, len(tasks))
 	}
 }
+
+// PTM-84: a root_path collision on update must name the other project, not the
+// project's own unchanged slug.
+func TestUpdateProjectRootPathConflictNamesOtherProject(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	rootA, rootB := t.TempDir(), t.TempDir()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "AAA", Name: "Alpha", RootPath: rootA}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "BBB", Name: "Beta", RootPath: rootB}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.UpdateProject(ctx, "BBB", UpdateProjectInput{RootPath: &rootA})
+	if appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("want conflict, got %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "AAA") || !strings.Contains(msg, "root_path") || strings.Contains(msg, "BBB") {
+		t.Fatalf("conflict should name AAA and root_path, got %q", msg)
+	}
+	p, err := s.GetProject(ctx, "BBB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.RootPath == "" || p.RootPath == rootA {
+		t.Fatalf("BBB root_path changed despite conflict: %q", p.RootPath)
+	}
+}

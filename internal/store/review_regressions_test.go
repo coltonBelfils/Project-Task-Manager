@@ -107,8 +107,12 @@ func TestReopenCancelledCannotCreateCycle(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "", x.Key, "", false, agent, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.AddDependency(ctx, "", x.Key, y.Key, agent, ""); err != nil {
-		t.Fatal(err) // allowed while X is cancelled
+	// A cancelled task can no longer gain dependencies (PTM-92); simulate an edge left by an older version.
+	if _, _, err := s.AddDependency(ctx, "", x.Key, y.Key, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("dependency onto cancelled task: want VALIDATION_ERROR, got %v", err)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, 'x')`, x.ID, y.ID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s.ReopenTask(ctx, "", x.Key, agent, ""); appCode(err) != model.ErrCodeCycle {
 		t.Fatalf("reopen into cycle: want cycle error, got %v", err)
@@ -147,6 +151,16 @@ func TestExistingCycleDoesNotBlockUnrelatedDependencies(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("lint should report the existing cycle, got %+v", issues)
+	}
+	// PTM-66: the cycle lives in RV, so linting OT (or a project dependent on it) must not report it.
+	otIssues, err := s.Lint(ctx, "OT", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, is := range otIssues {
+		if is.Code == "DEPENDENCY_CYCLE" {
+			t.Fatalf("lint -p OT reported RV's cycle: %+v", is)
+		}
 	}
 }
 
@@ -572,5 +586,91 @@ func TestUnblockRestoresPreBlockStatus(t *testing.T) {
 	}
 	if got := status(t, s, ctx, waiting.Key).Status; got != model.StatusInProgress {
 		t.Fatalf("started leaf after wait cleared: want in_progress, got %s", got)
+	}
+}
+
+// PTM-63: an oversized activity limit is capped at 200, not reset to the default 50.
+func TestListActivityCapsLimit(t *testing.T) {
+	s, ctx := setupProject(t)
+	for i := 0; i < 70; i++ {
+		add(t, s, ctx, CreateTaskInput{Title: fmt.Sprintf("T%d", i)})
+	}
+	events, err := s.ListActivity(ctx, "RV", false, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) <= 50 {
+		t.Fatalf("limit 500 should be capped at 200, got %d events (reset to default?)", len(events))
+	}
+	if def, _ := s.ListActivity(ctx, "RV", false, 0); len(def) != 50 {
+		t.Fatalf("default limit: want 50, got %d", len(def))
+	}
+}
+
+// PTM-74: next's limit applies to blocking_user and in_progress as well.
+func TestGetNextLimitAppliesToEverySection(t *testing.T) {
+	s, ctx := setupProject(t)
+	for i := 0; i < 3; i++ {
+		tk := add(t, s, ctx, CreateTaskInput{Title: fmt.Sprintf("Work %d", i)})
+		if _, err := s.StartTask(ctx, "", tk.Key, false, agent, ""); err != nil {
+			t.Fatal(err)
+		}
+		d := add(t, s, ctx, CreateTaskInput{Title: fmt.Sprintf("Decide %d", i), OwnerRole: user, Kind: model.KindDecision})
+		add(t, s, ctx, CreateTaskInput{Title: fmt.Sprintf("After %d", i), DependsOn: []string{d.Key}})
+	}
+	rep, err := s.GetNext(ctx, "RV", false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.InProgress) != 1 || len(rep.BlockingUser) != 1 {
+		t.Fatalf("limit 1: in_progress=%d blocking_user=%d", len(rep.InProgress), len(rep.BlockingUser))
+	}
+	if rep.Summary == nil || rep.Summary.InProgressCount != 3 {
+		t.Fatalf("summary counts should stay untruncated: %+v", rep.Summary)
+	}
+}
+
+// PTM-92: a cancelled task cannot gain new prerequisites.
+func TestAddDependencyRejectsCancelledDependent(t *testing.T) {
+	s, ctx := setupProject(t)
+	pre := add(t, s, ctx, CreateTaskInput{Title: "Pre"})
+	dropped := add(t, s, ctx, CreateTaskInput{Title: "Dropped"})
+	if _, _, err := s.CancelTask(ctx, "", dropped.Key, "no", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddDependency(ctx, "", dropped.Key, pre.Key, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("want VALIDATION_ERROR, got %v", err)
+	}
+}
+
+// PTM-94: a stale group's origin that is no longer stale still gets tags and effective state.
+func TestListStaleEnrichesNonStaleOrigin(t *testing.T) {
+	s, ctx := setupProject(t)
+	p := add(t, s, ctx, CreateTaskInput{Title: "Origin", Tags: []string{"core"}})
+	add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: p.Key})
+	if _, err := s.FlagNeedsUpdate(ctx, "", p.Key, "plan changed", false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClearNeedsUpdate(ctx, "", p.Key, false, false, "", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := s.ListStale(ctx, "RV", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var origin *model.Task
+	for _, g := range groups {
+		if g.Origin != nil && g.Origin.Key == p.Key {
+			origin = g.Origin
+		}
+	}
+	if origin == nil {
+		t.Fatalf("no group with origin %s: %+v", p.Key, groups)
+	}
+	if origin.NeedsUpdate {
+		t.Fatalf("test setup: origin should no longer be stale")
+	}
+	if origin.EffectiveState == "" || len(origin.Tags) != 1 {
+		t.Fatalf("non-stale origin missing computed fields: state=%q tags=%v", origin.EffectiveState, origin.Tags)
 	}
 }

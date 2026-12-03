@@ -2365,8 +2365,11 @@ func (s *Store) AddComment(ctx context.Context, projectKey, ref, body string, au
 
 // ListActivity returns recent activity events for a project (or across all projects).
 func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects bool, limit int) ([]model.ActivityEvent, error) {
-	if limit <= 0 || limit > 200 {
+	// A missing limit gets the default; an oversized one is capped, not reset (PTM-63).
+	if limit <= 0 {
 		limit = 50
+	} else if limit > 200 {
+		limit = 200
 	}
 	var out []model.ActivityEvent
 	err := s.withReadTx(ctx, func(tx *Tx) error {

@@ -120,9 +120,18 @@ When the plan changes broadly (a stack switch, a redesign):
 **Errors** come back as `{ok: false, error: {code, message, hint}}`, and the hint says what to do next:
 - `VALIDATION_ERROR`, `NOT_FOUND`
 - `CYCLE_DETECTED`, `CONFLICT`, `VERSION_MISMATCH`
-- `GUARDRAIL_USER_TASK` (a for:user task), `GUARDRAIL_NEEDS_UPDATE` (refresh first or pass `ack_stale`), `GUARDRAIL_COMPOSITE_TASK` (start a subtask instead), `GUARDRAIL_BLOCKED_TASK`
+- Workflow guardrails (CLI exit `5`, HTTP 422), listed below
 - `PROJECT_ARCHIVED`: archived projects are read-only (tasks, dependencies, references, comments, notes). Reads, export and the project's own metadata still work. Unarchive with `ptm_project {action: "update", project, archived: false}` (CLI: `ptm project archive KEY --unarchive`), but only if the user wants that project active again.
 - `UNAUTHORIZED`, `ACCESS_DENIED`
+
+**Workflow guardrails.** These refuse a write; nothing changes, and the hint says what to do:
+- `GUARDRAIL_USER_TASK`: an agent tried to start, complete, cancel, delete, block, unblock, reopen or reassign a `for: user` task, or to cancel, delete or complete a parent (with `complete_children` or `cascade`) that has a `for: user` task below it. Present it to the user; record their answer with `ptm_resolve {by_user: true}`. `by_user` defaults to false: never set it unless the user actually answered.
+- `GUARDRAIL_NEEDS_UPDATE`: start, done and resolve refuse a `needs_update` task, and done refuses `complete_children` if any task in the subtree is stale. Refresh the plan and `ptm_update {clear_stale: true}`, or pass `ack_stale: true` (CLI `--ack-stale`) when you have checked that the plan still holds.
+- `GUARDRAIL_COMPOSITE_TASK`: start refuses a parent with open subtasks (start a subtask), done refuses one unless `complete_children` (which completes the whole subtree after checking every task in it), and delete refuses one unless `cascade`.
+- `GUARDRAIL_BLOCKED_TASK`: start and done refuse a task with unfinished dependencies, or one that is blocked externally (itself or an ancestor, via `action: "block"`). Finish the prerequisites or unblock it first.
+- `PROJECT_ARCHIVED`: see above.
+
+Not guardrails but worth knowing: done refuses a task that is already done or cancelled (`VALIDATION_ERROR`: reopen it first), and an agent's delete of a task that open tasks depend on is refused with `CONFLICT` unless `force: true`.
 
 **Older tool names** still work but are hidden from the tool list, and their replies say what replaced them:
 

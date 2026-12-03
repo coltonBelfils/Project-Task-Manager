@@ -263,7 +263,15 @@ func (s *Store) ListStale(ctx context.Context, projectKey string, allProjects, d
 						oc := orig
 						g.Origin = &oc
 					} else if orig, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, origID); err == nil {
-						g.Origin = &orig
+						// The origin is not itself stale, so it missed the batch enrichment above (PTM-94).
+						one := []model.Task{orig}
+						if err := loadTagsForTasksTx(ctx, tx, one); err != nil {
+							return err
+						}
+						if err := computeEffectiveStatesTx(ctx, tx, one); err != nil {
+							return err
+						}
+						g.Origin = &one[0]
 					}
 				}
 				groupMap[origID] = g

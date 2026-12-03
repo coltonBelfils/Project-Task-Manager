@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/bits"
+	"sort"
 	"strings"
 
 	"ptm/internal/model"
@@ -618,8 +619,10 @@ func findCycleThrough(adj map[int64][]int64, starts []int64, byID map[int64]ligh
 	return nil
 }
 
-// findAnyCycleTx reports any cycle in the whole waits-for graph (used by lint).
-func findAnyCycleTx(ctx context.Context, tx *Tx) ([]string, error) {
+// findAnyCycleTx reports a cycle in the waits-for graph (used by lint). With a non-nil
+// scope it only reports a cycle that passes through one of those task ids, so linting one
+// project never reports another (or an archived) project's cycle (PTM-66).
+func findAnyCycleTx(ctx context.Context, tx *Tx, scope []int64) ([]string, error) {
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -644,7 +647,13 @@ func findAnyCycleTx(ctx context.Context, tx *Tx) ([]string, error) {
 	}
 	for id, lt := range byID {
 		if lt.status != model.StatusCancelled && color[id] == 0 && dfs(id) {
-			return findCycleThrough(adj, []int64{hit}, byID), nil
+			if scope == nil {
+				return findCycleThrough(adj, []int64{hit}, byID), nil
+			}
+			// There is a cycle somewhere: look for one through a task in scope.
+			sorted := append([]int64(nil), scope...)
+			sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+			return findCycleThrough(adj, sorted, byID), nil
 		}
 	}
 	return nil, nil

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -949,8 +950,18 @@ func TestComprehensiveMultiCommandPipelines(t *testing.T) {
 		a := decodeTask(t, env.mustJSON("-p", "REO", "add", "A").Data)
 		b := decodeTask(t, env.mustJSON("-p", "REO", "add", "B", "--depends-on", a.Key).Data)
 		env.mustJSON("cancel", a.Key)
-		// While A is cancelled, B no longer has an active edge to A in waits-for graph, so A can depend on B.
-		env.mustJSON("dep", "add", a.Key, "--on", b.Key)
+		// A cancelled task cannot gain dependencies (PTM-92)...
+		env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "dep", "add", a.Key, "--on", b.Key)
+		// ...but older databases may hold such an edge; reopening into the cycle is still refused.
+		conn, err := sql.Open("sqlite", env.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.Exec(`INSERT INTO task_dependencies(task_id, depends_on_id, created_at)
+			SELECT a.id, b.id, 'x' FROM tasks a, tasks b WHERE a.key = ? AND b.key = ?`, a.Key, b.Key); err != nil {
+			t.Fatal(err)
+		}
 		env.expectError(model.ExitConflict, model.ErrCodeCycle, "--json", "reopen", a.Key)
 	})
 

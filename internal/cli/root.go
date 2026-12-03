@@ -57,6 +57,9 @@ func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
 
 	root := app.NewRootCmd()
 	root.SetArgs(args)
+	// Send help and usage to the caller's writers, not straight to os.Stdout/os.Stderr.
+	root.SetOut(out)
+	root.SetErr(errOut)
 	root.SilenceErrors = true
 	root.SilenceUsage = true
 
@@ -167,6 +170,12 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 
   # Load complete context for a task before starting
   ptm context LOW-42 --json`,
+		// Validate --actor / $PTM_ACTOR for every command, reads included, so a typo is
+		// reported at once instead of at the first write (PTM-64).
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			_, _, err := a.actor()
+			return err
+		},
 	}
 
 	pf := root.PersistentFlags()

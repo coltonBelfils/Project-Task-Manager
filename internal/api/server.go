@@ -47,7 +47,19 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return s.hostGuard(csrfMiddleware(s.mux))
+	return s.hostGuard(csrfMiddleware(actorGuard(s.mux)))
+}
+
+// actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a
+// typo silently ran the request as the user, bypassing agent guardrails.
+func actorGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-PTM-Actor"))); v != "" && v != string(model.OwnerAgent) && v != string(model.OwnerUser) {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid X-PTM-Actor %q", r.Header.Get("X-PTM-Actor")), "Valid values: agent, user.")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // AllowAnyHost disables the loopback Host check. Serve uses it only when the user explicitly

@@ -71,10 +71,6 @@ func TestActorParsingAndResolution(t *testing.T) {
 	if _, _, err := ResolveActor("", ""); model.ExitCodeFor(err) != model.ExitValidation {
 		t.Fatalf("expected validation error for invalid PTM_ACTOR, got %v", err)
 	}
-	defRole, defName := DefaultActor()
-	if defRole != model.OwnerAgent || defName != "colton" {
-		t.Fatalf("expected DefaultActor fallback to agent/colton, got %q/%q", defRole, defName)
-	}
 }
 
 func TestCanonicalPathAndDetectProjectFromCWD(t *testing.T) {

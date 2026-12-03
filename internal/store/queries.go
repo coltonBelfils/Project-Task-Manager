@@ -299,6 +299,10 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 			report.OtherUser = append(report.OtherUser, item)
 		}
 	}
+	// --limit applies to every section (PTM-74).
+	if len(report.BlockingUser) > limit {
+		report.BlockingUser = report.BlockingUser[:limit]
+	}
 	if len(report.OtherUser) > limit {
 		report.OtherUser = report.OtherUser[:limit]
 	}
@@ -330,6 +334,9 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 	})
 	if err != nil {
 		return report, err
+	}
+	if len(inProg) > limit {
+		inProg = inProg[:limit]
 	}
 	report.InProgress = inProg
 
@@ -799,7 +806,11 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 			return err
 		}
 
-		if cycle, err := findAnyCycleTx(ctx, tx); err != nil {
+		scope := make([]int64, 0, len(tasks))
+		for _, t := range tasks {
+			scope = append(scope, t.ID)
+		}
+		if cycle, err := findAnyCycleTx(ctx, tx, scope); err != nil {
 			return err
 		} else if cycle != nil {
 			issues = append(issues, model.LintIssue{

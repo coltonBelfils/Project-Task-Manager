@@ -29,6 +29,14 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 		if t.ID == dep.ID {
 			return model.NewAppError(model.ErrCodeCycle, fmt.Sprintf("%s cannot depend on itself", t.Key), "")
 		}
+		if t.Status == model.StatusCancelled {
+			// Cycle checks skip cancelled nodes, so an edge added here could close a cycle on reopen (PTM-92).
+			return model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("cannot add a dependency to cancelled task %s", t.Key),
+				"Reopen it first if it should wait on something.",
+			)
+		}
 		if dep.Status == model.StatusCancelled {
 			return model.NewAppError(
 				model.ErrCodeValidation,

@@ -66,15 +66,6 @@ func ParseActorRole(raw string) (model.OwnerRole, error) {
 	}
 }
 
-// DefaultActor resolves actor role and name from environment variables.
-func DefaultActor() (model.OwnerRole, string) {
-	role, name, err := ResolveActor("", "")
-	if err != nil {
-		return model.OwnerAgent, name
-	}
-	return role, name
-}
-
 // ResolveActor validates explicit actor flag or PTM_ACTOR env var and returns role and display name.
 func ResolveActor(flagActor, flagName string) (model.OwnerRole, string, error) {
 	name := strings.TrimSpace(flagName)

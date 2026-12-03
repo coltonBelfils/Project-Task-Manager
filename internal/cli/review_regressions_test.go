@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,5 +155,63 @@ func TestArchivedProjectRefusesWritesCLI(t *testing.T) {
 	}
 	if code, _, raw := runCLI(t, dbPath, "-p", "AR", "add", "After unarchive"); code != model.ExitOK {
 		t.Fatalf("add after unarchive: %s", raw)
+	}
+}
+
+// PTM-81: list/update --priority have no real default, so help must not claim "(default 2)".
+func TestPriorityFilterHelpHasNoDefault(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	root := NewApp(io.Discard, io.Discard, nil).NewRootCmd()
+	for _, name := range []string{"list", "update"} {
+		cmd, _, err := root.Find([]string{name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		usage := cmd.Flags().FlagUsages()
+		if !strings.Contains(usage, "--priority") {
+			t.Fatalf("%s: no --priority flag in %q", name, usage)
+		}
+		for _, line := range strings.Split(usage, "\n") {
+			if strings.Contains(line, "--priority") && strings.Contains(line, "(default") {
+				t.Fatalf("%s --help: %q", name, line)
+			}
+		}
+	}
+	runCLI(t, dbPath, "project", "create", "P", "--key", "PR")
+	runCLI(t, dbPath, "-p", "PR", "add", "Low", "--priority", "3")
+	runCLI(t, dbPath, "-p", "PR", "add", "High", "--priority", "0")
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "PR", "list")
+	var tasks []model.Task
+	if code != model.ExitOK || json.Unmarshal(env.Data, &tasks) != nil || len(tasks) != 2 {
+		t.Fatalf("list without --priority should show all priorities: code=%d %s", code, raw)
+	}
+}
+
+// PTM-64: an invalid --actor or $PTM_ACTOR fails every command (exit 2), reads included.
+func TestInvalidActorRejectedOnReadsAndWrites(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	if code, _, raw := runCLI(t, dbPath, "project", "create", "A", "--key", "AC"); code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	for _, args := range [][]string{
+		{"--json", "--actor", "bogus", "-p", "AC", "list"},
+		{"--json", "--actor", "bogus", "-p", "AC", "add", "x"},
+	} {
+		code, env, raw := runCLI(t, dbPath, args...)
+		if code != model.ExitValidation || env.Error == nil || env.Error.Code != model.ErrCodeValidation {
+			t.Fatalf("%v: want exit 2 VALIDATION_ERROR, got code=%d %s", args, code, raw)
+		}
+	}
+	t.Setenv("PTM_ACTOR", "bogus")
+	if code, _, raw := runCLI(t, dbPath, "--json", "-p", "AC", "list"); code != model.ExitValidation {
+		t.Fatalf("PTM_ACTOR=bogus list: want exit 2, got %d %s", code, raw)
+	}
+	t.Setenv("PTM_ACTOR", "user")
+	if code, _, raw := runCLI(t, dbPath, "--json", "-p", "AC", "list"); code != model.ExitOK {
+		t.Fatalf("PTM_ACTOR=user list: %d %s", code, raw)
+	}
+	t.Setenv("PTM_ACTOR", "")
+	if code, _, raw := runCLI(t, dbPath, "--json", "--actor", "agent", "-p", "AC", "list"); code != model.ExitOK {
+		t.Fatalf("--actor agent list: %d %s", code, raw)
 	}
 }

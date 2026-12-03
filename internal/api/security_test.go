@@ -195,3 +195,16 @@ func TestArchivedProjectWriteIsUnprocessable(t *testing.T) {
 		t.Fatalf("want 422 %s, got %d %q", model.ErrCodeProjectArchived, resp.StatusCode, env.Error.Code)
 	}
 }
+
+// PTM-64: an unknown X-PTM-Actor is a 400, not silently treated as the user.
+func TestInvalidActorHeaderRejected(t *testing.T) {
+	ts, _ := newTestAPI(t)
+	if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"X-PTM-Actor": "bogus"}); code != http.StatusBadRequest {
+		t.Fatalf("bogus actor: want 400, got %d", code)
+	}
+	for _, v := range []string{"agent", "user", "Agent", ""} {
+		if code := send(t, ts, "GET", "/api/v1/projects", "", map[string]string{"X-PTM-Actor": v}); code != http.StatusOK {
+			t.Fatalf("actor %q: want 200, got %d", v, code)
+		}
+	}
+}

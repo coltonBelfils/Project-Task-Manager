@@ -92,3 +92,25 @@ func TestErgonomicsCLICommands(t *testing.T) {
 		t.Fatalf("EG-5 should have been rolled back:\n%s", out)
 	}
 }
+
+// PTM-67: a file ref containing a comma (e.g. a symbol list) must survive add and update intact.
+func TestFileRefsKeepCommas(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	if code, _, raw := runCLI(t, dbPath, "project", "create", "F", "--key", "FR"); code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "FR", "add", "Comma refs", "--files", "a.go:X,Y", "--files", "b.go")
+	if code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	if got := decodeTask(t, env.Data).FileRefs; strings.Join(got, "|") != "a.go:X,Y|b.go" {
+		t.Fatalf("add: file refs = %q", got)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "FR", "update", "FR-1", "--files", "c.go:A,B")
+	if code != model.ExitOK {
+		t.Fatal(raw)
+	}
+	if got := decodeTask(t, env.Data).FileRefs; len(got) != 1 || got[0] != "c.go:A,B" {
+		t.Fatalf("update: file refs = %q", got)
+	}
+}

@@ -84,7 +84,7 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 	cmd.Flags().IntVar(&priority, "priority", 2, "Priority: 0 (critical), 1 (high), 2 (medium), 3 (low)")
 	cmd.Flags().StringVar(&diffStr, "difficulty", "", "Estimated difficulty: trivial|easy|medium|hard|expert")
 	cmd.Flags().StringVar(&parentRef, "parent", "", "Parent task key or number (makes this a subtask)")
-	cmd.Flags().StringSliceVar(&files, "files", nil, "Relevant file/symbol references (repeatable or comma-separated)")
+	cmd.Flags().StringArrayVar(&files, "files", nil, "Relevant file/symbol reference (repeatable; commas are kept as part of the ref)")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Tags (repeatable or comma-separated)")
 	cmd.Flags().StringSliceVar(&deps, "depends-on", nil, "Blocking prerequisite task keys (repeatable or comma-separated)")
 	return cmd
@@ -421,7 +421,7 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&ownerStr, "for", "", "New owner: agent|user")
 	cmd.Flags().IntVar(&priority, "priority", 2, "New priority (0-3)")
 	cmd.Flags().StringVar(&diffStr, "difficulty", "", "New difficulty: trivial|easy|medium|hard|expert|none")
-	cmd.Flags().StringSliceVar(&files, "files", nil, "Replace file references")
+	cmd.Flags().StringArrayVar(&files, "files", nil, "Replace file references (repeatable; commas are kept as part of the ref)")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Replace tags")
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Update resolution text")
 	cmd.Flags().BoolVar(&clearUpdate, "clear-update", false, "Atomically clear needs_update flag on this task")

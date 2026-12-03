@@ -274,12 +274,12 @@ export async function openInspector(taskKey, state, cb) {
   // File refs & Tags
   const metaSec = el('div', { class: 'inspector-section' }, [
     el('h3', { text: 'Files & Tags' }),
-    el('label', { class: 'muted', text: 'File refs (comma-separated)' }),
-    el('input', {
-      type: 'text',
-      value: (detail.file_refs || []).join(', '),
+    el('label', { class: 'muted', text: 'File refs (one per line)' }),
+    el('textarea', {
+      rows: Math.max(2, (detail.file_refs || []).length),
+      text: (detail.file_refs || []).join('\n'),
       onBlur: (e) => {
-        const arr = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+        const arr = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean);
         runUpdate({ file_refs: arr });
       },
     }),

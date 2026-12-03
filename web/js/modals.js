@@ -41,7 +41,7 @@ export function initModals(state, cb) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const projKey = fd.get('project_key');
-    const files = String(fd.get('file_refs') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const files = String(fd.get('file_refs') || '').split('\n').map((s) => s.trim()).filter(Boolean);
     const tags = String(fd.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean);
     const deps = String(fd.get('depends_on') || '').split(',').map((s) => s.trim()).filter(Boolean);
     try {

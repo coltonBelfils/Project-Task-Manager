@@ -147,7 +147,7 @@ ptm next --json
 ptm context LOW-2 --json && ptm start LOW-2
 ptm done LOW-2 --resolution "..." --file-ref src/pool.go
 ptm done --title "Fix README typo" --resolution "Corrected install path"   # log unplanned work
-ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"
+ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"   # repeat --files per ref; commas stay in the ref
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin

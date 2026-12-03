@@ -327,7 +327,7 @@ func seedRichFixture(t *testing.T) (*cliTestEnv, richFixture) {
 	fx.DiamondRight = addTask("-p", "ALPHA", "Add parser error spans", "--depends-on", fx.DiamondTop, "--tag", "cli")
 	fx.DiamondJoin = addTask("-p", "ALPHA", "Run parity suite", "--depends-on", fx.DiamondLeft+","+fx.DiamondRight, "--tag", "cli")
 
-	fx.OversizedLeaf = addTask("-p", "ALPHA", "Touch many subsystems at once", "--files", "a.go,b.go,c.go,d.go,e.go,f.go", "--priority", "3")
+	fx.OversizedLeaf = addTask("-p", "ALPHA", "Touch many subsystems at once", "--files", "a.go", "--files", "b.go", "--files", "c.go", "--files", "d.go", "--files", "e.go", "--files", "f.go", "--priority", "3")
 
 	// 8. Cross-project BETA tasks & archived ARCH task.
 	fx.BetaReadyLeaf = addTask("-p", "BETA", "Build runtime scheduler", "--priority", "1", "--difficulty", "easy", "--tag", "runtime")

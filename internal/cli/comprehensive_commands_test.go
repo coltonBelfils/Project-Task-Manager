@@ -178,7 +178,7 @@ func TestComprehensiveTaskCRUDAndHierarchyCommands(t *testing.T) {
 	}
 
 	// Human & quiet add + infer project from --parent without -p.
-	addHuman := env.mustRun("-p", "ALP", "add", "Human task", "--for", "user", "--kind", "decision", "--desc", "Opt A vs B", "--accept", "User picks", "--files", "a.go,b.go", "--files", "c.go", "--tag", "ui,api", "--tag", "core", "--depends-on", "ALP-1")
+	addHuman := env.mustRun("-p", "ALP", "add", "Human task", "--for", "user", "--kind", "decision", "--desc", "Opt A vs B", "--accept", "User picks", "--files", "a.go", "--files", "b.go", "--files", "c.go", "--tag", "ui,api", "--tag", "core", "--depends-on", "ALP-1")
 	if !strings.Contains(addHuman, "Created ALP-") || !strings.Contains(addHuman, "[USER]") {
 		t.Fatalf("unexpected human add output: %q", addHuman)
 	}
@@ -267,7 +267,7 @@ func TestComprehensiveTaskCRUDAndHierarchyCommands(t *testing.T) {
 		"--for", "user",
 		"--priority", "0",
 		"--difficulty", "expert",
-		"--files", "x.go,y.go",
+		"--files", "x.go", "--files", "y.go",
 		"--tag", "t1,t2",
 		"--clear-update",
 		"--expected-version", "2", // flagged once -> v2

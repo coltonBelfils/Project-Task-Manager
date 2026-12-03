@@ -89,6 +89,7 @@ ptm project create "Lowlight" --key LOW --path ~/Developer/Lowlight
 # Add a user decision and dependent atomic agent tasks
 ptm add "Choose concurrency model" --for user --kind decision --desc "1:1 OS threads vs M:N green threads"
 ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "ThreadPool tests pass"
+# --files is repeatable, one ref per flag: commas are kept, so `--files "pool.ll:Spawn,Join"` is a single ref
 
 # Break a larger task into sequential subtasks
 ptm add "Port std/net"

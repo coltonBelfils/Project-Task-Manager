@@ -213,5 +213,111 @@ func TestExportImportRespectsOwnerScoping(t *testing.T) {
 	}
 }
 
-func boolPtr(b bool) *bool { return &b }
+func boolPtr(b bool) *bool    { return &b }
 func strPtr(s string) *string { return &s }
+
+func TestImportDryRunAndReplacedSummary(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s := NewLocal(conn)
+	ctx := context.Background()
+
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "DRY", Name: "Dry Run"}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DRY", Title: "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DRY", Title: "B", DependsOn: []string{a.Key}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddComment(ctx, "DRY", a.Key, "hi", model.OwnerUser, "u"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNote(ctx, NoteInput{ProjectKey: "DRY", Title: strPtr("n")}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := s.ExportProject(ctx, "DRY")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow the live project so the replacement is visibly smaller.
+	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DRY", Title: "C"}); err != nil {
+		t.Fatal(err)
+	}
+
+	wantOld := model.ImportCounts{Tasks: 3, Dependencies: 1, Comments: 1, Notes: 1}
+	checkReplaced := func(label string, res model.ImportResult) {
+		t.Helper()
+		if len(res.Replaced) != 1 || res.Replaced[0].Key != "DRY" {
+			t.Fatalf("%s: replaced = %+v", label, res.Replaced)
+		}
+		got := res.Replaced[0].Counts
+		got.Activity = 0
+		if got != wantOld {
+			t.Fatalf("%s: replaced counts = %+v, want %+v", label, got, wantOld)
+		}
+		if res.Replaced[0].Counts.Activity == 0 {
+			t.Fatalf("%s: expected activity rows counted", label)
+		}
+		if res.Imported.Tasks != 2 || res.Imported.Dependencies != 1 || res.Imported.Comments != 1 || res.Imported.Notes != 1 {
+			t.Fatalf("%s: imported = %+v", label, res.Imported)
+		}
+	}
+
+	// Dry run without force: reports the conflict instead of failing, writes nothing.
+	res, err := s.ImportProject(ctx, exp, ImportOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if !res.DryRun || !res.RequiresForce {
+		t.Fatalf("dry run flags = %+v", res)
+	}
+	checkReplaced("dry run", res)
+
+	// Dry run with force: same report, still writes nothing.
+	res, err = s.ImportProject(ctx, exp, ImportOptions{DryRun: true, Force: true})
+	if err != nil {
+		t.Fatalf("dry run force: %v", err)
+	}
+	if !res.DryRun || res.RequiresForce {
+		t.Fatalf("dry run force flags = %+v", res)
+	}
+	checkReplaced("dry run force", res)
+	if sum, err := s.GetProject(ctx, "DRY"); err != nil || sum.TotalTasks != 3 {
+		t.Fatalf("dry run changed the project: total=%d err=%v", sum.TotalTasks, err)
+	}
+
+	// Real forced import reports what it removed.
+	res, err = s.ImportProject(ctx, exp, ImportOptions{Force: true})
+	if err != nil {
+		t.Fatalf("force: %v", err)
+	}
+	if res.DryRun || res.Key != "DRY" {
+		t.Fatalf("force result = %+v", res)
+	}
+	checkReplaced("force", res)
+	if sum, err := s.GetProject(ctx, "DRY"); err != nil || sum.TotalTasks != 2 {
+		t.Fatalf("after force: total=%d err=%v", sum.TotalTasks, err)
+	}
+
+	// Dry run into an empty DB: nothing replaced, nothing created.
+	conn2, err := db.Open(filepath.Join(t.TempDir(), "q.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	s2 := NewLocal(conn2)
+	res, err = s2.ImportProject(ctx, exp, ImportOptions{DryRun: true})
+	if err != nil || len(res.Replaced) != 0 || res.RequiresForce || res.Imported.Tasks != 2 {
+		t.Fatalf("fresh dry run = %+v, %v", res, err)
+	}
+	if _, err := s2.GetProject(ctx, "DRY"); appCode(err) != model.ErrCodeNotFound {
+		t.Fatalf("fresh dry run created the project: %v", err)
+	}
+}

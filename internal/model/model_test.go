@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -84,6 +85,21 @@ func TestNormalizeProjectKeyAndSlugify(t *testing.T) {
 		if _, err := NormalizeProjectKey(bad); ExitCodeFor(err) != ExitValidation {
 			t.Fatalf("expected validation error for project key %q, got %v", bad, err)
 		}
+	}
+
+	// Separators get a hint with the stripped key.
+	for raw, want := range map[string]string{"LOW_TEMP": "LOWTEMP", "low-temp": "LOWTEMP", "my proj": "MYPROJ"} {
+		_, err := NormalizeProjectKey(raw)
+		var appErr *AppError
+		if !errors.As(err, &appErr) || !strings.Contains(appErr.Hint, "Try "+want) {
+			t.Fatalf("key %q: expected hint suggesting %s, got %v", raw, want, err)
+		}
+	}
+	// No suggestion when stripping still leaves an invalid key.
+	if _, err := NormalizeProjectKey("A_1234567890"); err == nil {
+		t.Fatal("expected error")
+	} else if strings.Contains(err.(*AppError).Hint, "Try ") {
+		t.Fatalf("unexpected suggestion: %v", err.(*AppError).Hint)
 	}
 
 	cases := map[string]string{

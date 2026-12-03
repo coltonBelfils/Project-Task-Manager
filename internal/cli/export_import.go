@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,7 +104,7 @@ With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 
 func (a *App) newImportCmd() *cobra.Command {
 	var dir, rootPath string
-	var force bool
+	var force, dryRun bool
 	var rf remoteFlags
 
 	cmd := &cobra.Command{
@@ -111,8 +112,11 @@ func (a *App) newImportCmd() *cobra.Command {
 		Short: "Import a project from a .ptm/ JSONL export directory",
 		Long: `Recreates a project from a .ptm/ export directory, preserving task keys and all
 relationships. Refuses to overwrite an existing project with the same key or slug unless --force is passed.
+--force deletes the existing project (tasks, notes, comments, activity) and reports what it removed.
+--dry-run validates the whole import and reports what it would create and delete, without writing.
 With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 		Example: `  ptm import
+  ptm import --dir .ptm --force --dry-run
   ptm import --dir .ptm --force
   ptm import --dir .ptm --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
@@ -135,13 +139,13 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				remoteURL = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
 			}
 
-			var proj model.Project
+			var res model.ImportResult
 			if remoteURL != "" {
 				tok, err := remoteToken(rf.tokenFile)
 				if err != nil {
 					return err
 				}
-				proj, err = pushRemoteImport(cmd.Context(), remoteURL, tok, exp, force, rootPtr)
+				res, err = pushRemoteImport(cmd.Context(), remoteURL, tok, exp, force, dryRun, rootPtr)
 				if err != nil {
 					return err
 				}
@@ -150,8 +154,9 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				if err != nil {
 					return err
 				}
-				proj, err = st.ImportProject(cmd.Context(), exp, store.ImportOptions{
+				res, err = st.ImportProject(cmd.Context(), exp, store.ImportOptions{
 					Force:    force,
+					DryRun:   dryRun,
 					RootPath: rootPtr,
 				})
 				if err != nil {
@@ -160,19 +165,20 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 			}
 
 			if a.JSONOutput {
-				return a.printJSON(proj)
+				return a.printJSON(res)
 			}
 			if a.Quiet {
-				fmt.Fprintln(a.Out, proj.Key)
+				fmt.Fprintln(a.Out, res.Key)
 				return nil
 			}
-			fmt.Fprintf(a.Out, "Imported %s (%s) from %s (%d tasks)\n", proj.Key, proj.Name, dir, len(exp.Tasks))
+			printImportResult(a.Out, res, dir)
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&dir, "dir", ".ptm", "Input directory containing JSONL export")
-	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing project if key or slug already exists")
+	cmd.Flags().BoolVar(&force, "force", false, "Delete and replace an existing project with the same key or slug")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and report what would be created and deleted, without writing")
 	cmd.Flags().StringVar(&rootPath, "path", "", "Override imported project root_path (pass \"\" to clear)")
 	cmd.Flags().StringVar(&rf.url, "remote", "", "Import into a hosted ptm server at this base URL (default $PTM_REMOTE_URL)")
 	cmd.Flags().StringVar(&rf.tokenFile, "token-file", "", "File holding API token for --remote (default $PTM_REMOTE_TOKEN, then $PTM_REMOTE_TOKEN_FILE)")
@@ -194,28 +200,65 @@ func fetchRemoteExport(ctx context.Context, baseURL, token, project string) (mod
 	return exp, nil
 }
 
-func pushRemoteImport(ctx context.Context, baseURL, token string, exp model.ProjectExport, force bool, rootPath *string) (model.Project, error) {
-	u := strings.TrimRight(baseURL, "/") + "/v1/projects/import"
+func printImportResult(w io.Writer, res model.ImportResult, dir string) {
+	c := res.Imported
+	verb := "Imported"
+	if res.DryRun {
+		verb = "Dry run: would import"
+	}
+	fmt.Fprintf(w, "%s %s (%s) from %s (%d tasks, %d dependencies, %d references, %d comments, %d notes)\n",
+		verb, res.Key, res.Name, dir, c.Tasks, c.Dependencies, c.References, c.Comments, c.Notes)
+	for _, rp := range res.Replaced {
+		rc := rp.Counts
+		what := "Deleted"
+		if res.DryRun {
+			what = "Would delete"
+		}
+		fmt.Fprintf(w, "%s existing project %s (%s): %d tasks, %d dependencies, %d references, %d comments, %d notes, %d activity entries\n",
+			what, rp.Key, rp.Name, rc.Tasks, rc.Dependencies, rc.References, rc.Comments, rc.Notes, rc.Activity)
+	}
+	if res.RequiresForce {
+		fmt.Fprintln(w, "The existing project blocks this import: pass --force to replace it.")
+	}
+	if res.DryRun {
+		fmt.Fprintln(w, "Nothing was written.")
+	}
+}
+
+func pushRemoteImport(ctx context.Context, baseURL, token string, exp model.ProjectExport, force, dryRun bool, rootPath *string) (model.ImportResult, error) {
+	// Dry runs use their own endpoint so a server that predates them answers 404 instead of
+	// ignoring an unknown field and importing for real.
+	path := "/v1/projects/import"
+	if dryRun {
+		path = "/v1/projects/import/preview"
+	}
+	u := strings.TrimRight(baseURL, "/") + path
 	payload, err := json.Marshal(map[string]any{
 		"export":    exp,
 		"force":     force,
 		"root_path": rootPath,
 	})
 	if err != nil {
-		return model.Project{}, err
+		return model.ImportResult{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
 	if err != nil {
-		return model.Project{}, err
+		return model.ImportResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	var proj model.Project
-	if err := doRemoteJSON(req, &proj); err != nil {
-		return model.Project{}, err
+	var res model.ImportResult
+	if err := doRemoteJSON(req, &res); err != nil {
+		if dryRun && isAppCode(err, model.ErrCodeNotFound) {
+			return model.ImportResult{}, model.NewAppError(model.ErrCodeValidation, "the remote server does not support import --dry-run", "Upgrade the server; nothing was imported.")
+		}
+		return model.ImportResult{}, err
 	}
-	return proj, nil
+	if dryRun && !res.DryRun {
+		return model.ImportResult{}, model.NewAppError(model.ErrCodeGeneral, "the remote server did not confirm a dry run", "Check the project on the server before retrying.")
+	}
+	return res, nil
 }
 
 func doRemoteJSON(req *http.Request, out any) error {
@@ -248,4 +291,9 @@ func doRemoteJSON(req *http.Request, out any) error {
 		return json.Unmarshal(env.Data, out)
 	}
 	return nil
+}
+
+func isAppCode(err error, code string) bool {
+	var appErr *model.AppError
+	return errors.As(err, &appErr) && appErr.Code == code
 }

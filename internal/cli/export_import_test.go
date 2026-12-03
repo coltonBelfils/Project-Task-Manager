@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -47,10 +48,45 @@ func TestCLIExportImportLocalAndRemote(t *testing.T) {
 		t.Fatalf("expected ExitConflict without --force, got %d (%s)", code, raw)
 	}
 
-	// Re-import with --force succeeds.
+	decodeImport := func(label string, data json.RawMessage) model.ImportResult {
+		t.Helper()
+		var res model.ImportResult
+		if err := json.Unmarshal(data, &res); err != nil {
+			t.Fatalf("%s: decode: %v", label, err)
+		}
+		return res
+	}
+
+	// --dry-run without --force previews the conflict instead of failing, and writes nothing.
+	code, _, raw = runCLI(t, dstDB, "--json", "-p", "EXC", "add", "Only in dst")
+	if code != model.ExitOK {
+		t.Fatalf("add in dst: %s", raw)
+	}
+	code, env, raw = runCLI(t, dstDB, "--json", "import", "--dir", expDir, "--dry-run")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("import --dry-run failed: code=%d raw=%s", code, raw)
+	}
+	dry := decodeImport("dry run", env.Data)
+	if !dry.DryRun || !dry.RequiresForce || len(dry.Replaced) != 1 || dry.Replaced[0].Counts.Tasks != 2 || dry.Imported.Tasks != 1 {
+		t.Fatalf("dry run result: %s", raw)
+	}
+	code, _, raw = runCLI(t, dstDB, "--json", "-p", "EXC", "show", "EXC-2")
+	if code != model.ExitOK {
+		t.Fatalf("dry run deleted EXC-2: %s", raw)
+	}
+	code, _, out := runCLI(t, dstDB, "import", "--dir", expDir, "--force", "--dry-run")
+	if code != model.ExitOK || !bytes.Contains([]byte(out), []byte("Would delete existing project EXC")) || !bytes.Contains([]byte(out), []byte("Nothing was written.")) {
+		t.Fatalf("human dry run output: %s", out)
+	}
+
+	// Re-import with --force succeeds and reports what it removed.
 	code, env, raw = runCLI(t, dstDB, "--json", "import", "--dir", expDir, "--force", "--path", "")
 	if code != model.ExitOK || !env.OK {
 		t.Fatalf("import --force failed: code=%d raw=%s", code, raw)
+	}
+	forced := decodeImport("force", env.Data)
+	if forced.DryRun || forced.Key != "EXC" || len(forced.Replaced) != 1 || forced.Replaced[0].Counts.Tasks != 2 {
+		t.Fatalf("force result: %s", raw)
 	}
 
 	// Re-export from dstDB and verify identical bytes.
@@ -88,6 +124,19 @@ func TestCLIExportImportLocalAndRemote(t *testing.T) {
 	ts := httptest.NewServer(remApp.Handler())
 	defer ts.Close()
 	t.Setenv("PTM_REMOTE_TOKEN", adminTok)
+
+	// Remote dry run into an empty server reports the import and creates nothing.
+	code, env, raw = runCLI(t, filepath.Join(t.TempDir(), "unused.db"), "--json", "import", "--dir", expDir, "--remote", ts.URL, "--dry-run")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("remote dry run failed: code=%d raw=%s", code, raw)
+	}
+	if res := decodeImport("remote dry run", env.Data); !res.DryRun || res.Imported.Tasks != 1 || len(res.Replaced) != 0 {
+		t.Fatalf("remote dry run result: %s", raw)
+	}
+	code, _, raw = runCLI(t, filepath.Join(t.TempDir(), "unused.db"), "--json", "-p", "EXC", "export", "--dir", filepath.Join(t.TempDir(), "x"), "--remote", ts.URL)
+	if code == model.ExitOK {
+		t.Fatalf("remote dry run created the project: %s", raw)
+	}
 
 	code, env, raw = runCLI(t, filepath.Join(t.TempDir(), "unused.db"), "--json", "import", "--dir", expDir, "--remote", ts.URL)
 	if code != model.ExitOK || !env.OK {

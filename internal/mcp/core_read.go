@@ -345,7 +345,7 @@ func (s *Server) registerCoreReadTools() {
 		InputSchema: objSchema(map[string]any{
 			"action":           strProp("list (default), create or update.", "list", "create", "update"),
 			"project":          strProp("Project key or slug to update."),
-			"key":              strProp("Short uppercase key for a new project (e.g. LOW)."),
+			"key":              strProp("Key for a new project: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP)."),
 			"name":             strProp("Project name."),
 			"slug":             strProp("URL-safe slug."),
 			"description":      strProp("Project description."),

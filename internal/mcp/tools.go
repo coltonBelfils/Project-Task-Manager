@@ -872,7 +872,7 @@ func (s *Server) registerProjectTools() {
 		Name:        "ptm_project_create",
 		Description: "Register a new project with a unique uppercase key and optional root_path for cwd auto-detection.",
 		InputSchema: objSchema(map[string]any{
-			"key":         strProp("Short uppercase project key (2-10 alphanumeric chars, e.g. LOW)."),
+			"key":         strProp("Uppercase project key: 2-10 letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP)."),
 			"name":        strProp("Human-readable project name."),
 			"slug":        strProp("Optional URL/CLI slug (derived from name if omitted)."),
 			"description": strProp("Optional project description."),

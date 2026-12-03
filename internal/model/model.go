@@ -218,15 +218,23 @@ const (
 
 var ProjectKeyRegex = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
 
+// ProjectKeyRule describes valid project keys for help text and errors.
+const ProjectKeyRule = "Project keys are 2-10 characters: an uppercase letter, then uppercase letters or digits (e.g. LOW, PTM, LOWTEMP). No hyphens, underscores or spaces: task keys are KEY-N."
+
 // NormalizeProjectKey uppercases and validates a project key.
 func NormalizeProjectKey(raw string) (string, error) {
 	k := strings.ToUpper(strings.TrimSpace(raw))
 	if !ProjectKeyRegex.MatchString(k) {
-		return "", NewAppError(
-			ErrCodeValidation,
-			fmt.Sprintf("invalid project key %q", raw),
-			"Project key must be 2-10 uppercase alphanumeric characters starting with a letter (e.g. LOW, PTM).",
-		)
+		hint := ProjectKeyRule
+		if stripped := strings.Map(func(r rune) rune {
+			if r == '-' || r == '_' || r == ' ' || r == '.' {
+				return -1
+			}
+			return r
+		}, k); stripped != k && ProjectKeyRegex.MatchString(stripped) {
+			hint += fmt.Sprintf(" Try %s.", stripped)
+		}
+		return "", NewAppError(ErrCodeValidation, fmt.Sprintf("invalid project key %q", raw), hint)
 	}
 	return k, nil
 }

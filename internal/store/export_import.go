@@ -20,7 +20,14 @@ import (
 type ImportOptions struct {
 	Force    bool
 	RootPath *string
+	// DryRun runs the whole import (validation included) and then rolls it back, reporting
+	// what would be created and replaced. A dry run without Force reports a conflict through
+	// ImportResult.RequiresForce instead of failing.
+	DryRun bool
 }
+
+// errImportDryRun rolls back a dry-run import transaction.
+var errImportDryRun = errors.New("import dry run")
 
 // ExportProject snapshots one owned project (all tasks including rolled-up ones, dependencies,
 // references, comments, and notes) into a deterministic, key-based structure.
@@ -210,15 +217,26 @@ func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.Pro
 }
 
 // ImportProject recreates an exported project for the Store's principal, keeping task keys
-// and refusing to overwrite an existing project unless opts.Force is true.
-func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts ImportOptions) (model.Project, error) {
+// and refusing to overwrite an existing project unless opts.Force is true. The result counts
+// what was imported and what any replaced project held.
+func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts ImportOptions) (model.ImportResult, error) {
+	res := model.ImportResult{
+		DryRun: opts.DryRun,
+		Imported: model.ImportCounts{
+			Tasks:        len(exp.Tasks),
+			Dependencies: len(exp.Dependencies),
+			References:   len(exp.References),
+			Comments:     len(exp.Comments),
+			Notes:        len(exp.Notes),
+		},
+	}
 	key, err := model.NormalizeProjectKey(exp.Project.Key)
 	if err != nil {
-		return model.Project{}, err
+		return model.ImportResult{}, err
 	}
 	name := strings.TrimSpace(exp.Project.Name)
 	if name == "" {
-		return model.Project{}, model.NewAppError(model.ErrCodeValidation, "export project name is required", "")
+		return model.ImportResult{}, model.NewAppError(model.ErrCodeValidation, "export project name is required", "")
 	}
 	slug := strings.TrimSpace(exp.Project.Slug)
 	if slug == "" {
@@ -238,7 +256,6 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 		}
 	}
 
-	var outProj model.Project
 	err = s.withTx(ctx, func(tx *Tx) error {
 		// Check for existing project owned by this user with matching key or slug.
 		rows, err := tx.QueryContext(ctx, `
@@ -267,11 +284,20 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 		_ = rows.Close()
 
 		if len(existingIDs) > 0 {
-			if !opts.Force {
+			for _, id := range existingIDs {
+				rp, err := countProjectContentsTx(ctx, tx, id)
+				if err != nil {
+					return err
+				}
+				res.Replaced = append(res.Replaced, rp)
+			}
+			if !opts.Force && opts.DryRun {
+				res.RequiresForce = true
+			} else if !opts.Force {
 				return model.NewAppError(
 					model.ErrCodeConflict,
-					fmt.Sprintf("project %s already exists", strings.Join(existingKeys, ", ")),
-					"Pass --force to overwrite the existing project.",
+					fmt.Sprintf("project %s already exists (%s)", strings.Join(existingKeys, ", "), describeReplaced(res.Replaced)),
+					"Pass --force to delete and replace it, or --dry-run to preview the import first.",
 				)
 			}
 			for _, id := range existingIDs {
@@ -307,7 +333,7 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 		if rootPath != "" {
 			rootArg = rootPath
 		}
-		res, err := tx.ExecContext(ctx, `
+		insRes, err := tx.ExecContext(ctx, `
 			INSERT INTO projects(owner_id, key, slug, name, description, root_path, next_task_num, archived, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, tx.userID, key, slug, name, exp.Project.Description, rootArg, nextTaskNum, archived, createdAt, updatedAt)
@@ -317,7 +343,7 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			}
 			return err
 		}
-		projID, _ := res.LastInsertId()
+		projID, _ := insRes.LastInsertId()
 
 		keyToID := make(map[string]int64, len(exp.Tasks))
 		for _, t := range exp.Tasks {
@@ -521,10 +547,55 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 		if err != nil {
 			return err
 		}
-		outProj = p
+		res.Project = p
+		if opts.DryRun {
+			return errImportDryRun
+		}
 		return nil
 	})
-	return outProj, err
+	if errors.Is(err, errImportDryRun) {
+		err = nil
+	}
+	if err != nil {
+		return model.ImportResult{}, err
+	}
+	return res, nil
+}
+
+// describeReplaced summarizes replaced projects for messages, e.g. "665 tasks, 12 notes, 3 comments".
+func describeReplaced(rps []model.ReplacedProject) string {
+	var c model.ImportCounts
+	for _, rp := range rps {
+		c.Tasks += rp.Counts.Tasks
+		c.Notes += rp.Counts.Notes
+		c.Comments += rp.Counts.Comments
+	}
+	return fmt.Sprintf("%d tasks, %d notes, %d comments", c.Tasks, c.Notes, c.Comments)
+}
+
+// countProjectContentsTx counts what deleting a project would remove.
+func countProjectContentsTx(ctx context.Context, tx *Tx, projectID int64) (model.ReplacedProject, error) {
+	var rp model.ReplacedProject
+	if err := tx.QueryRowContext(ctx, `SELECT key, slug, name FROM projects WHERE id = ?`, projectID).Scan(&rp.Key, &rp.Slug, &rp.Name); err != nil {
+		return rp, err
+	}
+	queries := []struct {
+		dst *int
+		sql string
+	}{
+		{&rp.Counts.Tasks, `SELECT COUNT(*) FROM tasks WHERE project_id = ?`},
+		{&rp.Counts.Dependencies, `SELECT COUNT(*) FROM task_dependencies d JOIN tasks t ON t.id = d.task_id WHERE t.project_id = ?`},
+		{&rp.Counts.References, `SELECT COUNT(*) FROM task_references r JOIN tasks t ON t.id = r.from_task_id WHERE t.project_id = ?`},
+		{&rp.Counts.Comments, `SELECT COUNT(*) FROM task_comments c JOIN tasks t ON t.id = c.task_id WHERE t.project_id = ?`},
+		{&rp.Counts.Notes, `SELECT COUNT(*) FROM notes WHERE project_id = ?`},
+		{&rp.Counts.Activity, `SELECT COUNT(*) FROM activity_log WHERE project_id = ?`},
+	}
+	for _, q := range queries {
+		if err := tx.QueryRowContext(ctx, q.sql, projectID).Scan(q.dst); err != nil {
+			return rp, err
+		}
+	}
+	return rp, nil
 }
 
 func nonEmptyOr(s, fallback string) string {

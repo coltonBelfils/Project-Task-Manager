@@ -193,6 +193,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(false, a.serveRevokeToken))
 	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
 	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
+	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
 	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
 	// Restore swaps the database file, so it takes the locks it needs itself.
 	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
@@ -312,15 +313,16 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := store.ForUser(a.conn, user.ID)
-	proj, err := st.ImportProject(r.Context(), body.Export, store.ImportOptions{
+	res, err := st.ImportProject(r.Context(), body.Export, store.ImportOptions{
 		Force:    body.Force,
 		RootPath: body.RootPath,
+		DryRun:   strings.HasSuffix(r.URL.Path, "/preview"),
 	})
 	if err != nil {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, proj)
+	writeData(w, http.StatusOK, res)
 }
 
 func isCode(err error, code string) bool {

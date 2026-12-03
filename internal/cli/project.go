@@ -31,7 +31,7 @@ func (a *App) newProjectCreateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "create <name>",
 		Short: "Register a new project",
-		Long:  "Creates a new project with a unique uppercase key (e.g. LOW) and optional filesystem root path for cwd auto-detection.",
+		Long:  "Creates a new project with a unique uppercase key (e.g. LOW) and optional filesystem root path for cwd auto-detection.\n\n" + model.ProjectKeyRule,
 		Example: `  ptm project create "Lowlight" --key LOW --path ~/Developer/Lowlight
   ptm project create "Todo Manager" --key PTM --path .`,
 		Args: cobra.ExactArgs(1),
@@ -71,7 +71,7 @@ func (a *App) newProjectCreateCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&key, "key", "k", "", "Short uppercase key (2-10 chars, e.g. LOW) (required)")
+	cmd.Flags().StringVarP(&key, "key", "k", "", "Uppercase key: 2-10 letters/digits starting with a letter, no - or _ (e.g. LOW) (required)")
 	cmd.Flags().StringVar(&slug, "slug", "", "URL/CLI slug (derived from name if omitted)")
 	cmd.Flags().StringVar(&desc, "desc", "", "Project description")
 	cmd.Flags().StringVar(&path, "path", "", "Filesystem root path for automatic cwd project detection")

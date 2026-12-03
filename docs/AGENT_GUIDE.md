@@ -158,8 +158,13 @@ ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm
 ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
 ptm setup codex                         # install skill, MCP config, AGENTS.md
 ptm export                              # snapshot project to deterministic .ptm/ JSONL files
+ptm import --force --dry-run            # preview: what would be created and deleted, writes nothing
 ptm import --force                      # recreate project from .ptm/ (local or --remote URL)
 ```
+
+Project keys are 2-10 characters: an uppercase letter, then uppercase letters or digits (`LOW`, `LOWTEMP`). Hyphens, underscores and spaces are rejected because task keys are `KEY-N`.
+
+`ptm import --force` deletes the existing project with the same key or slug (tasks, notes, comments, activity) before importing. Run it with `--dry-run` first: the report (`imported`, `replaced[].counts`, `requires_force`) shows what would be created and deleted, and nothing is written. The real import returns the same report, so you can confirm what it removed.
 
 Exit codes:
 - `0` ok

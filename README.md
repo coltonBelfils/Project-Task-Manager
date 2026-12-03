@@ -84,6 +84,7 @@ claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authoriz
 
 ```sh
 # Register a project and bind it to its repo path for cwd auto-detection
+# (keys: 2-10 uppercase letters/digits starting with a letter; no - or _, since task keys are KEY-N)
 ptm project create "Lowlight" --key LOW --path ~/Developer/Lowlight
 
 # Add a user decision and dependent atomic agent tasks
@@ -119,6 +120,7 @@ ptm note list
 # Portable JSONL backup / migration between local and hosted databases
 ptm export                              # writes .ptm/ (project.json + sorted *.jsonl)
 ptm import --dir .ptm                   # recreates project keeping keys (--force to overwrite)
+ptm import --force --dry-run            # preview what --force would create and delete; writes nothing
 
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open

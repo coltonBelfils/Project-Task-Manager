@@ -93,3 +93,32 @@ type ExportNote struct {
 	CreatedAt  string   `json:"created_at"`
 	UpdatedAt  string   `json:"updated_at"`
 }
+
+// ImportCounts counts the rows an import writes or a forced import removes.
+type ImportCounts struct {
+	Tasks        int `json:"tasks"`
+	Dependencies int `json:"dependencies"`
+	References   int `json:"references"`
+	Comments     int `json:"comments"`
+	Notes        int `json:"notes"`
+	Activity     int `json:"activity,omitempty"`
+}
+
+// ReplacedProject describes an existing project that a forced import deleted (or, in a dry
+// run, would delete).
+type ReplacedProject struct {
+	Key    string       `json:"key"`
+	Slug   string       `json:"slug"`
+	Name   string       `json:"name"`
+	Counts ImportCounts `json:"counts"`
+}
+
+// ImportResult reports an import. The project's fields are inlined so clients that expect a
+// bare Project keep working.
+type ImportResult struct {
+	Project
+	DryRun        bool              `json:"dry_run"`
+	RequiresForce bool              `json:"requires_force,omitempty"`
+	Imported      ImportCounts      `json:"imported"`
+	Replaced      []ReplacedProject `json:"replaced,omitempty"`
+}

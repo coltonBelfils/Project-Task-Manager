@@ -86,7 +86,7 @@ func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (e
 	// Serialize writes cleanly within a single process while WAL handles cross-process readers/writers.
 	conn.SetMaxOpenConns(1)
 
-	if err := conn.Ping(); err != nil {
+	if err := pingWithBusyRetry(conn, 5*time.Second); err != nil {
 		_ = conn.Close()
 		if dirPermErr != nil {
 			return nil, fmt.Errorf("cannot access db %s: %w (sqlite: %w)", dbPath, dirPermErr, err)
@@ -121,6 +121,30 @@ func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (e
 	}
 
 	return conn, nil
+}
+
+// pingWithBusyRetry opens the first connection, retrying while SQLite reports BUSY. The DSN's
+// journal_mode pragma has to upgrade a shared lock to an exclusive one on a database that is
+// not yet in WAL mode; when another process is doing the same, SQLite returns SQLITE_BUSY at
+// once instead of calling the busy handler (it would deadlock), so busy_timeout does not help.
+func pingWithBusyRetry(conn *sql.DB, limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	delay := 5 * time.Millisecond
+	for {
+		err := conn.Ping()
+		if err == nil || !isBusyErr(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(delay)
+		if delay < 200*time.Millisecond {
+			delay *= 2
+		}
+	}
+}
+
+func isBusyErr(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 func ensureDBDir(dir string, perm os.FileMode) (permErr error, err error) {
@@ -373,8 +397,14 @@ func backupBeforeMigrate(conn *sql.DB, dbPath string, oldVersion int) error {
 	}
 
 	backupPath := fmt.Sprintf("%s.bak-v%d", cleanPath, oldVersion)
-	tmpPath := backupPath + ".tmp"
-	_ = os.Remove(tmpPath)
+	// A unique temp file per process: concurrent first opens of an old database would
+	// otherwise VACUUM INTO the same path and fail. VACUUM INTO accepts an empty file.
+	tmpFile, err := os.CreateTemp(filepath.Dir(cleanPath), filepath.Base(backupPath)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("backup database before migration: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
 
 	escaped := strings.ReplaceAll(tmpPath, "'", "''")
 	if _, err := conn.Exec(fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {

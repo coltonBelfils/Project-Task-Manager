@@ -702,6 +702,12 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 					return expectation{exitCode: model.ExitOK, deleted: true}
 				case "agent_composite_open_children", "agent_composite_with_user_child":
 					return fail(model.ExitGuardrail, model.ErrCodeGuardrailComposite)
+				case "agent_todo_ready", "agent_done", "agent_cancelled":
+					// These fixture tasks have open dependents: agents need --force (PTM-78).
+					if actor != "user" {
+						return fail(model.ExitConflict, model.ErrCodeConflict)
+					}
+					return expectation{exitCode: model.ExitOK, deleted: true}
 				default:
 					return expectation{exitCode: model.ExitOK, deleted: true}
 				}
@@ -715,6 +721,12 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 				case "user_todo_decision", "user_todo_stale", "user_done", "agent_composite_with_user_child":
 					if actor != "user" {
 						return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
+					}
+					return expectation{exitCode: model.ExitOK, deleted: true}
+				case "agent_todo_ready", "agent_done", "agent_cancelled", "agent_composite_open_children":
+					// Open dependents on the task or its subtree: agents need --force (PTM-78).
+					if actor != "user" {
+						return fail(model.ExitConflict, model.ErrCodeConflict)
 					}
 					return expectation{exitCode: model.ExitOK, deleted: true}
 				default:

@@ -310,10 +310,10 @@ func TestTrivialAndEasyStoreFixes(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "PTM", parent.Key, "nope", false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
 		t.Fatalf("expected guardrail on CancelTask parent with user child, got %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "PTM", uTask.Key, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+	if _, _, err := s.DeleteTask(ctx, "PTM", uTask.Key, false, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
 		t.Fatalf("expected guardrail on DeleteTask user task, got %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "PTM", parent.Key, true, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
+	if _, _, err := s.DeleteTask(ctx, "PTM", parent.Key, true, false, model.OwnerAgent, ""); model.ExitCodeFor(err) != model.ExitGuardrail {
 		t.Fatalf("expected guardrail on DeleteTask cascade with user child, got %v", err)
 	}
 
@@ -323,7 +323,7 @@ func TestTrivialAndEasyStoreFixes(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "PTM", canChild.Key, "obsolete", false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
-	delKey, _, err := s.DeleteTask(ctx, "PTM", canParent.Key, false, model.OwnerAgent, "")
+	delKey, _, err := s.DeleteTask(ctx, "PTM", canParent.Key, false, false, model.OwnerAgent, "")
 	if err != nil || delKey != canParent.Key {
 		t.Fatalf("expected DeleteTask to succeed with only cancelled child, got key=%q err=%v", delKey, err)
 	}

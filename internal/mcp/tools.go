@@ -1425,6 +1425,7 @@ func (s *Server) registerTaskMutationTools() {
 		InputSchema: objSchema(map[string]any{
 			"task":    strProp("Task key to delete."),
 			"cascade": boolProp("Delete task along with all child subtasks."),
+			"force":   boolProp("Delete even if open tasks depend on it (they lose the dependency). Prefer action cancel."),
 			"project": projectProp(),
 			"cwd":     cwdProp(),
 		}, "task"),
@@ -1433,6 +1434,7 @@ func (s *Server) registerTaskMutationTools() {
 		var in struct {
 			Task    string `json:"task"`
 			Cascade bool   `json:"cascade"`
+			Force   bool   `json:"force"`
 			Project string `json:"project"`
 			CWD     string `json:"cwd"`
 		}
@@ -1440,7 +1442,7 @@ func (s *Server) registerTaskMutationTools() {
 			return nil, err
 		}
 		ctx, rec := store.WithEffects(ctx)
-		deletedKey, impacted, err := s.store.DeleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Cascade, s.opts.ActorRole, s.opts.ActorName)
+		deletedKey, impacted, err := s.store.DeleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Cascade, in.Force, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
 		}

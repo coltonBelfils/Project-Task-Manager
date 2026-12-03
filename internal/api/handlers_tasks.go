@@ -196,8 +196,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	role, name := actorFromRequest(r)
-	deletedKey, impacted, err := s.store.DeleteTask(r.Context(), "", key, cascade, role, name)
+	deletedKey, impacted, err := s.store.DeleteTask(r.Context(), "", key, cascade, force, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return

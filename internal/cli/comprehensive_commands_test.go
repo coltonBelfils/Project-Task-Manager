@@ -472,7 +472,8 @@ func TestComprehensiveLifecycleAndCommentCommands(t *testing.T) {
 	delChild := addTask("Delete child", "--parent", delParent.Key)
 	delDep := addTask("Depends on deleted", "--depends-on", delChild.Key)
 	env.expectError(model.ExitGuardrail, model.ErrCodeGuardrailComposite, "--json", "delete", delParent.Key)
-	delHuman := env.mustRun("rm", delParent.Key, "--cascade")
+	env.expectError(model.ExitConflict, model.ErrCodeConflict, "--json", "rm", delParent.Key, "--cascade")
+	delHuman := env.mustRun("rm", delParent.Key, "--cascade", "--force")
 	if !strings.Contains(delHuman, "Deleted "+delParent.Key) || !strings.Contains(delHuman, delDep.Key) {
 		t.Fatalf("unexpected human rm --cascade output: %q", delHuman)
 	}

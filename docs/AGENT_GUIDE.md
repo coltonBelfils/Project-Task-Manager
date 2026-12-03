@@ -58,7 +58,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 | `ptm_update` | Change tasks: fields, `parent`, deps, refs, `action` (block/unblock/cancel/reopen), `flag_stale`/`clear_stale`, `comment`; `items` for many |
 | `ptm_resolve` | Record the user's answer (`by_user: true`) |
 | `ptm_note` | Project memory that is not a task |
-| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work) |
+| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency |
 | `ptm_project` | List, create or update projects |
 | `ptm_audit` | Health check: lint findings and recent activity |
 | `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all` |

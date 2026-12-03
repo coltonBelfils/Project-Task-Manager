@@ -913,7 +913,7 @@ func (a *App) newReopenCmd() *cobra.Command {
 }
 
 func (a *App) newDeleteCmd() *cobra.Command {
-	var cascade bool
+	var cascade, force bool
 	cmd := &cobra.Command{
 		Use:     "delete <id>",
 		Aliases: []string{"rm"},
@@ -928,7 +928,7 @@ func (a *App) newDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			deletedKey, impacted, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, role, name)
+			deletedKey, impacted, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, force, role, name)
 			if err != nil {
 				return err
 			}
@@ -955,6 +955,7 @@ func (a *App) newDeleteCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&cascade, "cascade", false, "Delete task along with all child subtasks")
+	cmd.Flags().BoolVar(&force, "force", false, "Delete even if open tasks depend on it (required for agents; they lose the dependency)")
 	return cmd
 }
 

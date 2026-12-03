@@ -29,9 +29,21 @@ func TestDeleteWarnsAboutDependents(t *testing.T) {
 	runCLI(t, dbPath, "project", "create", "D", "--key", "DL")
 	runCLI(t, dbPath, "-p", "DL", "add", "Pre")
 	runCLI(t, dbPath, "-p", "DL", "add", "Post", "--depends-on", "DL-1")
+	// PTM-78: as an agent, refused (exit 4, CONFLICT naming DL-2) without --force.
 	code, env, raw := runCLI(t, dbPath, "--json", "-p", "DL", "delete", "DL-1")
+	if code != model.ExitConflict || env.Error == nil || env.Error.Code != model.ErrCodeConflict || !strings.Contains(env.Error.Message, "DL-2") {
+		t.Fatalf("agent delete without --force: want exit 4 CONFLICT naming DL-2, got code=%d %s", code, raw)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "DL", "delete", "DL-1", "--force")
 	if code != model.ExitOK || len(env.Warnings) != 1 || !strings.Contains(env.Warnings[0], "DL-2") {
 		t.Fatalf("want warning naming DL-2, got code=%d %s", code, raw)
+	}
+	// A user needs no --force and still gets the warning.
+	runCLI(t, dbPath, "-p", "DL", "add", "Pre2")
+	runCLI(t, dbPath, "-p", "DL", "add", "Post2", "--depends-on", "DL-3")
+	code, env, raw = runCLI(t, dbPath, "--json", "--actor", "user", "-p", "DL", "delete", "DL-3")
+	if code != model.ExitOK || len(env.Warnings) != 1 || !strings.Contains(env.Warnings[0], "DL-4") {
+		t.Fatalf("user delete: want warning naming DL-4, got code=%d %s", code, raw)
 	}
 }
 

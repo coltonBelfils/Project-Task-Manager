@@ -1909,7 +1909,10 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 // DeleteTask deletes a task (refusing if it has non-cancelled children unless cascade=true)
 // and returns the canonical task key plus the open tasks that depended on the deleted
 // subtree: their dependency edges are removed with it, so they may become ready.
-func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade bool, actorRole model.OwnerRole, actorName string) (string, []model.TaskRef, error) {
+//
+// Deleting a prerequisite drops its dependency edges, so open dependents may suddenly look
+// ready. An agent must pass force to do that; users may, and both get the dependents back.
+func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade, force bool, actorRole model.OwnerRole, actorName string) (string, []model.TaskRef, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var deletedKey string
 	var impacted []model.TaskRef
@@ -1956,6 +1959,17 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade 
 		if err != nil {
 			return err
 		}
+		if len(impacted) > 0 && actorRole != model.OwnerUser && !force {
+			keys := make([]string, 0, len(impacted))
+			for _, d := range impacted {
+				keys = append(keys, d.Key)
+			}
+			return model.NewAppError(
+				model.ErrCodeConflict,
+				fmt.Sprintf("%s has open dependents that would lose this dependency: %s", t.Key, strings.Join(keys, ", ")),
+				"Cancel it instead (they stay recorded and get flagged), remove the dependencies first, or pass --force (force: true) to delete anyway.",
+			)
+		}
 
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, t.ID); err != nil {
 			return err
@@ -1974,6 +1988,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade 
 			"key":                 t.Key,
 			"title":               t.Title,
 			"cascade":             cascade,
+			"force":               force,
 			"impacted_dependents": impactedKeys,
 		})
 	})

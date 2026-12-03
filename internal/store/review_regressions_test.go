@@ -219,7 +219,7 @@ func TestAgentCannotCancelDeleteOrReassignUserTasks(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("cancel: %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "", d.Key, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+	if _, _, err := s.DeleteTask(ctx, "", d.Key, false, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("delete: %v", err)
 	}
 	ag := agent
@@ -231,7 +231,7 @@ func TestAgentCannotCancelDeleteOrReassignUserTasks(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "", p.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("cancel subtree: %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "", p.Key, true, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+	if _, _, err := s.DeleteTask(ctx, "", p.Key, true, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("delete subtree: %v", err)
 	}
 	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, user, ""); err != nil {
@@ -243,12 +243,32 @@ func TestDeleteReportsImpactedDependents(t *testing.T) {
 	s, ctx := setupProject(t)
 	pre := add(t, s, ctx, CreateTaskInput{Title: "Pre"})
 	post := add(t, s, ctx, CreateTaskInput{Title: "Post", DependsOn: []string{pre.Key}})
-	_, impacted, err := s.DeleteTask(ctx, "", pre.Key, false, agent, "")
+	// PTM-78: an agent may not silently drop an open dependent's prerequisite.
+	if _, _, err := s.DeleteTask(ctx, "", pre.Key, false, false, agent, ""); appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), post.Key) {
+		t.Fatalf("agent delete without force: want CONFLICT naming %s, got %v", post.Key, err)
+	}
+	if got := status(t, s, ctx, pre.Key).Status; got != model.StatusTodo {
+		t.Fatalf("refused delete must leave the task, got %s", got)
+	}
+	_, impacted, err := s.DeleteTask(ctx, "", pre.Key, false, true, agent, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(impacted) != 1 || impacted[0].Key != post.Key {
 		t.Fatalf("want %s impacted, got %+v", post.Key, impacted)
+	}
+	var payload string
+	if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM activity_log WHERE action = 'task_deleted' ORDER BY id DESC LIMIT 1`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload, post.Key) || !strings.Contains(payload, `"force":true`) {
+		t.Fatalf("task_deleted payload should list the dropped dependent and force: %s", payload)
+	}
+	// A user may delete without force; they still get the dependents back.
+	pre2 := add(t, s, ctx, CreateTaskInput{Title: "Pre2"})
+	add(t, s, ctx, CreateTaskInput{Title: "Post2", DependsOn: []string{pre2.Key}})
+	if _, impacted, err := s.DeleteTask(ctx, "", pre2.Key, false, false, user, ""); err != nil || len(impacted) != 1 {
+		t.Fatalf("user delete: err=%v impacted=%+v", err, impacted)
 	}
 }
 

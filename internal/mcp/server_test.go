@@ -589,7 +589,9 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 		Deleted  string   `json:"deleted"`
 		Warnings []string `json:"warnings"`
 	}
-	mustToolJSON(t, srv, "ptm_delete", map[string]any{"cwd": projDir, "task": stepA}, &delOut)
+	// Agents need force to drop an open dependent's prerequisite (PTM-78).
+	expectToolAppError(t, srv, "ptm_delete", map[string]any{"cwd": projDir, "task": stepA}, model.ErrCodeConflict)
+	mustToolJSON(t, srv, "ptm_delete", map[string]any{"cwd": projDir, "task": stepA, "force": true}, &delOut)
 	if delOut.Deleted != stepA || len(delOut.Warnings) == 0 {
 		t.Fatalf("expected deleted %s with warning, got %+v", stepA, delOut)
 	}

@@ -49,6 +49,13 @@ export const api = {
   getUserQueue: (projKey = '') => request('GET', `/api/v1/user-queue${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getStale: (projKey = '') => request('GET', `/api/v1/stale${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   search: (q, projKey = '') => request('GET', `/api/v1/search?q=${encodeURIComponent(q)}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
+  listFeedback: (f = {}) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(f)) if (v) q.set(k, v);
+    return request('GET', `/api/v1/feedback${q.toString() ? `?${q}` : ''}`);
+  },
+  triageFeedback: (id, body) => request('PATCH', `/api/v1/feedback/${encodeURIComponent(id)}`, body),
+  promoteFeedback: (ids, project, title) => request('POST', '/api/v1/feedback/promote', { ids, project, title }),
   getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
 };
 

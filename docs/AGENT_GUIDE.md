@@ -44,7 +44,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 - **Resolutions** record what happened to a task.
 - **Notes** (`ptm_note {action: "add", title, body, tags, file_refs, pinned}`) record what is true about the project: conventions, gotchas, how to test or release, decisions that are not tied to one task. Pin the few that apply to every session. Archive a note when it stops being true.
 
-### The 14 tools
+### The 15 tools
 
 | Tool | Use it to |
 |---|---|
@@ -61,7 +61,8 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 | `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency |
 | `ptm_project` | List, create or update projects |
 | `ptm_audit` | Health check: lint findings and recent activity |
-| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all` |
+| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `all` |
+| `ptm_feedback` | Tell the ptm maintainers what would make ptm work better for you: `{category, summary, tool, suggestion}`. Stored apart from your projects; it never changes tasks |
 
 ## Planning
 
@@ -123,6 +124,7 @@ When the plan changes broadly (a stack switch, a redesign):
 - Workflow guardrails (CLI exit `5`, HTTP 422), listed below
 - `PROJECT_ARCHIVED`: archived projects are read-only (tasks, dependencies, references, comments, notes). Reads, export and the project's own metadata still work. Unarchive with `ptm_project {action: "update", project, archived: false}` (CLI: `ptm project archive KEY --unarchive`), but only if the user wants that project active again.
 - `UNAUTHORIZED`, `ACCESS_DENIED`
+- `RATE_LIMITED` (CLI exit `5`, HTTP 429): too much feedback in a short time; what you already sent is recorded
 
 **Workflow guardrails.** These refuse a write; nothing changes, and the hint says what to do:
 - `GUARDRAIL_USER_TASK`: an agent tried to start, complete, cancel, delete, block, unblock, reopen or reassign a `for: user` task, or to cancel, delete or complete a parent (with `complete_children` or `cascade`) that has a `for: user` task below it. Present it to the user; record their answer with `ptm_resolve {by_user: true}`. `by_user` defaults to false: never set it unless the user actually answered.
@@ -146,6 +148,8 @@ Not guardrails but worth knowing: done refuses a task that is already done or ca
 | `ptm_lint`, `ptm_activity` | `ptm_audit` |
 | `ptm_project_list`, `ptm_project_create`, `ptm_project_update` | `ptm_project` |
 
+**`ptm_feedback`** parameters: `category` (required: `ergonomics`, `efficiency`, `missing_capability`, `docs`, `error_message`, `bug`, `praise`, `other`), `summary` (required, at most 200 characters), `tool`, `severity` (`low`, `medium`, `high`), `details`, `suggestion`, `example`, `include_context` (default true), `project`, `cwd`. Reply: `{ok, feedback_id}`, plus `duplicate: true, count` when it was merged into an earlier report. See the `feedback` topic.
+
 **Resources:** `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, `ptm://task/{key}`.
 
 ## CLI
@@ -161,6 +165,9 @@ ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --acc
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
+ptm feedback add "ptm next is long for hooks" --category efficiency --tool ptm_next --suggestion "..."
+ptm feedback list                       # open feedback (--status all, --tool, --since 7d)
+ptm feedback promote 3 4 -p PTM         # one task from feedback 3 and 4; done task -> feedback done
 ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
 ptm prime --format antigravity          # Antigravity SessionStart hook JSON output
 ptm setup all                           # configure Antigravity, Claude Code, and Codex together
@@ -192,4 +199,24 @@ Exit codes:
 - `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token.
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
+- `ptm_feedback` works the same on a hosted server. The feedback goes to a separate database on the server, and only its admins (and you, for your own) can read it.
 - Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
+
+## Feedback
+
+`ptm_feedback` tells the ptm maintainers what would make ptm work better for agents. It is stored in a separate feedback database, apart from your projects, and never changes tasks.
+
+**When to send it:**
+- A tool cost you extra calls or tokens: you had to call it twice, or read a large reply for one field (`efficiency`).
+- A parameter, reply or workflow was awkward or surprising (`ergonomics`).
+- An error did not tell you what to do next (`error_message`).
+- You needed something ptm cannot do (`missing_capability`), the guide misled you (`docs`), or ptm misbehaved (`bug`).
+- Something worked especially well (`praise`) or none of these fit (`other`).
+
+ptm also prompts you: after a tool rejects your arguments twice in a session, and once near the end of a session (a `ptm_done` that leaves nothing in progress). Both are optional; skip them if nothing comes to mind.
+
+**How:** one call, `{category, summary, tool, severity, details, suggestion, example}`, with only `category` and `summary` required. Be concrete: name the tool, say what you tried and what you expected, and suggest the fix. Keep private task content out of `example`. Send one entry per distinct problem; an identical report within 24 hours is merged into the earlier one (`duplicate: true`). A session can send 10 and a user 50 per day (`RATE_LIMITED`).
+
+**What is attached automatically** (turn off with `include_context: false`): your client's name and version from the MCP handshake (or the HTTP User-Agent), and for your last 20 calls in this session the tool name, success or error code, duration and reply size. Arguments and reply contents are never recorded. Your user and the project you name or are in are recorded too.
+
+**Who reads it:** the person running ptm, with `ptm feedback list`. On a hosted server, admins see everyone's feedback and other users only their own.

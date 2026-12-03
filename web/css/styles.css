@@ -448,3 +448,16 @@ dialog::backdrop {
   .app-shell { grid-template-columns: 200px 1fr; }
   .inspector { position: fixed; right: 0; top: 0; bottom: 0; z-index: 50; width: min(420px, 95vw); }
 }
+
+/* Agent feedback inbox */
+.feedback-group { margin: 18px 0 8px; font-size: 14px; }
+.feedback-card { margin-bottom: 10px; border-left: 3px solid var(--border, #ccc); }
+.feedback-card.status-new { border-left-color: var(--user-color); }
+.feedback-card.status-planned { border-left-color: var(--wip-color); }
+.feedback-card.status-done { border-left-color: var(--done-color); }
+.feedback-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.feedback-field { margin-top: 6px; font-size: 13px; }
+.feedback-card details { margin-top: 6px; }
+.feedback-card pre { font-size: 11.5px; max-height: 260px; overflow: auto; }
+.feedback-promote { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.feedback-promote input { flex: 1; min-width: 200px; }

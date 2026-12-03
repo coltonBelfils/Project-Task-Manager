@@ -16,6 +16,7 @@ import (
 var coreTools = []string{
 	"ptm_next", "ptm_show", "ptm_find", "ptm_add", "ptm_ask", "ptm_start", "ptm_done",
 	"ptm_update", "ptm_resolve", "ptm_note", "ptm_delete", "ptm_project", "ptm_audit", "ptm_guide",
+	"ptm_feedback",
 }
 
 // aliasReplacement names the core tool that replaces each hidden legacy tool.

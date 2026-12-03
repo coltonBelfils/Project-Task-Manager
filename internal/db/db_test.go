@@ -291,7 +291,7 @@ func TestEnsureDBDirEdgeCasesAndSandboxSimulation(t *testing.T) {
 
 	// Also verify openDB succeeds when DB file is actually openable despite stat(dir) returning EPERM.
 	realDBPath := filepath.Join(t.TempDir(), "openable.db")
-	connFallback, err := openDB(realDBPath, JournalWAL, func(string, os.FileMode) (error, error) {
+	connFallback, err := openDB(realDBPath, JournalWAL, mainMigrations, func(string, os.FileMode) (error, error) {
 		return &os.PathError{Op: "stat", Path: filepath.Dir(realDBPath), Err: syscall.EPERM}, nil
 	})
 	if err != nil {

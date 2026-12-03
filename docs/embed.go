@@ -32,6 +32,7 @@ var GuideTopics = []string{
 	"reference",
 	"cli",
 	"remote",
+	"feedback",
 	"all",
 }
 
@@ -47,6 +48,7 @@ var guideSections = map[string]string{
 	"reference":  "## Reference",
 	"cli":        "## CLI",
 	"remote":     "## Remote",
+	"feedback":   "## Feedback",
 
 	// Older topic names.
 	"workflow":     "## Core",

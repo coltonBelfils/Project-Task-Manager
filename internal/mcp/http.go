@@ -66,6 +66,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	// The stateless transport has no initialize handshake per request; the User-Agent is the
+	// best name for the client that feedback can get.
+	if ua := strings.TrimSpace(r.UserAgent()); ua != "" {
+		s.sess.setClientIfUnknown(ua)
+	}
 
 	if body[0] == '[' {
 		var msgs []json.RawMessage

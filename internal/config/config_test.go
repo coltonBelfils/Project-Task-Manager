@@ -149,3 +149,25 @@ func TestCanonicalPathAndDetectProjectFromCWD(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveFeedbackDBPath(t *testing.T) {
+	t.Setenv(FeedbackDBEnv, "")
+	cases := map[string]string{
+		"/data/ptm/ptm.db":          "/data/ptm/ptm-feedback.db",
+		"/data/ptm/scratch.sqlite":  "/data/ptm/scratch-feedback.db",
+		"/data/ptm/noext":           "/data/ptm/noext-feedback.db",
+		"/data/ptm/ptm.db?mode=rwc": "/data/ptm/ptm-feedback.db",
+		":memory:":                  ":memory:",
+		"file:x?mode=memory":        ":memory:",
+	}
+	for in, want := range cases {
+		got, err := ResolveFeedbackDBPath(in)
+		if err != nil || got != want {
+			t.Errorf("ResolveFeedbackDBPath(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	t.Setenv(FeedbackDBEnv, "/elsewhere/fb.db")
+	if got, _ := ResolveFeedbackDBPath("/data/ptm/ptm.db"); got != "/elsewhere/fb.db" {
+		t.Errorf("env override: got %q", got)
+	}
+}

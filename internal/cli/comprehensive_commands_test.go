@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -888,7 +889,10 @@ func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	var gotPort int
 	var gotOpen bool
 	var gotStore *store.Store
-	stubServe := func(ctx context.Context, st *store.Store, host string, port int, webDir string, openBrowser bool) error {
+	stubServe := func(ctx context.Context, st *store.Store, fb feedback.Opener, host string, port int, webDir string, openBrowser bool) error {
+		if fb == nil {
+			t.Error("serve got no feedback opener")
+		}
 		gotStore = st
 		gotHost = host
 		gotPort = port
@@ -903,7 +907,7 @@ func TestComprehensiveDocsSchemaAndServeCommands(t *testing.T) {
 	if gotStore == nil || gotHost != "127.0.0.1" || gotPort != 9999 || gotWebDir != "/tmp/web" || !gotOpen {
 		t.Fatalf("serve flags not forwarded properly: host=%q port=%d webDir=%q open=%v store=%v", gotHost, gotPort, gotWebDir, gotOpen, gotStore)
 	}
-	errServe := func(context.Context, *store.Store, string, int, string, bool) error {
+	errServe := func(context.Context, *store.Store, feedback.Opener, string, int, string, bool) error {
 		return errors.New("bind failed")
 	}
 	code, _, _, _ = env.runWithServe(errServe, "--json", "serve")

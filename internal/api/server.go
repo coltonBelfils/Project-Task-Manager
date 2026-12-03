@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -31,6 +32,12 @@ type Server struct {
 	webFS       fs.FS
 	mux         *http.ServeMux
 	anyHost     bool
+	feedback    feedback.Opener
+}
+
+// SetFeedback wires the separate feedback database behind /api/v1/feedback.
+func (s *Server) SetFeedback(fb feedback.Opener) {
+	s.feedback = fb
 }
 
 // NewServer constructs an HTTP Server without starting a background listener.
@@ -94,13 +101,14 @@ func (s *Server) Broadcaster() *Broadcaster {
 }
 
 // Serve runs the HTTP server with SSE background polling and graceful SIGINT/SIGTERM shutdown.
-func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
+func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
 	var assets fs.FS = embeddedFS
 	if strings.TrimSpace(webDir) != "" {
 		assets = os.DirFS(webDir)
 	}
 
 	srv := NewServer(st, assets)
+	srv.SetFeedback(fb)
 	if !isLoopbackHost(host) {
 		srv.AllowAnyHost()
 		fmt.Fprintf(os.Stderr, "WARNING: binding to %q exposes the unauthenticated ptm API to your network.\n", host)
@@ -228,6 +236,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+
+	// Agent feedback about ptm (separate database)
+	s.mux.HandleFunc("GET /api/v1/feedback", s.handleListFeedback)
+	s.mux.HandleFunc("POST /api/v1/feedback", s.handleAddFeedback)
+	s.mux.HandleFunc("POST /api/v1/feedback/promote", s.handlePromoteFeedback)
+	s.mux.HandleFunc("GET /api/v1/feedback/{id}", s.handleGetFeedback)
+	s.mux.HandleFunc("PATCH /api/v1/feedback/{id}", s.handleTriageFeedback)
 
 	// Static Web UI + SPA fallback (and JSON 404 for unknown /api/ paths across all methods)
 	s.mux.HandleFunc("/", s.handleStatic)

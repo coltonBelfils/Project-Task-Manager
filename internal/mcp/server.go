@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"ptm/docs"
 	"ptm/internal/model"
@@ -27,6 +28,7 @@ Every session:
 Small unplanned work: ptm_done {title, resolution} logs it in one call. Multi-step work: ptm_add {tasks: [...]}.
 Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
 Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
+If ptm cost you extra calls, confused you, or lacked something you needed, send one ptm_feedback {category, summary, tool, suggestion}; it is quick and never changes your tasks.
 Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.`
 
 // Options configures an MCP stdio Server instance.
@@ -39,6 +41,9 @@ type Options struct {
 	// NoWorkingDirFallback stops project auto-detection from falling back to the server
 	// process's working directory, which means nothing to a remote client.
 	NoWorkingDirFallback bool
+	// Feedback opens the separate feedback database for ptm_feedback; nil disables the tool's
+	// storage (calls fail with a clear error).
+	Feedback FeedbackOpener
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
@@ -60,6 +65,7 @@ type Server struct {
 	hidden     []Tool
 	replacedBy map[string]string
 	writeMu    sync.Mutex
+	sess       session
 }
 
 // NewServer constructs an MCP Server backed by st and configured with opts.
@@ -216,17 +222,23 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 	case "initialize":
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
 		}
 		if len(bytes.TrimSpace(req.Params)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Params), []byte("null")) {
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				return errorResponse(id, codeInvalidParams, fmt.Sprintf("invalid initialize params: %v", err), nil)
 			}
 		}
+		negotiated := negotiateProtocolVersion(params.ProtocolVersion)
+		s.sess.setClient(params.ClientInfo.Name, params.ClientInfo.Version, negotiated)
 		return &jsonRPCResponse{
 			JSONRPC: jsonRPCVersion,
 			ID:      id,
 			Result: map[string]any{
-				"protocolVersion": negotiateProtocolVersion(params.ProtocolVersion),
+				"protocolVersion": negotiated,
 				"capabilities": map[string]any{
 					"tools":     map[string]any{"listChanged": false},
 					"resources": map[string]any{"subscribe": false, "listChanged": false},
@@ -272,13 +284,22 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		if !ok {
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
+		started := time.Now()
 		res, err := entry.handler(ctx, params.Arguments)
 		var result CallToolResult
+		rec := callRecord{Tool: params.Name, OK: err == nil}
 		if err != nil {
 			result = toolErrorResult(err)
+			rec.ErrorCode = toAppError(err).Code
 		} else {
 			result = toolSuccessResult(res)
 		}
+		rec.Ms = time.Since(started).Milliseconds()
+		for _, c := range result.Content {
+			rec.ReplyBytes += len(c.Text)
+		}
+		s.sess.record(rec)
+		s.addFeedbackNudges(ctx, params.Name, params.Arguments, rec, &result)
 		if repl, ok := s.replacedBy[params.Name]; ok {
 			result.Content = append(result.Content, ContentBlock{Type: "text",
 				Text: fmt.Sprintf("Note: %s is deprecated and hidden from tools/list; use %s instead (see ptm_guide).", params.Name, repl)})
@@ -518,6 +539,7 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 				model.ErrCodeGuardrailComposite,
 				model.ErrCodeGuardrailBlocked,
 				model.ErrCodeProjectArchived,
+				model.ErrCodeRateLimited,
 			},
 		}
 		b, err := json.MarshalIndent(schema, "", "  ")

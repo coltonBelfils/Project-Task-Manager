@@ -58,6 +58,7 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				DefaultCWD:     cwdFlag,
 				ActorRole:      role,
 				ActorName:      name,
+				Feedback:       a.ensureFeedback,
 			}
 
 			if httpAddr == "" {

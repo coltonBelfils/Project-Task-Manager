@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -19,6 +20,16 @@ import (
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
+
+// MigrationSet is an ordered set of NNN_name.sql migrations in Dir of FS. The main ptm
+// database uses the embedded set in this package; other databases (such as the separate
+// feedback database) bring their own and open with OpenSet.
+type MigrationSet struct {
+	FS  fs.FS
+	Dir string
+}
+
+var mainMigrations = MigrationSet{FS: migrationsFS, Dir: "migrations"}
 
 // Journal modes accepted by Options.JournalMode.
 const (
@@ -65,10 +76,20 @@ func OpenWithOptions(dbPath string, opts Options) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openDB(dbPath, mode, ensureDBDir)
+	return openDB(dbPath, mode, mainMigrations, ensureDBDir)
 }
 
-func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
+// OpenSet opens (or creates) a SQLite database configured like the main ptm database and
+// applies the given migration set to it instead of the main schema.
+func OpenSet(dbPath string, opts Options, set MigrationSet) (*sql.DB, error) {
+	mode, err := NormalizeJournalMode(opts.JournalMode)
+	if err != nil {
+		return nil, err
+	}
+	return openDB(dbPath, mode, set, ensureDBDir)
+}
+
+func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
 	var dirPermErr error
 	// SQLite URIs (file:...) and :memory: are not plain paths: filepath.Dir would create a
 	// bogus "file:" directory under the cwd, so leave them to SQLite.
@@ -107,7 +128,7 @@ func openDB(dbPath, journalMode string, ensureDirFn func(string, os.FileMode) (e
 	if err := applyPragmas(conn, journalMode); err != nil {
 		return fail("", err)
 	}
-	if err := migrateWithBackup(conn, dbPath, 0); err != nil {
+	if err := migrateWithBackup(conn, set, dbPath, 0); err != nil {
 		return fail("", err)
 	}
 	return conn, nil
@@ -287,12 +308,12 @@ const maxMigrationBackups = 5
 
 // Migrate runs all embedded SQL migrations that have not yet been recorded in schema_migrations.
 func Migrate(conn *sql.DB) error {
-	return migrateWithBackup(conn, "", 0)
+	return migrateWithBackup(conn, mainMigrations, "", 0)
 }
 
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
-	return migrateWithBackup(conn, "", maxVersion)
+	return migrateWithBackup(conn, mainMigrations, "", maxVersion)
 }
 
 func allowNewerSchema() bool {
@@ -301,7 +322,11 @@ func allowNewerSchema() bool {
 }
 
 func loadMigrations() ([]migrationFile, error) {
-	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	return loadMigrationSet(mainMigrations)
+}
+
+func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
+	entries, err := fs.ReadDir(set.FS, set.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("read migrations: %w", err)
 	}
@@ -316,7 +341,7 @@ func loadMigrations() ([]migrationFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid migration filename %q: %w", e.Name(), err)
 		}
-		content, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
+		content, err := fs.ReadFile(set.FS, path.Join(set.Dir, e.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("read migration %s: %w", e.Name(), err)
 		}
@@ -332,12 +357,12 @@ func loadMigrations() ([]migrationFile, error) {
 	return migrations, nil
 }
 
-func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int) error {
+func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion int) error {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
 
-	migrations, err := loadMigrations()
+	migrations, err := loadMigrationSet(set)
 	if err != nil {
 		return err
 	}

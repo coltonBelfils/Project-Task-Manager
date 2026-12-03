@@ -260,6 +260,7 @@ var textProps = map[string]bool{
 	"title": true, "name": true, "body": true, "reason": true, "resolution": true, "description": true,
 	"acceptance_criteria": true, "note": true, "tmp_id": true, "query": true, "tag": true, "slug": true,
 	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
+	"summary": true, "details": true, "suggestion": true, "example": true,
 }
 
 // genValue builds a value for one schema property. i varies task references across calls.
@@ -287,6 +288,8 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 		return []any{tg.task(i), tg.task(i + 1)}, true
 	case name == "key" && tool == "ptm_project_create":
 		return "NEWX", true
+	case name == "tool" && tool == "ptm_feedback":
+		return "ptm_add", true
 	case name == "tmp_id":
 		return fmt.Sprintf("tmp%d", i), true
 	case name == "query":
@@ -400,6 +403,11 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 		"default project VIC":   {ActorName: "attacker", DefaultProject: "VIC"},
 		"default cwd of victim": {ActorName: "attacker", DefaultCWD: f.victimRoot},
 	}
+	fb := testFeedbackOpener(t)
+	for k, o := range configs {
+		o.Feedback = fb
+		configs[k] = o
+	}
 	calls := 0
 	for cfgName, opts := range configs {
 		s := NewServer(store.ForUser(f.conn, attackerID), opts)
@@ -465,7 +473,7 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 // isolation test could pass only because every call is rejected as malformed.
 func TestIsolationGeneratorReachesRealData(t *testing.T) {
 	f := newIsolationFixture(t)
-	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true})
+	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true, Feedback: testFeedbackOpener(t)})
 	own := []target{
 		{name: "own project", project: "VIC", task: func(i int) string { return f.victimKeys[i%len(f.victimKeys)] }},
 		{name: "own cwd", cwd: f.victimRoot, task: func(i int) string { return fmt.Sprint(i%5 + 1) }},

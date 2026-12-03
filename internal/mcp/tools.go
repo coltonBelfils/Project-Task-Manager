@@ -184,6 +184,7 @@ func (s *Server) registerTools() {
 	}
 	s.registerCoreReadTools()
 	s.registerCoreWriteTools()
+	s.registerFeedbackTool()
 	s.finalizeToolSurface()
 }
 
@@ -814,7 +815,7 @@ func (s *Server) registerQueryTools() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, the three task paths, asking the user, notes, the 14 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual.",
+		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, the three task paths, asking the user, notes, the 15 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual.",
 		InputSchema: objSchema(map[string]any{
 			"topic": strProp("Optional topic (default core).", docs.GuideTopics...),
 		}),

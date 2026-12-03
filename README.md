@@ -4,12 +4,13 @@
 
 ## Key Features
 
-- **A small MCP surface for agents**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. It lists 14 tools, each covering one job:
+- **A small MCP surface for agents**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. It lists 15 tools, each covering one job:
   - Orient and read: `ptm_next`, `ptm_show`, `ptm_find`.
   - Plan and ask: `ptm_add`, `ptm_ask`.
   - Work: `ptm_start`, `ptm_done`, `ptm_update`, `ptm_resolve`, `ptm_delete`.
   - Remember: `ptm_note`.
   - Manage and check: `ptm_project`, `ptm_audit`, `ptm_guide`.
+  - Improve ptm: `ptm_feedback`.
 
   It also provides resources and prompts, with full guardrails. The 40 older tool names (`ptm_context`, `ptm_batch_add`, `ptm_flag_update`, …) still work as hidden aliases. Replies are small: write tools return a short summary plus side effects on other tasks (auto-completed parents, newly unblocked tasks, `possibly_stale` tasks touching the same files), and list tools return compact, paged results. Running `ptm` as an MCP server lets agents in any workspace use `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
 - **Three paths for agent work, from lightest to heaviest**:
@@ -18,6 +19,7 @@
   - Plan multi-step work as an atomic graph (`ptm_add {tasks: [...]}`).
 - **Archived projects are read-only**: `ptm project archive KEY` freezes a project. Writes to its tasks, dependencies, references, comments and notes fail with `PROJECT_ARCHIVED` (exit 5, HTTP 422), and a new dependency on one of its tasks is refused too. Reads, export and edits to the project's own metadata still work. `ptm project archive KEY --unarchive` makes it writable again.
 - **Project notes**: durable facts that are not tasks, such as conventions, gotchas and how to test or release (`ptm_note` / `ptm note add|list|show|edit|archive`). Pinned notes appear in every `ptm next`. Notes that share a tag or file with a task appear in that task's context.
+- **Agent feedback about ptm itself**: agents call `ptm_feedback {category, summary, tool, suggestion}` when ptm cost them extra calls, confused them, or lacked something. ptm also asks after repeated argument errors on one tool and once near the end of a session. Entries go to a separate SQLite file (`ptm-feedback.db` beside the main database, or `$PTM_FEEDBACK_DB`), never to your projects. Each entry carries the client name and the shape of its recent calls (tool, error code, timing, reply size; never arguments). Identical reports within 24 hours are merged, and limits apply (10 per session, 50 per user per day). Triage with `ptm feedback list|show|set-status|promote`, or in the Web UI's Agent Feedback view. `promote` turns entries into a task, and finishing that task closes them.
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
@@ -27,7 +29,7 @@
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_update {flag_stale: "..."}` / `ptm flag-update <id> --reason "..."` flags the task and all its open subtasks, holding them back from `ready`/`next` until refreshed. Tasks added under a stale parent inherit the flag. `ptm_done` reports open tasks whose file refs overlap the completed work, and `ptm_audit` reports ready tasks left untouched for 21 days (`STALE_READY`).
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
 - **Workflow guardrails** (exit `5`): agents cannot act on `for: user` tasks; start/done/resolve refuse `needs_update` tasks unless `--ack-stale`; done refuses parents with open subtasks unless `--complete-children`, tasks with unfinished dependencies, and tasks blocked externally (or under a blocked ancestor). `ptm guide --topic reference` lists them all.
-- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`: a short core guide, plus topics via `--topic` (`planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `all`). Also `ptm schema`, `ptm init-agent-docs` (an AGENTS.md section or a SKILL.md), and deterministic CLI exit codes (`0`–`6`).
+- **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`: a short core guide, plus topics via `--topic` (`planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `all`). Also `ptm schema`, `ptm init-agent-docs` (an AGENTS.md section or a SKILL.md), and deterministic CLI exit codes (`0`–`6`).
 - **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite.
 - **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
@@ -74,7 +76,7 @@ ptm user update alice --disable              # rejects all of alice's tokens at 
 
 A server needs at least one token before anyone can connect: create one with `ptm token create`, or start it with `PTM_BOOTSTRAP_TOKEN_SHA256=<sha256 of a ptm_ token>` (and optionally `PTM_BOOTSTRAP_ADMIN=<handle>`, default `admin`) to create a first admin without storing a plaintext token on the server. `--no-auth` runs every request as `local` and is only accepted on loopback addresses. `--allow-origin` allowlists browser Origins (requests without an `Origin` header are always allowed). Set `PTM_JOURNAL_MODE=delete` when the database lives on a network filesystem, where SQLite's WAL mode does not work.
 
-HTTP endpoints: `GET /healthz`; `POST /mcp`; `GET /v1/me`; `GET|POST /v1/users`; `GET|PATCH /v1/users/{user}`; `GET|POST /v1/users/{user}/tokens`; `DELETE /v1/users/{user}/tokens/{id-or-prefix}` (`me` works wherever a user is expected); and, for admins only, `GET /v1/admin/db` (gzip snapshot of the whole database) and `PUT /v1/admin/db` (replace it with a gzip upload; `?replace=1` is required when it has projects or other users). JSON responses use the CLI envelope `{"ok": ..., "data" | "error": ...}`.
+HTTP endpoints: `GET /healthz`; `POST /mcp`; `GET /v1/me`; `GET|POST /v1/users`; `GET|PATCH /v1/users/{user}`; `GET|POST /v1/users/{user}/tokens`; `DELETE /v1/users/{user}/tokens/{id-or-prefix}` (`me` works wherever a user is expected); `GET /v1/feedback` (agent feedback; admins see everyone's, others their own; `?status=all|open|...`, `category`, `tool`, `user`, `since`, `limit`); `GET|PATCH /v1/feedback/{id}` (triage); and, for admins only, `GET /v1/admin/feedback-db` (gzip snapshot of the separate feedback database), `GET /v1/admin/db` (gzip snapshot of the whole database) and `PUT /v1/admin/db` (replace it with a gzip upload; `?replace=1` is required when it has projects or other users). JSON responses use the CLI envelope `{"ok": ..., "data" | "error": ...}`.
 
 ```bash
 claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authorization: Bearer $(cat ~/.config/ptm/token)"

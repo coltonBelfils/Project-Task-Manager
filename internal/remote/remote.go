@@ -21,7 +21,9 @@ import (
 	"sync"
 	"time"
 
+	"ptm/internal/config"
 	"ptm/internal/db"
+	"ptm/internal/feedback"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -39,6 +41,9 @@ type Bootstrap struct {
 type Config struct {
 	DBPath      string
 	JournalMode string
+	// FeedbackDBPath is the separate database for agent feedback about ptm; empty means
+	// $PTM_FEEDBACK_DB or "<name>-feedback.db" beside DBPath (config.ResolveFeedbackDBPath).
+	FeedbackDBPath string
 	// Bootstrap, if set, is applied every time the database is opened.
 	Bootstrap *Bootstrap
 	// AllowNoAuth skips authentication and runs every request as the built-in local user:
@@ -63,6 +68,9 @@ type App struct {
 	conn     *sql.DB
 	accounts *store.Accounts
 	dbFile   os.FileInfo
+
+	feedbackMu sync.Mutex
+	feedback   *feedback.Store
 }
 
 // SplitList splits a comma- or whitespace-separated list, dropping empty entries.
@@ -87,6 +95,13 @@ func New(cfg Config) (*App, error) {
 			return nil, errors.New("remote: the bootstrap token digest must be 64 hex characters (the SHA-256 of the token)")
 		}
 		cfg.Bootstrap = &Bootstrap{Handle: h, TokenSHA256: sum}
+	}
+	if strings.TrimSpace(cfg.FeedbackDBPath) == "" {
+		p, err := config.ResolveFeedbackDBPath(cfg.DBPath)
+		if err != nil {
+			return nil, fmt.Errorf("remote: feedback database path: %w", err)
+		}
+		cfg.FeedbackDBPath = p
 	}
 	a := &App{cfg: cfg}
 	if err := a.open(); err != nil {
@@ -125,8 +140,14 @@ func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap)
 	return nil
 }
 
-// Close closes the database connection.
+// Close closes the database connections.
 func (a *App) Close() error {
+	a.feedbackMu.Lock()
+	if a.feedback != nil {
+		_ = a.feedback.Close()
+		a.feedback = nil
+	}
+	a.feedbackMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.conn == nil {
@@ -174,6 +195,10 @@ func (a *App) refreshIfReplaced() error {
 //	GET    /v1/users/{user}/tokens          list a user's tokens
 //	POST   /v1/users/{user}/tokens          create a token (the secret is returned once)
 //	DELETE /v1/users/{user}/tokens/{token}  revoke a token by ID or prefix
+//	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
+//	GET    /v1/feedback/{id}                one piece of feedback
+//	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
+//	GET    /v1/admin/feedback-db            gzip snapshot of the separate feedback database (admin)
 //	GET    /v1/admin/db                     gzip snapshot of the whole database (admin)
 //	PUT    /v1/admin/db                     replace the whole database (admin; ?replace=1
 //	                                        when the current one has data)
@@ -194,6 +219,10 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
 	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
 	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
+	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
+	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
+	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))
+	mux.Handle("GET /v1/admin/feedback-db", a.guard(false, a.serveFeedbackBackup))
 	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
 	// Restore swaps the database file, so it takes the locks it needs itself.
 	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
@@ -284,6 +313,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
+	opts.Feedback = a.feedbackStore
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)

@@ -26,7 +26,7 @@ func (a *App) newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.ServeFn(cmd.Context(), st, host, port, webDir, openBrowser)
+			return a.ServeFn(cmd.Context(), st, a.ensureFeedback, host, port, webDir, openBrowser)
 		},
 	}
 

@@ -11,17 +11,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
 	"ptm/internal/db"
+	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 // ServeFunc launches the local HTTP server and Web UI. Wired by cmd/ptm or tests.
-type ServeFunc func(ctx context.Context, st *store.Store, host string, port int, webDir string, openBrowser bool) error
+// fb opens the separate feedback database on first use.
+type ServeFunc func(ctx context.Context, st *store.Store, fb feedback.Opener, host string, port int, webDir string, openBrowser bool) error
 
 // App holds shared CLI runtime state across commands.
 type App struct {
@@ -39,6 +42,9 @@ type App struct {
 
 	conn  *sql.DB
 	store *store.Store
+
+	feedbackMu sync.Mutex
+	feedback   *feedback.Store
 }
 
 // NewApp constructs a CLI App with standard output/error streams.
@@ -76,11 +82,45 @@ func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
 
 // Close closes the underlying SQLite connection if opened.
 func (a *App) Close() {
+	a.feedbackMu.Lock()
+	if a.feedback != nil {
+		_ = a.feedback.Close()
+		a.feedback = nil
+	}
+	a.feedbackMu.Unlock()
 	if a.conn != nil {
 		_ = a.conn.Close()
 		a.conn = nil
 		a.store = nil
 	}
+}
+
+// ensureFeedback opens the separate feedback database (beside the main one, or
+// $PTM_FEEDBACK_DB) on first use, so commands that never touch feedback never create it.
+func (a *App) ensureFeedback() (*feedback.Store, error) {
+	a.feedbackMu.Lock()
+	defer a.feedbackMu.Unlock()
+	if a.feedback != nil {
+		return a.feedback, nil
+	}
+	mainPath, err := config.ResolveDBPath(a.DBPathFlag)
+	if err != nil {
+		return nil, err
+	}
+	path, err := config.ResolveFeedbackDBPath(mainPath)
+	if err != nil {
+		return nil, err
+	}
+	fb, err := feedback.Open(path, db.Options{JournalMode: config.ResolveJournalMode()})
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, model.NewAppError(model.ErrCodeForbidden, err.Error(),
+				fmt.Sprintf("Grant read/write access to %s, or set $%s to an accessible path.", filepath.Dir(path), config.FeedbackDBEnv))
+		}
+		return nil, err
+	}
+	a.feedback = fb
+	return fb, nil
 }
 
 func (a *App) ensureStore() (*store.Store, error) {
@@ -209,6 +249,7 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 		a.newDeleteCmd(),
 		a.newCommentCmd(),
 		a.newNoteCmd(),
+		a.newFeedbackCmd(),
 		a.newDepCmd(),
 		a.newRefCmd(),
 		a.newFlagUpdateCmd(),

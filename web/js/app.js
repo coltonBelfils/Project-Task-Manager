@@ -6,6 +6,7 @@ import { renderTreeView } from './tree.js';
 import { renderInboxView } from './inbox.js';
 import { renderStaleView } from './stale.js';
 import { renderGraphView } from './graph.js';
+import { renderFeedbackView } from './feedback.js';
 import { openInspector, closeInspector } from './inspector.js';
 import {
   initModals,
@@ -150,6 +151,11 @@ async function renderMain() {
       case 'graph':
         titleEl.textContent = 'Dependency Graph';
         await renderGraphView(container, state, cb);
+        break;
+      case 'feedback':
+        titleEl.textContent = 'Agent Feedback';
+        subEl.textContent = 'What agents say would make ptm better, grouped by tool';
+        await renderFeedbackView(container, state, cb);
         break;
       default:
         titleEl.textContent = 'All Projects';

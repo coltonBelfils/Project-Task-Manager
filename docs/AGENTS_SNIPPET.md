@@ -8,3 +8,4 @@ This repository uses `ptm` for tasks, dependencies, project notes, and decisions
 - Need the user to decide something? `ptm_ask {question, context, options, blocks}`, then ask them, and record their answer with `ptm_resolve {by_user: true}`. Never answer, cancel or route around a `for: user` task yourself.
 - When code changes invalidate planned tasks, `ptm_update {task, flag_stale: "what changed"}`, and check the `possibly_stale` tasks that `ptm_done` reports.
 - Record durable project facts that are not tasks (conventions, gotchas, how to test or release) with `ptm_note`.
+- If ptm itself got in your way (extra calls, a confusing parameter or error, something missing), send one `ptm_feedback {category, summary, tool, suggestion}`.

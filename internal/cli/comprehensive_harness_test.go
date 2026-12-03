@@ -26,6 +26,7 @@ type cliTestEnv struct {
 func newCLITestEnv(t *testing.T) *cliTestEnv {
 	t.Helper()
 	t.Setenv("PTM_DB", "")
+	t.Setenv("PTM_FEEDBACK_DB", "")
 	t.Setenv("PTM_ACTOR", "")
 	t.Setenv("PTM_ACTOR_NAME", "")
 	return &cliTestEnv{
@@ -399,6 +400,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"start",
 		"status",
 		"note", "note add", "note archive", "note edit", "note list", "note show", // notes_test.go
+		"feedback", "feedback add", "feedback list", "feedback promote", "feedback set-status", "feedback show", // feedback_test.go
 		"token", // token and user commands: accounts_test.go
 		"token create",
 		"token list",
@@ -483,7 +485,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

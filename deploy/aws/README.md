@@ -163,6 +163,12 @@ concurrency (below) caps how much runs at once.
   validates it (`integrity_check`, the ptm schema, pending migrations, the bootstrap admin),
   then swaps it in with an atomic rename. Every instance checks the file's inode before each
   request and reopens the database if it changed.
+- **Agent feedback** (`ptm_feedback`) is stored in a second SQLite file beside the database on
+  EFS (`ptm-feedback.db` next to `ptm.db`, or `$PTM_FEEDBACK_DB`). `GET /v1/admin/db` and
+  `PUT /v1/admin/db` do not include it; back it up with
+  `curl -H "Authorization: Bearer $PTM_TOKEN" $URL/v1/admin/feedback-db -o ptm-feedback.db.gz`
+  (admin only). Read and triage it with `GET /v1/feedback` and `PATCH /v1/feedback/{id}`.
+  The EFS daily backups cover both files.
 - **Data safety**: the EFS file system has `DeletionPolicy: Retain`, so deleting or replacing the
   stack never deletes your tasks. `restore` never overwrites a database that has projects or
   other users unless you pass `--replace`.

@@ -1,0 +1,11 @@
+{
+  "ptm": {
+    "SessionStart": [
+      {
+        "command": "ptm prime --format antigravity -p PTM",
+        "timeout": 10,
+        "type": "command"
+      }
+    ]
+  }
+}

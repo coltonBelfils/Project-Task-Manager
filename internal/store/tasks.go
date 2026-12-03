@@ -495,7 +495,10 @@ func validateTmpID(raw string, seen map[string]bool) (string, error) {
 	return tmpID, nil
 }
 
-func resolveSymbolicRefTx(ctx context.Context, tx *Tx, projKey, ref string, tmpMap map[string]batchRefTarget) (int64, string, model.Status, error) {
+// resolveSymbolicRefTx resolves an @tmp_id from this batch or an existing task key. With
+// writable (dependency targets), an existing task in an archived project is refused, as
+// AddDependency does.
+func resolveSymbolicRefTx(ctx context.Context, tx *Tx, projKey, ref string, tmpMap map[string]batchRefTarget, writable bool) (int64, string, model.Status, error) {
 	trimmed := strings.TrimSpace(ref)
 	if strings.HasPrefix(trimmed, "@") {
 		sym := strings.TrimSpace(strings.TrimPrefix(trimmed, "@"))
@@ -508,7 +511,11 @@ func resolveSymbolicRefTx(ctx context.Context, tx *Tx, projKey, ref string, tmpM
 		}
 		return ent.id, ent.key, ent.status, nil
 	}
-	t, err := resolveTaskTx(ctx, tx, projKey, trimmed)
+	resolve := resolveTaskTx
+	if writable {
+		resolve = resolveWritableTaskTx
+	}
+	t, err := resolve(ctx, tx, projKey, trimmed)
 	if err != nil {
 		return 0, "", "", err
 	}
@@ -710,7 +717,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 		for i, v := range items {
 			parRef := strings.TrimSpace(v.item.ParentRef)
 			if strings.HasPrefix(parRef, "@") {
-				parID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, parRef, tmpMap)
+				parID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, parRef, tmpMap, false)
 				if err != nil {
 					return err
 				}
@@ -729,7 +736,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 				if strings.TrimSpace(depRef) == "" {
 					continue
 				}
-				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap)
+				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap, true)
 				if err != nil {
 					return err
 				}
@@ -756,7 +763,7 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 
 		for i, v := range items {
 			for _, r := range v.refs {
-				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap)
+				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap, false)
 				if err != nil {
 					return err
 				}
@@ -2250,7 +2257,7 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 				if strings.TrimSpace(depRef) == "" {
 					continue
 				}
-				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap)
+				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap, true)
 				if err != nil {
 					return err
 				}
@@ -2276,7 +2283,7 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 
 		for i, v := range validated {
 			for _, r := range v.refs {
-				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap)
+				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap, false)
 				if err != nil {
 					return err
 				}

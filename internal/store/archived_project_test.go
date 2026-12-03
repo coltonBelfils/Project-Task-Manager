@@ -121,6 +121,14 @@ func TestArchivedProjectRefusesEveryWrite(t *testing.T) {
 			_, err := f.s.BatchCreateTasks(f.ctx, BatchCreateTasksInput{ProjectKey: "ARC", Tasks: []BatchTaskItem{{Title: "B1"}}})
 			return err
 		}},
+		{"batch create in active project depending on archived task", func(f archivedFixture) error {
+			_, err := f.s.BatchCreateTasks(f.ctx, BatchCreateTasksInput{ProjectKey: "ACT", Tasks: []BatchTaskItem{{Title: "B", DependsOn: []string{"ARC-1"}}}})
+			return err
+		}},
+		{"split active task with subtask depending on archived task", func(f archivedFixture) error {
+			_, err := f.s.SplitTaskRich(f.ctx, "", "ACT-1", []SplitSubtaskInput{{Title: "S1", DependsOn: []string{"ARC-1"}}, {Title: "S2"}}, false, nil, agent, "")
+			return err
+		}},
 		{"log completed work", func(f archivedFixture) error {
 			_, err := f.s.LogCompletedTask(f.ctx, CreateTaskInput{ProjectKey: "ARC", Title: "Logged"}, "done")
 			return err

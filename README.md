@@ -159,6 +159,7 @@ ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm
 ptm setup claude                        # .mcp.json, SessionStart/PreCompact `ptm prime` hooks, AGENTS.md
 ptm setup codex                         # .codex/skills/ptm/SKILL.md, .codex/config.toml, AGENTS.md
 ptm setup claude --remote https://<host>  # hosted MCP + remote `ptm prime` hook (reads $PTM_REMOTE_TOKEN)
+# Re-running setup without -p keeps the -p pin already in the ptm prime hooks; a different -p replaces it (both are reported).
 ptm prime                               # compact <= 40-line orientation (--format antigravity for SessionStart JSON)
 ```
 

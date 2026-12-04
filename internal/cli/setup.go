@@ -412,24 +412,98 @@ func (f *setupFlags) primeCommand(projKey string, extra ...string) string {
 	return strings.Join(parts, " ")
 }
 
-func (a *App) runSetupAntigravity(sf setupFlags, mcpConfigPath string, skipMCP bool) (string, []string, error) {
+// primeProjectFromCommand returns the project a `ptm prime` command pins with
+// -p/--project, or "" when the command is not ptm prime or pins none.
+func primeProjectFromCommand(cmd string) string {
+	fields := strings.Fields(cmd)
+	if len(fields) < 2 || fields[0] != "ptm" || fields[1] != "prime" {
+		return ""
+	}
+	for i := 2; i < len(fields); i++ {
+		f := fields[i]
+		switch {
+		case (f == "-p" || f == "--project") && i+1 < len(fields):
+			return fields[i+1]
+		case strings.HasPrefix(f, "--project="):
+			return strings.TrimPrefix(f, "--project=")
+		case strings.HasPrefix(f, "-p="):
+			return strings.TrimPrefix(f, "-p=")
+		case strings.HasPrefix(f, "-p") && len(f) > 2:
+			return f[2:]
+		}
+	}
+	return ""
+}
+
+// existingPrimeProject reads the ptm prime hooks already in a hooks/settings
+// JSON file and returns the project they pin, or "" if none do or the file
+// does not exist or cannot be read (the upsert reports read errors itself).
+func existingPrimeProject(path string) string {
+	root, err := readJSONObjectFile(path)
+	if err != nil {
+		return ""
+	}
+	var found string
+	var walk func(v any)
+	walk = func(v any) {
+		if found != "" {
+			return
+		}
+		switch t := v.(type) {
+		case map[string]any:
+			if cmd, ok := t["command"].(string); ok {
+				if p := primeProjectFromCommand(cmd); p != "" {
+					found = p
+					return
+				}
+			}
+			for _, child := range t {
+				walk(child)
+			}
+		case []any:
+			for _, child := range t {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return found
+}
+
+// setupProject decides which project the prime hooks in path should pin.
+// With no -p, an existing pin is kept; with -p that differs from an existing
+// pin, the change is reported. Notes describe either case for the user.
+func (a *App) setupProject(path string) (string, []string) {
+	requested := strings.TrimSpace(a.ProjectFlag)
+	existing := existingPrimeProject(path)
+	switch {
+	case requested == "" && existing != "":
+		return existing, []string{fmt.Sprintf("kept project pin -p %s from the existing hooks in %s (pass -p to change it)", existing, path)}
+	case requested != "" && existing != "" && !strings.EqualFold(requested, existing):
+		return requested, []string{fmt.Sprintf("changed project pin in %s from -p %s to -p %s", path, existing, requested)}
+	}
+	return requested, nil
+}
+
+func (a *App) runSetupAntigravity(sf setupFlags, mcpConfigPath string, skipMCP bool) (string, []string, []string, error) {
 	dir := sf.effectiveDir()
 	hooksPath := filepath.Join(dir, ".agents", "hooks.json")
 	skillPath := filepath.Join(dir, ".agents", "skills", "ptm", "SKILL.md")
 	agentsPath := filepath.Join(dir, "AGENTS.md")
-	primeCmd := sf.primeCommand(a.ProjectFlag, "--format", "antigravity")
+	proj, notes := a.setupProject(hooksPath)
+	primeCmd := sf.primeCommand(proj, "--format", "antigravity")
 
 	if err := upsertAntigravityHooks(hooksPath, primeCmd); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if err := os.WriteFile(skillPath, []byte(strings.TrimSpace(docs.SkillMD)+"\n"), 0o644); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	files := []string{hooksPath, skillPath, agentsPath}
@@ -438,35 +512,36 @@ func (a *App) runSetupAntigravity(sf setupFlags, mcpConfigPath string, skipMCP b
 		if cfgPath == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
-				return "", nil, fmt.Errorf("resolve home directory for mcp_config.json: %w", err)
+				return "", nil, nil, fmt.Errorf("resolve home directory for mcp_config.json: %w", err)
 			}
 			cfgPath = filepath.Join(home, ".gemini", "config", "mcp_config.json")
 		}
 		if err := upsertMCPServers(cfgPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), false); err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		files = append(files, cfgPath)
 	}
-	return primeCmd, files, nil
+	return primeCmd, files, notes, nil
 }
 
-func (a *App) runSetupClaude(sf setupFlags) (string, []string, error) {
+func (a *App) runSetupClaude(sf setupFlags) (string, []string, []string, error) {
 	dir := sf.effectiveDir()
 	mcpPath := filepath.Join(dir, ".mcp.json")
 	settingsPath := filepath.Join(dir, ".claude", "settings.json")
 	agentsPath := filepath.Join(dir, "AGENTS.md")
 
 	if err := upsertMCPServers(mcpPath, strings.TrimSpace(sf.remote), strings.TrimSpace(sf.token), true); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	primeCmd := sf.primeCommand(a.ProjectFlag)
+	proj, notes := a.setupProject(settingsPath)
+	primeCmd := sf.primeCommand(proj)
 	if err := upsertClaudeHooks(settingsPath, primeCmd); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if err := upsertMarkedSection(agentsPath, agentsStartMarker, agentsEndMarker, strings.TrimSpace(docs.AgentsSnippet)); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return primeCmd, []string{mcpPath, settingsPath, agentsPath}, nil
+	return primeCmd, []string{mcpPath, settingsPath, agentsPath}, notes, nil
 }
 
 func (a *App) runSetupCodex(sf setupFlags) ([]string, error) {
@@ -493,7 +568,7 @@ func (a *App) runSetupCodex(sf setupFlags) ([]string, error) {
 	return []string{skillPath, configPath, agentsPath}, nil
 }
 
-func (a *App) renderSetupResult(tool, dir, primeCmd string, files []string) error {
+func (a *App) renderSetupResult(tool, dir, primeCmd string, files, notes []string) error {
 	if a.JSONOutput {
 		payload := map[string]any{
 			"tool":  tool,
@@ -503,11 +578,20 @@ func (a *App) renderSetupResult(tool, dir, primeCmd string, files []string) erro
 		if primeCmd != "" {
 			payload["prime_command"] = primeCmd
 		}
+		if len(notes) > 0 {
+			payload["notes"] = notes
+		}
 		return a.printJSON(payload)
 	}
 	fmt.Fprintf(a.Out, "Configured %s for ptm:\n", tool)
 	for _, p := range files {
 		fmt.Fprintf(a.Out, "  %s\n", p)
+	}
+	if primeCmd != "" {
+		fmt.Fprintf(a.Out, "Hook command: %s\n", primeCmd)
+	}
+	for _, n := range notes {
+		fmt.Fprintf(a.Out, "Note: %s\n", n)
 	}
 	return nil
 }
@@ -525,11 +609,11 @@ func (a *App) newSetupAllCmd() *cobra.Command {
   ptm setup all --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, agyFiles, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
+			_, agyFiles, agyNotes, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
 			if err != nil {
 				return err
 			}
-			_, claudeFiles, err := a.runSetupClaude(sf)
+			_, claudeFiles, claudeNotes, err := a.runSetupClaude(sf)
 			if err != nil {
 				return err
 			}
@@ -546,7 +630,7 @@ func (a *App) newSetupAllCmd() *cobra.Command {
 					files = append(files, f)
 				}
 			}
-			return a.renderSetupResult("all", sf.effectiveDir(), "", files)
+			return a.renderSetupResult("all", sf.effectiveDir(), "", files, append(agyNotes, claudeNotes...))
 		},
 	}
 
@@ -569,11 +653,11 @@ func (a *App) newSetupAntigravityCmd() *cobra.Command {
   ptm setup antigravity --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			primeCmd, files, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
+			primeCmd, files, notes, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
 			if err != nil {
 				return err
 			}
-			return a.renderSetupResult("antigravity", sf.effectiveDir(), primeCmd, files)
+			return a.renderSetupResult("antigravity", sf.effectiveDir(), primeCmd, files, notes)
 		},
 	}
 
@@ -593,11 +677,11 @@ func (a *App) newSetupClaudeCmd() *cobra.Command {
   ptm setup claude --remote https://abc.lambda-url.us-east-1.on.aws`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			primeCmd, files, err := a.runSetupClaude(sf)
+			primeCmd, files, notes, err := a.runSetupClaude(sf)
 			if err != nil {
 				return err
 			}
-			return a.renderSetupResult("claude", sf.effectiveDir(), primeCmd, files)
+			return a.renderSetupResult("claude", sf.effectiveDir(), primeCmd, files, notes)
 		},
 	}
 	sf.register(cmd)
@@ -617,7 +701,7 @@ func (a *App) newSetupCodexCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.renderSetupResult("codex", sf.effectiveDir(), "", files)
+			return a.renderSetupResult("codex", sf.effectiveDir(), "", files, nil)
 		},
 	}
 	sf.register(cmd)

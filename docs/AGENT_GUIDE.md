@@ -174,6 +174,7 @@ ptm setup all                           # configure Antigravity, Claude Code, an
 ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, mcp_config.json
 ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
 ptm setup codex                         # install skill, MCP config, AGENTS.md
+# Re-running setup without -p keeps the -p pin already in the ptm prime hooks; a different -p replaces it (both are reported).
 ptm export                              # snapshot project to deterministic .ptm/ JSONL files
 ptm import --force --dry-run            # preview: what would be created and deleted, writes nothing
 ptm import --force                      # recreate project from .ptm/ (local or --remote URL)

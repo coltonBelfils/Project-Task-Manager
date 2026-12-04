@@ -502,3 +502,84 @@ func TestSetupAllIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimeProjectFromCommand(t *testing.T) {
+	cases := map[string]string{
+		"ptm prime":                                  "",
+		"ptm prime -p LOW":                           "LOW",
+		"ptm prime --format antigravity -p LOW":      "LOW",
+		"ptm prime --project LOW --remote https://x": "LOW",
+		"ptm prime --project=LOW":                    "LOW",
+		"ptm prime -pLOW":                            "LOW",
+		"echo -p LOW":                                "",
+		"ptm next -p LOW":                            "",
+	}
+	for cmd, want := range cases {
+		if got := primeProjectFromCommand(cmd); got != want {
+			t.Errorf("primeProjectFromCommand(%q) = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
+func TestSetupKeepsExistingProjectPin(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "unused.db")
+	mcpCfgPath := filepath.Join(t.TempDir(), "mcp_config.json")
+
+	// First setup pins LOW in both Claude and Antigravity hooks.
+	code, env, raw := runCLI(t, dbPath, "--json", "-p", "LOW", "setup", "all", "--dir", dir, "--mcp-config", mcpCfgPath)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup all -p LOW failed: code=%d raw=%s", code, raw)
+	}
+
+	// Re-running each setup without -p keeps the pin and says so.
+	for _, tool := range []string{"claude", "antigravity", "all"} {
+		args := []string{"--json", "setup", tool, "--dir", dir}
+		if tool != "claude" {
+			args = append(args, "--mcp-config", mcpCfgPath)
+		}
+		code, env, raw = runCLI(t, dbPath, args...)
+		if code != model.ExitOK || !env.OK {
+			t.Fatalf("setup %s without -p failed: code=%d raw=%s", tool, code, raw)
+		}
+		if !strings.Contains(raw, "kept project pin -p LOW") {
+			t.Fatalf("setup %s: expected a kept-pin note, got %s", tool, raw)
+		}
+	}
+	settings, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(settings), `"ptm prime -p LOW"`) != 2 {
+		t.Fatalf("expected SessionStart and PreCompact to keep ptm prime -p LOW: %s", settings)
+	}
+	hooks, err := os.ReadFile(filepath.Join(dir, ".agents", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hooks), "ptm prime --format antigravity -p LOW") {
+		t.Fatalf("expected antigravity hook to keep -p LOW: %s", hooks)
+	}
+
+	// An explicit, different -p changes the pin and reports the change.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "NEW", "setup", "claude", "--dir", dir)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("setup claude -p NEW failed: code=%d raw=%s", code, raw)
+	}
+	if !strings.Contains(raw, "from -p LOW to -p NEW") {
+		t.Fatalf("expected a changed-pin note, got %s", raw)
+	}
+	settings, _ = os.ReadFile(filepath.Join(dir, ".claude", "settings.json"))
+	if strings.Contains(string(settings), "-p LOW") || strings.Count(string(settings), `"ptm prime -p NEW"`) != 2 {
+		t.Fatalf("expected hooks repinned to NEW: %s", settings)
+	}
+
+	// Human output names the hook command and the note.
+	var out, errOut bytes.Buffer
+	if c := Execute([]string{"--db", dbPath, "setup", "claude", "--dir", dir}, &out, &errOut, nil); c != model.ExitOK {
+		t.Fatalf("human setup claude failed: %s%s", out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "Hook command: ptm prime -p NEW") || !strings.Contains(out.String(), "Note: kept project pin -p NEW") {
+		t.Fatalf("unexpected human output: %s", out.String())
+	}
+}

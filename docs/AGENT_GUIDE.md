@@ -35,7 +35,7 @@ Don't plan what you are about to do in the next few minutes. Log it when it's do
 
 ### When you need the user
 
-Use `ptm_ask {question, context, options, blocks}`. It creates a `for: user` decision and makes the tasks in `blocks` wait for it. Then ask the user in the conversation. When they answer, record it with `ptm_resolve {task, resolution, by_user: true}`, using their words.
+Use `ptm_ask {question, context, options, blocks}`. It creates a `for: user` decision and makes the tasks in `blocks` wait for it. Then ask the user in the conversation. When they answer, record it with `ptm_resolve {task, resolution, by_user: true}`, using their words. Ask one question the user can answer in a sentence: several independent choices are several `ptm_ask` calls.
 
 Never answer a user decision yourself. Never route around one: don't remove the dependency, cancel it, or reassign it. ptm refuses all of these (`GUARDRAIL_USER_TASK`).
 

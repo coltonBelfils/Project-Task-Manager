@@ -80,10 +80,11 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 ## User
 
 - `ptm_ask` is the hook for anything only the user can do or decide: a product choice, a credential, an account, a manual step, a judgment call about scope. Write the question for the user, not for an agent. Put the trade-offs and your recommendation in `context` and the concrete choices in `options`, and list in `blocks` everything that cannot proceed without the answer.
+- **One decision = one question the user can answer in a sentence.** If you have several independent choices, ask each separately (one `ptm_ask` each, with `depends_on` between them where one answer shapes the next). `ptm_ask` and `ptm_add` add a warning when a decision looks bundled: several questions in the title, a second question joined with "and", several "X vs Y" choices, or several questions listed in the description.
 - `kind: "question"` is for information you need rather than a choice. Plain `ptm_add {owner_role: "user"}` is for manual tasks the user must do themselves.
 - Ask early. Decisions in `blocking_user` hold up work. You can keep working on other ready tasks while you wait.
 - When the user answers in conversation, record it right away: `ptm_resolve {task, resolution, by_user: true}`. The reply lists `newly_unblocked` work.
-- **Partial answers:** split the decision (`ptm_add {split, tasks}`), resolve the answered part, and leave the rest open.
+- **Partial answers or a bundled decision:** split it (`ptm_add {split, tasks}`). The parts become `for: user` sub-decisions (a split decision or question passes its kind to its parts). Resolve each as the user answers, and leave the rest open. When the user has answered every part, the parent resolves itself, its resolution listing their answers. A parent with any agent or non-decision child still waits for `ptm_resolve`.
 - You cannot start, complete, cancel, delete, block, reopen, reassign, or edit the resolution of a `for: user` task, or remove a dependency on an open one. Only the user can (the web UI acts as the user).
 
 ## Notes

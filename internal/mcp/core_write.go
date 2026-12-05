@@ -40,6 +40,59 @@ func toMap(v any) (map[string]any, error) {
 	return out, json.Unmarshal(b, &out)
 }
 
+// batchDecisionWarnings checks each decision or question in a ptm_add tasks list, naming it by
+// the key the reply gave it (the reply lists tasks in input order).
+func batchDecisionWarnings(raw json.RawMessage, reply any) []string {
+	var keys []string
+	if out, err := toMap(reply); err == nil {
+		tasks, _ := out["tasks"].([]any)
+		for _, t := range tasks {
+			tm, _ := t.(map[string]any)
+			k, _ := tm["key"].(string)
+			keys = append(keys, k)
+		}
+	}
+	var items []struct {
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Kind        string `json:"kind"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return nil
+	}
+	var out []string
+	for i, it := range items {
+		if !isUserDecisionKind(it.Kind) {
+			continue
+		}
+		ref := fmt.Sprintf("%q", strings.TrimSpace(it.Title))
+		if i < len(keys) && keys[i] != "" {
+			ref = keys[i]
+		}
+		if w := bundledDecisionWarning(ref, it.Title, it.Description); w != "" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// withBundledDecisionWarnings appends warnings to a write reply's warnings list.
+func withBundledDecisionWarnings(res any, warnings []string) (any, error) {
+	if len(warnings) == 0 {
+		return res, nil
+	}
+	out, err := toMap(res)
+	if err != nil {
+		return nil, err
+	}
+	existing, _ := out["warnings"].([]any)
+	for _, w := range warnings {
+		existing = append(existing, w)
+	}
+	out["warnings"] = existing
+	return out, nil
+}
+
 type refRemoval struct {
 	To           string `json:"to"`
 	RelationType string `json:"relation_type"`
@@ -268,13 +321,29 @@ func (s *Server) registerCoreWriteTools() {
 			if _, ok := m["title"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "pass either title (one task) or tasks (several), not both", "")
 			}
-			return s.forward(ctx, "ptm_batch_add", m, "tasks", "project", "cwd", "verbose")
+			res, err := s.forward(ctx, "ptm_batch_add", m, "tasks", "project", "cwd", "verbose")
+			if err != nil {
+				return nil, err
+			}
+			return withBundledDecisionWarnings(res, batchDecisionWarnings(m["tasks"], res))
 		default:
 			if _, ok := m["chain"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
 			}
-			return s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
+			res, err := s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
 				"difficulty", "file_refs", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
+			if err != nil || !isUserDecisionKind(rawString(m, "kind")) {
+				return res, err
+			}
+			out, err := toMap(res)
+			if err != nil {
+				return nil, err
+			}
+			key, _ := out["key"].(string)
+			if w := bundledDecisionWarning(key, rawString(m, "title"), rawString(m, "description")); w != "" {
+				return withBundledDecisionWarnings(out, []string{w})
+			}
+			return res, nil
 		}
 	})
 
@@ -283,7 +352,8 @@ func (s *Server) registerCoreWriteTools() {
 		Name: "ptm_ask",
 		Description: "Ask the user to decide something. Creates a for:user decision (or question) with your context and options, " +
 			"and makes each task in blocks wait on the answer, so no agent proceeds without it. Then tell the user, in the conversation, " +
-			"what you need and why. Record their answer with ptm_resolve (by_user: true). Never answer it yourself.",
+			"what you need and why. Record their answer with ptm_resolve (by_user: true). Never answer it yourself. " +
+			"Ask one question the user can answer in a sentence; several independent choices are several ptm_ask calls.",
 		InputSchema: objSchema(map[string]any{
 			"question": strProp("The question, phrased for the user (becomes the title)."),
 			"context":  strProp("What the user needs to know to answer: background, trade-offs, your recommendation."),
@@ -370,7 +440,11 @@ func (s *Server) registerCoreWriteTools() {
 			if d, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
 				t = d.Task
 			}
-			return writeOutcome{task: t}, nil
+			var warnings []string
+			if w := bundledDecisionWarning(t.Key, in.Question, in.Context); w != "" {
+				warnings = append(warnings, w)
+			}
+			return writeOutcome{task: t, warnings: warnings}, nil
 		})
 	})
 

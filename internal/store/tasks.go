@@ -2121,11 +2121,10 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 		if title == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("subtasks[%d]: title cannot be empty", i), "")
 		}
+		// An empty kind is settled once the parent is loaded: a split decision or question
+		// yields sub-decisions or sub-questions, anything else yields tasks.
 		kind := raw.Kind
-		if kind == "" {
-			kind = model.KindTask
-		}
-		if !kind.Valid() {
+		if kind != "" && !kind.Valid() {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("subtasks[%d]: invalid kind %q", i, kind), "Valid kinds: task, decision, question, bug, chore, epic.")
 		}
 		if raw.OwnerRole != "" && !raw.OwnerRole.Valid() {
@@ -2196,6 +2195,13 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 			if v.item.OwnerRole != "" {
 				childOwner = v.item.OwnerRole
 			}
+			childKind := v.kind
+			if childKind == "" {
+				childKind = model.KindTask
+				if parent.Kind == model.KindDecision || parent.Kind == model.KindQuestion {
+					childKind = parent.Kind
+				}
+			}
 			childPrio := parent.Priority
 			if v.item.Priority != nil {
 				childPrio = *v.item.Priority
@@ -2216,7 +2222,7 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, 1, ?, ?)
 			`, proj.ID, taskNum, key, parent.ID, v.title,
 				strings.TrimSpace(v.item.Description), strings.TrimSpace(v.item.AcceptanceCriteria),
-				string(v.kind), string(childOwner), int(childPrio), string(childDiff),
+				string(childKind), string(childOwner), int(childPrio), string(childDiff),
 				marshalFileRefs(v.item.FileRefs), maxSort+float64(i+1), now, now)
 			if err != nil {
 				return err
@@ -2446,11 +2452,11 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 		var parent model.Task
 		var nextParent sql.NullInt64
 		var nu int
-		var st, owner string
+		var st, owner, kind string
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, project_id, key, parent_id, status, needs_update, owner_role
+			SELECT id, project_id, key, parent_id, status, needs_update, owner_role, kind, resolution
 			FROM tasks WHERE id = ?
-		`, *curID).Scan(&parent.ID, &parent.ProjectID, &parent.Key, &nextParent, &st, &nu, &owner)
+		`, *curID).Scan(&parent.ID, &parent.ProjectID, &parent.Key, &nextParent, &st, &nu, &owner, &kind, &parent.Resolution)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -2460,6 +2466,7 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 		parent.Status = model.Status(st)
 		parent.NeedsUpdate = nu != 0
 		parent.OwnerRole = model.OwnerRole(owner)
+		parent.Kind = model.Kind(kind)
 
 		var total, doneCount, inProgressCount int
 		err = tx.QueryRowContext(ctx, `
@@ -2478,12 +2485,23 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 		if total > 0 && parent.Status != model.StatusCancelled && parent.Status != model.StatusBlocked {
 			now := nowUTC()
 			if doneCount == total && !parent.NeedsUpdate {
-				// A for:user parent (a decision split into parts, say) is never closed for the
-				// user: once its children are done it waits in the user queue for ptm resolve.
-				if parent.Status != model.StatusDone && parent.OwnerRole != model.OwnerUser {
+				// A for:user parent is never closed for the user: once its children are done it
+				// waits in the user queue for ptm resolve. The exception is a decision split into
+				// sub-decisions the user answered one by one: their answers are the parent's answer.
+				resolution := ""
+				closeIt := parent.Status != model.StatusDone && parent.OwnerRole != model.OwnerUser
+				if parent.Status != model.StatusDone && parent.OwnerRole == model.OwnerUser {
+					var err error
+					if resolution, closeIt, err = subDecisionRollupTx(ctx, tx, parent); err != nil {
+						return nil, nil, err
+					}
+				}
+				if closeIt {
 					if _, err := tx.ExecContext(ctx, `
-						UPDATE tasks SET status = 'done', completed_at = ?, version = version + 1, updated_at = ? WHERE id = ?
-					`, now, now, parent.ID); err != nil {
+						UPDATE tasks SET status = 'done', completed_at = ?,
+						  resolution = CASE WHEN TRIM(resolution) = '' THEN ? ELSE resolution END,
+						  version = version + 1, updated_at = ? WHERE id = ?
+					`, now, resolution, now, parent.ID); err != nil {
 						return nil, nil, err
 					}
 					autoKeys = append(autoKeys, parent.Key)
@@ -2532,6 +2550,47 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 		}
 	}
 	return autoKeys, autoIDs, nil
+}
+
+// subDecisionRollupTx reports whether a for:user decision or question whose open children are
+// all done can close on its own: it can when every non-cancelled child is itself a for:user
+// decision or question, so the user answered each part. The returned resolution lists those
+// answers, for a parent that has none of its own yet.
+func subDecisionRollupTx(ctx context.Context, tx *Tx, parent model.Task) (string, bool, error) {
+	if parent.Kind != model.KindDecision && parent.Kind != model.KindQuestion {
+		return "", false, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT key, title, kind, owner_role, resolution
+		FROM tasks WHERE parent_id = ? AND status != 'cancelled'
+		ORDER BY sort_order ASC, task_num ASC
+	`, parent.ID)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	var b strings.Builder
+	b.WriteString("Resolved from its sub-decisions:")
+	n := 0
+	for rows.Next() {
+		var key, title, kind, owner, res string
+		if err := rows.Scan(&key, &title, &kind, &owner, &res); err != nil {
+			return "", false, err
+		}
+		k := model.Kind(kind)
+		if model.OwnerRole(owner) != model.OwnerUser || (k != model.KindDecision && k != model.KindQuestion) {
+			return "", false, nil
+		}
+		fmt.Fprintf(&b, "\n- %s %s", key, strings.TrimSpace(title))
+		if r := strings.TrimSpace(res); r != "" {
+			fmt.Fprintf(&b, ": %s", r)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	return b.String(), n > 0, nil
 }
 
 func maybeAutoCompleteTaskTx(ctx context.Context, tx *Tx, taskID int64, actorRole, actorName string) ([]string, []int64, error) {

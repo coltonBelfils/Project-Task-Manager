@@ -15,13 +15,14 @@ const EDGE_STYLES = {
   depends_on: { stroke: 'var(--accent)', width: 1.8, dash: '' },
   parent: { stroke: 'var(--text-muted)', width: 1.2, dash: '4 3' },
   reference: { stroke: 'var(--user-color)', width: 1.2, dash: '2 3' },
+  makes_stale: { stroke: 'var(--stale-color)', width: 1.4, dash: '6 3' },
 };
 
 // Per-project view state survives SSE-driven re-renders and tab switches.
 const viewStates = new Map();
 function viewStateFor(projectKey) {
   if (!viewStates.has(projectKey)) {
-    viewStates.set(projectKey, { pan: { x: 0, y: 0 }, scale: 1, showParentEdges: true, showRefEdges: true });
+    viewStates.set(projectKey, { pan: { x: 0, y: 0 }, scale: 1, showParentEdges: true, showRefEdges: true, showRuleEdges: true });
   }
   return viewStates.get(projectKey);
 }
@@ -58,7 +59,7 @@ function layout(nodes, edges) {
   const succs = new Map(keys.map((k) => [k, []]));
   const indeg = new Map(keys.map((k) => [k, 0]));
   for (const e of edges) {
-    if (e.type === 'reference' || !known.has(e.from) || !known.has(e.to)) continue;
+    if (e.type === 'reference' || e.type === 'makes_stale' || !known.has(e.from) || !known.has(e.to)) continue;
     succs.get(e.from).push(e.to);
     preds.get(e.to).push(e.from);
     indeg.set(e.to, indeg.get(e.to) + 1);
@@ -169,6 +170,10 @@ export async function renderGraphView(container, state, cb) {
         el('input', { type: 'checkbox', checked: vs.showRefEdges, onChange: (e) => { vs.showRefEdges = e.target.checked; draw(); } }),
         'References',
       ]),
+      el('label', { class: 'checkbox-inline' }, [
+        el('input', { type: 'checkbox', checked: vs.showRuleEdges, onChange: (e) => { vs.showRuleEdges = e.target.checked; draw(); } }),
+        'Staleness rules',
+      ]),
       el('button', {
         type: 'button',
         class: 'btn btn-sm',
@@ -269,6 +274,7 @@ export async function renderGraphView(container, state, cb) {
     }, { stroke: style.stroke });
     if (style.dash) line.setAttribute('stroke-dasharray', style.dash);
     const label = e.type === 'depends_on' ? `${e.to} depends on ${e.from}`
+      : e.type === 'makes_stale' ? `${e.to} needs update when ${e.from} is done${e.note ? `: ${e.note}` : ''}`
       : e.type === 'parent' ? `${e.from} is parent of ${e.to}`
       : e.note && e.note.startsWith('discovered_from') ? `${e.from} discovered from ${e.to}${e.note.length > 15 ? ` (${e.note.slice(17)})` : ''}`
       : `${e.from} → ${e.to} (${e.note || 'reference'})`;
@@ -316,6 +322,7 @@ export async function renderGraphView(container, state, cb) {
     for (const e of data.edges) {
       if (e.type === 'parent' && !vs.showParentEdges) continue;
       if (e.type === 'reference' && !vs.showRefEdges) continue;
+      if (e.type === 'makes_stale' && !vs.showRuleEdges) continue;
       const line = drawEdge(e);
       if (line) edgeLayer.append(line);
     }

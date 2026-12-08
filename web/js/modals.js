@@ -174,8 +174,7 @@ export function initModals(state, cb) {
             class: 'cmd-item',
             onClick: () => {
               document.getElementById('dialog-cmd').close();
-              cb.switchProject(t.project_key);
-              cb.selectTask(t.key);
+              cb.goToTask(t.key, t.project_key);
             },
           }, [
             el('span', {}, [el('strong', { class: 'mono', text: t.key }), ' — ', t.title]),
@@ -201,9 +200,11 @@ export function openProjectModal() {
 
 export function openTaskModal(state, parentKey = '') {
   const sel = document.getElementById('task-modal-project');
+  // A subtask lives in its parent's project, whichever project is active.
+  const projectKey = parentKey ? parentKey.split('-')[0] : state.activeProjectKey;
   sel.replaceChildren();
   for (const p of state.projects) {
-    sel.append(el('option', { value: p.key, text: `${p.key} — ${p.name}`, selected: p.key === state.activeProjectKey }));
+    sel.append(el('option', { value: p.key, text: `${p.key} — ${p.name}`, selected: p.key === projectKey }));
   }
   if (!state.projects.length) {
     showToast('Create a project first.', true);

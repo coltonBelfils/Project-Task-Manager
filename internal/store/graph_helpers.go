@@ -28,7 +28,12 @@ type lightTask struct {
 // loadAllTasksLightTx loads the principal's whole task graph (every project they own). Parents,
 // dependencies and references never cross owners (enforced by triggers), so this graph is
 // closed: graph walks over it cannot reach or reveal another user's tasks.
+//
+// The result is shared by every call in the transaction until it writes. Do not modify it.
 func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[int64][]int64, map[int64][]int64, map[int64][]int64, error) {
+	if g := tx.graph; g != nil {
+		return g.byID, g.childrenOf, g.depsOf, g.dependentsOf, nil
+	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT t.id, t.key, t.title, t.status, t.owner_role, t.kind, t.priority, t.difficulty, t.parent_id, t.needs_update, t.resolution
 		FROM tasks t
@@ -93,7 +98,13 @@ func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[
 		return nil, nil, nil, nil, err
 	}
 
+	tx.graph = &lightGraph{byID, childrenOf, depsOf, dependentsOf}
 	return byID, childrenOf, depsOf, dependentsOf, nil
+}
+
+type lightGraph struct {
+	byID                             map[int64]lightTask
+	childrenOf, depsOf, dependentsOf map[int64][]int64
 }
 
 // computeEffectiveStatesTx populates IsLeaf, ChildrenTotal/Done/Open, BlockingDeps,
@@ -378,6 +389,7 @@ func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64,
 	if err != nil {
 		return err
 	}
+	tx.graph = nil // the proposed change is applied to these maps below
 
 	// Apply proposed reparenting in memory if testing MoveTask.
 	if proposedReparent != nil {

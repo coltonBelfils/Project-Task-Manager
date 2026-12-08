@@ -28,7 +28,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "project_created", Key: proj.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "project_created", Key: proj.Key})
 	writeJSON(w, http.StatusCreated, proj)
 }
 
@@ -55,6 +55,6 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "project_updated", Key: proj.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "project_updated", Key: proj.Key})
 	writeJSON(w, http.StatusOK, proj)
 }

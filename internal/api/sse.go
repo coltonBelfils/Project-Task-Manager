@@ -16,6 +16,7 @@ type ChangeEvent struct {
 	Source    string `json:"source"` // "api" | "external"
 	Action    string `json:"action,omitempty"`
 	Key       string `json:"key,omitempty"`
+	Client    string `json:"client,omitempty"` // X-PTM-Client of the page that made the change
 	Timestamp string `json:"ts"`
 }
 
@@ -96,6 +97,15 @@ func (b *Broadcaster) Publish(ev ChangeEvent) {
 			// Drop slow client event rather than blocking writers.
 		}
 	}
+}
+
+// publish broadcasts a change made by request r, tagged with the page that sent it so that
+// page can skip its own echo.
+func (s *Server) publish(r *http.Request, ev ChangeEvent) {
+	if id := r.Header.Get("X-PTM-Client"); len(id) <= 64 {
+		ev.Client = id
+	}
+	s.broadcaster.Publish(ev)
 }
 
 // StartDataVersionPoller polls SQLite PRAGMA data_version every 400ms and publishes

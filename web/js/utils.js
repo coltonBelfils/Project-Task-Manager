@@ -98,6 +98,18 @@ export function showToast(message, isError = false) {
   setTimeout(() => t.remove(), 3800);
 }
 
+// Runs fn(ackStale). If the server refuses because a task needs an update, asks whether to
+// go ahead and retries with the acknowledgement. Returns null when the user declines.
+export async function confirmStale(fn) {
+  try {
+    return await fn(false);
+  } catch (err) {
+    if (err.code !== 'GUARDRAIL_NEEDS_UPDATE') throw err;
+    if (!confirm(`${err.message}\n\nContinue anyway?`)) return null;
+    return fn(true);
+  }
+}
+
 export function relTime(iso) {
   if (!iso) return '';
   const parsed = Date.parse(iso);

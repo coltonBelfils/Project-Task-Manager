@@ -39,18 +39,12 @@ func (s *Store) RollupTask(ctx context.Context, projectKey, ref, summary string,
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s has no subtasks to roll up", t.Key), "")
 		}
 
-		placeholders := make([]string, len(descIDs))
-		args := make([]any, len(descIDs))
-		for i, id := range descIDs {
-			placeholders[i] = "?"
-			args[i] = id
-		}
-		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
+		rows, err := tx.QueryContext(ctx, `
 			SELECT id, key, title, status, resolution
 			FROM tasks
-			WHERE id IN (%s)
+			WHERE id IN (SELECT value FROM json_each(?))
 			ORDER BY task_num ASC
-		`, strings.Join(placeholders, ",")), args...)
+		`, idList(descIDs))
 		if err != nil {
 			return err
 		}
@@ -110,10 +104,9 @@ func (s *Store) RollupTask(ctx context.Context, projectKey, ref, summary string,
 			return err
 		}
 
-		updArgs := append([]any{t.ID, now}, args...)
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			UPDATE tasks SET rolled_up_into_id = ?, updated_at = ? WHERE id IN (%s)
-		`, strings.Join(placeholders, ",")), updArgs...); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET rolled_up_into_id = ?, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))
+		`, t.ID, now, idList(descIDs)); err != nil {
 			return err
 		}
 

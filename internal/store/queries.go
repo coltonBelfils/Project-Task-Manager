@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -142,6 +144,13 @@ func sortTasksForWork(tasks []model.Task) {
 	})
 }
 
+// awaitsUser reports whether an enriched user-owned task belongs in the user queue: open,
+// unblocked, and with no open subtasks. Started and needs_update tasks still wait on the user.
+func awaitsUser(t model.Task) bool {
+	return (t.Status == model.StatusTodo || t.Status == model.StatusInProgress) &&
+		t.ChildrenOpen == 0 && len(t.BlockingDeps) == 0 && t.EffectiveState != model.EffectiveBlockedExternal
+}
+
 // GetUserQueue returns all open, unblocked user-owned tasks sorted by how many downstream tasks they unblock.
 func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects bool) ([]model.UserQueueItem, error) {
 	var out []model.UserQueueItem
@@ -180,10 +189,9 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 
 		var eligible []model.Task
 		for _, t := range tasks {
-			if t.ChildrenOpen > 0 || len(t.BlockingDeps) > 0 || t.EffectiveState == model.EffectiveBlockedExternal {
-				continue
+			if awaitsUser(t) {
+				eligible = append(eligible, t)
 			}
-			eligible = append(eligible, t)
 		}
 		sortTasksForWork(eligible)
 
@@ -264,6 +272,18 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 		limit = 10
 	}
 	_, _ = s.EvaluateWaits(ctx, projectKey, allProjects)
+	var report model.NextReport
+	// One transaction, so every section describes the same snapshot.
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		report, err = s.buildNext(context.WithValue(ctx, sharedTxKey{}, tx), projectKey, allProjects, limit)
+		return err
+	})
+	return report, err
+}
+
+// buildNext assembles GetNext's report from store calls that join the transaction in ctx.
+func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bool, limit int) (model.NextReport, error) {
 	report := model.NextReport{
 		ProjectKey:   strings.ToUpper(strings.TrimSpace(projectKey)),
 		ReadyAgent:   []model.Task{},
@@ -312,15 +332,13 @@ func (s *Store) GetNext(ctx context.Context, projectKey string, allProjects bool
 		ProjectKey:  projectKey,
 		AllProjects: allProjects,
 		NeedsUpdate: &staleFlag,
+		// Same set as ListStale and the summary count.
+		IncludeRolledUp: true,
 	})
 	if err != nil {
 		return report, err
 	}
-	for _, t := range staleTasks {
-		if !t.Status.IsTerminal() {
-			report.NeedsUpdate = append(report.NeedsUpdate, t)
-		}
-	}
+	report.NeedsUpdate = append(report.NeedsUpdate, staleTasks...)
 	if len(report.NeedsUpdate) > limit {
 		report.NeedsUpdate = report.NeedsUpdate[:limit]
 	}
@@ -414,8 +432,11 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		for curParent != nil && !seenAncestor[*curParent] { // never loop on a corrupt cycle
 			seenAncestor[*curParent] = true
 			anc, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, *curParent)
-			if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
 				break
+			}
+			if err != nil {
+				return err
 			}
 			ancestors = append(ancestors, model.TaskRef{
 				ID:         anc.ID,
@@ -497,6 +518,9 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		}
 		dossier.References = refs
 		dossier.ReferencedBy = refBy
+		if dossier.StaleWhen, dossier.MakesStale, err = loadRulesForTaskTx(ctx, tx, t.ID); err != nil {
+			return err
+		}
 
 		comments, err := loadCommentsTx(ctx, tx, t.ID)
 		if err != nil {
@@ -547,7 +571,8 @@ func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool,
 // SearchWithOptions finds tasks by key, full text (title weighted highest), file refs and tags.
 // Results are ordered: exact key, text matches by relevance, then file-ref/tag/key matches.
 func (s *Store) SearchWithOptions(ctx context.Context, opts SearchOptions) ([]model.Task, error) {
-	q := strings.TrimSpace(opts.Query)
+	// A NUL byte would end the FTS5 expression early and fail as an SQL error.
+	q := strings.TrimSpace(strings.ReplaceAll(opts.Query, "\x00", " "))
 	if q == "" {
 		return []model.Task{}, nil
 	}

@@ -1,7 +1,11 @@
+// Identifies this page in change events, so it can ignore the echo of its own writes.
+// (crypto.randomUUID needs HTTPS, and ptm is often served over plain HTTP.)
+const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
 async function request(method, path, body) {
   const opts = {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-PTM-Client': CLIENT_ID },
   };
   if (body !== undefined) {
     opts.body = JSON.stringify(body);
@@ -32,7 +36,9 @@ export const api = {
   deleteTask: (key, cascade = false) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}?cascade=${cascade}`),
   startTask: (key, ackStale = false) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/start`, { ack_stale: ackStale }),
   doneTask: (key, body = {}) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/done`, body),
-  resolveTask: (key, resolution) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/resolve`, { resolution, by_user: true }),
+  resolveTask: (key, resolution, ackStale = false) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/resolve`, { resolution, by_user: true, ack_stale: ackStale }),
+  addStaleRule: (key, when, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/invalidation-rules`, { when, reason }),
+  removeStaleRule: (key, when) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}/invalidation-rules/${encodeURIComponent(when)}`),
   blockTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/block`, { reason }),
   unblockTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/unblock`, {}),
   cancelTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/cancel`, { reason }),
@@ -70,11 +76,13 @@ export function connectSSE(onChange, onStatus) {
       onStatus('connected');
     });
     es.addEventListener('change', (e) => {
+      let ev;
       try {
-        onChange(JSON.parse(e.data));
+        ev = JSON.parse(e.data);
       } catch {
-        onChange({ source: 'external' });
+        ev = { source: 'external' };
       }
+      if (ev.client !== CLIENT_ID) onChange(ev);
     });
     es.onerror = () => {
       onStatus('error');

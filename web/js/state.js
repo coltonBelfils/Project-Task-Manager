@@ -4,6 +4,7 @@ export const state = {
   activeTab: localStorage.getItem('ptm.activeTab') || 'dashboard',
   scopeAllProjects: true,
   selectedTaskKey: '',
+  editingDescOf: '', // task whose description editor is open
   treeNodes: [],
   collapsedKeys: new Set(),
   filters: {

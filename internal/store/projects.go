@@ -198,7 +198,7 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 		if t.Status == model.StatusInProgress {
 			sum.InProgressCount++
 		}
-		if t.NeedsUpdate && !t.Status.IsTerminal() {
+		if t.NeedsUpdate {
 			sum.NeedsUpdateCount++
 		}
 		if t.IsLeaf {
@@ -215,14 +215,13 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 		} else {
 			sum.CompositeTasks++
 		}
-		if t.EffectiveState == model.EffectiveReady {
-			if t.OwnerRole == model.OwnerAgent {
-				sum.ReadyAgent++
-			} else {
-				sum.ReadyUser++
-				if t.UnblocksCount > 0 {
-					sum.UserBlocking++
-				}
+		if t.EffectiveState == model.EffectiveReady && t.OwnerRole == model.OwnerAgent {
+			sum.ReadyAgent++
+		}
+		if t.OwnerRole == model.OwnerUser && awaitsUser(t) {
+			sum.ReadyUser++
+			if t.UnblocksCount > 0 {
+				sum.UserBlocking++
 			}
 		}
 	}

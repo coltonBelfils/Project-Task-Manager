@@ -116,6 +116,12 @@ ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 # Mark a subtree stale when code changes
 ptm flag-update LOW-3 --reason "Syscall signature changed; update socket bindings"
 ptm clear-update LOW-3 --recursive --note "Updated specs"
+ptm stale-rule add LOW-9 --when LOW-3 --reason "Socket API will change"   # flag LOW-9 once LOW-3 is done
+ptm project rename LOWTEMP LOW --renumber   # new key for the project and all its tasks
+ptm project merge LOWTEMP LOW           # move every task and note into another project
+ptm move TMP-3 --to-project LOW         # move one task with its subtasks (new keys, links kept)
+ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes to do it)
+ptm activity --limit 100                # activity log, newest first
 
 # Project notes: durable memory that is not a task
 ptm note add "Tests use t.TempDir()" --body "Never point tests at the real DB." --tag testing --pin

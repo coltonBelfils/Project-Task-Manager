@@ -376,6 +376,16 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 		}
 		refRows.Close()
 
+		rules, err := queryRulesTx(ctx, tx, `WHERE t.project_id = ? OR w.project_id = ?`, p.ID, p.ID)
+		if err != nil {
+			return err
+		}
+		for _, r := range rules {
+			if !rolledUp[r.WhenKey] && !rolledUp[r.TargetKey] {
+				data.Edges = append(data.Edges, model.GraphEdge{From: r.WhenKey, To: r.TargetKey, Type: "makes_stale", Note: r.Reason})
+			}
+		}
+
 		// Pull in foreign endpoints of cross-project dependency/reference edges.
 		var extKeys []string
 		seenExt := map[string]bool{}
@@ -389,15 +399,11 @@ func (s *Store) GetProjectGraph(ctx context.Context, projectKey string) (model.G
 		}
 		if len(extKeys) > 0 {
 			// Task keys are unique per owner only, so the lookup must stay inside the owner.
-			args := []any{tx.userID}
-			for _, k := range extKeys {
-				args = append(args, k)
-			}
 			ext, err := queryTasksTx(ctx, tx, `
 				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE`+ownedBy+`AND t.key IN (?`+strings.Repeat(",?", len(extKeys)-1)+`)
+				WHERE`+ownedBy+`AND t.key IN (SELECT value FROM json_each(?))
 				ORDER BY p.key ASC, t.task_num ASC
-			`, args...)
+			`, tx.userID, jsonList(extKeys))
 			if err != nil {
 				return err
 			}

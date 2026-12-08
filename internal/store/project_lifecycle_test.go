@@ -1,0 +1,158 @@
+package store
+
+import (
+	"testing"
+
+	"ptm/internal/model"
+)
+
+func lifecycleStore(t *testing.T) *Store {
+	t.Helper()
+	s, ctx := setupProject(t)
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "DST", Name: "Destination"}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func depKeys(d model.TaskDetail) (out []string) {
+	for _, x := range d.Dependencies {
+		out = append(out, x.Key)
+	}
+	return out
+}
+
+func TestRewriteKeys(t *testing.T) {
+	keys := map[string]string{"LOW-1": "X-9", "LOW-2": "X-1", "LOW-12": "X-2"}
+	for in, want := range map[string]string{
+		"see LOW-1, LOW-12.":     "see X-9, X-2.",
+		"LOW-1/LOW-2":            "X-9/X-1",
+		"LOW-3/LOW-1":            "LOW-3/X-9",
+		"docs/LOW-1.md":          "docs/LOW-1.md",
+		"docs/LOW-1/LOW-2":       "docs/LOW-1/LOW-2",
+		"branch LOW-1-fix":       "branch LOW-1-fix",
+		"LOW-3 and SLOW-1":       "LOW-3 and SLOW-1",
+		"Done in LOW-2. Next up": "Done in X-1. Next up",
+		`(LOW-1) "LOW-2" LOW-1:`: `(X-9) "X-1" X-9:`,
+	} {
+		if got := rewriteKeys(in, keys); got != want {
+			t.Errorf("rewriteKeys(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDeleteAndResetProject(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	a := add(t, s, ctx, CreateTaskInput{Title: "a"})
+	ask := add(t, s, ctx, CreateTaskInput{Title: "ask", OwnerRole: model.OwnerUser})
+	out := add(t, s, ctx, CreateTaskInput{ProjectKey: "DST", Title: "outside", DependsOn: []string{a.Key}})
+	title, body := "n", "b"
+	if _, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: &title, Body: &body}, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	dry, err := s.DeleteProject(ctx, "RV", true, agent, "")
+	if err != nil || dry.Counts.Tasks != 2 || dry.Counts.Notes != 1 || dry.OpenTasks != 2 || len(dry.ImpactedDependents) != 1 {
+		t.Fatalf("dry run: %+v %v", dry, err)
+	}
+	status(t, s, ctx, a.Key) // still there
+	_, err = s.DeleteProject(ctx, "RV", false, agent, "")
+	wantCode(t, err, model.ErrCodeGuardrailUserTask)
+	_, err = s.ResetProject(ctx, "RV", false, agent, "")
+	wantCode(t, err, model.ErrCodeGuardrailUserTask)
+	status(t, s, ctx, ask.Key)
+
+	if _, err := s.ResetProject(ctx, "RV", false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if d := status(t, s, ctx, out.Key); len(d.Dependencies) != 0 || d.EffectiveState != model.EffectiveReady {
+		t.Fatalf("dependent after reset: %+v", d)
+	}
+	if fresh := add(t, s, ctx, CreateTaskInput{Title: "fresh"}); fresh.Key != "RV-1" {
+		t.Fatalf("numbering after reset: %s", fresh.Key)
+	}
+	if notes, err := s.ListNotes(ctx, NoteFilter{ProjectKey: "RV"}); err != nil || len(notes) != 0 {
+		t.Fatalf("notes after reset: %v %v", notes, err)
+	}
+	if hits, err := s.DeleteProject(ctx, "RV", false, agent, ""); err != nil || hits.Counts.Tasks != 1 {
+		t.Fatalf("delete: %+v %v", hits, err)
+	}
+	_, err = s.GetTask(ctx, "", "RV-1")
+	wantCode(t, err, model.ErrCodeNotFound)
+	status(t, s, ctx, out.Key)
+}
+
+func TestRenameProject(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	gone := add(t, s, ctx, CreateTaskInput{Title: "gone"})
+	a := add(t, s, ctx, CreateTaskInput{Title: "a"})
+	b := add(t, s, ctx, CreateTaskInput{Title: "b", Description: "after RV-2", DependsOn: []string{a.Key}})
+	other := add(t, s, ctx, CreateTaskInput{ProjectKey: "DST", Title: "waits for RV-3", DependsOn: []string{b.Key}})
+	if _, err := s.DeleteTask(ctx, "", gone.Key, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.RenameProject(ctx, "RV", "DST", false, agent, "")
+	wantCode(t, err, model.ErrCodeConflict)
+
+	res, err := s.RenameProject(ctx, "RV", "NEW", true, agent, "")
+	if err != nil || res.Keys["RV-3"] != "NEW-2" || res.TextsUpdated != 2 {
+		t.Fatalf("rename: %+v %v", res, err)
+	}
+	if d := status(t, s, ctx, "NEW-2"); d.Description != "after NEW-1" || len(depKeys(d)) != 1 || depKeys(d)[0] != "NEW-1" {
+		t.Fatalf("renamed task: %+v", d)
+	}
+	if d := status(t, s, ctx, other.Key); d.Title != "waits for NEW-2" || depKeys(d)[0] != "NEW-2" {
+		t.Fatalf("task in other project: %+v", d)
+	}
+	if n := add(t, s, ctx, CreateTaskInput{ProjectKey: "NEW", Title: "next"}); n.Key != "NEW-3" {
+		t.Fatalf("next key: %s", n.Key)
+	}
+}
+
+func TestMoveTaskToProjectAndMerge(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	root := add(t, s, ctx, CreateTaskInput{Title: "root"})
+	stay := add(t, s, ctx, CreateTaskInput{Title: "stay", ParentRef: root.Key})
+	sub := add(t, s, ctx, CreateTaskInput{Title: "sub", ParentRef: root.Key, Tags: []string{"x"}})
+	leaf := add(t, s, ctx, CreateTaskInput{Title: "leaf", ParentRef: sub.Key, DependsOn: []string{stay.Key}})
+	home := add(t, s, ctx, CreateTaskInput{ProjectKey: "DST", Title: "home"})
+
+	_, err := s.MoveTaskToProject(ctx, "", sub.Key, "RV", "", agent, "")
+	wantCode(t, err, model.ErrCodeValidation)
+	// A bad parent rolls everything back.
+	_, err = s.MoveTaskToProject(ctx, "", sub.Key, "DST", "DST-99", agent, "")
+	wantCode(t, err, model.ErrCodeNotFound)
+	if d := status(t, s, ctx, sub.Key); d.ParentKey != root.Key {
+		t.Fatalf("failed move left parent %q", d.ParentKey)
+	}
+
+	res, err := s.MoveTaskToProject(ctx, "", sub.Key, "DST", home.Key, agent, "")
+	if err != nil || len(res.Keys) != 2 {
+		t.Fatalf("move: %+v %v", res, err)
+	}
+	if d := status(t, s, ctx, res.Keys[sub.Key]); d.ParentKey != home.Key || d.ProjectKey != "DST" || len(d.Tags) != 1 {
+		t.Fatalf("moved task: %+v", d)
+	}
+	if d := status(t, s, ctx, res.Keys[leaf.Key]); d.ParentKey != res.Keys[sub.Key] || depKeys(d)[0] != stay.Key {
+		t.Fatalf("moved leaf: %+v", d)
+	}
+
+	title, body := "n", "about "+stay.Key
+	if _, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: &title, Body: &body}, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.MergeProject(ctx, "RV", "DST", agent, "")
+	if err != nil || len(m.Keys) != 2 || m.NotesMoved != 1 {
+		t.Fatalf("merge: %+v %v", m, err)
+	}
+	notes, err := s.ListNotes(ctx, NoteFilter{ProjectKey: "DST"})
+	if err != nil || len(notes) != 1 || notes[0].Body != "about "+m.Keys[stay.Key] {
+		t.Fatalf("merged notes: %+v %v", notes, err)
+	}
+	if d := status(t, s, ctx, m.Keys[stay.Key]); d.ParentKey != m.Keys[root.Key] {
+		t.Fatalf("merged child: %+v", d)
+	}
+}

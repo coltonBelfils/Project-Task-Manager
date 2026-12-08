@@ -133,7 +133,7 @@ func (s *Server) handleTriageFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "feedback_updated"})
+	s.publish(r, ChangeEvent{Source: "api", Action: "feedback_updated"})
 	writeJSON(w, http.StatusOK, e)
 }
 
@@ -167,7 +167,7 @@ func (s *Server) handleAddFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "feedback_updated"})
+	s.publish(r, ChangeEvent{Source: "api", Action: "feedback_updated"})
 	status := http.StatusCreated
 	if dup {
 		status = http.StatusOK
@@ -196,12 +196,12 @@ func (s *Server) handlePromoteFeedback(w http.ResponseWriter, r *http.Request) {
 		IDs: body.IDs, ProjectKey: body.Project, Title: body.Title, ParentRef: body.Parent, ActorRole: role, ActorName: name,
 	})
 	if res.Task.Key != "" {
-		s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_created", Key: res.Task.Key})
+		s.publish(r, ChangeEvent{Source: "api", Action: "task_created", Key: res.Task.Key})
 	}
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "feedback_updated"})
+	s.publish(r, ChangeEvent{Source: "api", Action: "feedback_updated"})
 	writeJSON(w, http.StatusCreated, res)
 }

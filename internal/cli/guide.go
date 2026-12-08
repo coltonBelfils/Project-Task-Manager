@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"ptm/docs"
 	"ptm/internal/model"
@@ -52,6 +53,29 @@ func selectGuideTopic(topic string) (string, error) {
 	return content, nil
 }
 
+type flagSchema struct {
+	Name      string `json:"name"`
+	Shorthand string `json:"shorthand,omitempty"`
+	Type      string `json:"type"`
+	Default   string `json:"default,omitempty"`
+	Usage     string `json:"usage"`
+}
+
+func flagSchemas(fs *pflag.FlagSet) []flagSchema {
+	var out []flagSchema
+	fs.VisitAll(func(f *pflag.Flag) {
+		if f.Hidden || f.Name == "help" {
+			return
+		}
+		def := f.DefValue
+		if def == "false" || def == "[]" {
+			def = ""
+		}
+		out = append(out, flagSchema{Name: f.Name, Shorthand: f.Shorthand, Type: f.Value.Type(), Default: def, Usage: f.Usage})
+	})
+	return out
+}
+
 func (a *App) newSchemaCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:     "schema",
@@ -60,9 +84,14 @@ func (a *App) newSchemaCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := a.NewRootCmd()
 			type cmdSchema struct {
-				Use     string   `json:"use"`
-				Aliases []string `json:"aliases,omitempty"`
-				Short   string   `json:"short"`
+				Use     string       `json:"use"`
+				Aliases []string     `json:"aliases,omitempty"`
+				Short   string       `json:"short"`
+				Flags   []flagSchema `json:"flags,omitempty"`
+			}
+			errorCodes := map[string]int{}
+			for _, code := range model.ErrorCodes {
+				errorCodes[code] = model.ExitCodeFor(model.NewAppError(code, "", ""))
 			}
 			var cmds []cmdSchema
 			var walk func(c *cobra.Command, prefix string)
@@ -79,6 +108,7 @@ func (a *App) newSchemaCmd() *cobra.Command {
 						Use:     use,
 						Aliases: sub.Aliases,
 						Short:   sub.Short,
+						Flags:   flagSchemas(sub.LocalNonPersistentFlags()),
 					})
 					if sub.HasSubCommands() {
 						name := sub.Name()
@@ -92,17 +122,20 @@ func (a *App) newSchemaCmd() *cobra.Command {
 			walk(root, "")
 
 			schema := map[string]any{
-				"cli":      "ptm",
-				"commands": cmds,
+				"cli":          "ptm",
+				"commands":     cmds,
+				"global_flags": flagSchemas(root.PersistentFlags()),
+				"error_codes":  errorCodes, // code -> exit code
 				"enums": map[string]any{
-					"kind":          model.ValidKinds,
-					"status":        model.ValidStatuses,
-					"owner_role":    []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
-					"priority":      []int{0, 1, 2, 3},
-					"difficulty":    model.ValidDifficulties,
-					"relation_type": model.ValidRelationTypes,
-					"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
-					"wait_kind":     model.ValidWaitKinds,
+					"kind":            model.ValidKinds,
+					"status":          model.ValidStatuses,
+					"effective_state": model.ValidEffectiveStates,
+					"owner_role":      []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
+					"priority":        []int{0, 1, 2, 3},
+					"difficulty":      model.ValidDifficulties,
+					"relation_type":   model.ValidRelationTypes,
+					"stale_source":    []model.StaleSource{model.StaleDirect, model.StalePropagated},
+					"wait_kind":       model.ValidWaitKinds,
 				},
 				"exit_codes": map[int]string{
 					model.ExitOK:         "success",

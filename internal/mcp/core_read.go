@@ -223,30 +223,30 @@ func (s *Server) registerCoreReadTools() {
 			"stale:true: needs_update tasks grouped by origin. view:\"tree\": the hierarchy (under parent, to max_depth). " +
 			"Otherwise a filtered list. Results are compact and paged; use ptm_show for one task.",
 		InputSchema: objSchema(map[string]any{
-			"project":      projectProp(),
-			"cwd":          cwdProp(),
-			"all_projects": allProjectsProp(),
-			"query":        strProp("Search text."),
-			"match":        strProp("Search matching: word (default), prefix or substring.", "word", "prefix", "substring"),
-			"ready":        boolProp("Only ready, unblocked leaf tasks, ordered by how much they unblock."),
-			"stale":        boolProp("Only needs_update tasks, grouped by the task the staleness came from."),
-			"view":         strProp("list (default) or tree.", "list", "tree"),
-			"parent":       strProp("Only tasks directly under this task (list), everything under it (ready, tree)."),
-			"status":       strProp("Filter by status.", "todo", "in_progress", "blocked", "done", "cancelled"),
-			"owner_role":   strProp("Filter by owner.", "agent", "user"),
-			"kind":         strProp("Filter by kind.", "task", "decision", "question", "bug", "chore", "epic"),
-			"priority":     intProp("Filter by priority (0=critical … 3=low).", intPtr(0), intPtr(3)),
-			"difficulty":   strProp("Filter by difficulty ('none' = unset).", "trivial", "easy", "medium", "hard", "expert", "none"),
-			"tag":          strProp("Filter by tag."),
+			"project":           projectProp(),
+			"cwd":               cwdProp(),
+			"all_projects":      allProjectsProp(),
+			"query":             strProp("Search text."),
+			"match":             strProp("Search matching: word (default), prefix or substring.", "word", "prefix", "substring"),
+			"ready":             boolProp("Only ready, unblocked leaf tasks, ordered by how much they unblock."),
+			"stale":             boolProp("Only needs_update tasks, grouped by the task the staleness came from."),
+			"view":              strProp("list (default) or tree.", "list", "tree"),
+			"parent":            strProp("Only tasks directly under this task (list), everything under it (ready, tree)."),
+			"status":            strProp("Filter by status.", "todo", "in_progress", "blocked", "done", "cancelled"),
+			"owner_role":        strProp("Filter by owner.", "agent", "user"),
+			"kind":              strProp("Filter by kind.", "task", "decision", "question", "bug", "chore", "epic"),
+			"priority":          intProp("Filter by priority (0=critical … 3=low).", intPtr(0), intPtr(3)),
+			"difficulty":        strProp("Filter by difficulty ('none' = unset).", "trivial", "easy", "medium", "hard", "expert", "none"),
+			"tag":               strProp("Filter by tag."),
 			"leaves_only":       boolProp("Only leaf tasks."),
 			"top_level":         boolProp("Only tasks without a parent."),
 			"blocked_only":      boolProp("Only blocked tasks."),
 			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
-			"max_depth":    intProp("Tree depth (view tree).", intPtr(0), nil),
-			"limit":        limitProp(50, 1000),
-			"offset":       offsetProp(),
-			"fields":       fieldsProp(),
-			"compact":      compactProp(),
+			"max_depth":         intProp("Tree depth (view tree).", intPtr(0), nil),
+			"limit":             limitProp(50, 1000),
+			"offset":            offsetProp(),
+			"fields":            fieldsProp(),
+			"compact":           compactProp(),
 		}),
 		Annotations: roHints(),
 	}
@@ -342,11 +342,14 @@ func (s *Server) registerCoreReadTools() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",
-		Description: "Manage projects. action:\"list\" (default) lists them with counts; \"create\" needs key and name; \"update\" needs project.",
+		Description: "Manage projects. action:\"list\" (default) lists them with counts; \"create\" needs key and name; \"update\" needs project; \"rename\" (project, key) changes the key of the project and all its tasks; \"merge\" (project, into) moves all its tasks and notes into another project; \"reset\" deletes its tasks and notes; \"delete\" deletes it. reset and delete only report what would go until you pass confirm with the project key, which you may do only when the user asked for it.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("list (default), create or update.", "list", "create", "update"),
-			"project":          strProp("Project key or slug to update."),
-			"key":              strProp("Key for a new project: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP)."),
+			"action":           strProp("list (default), create, update, rename, merge, reset or delete.", "list", "create", "update", "rename", "merge", "reset", "delete"),
+			"renumber":         boolProp("With rename: also number the tasks from 1 without gaps."),
+			"into":             strProp("With merge: destination project key."),
+			"confirm":          strProp("With reset or delete: the project key, to really do it."),
+			"project":          strProp("Project key or slug to act on."),
+			"key":              strProp("New key, for create and rename: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP)."),
 			"name":             strProp("Project name."),
 			"slug":             strProp("URL-safe slug."),
 			"description":      strProp("Project description."),
@@ -368,8 +371,46 @@ func (s *Server) registerCoreReadTools() {
 			return s.forward(ctx, "ptm_project_create", m, "key", "name", "slug", "description", "root_path")
 		case "update":
 			return s.forward(ctx, "ptm_project_update", m, "project", "name", "slug", "description", "root_path", "archived")
+		case "rename", "merge", "reset", "delete":
+			return s.projectLifecycle(ctx, raw)
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", rawString(m, "action")), "Use list, create or update.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", rawString(m, "action")), "Use list, create, update, rename, merge, reset or delete.")
 		}
 	})
+}
+
+func (s *Server) projectLifecycle(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in struct {
+		Action   string `json:"action"`
+		Project  string `json:"project"`
+		Key      string `json:"key"`
+		Renumber bool   `json:"renumber"`
+		Into     string `json:"into"`
+		Confirm  string `json:"confirm"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Project) == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "project is required for "+in.Action, "")
+	}
+	role, name := s.opts.ActorRole, s.opts.ActorName
+	switch in.Action {
+	case "rename":
+		return s.store.RenameProject(ctx, in.Project, in.Key, in.Renumber, role, name)
+	case "merge":
+		return s.store.MergeProject(ctx, in.Project, in.Into, role, name)
+	}
+	remove := s.store.DeleteProject
+	if in.Action == "reset" {
+		remove = s.store.ResetProject
+	}
+	preview, err := remove(ctx, in.Project, true, role, name)
+	if err != nil || in.Confirm == "" {
+		return preview, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(in.Confirm), preview.Key) {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("confirm must be the project key %s", preview.Key), "")
+	}
+	return remove(ctx, in.Project, false, role, name)
 }

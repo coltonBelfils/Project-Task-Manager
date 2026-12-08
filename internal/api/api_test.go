@@ -268,3 +268,59 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 		t.Fatalf("why-blocked API failed: %d %v", resp.StatusCode, out)
 	}
 }
+
+// PTM-95: canonical SSE keys, [] instead of null, and invalid needs_update is a 400.
+func TestAPIContractMismatches(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	srv := NewServer(store.NewLocal(conn), nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	call := func(method, path string, body any, want int) map[string]any {
+		t.Helper()
+		resp, out := doJSON(t, ts.Client(), method, ts.URL+"/api/v1"+path, body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: want %d, got %d %v", method, path, want, resp.StatusCode, out)
+		}
+		data, _ := out["data"].(map[string]any)
+		return data
+	}
+	call("POST", "/projects", map[string]any{"key": "LOW", "name": "Low"}, 201)
+	call("POST", "/projects/LOW/tasks", map[string]any{"title": "A"}, 201)
+	call("POST", "/projects/LOW/tasks", map[string]any{"title": "B"}, 201)
+
+	call("GET", "/projects/LOW/tasks?needs_update=maybe", nil, 400)
+
+	ch := srv.Broadcaster().Subscribe()
+	defer srv.Broadcaster().Unsubscribe(ch)
+	for _, step := range []struct {
+		path string
+		body map[string]any
+		code int
+	}{
+		{"/tasks/low-1/flag-update", map[string]any{"reason": "x"}, 200},
+		{"/tasks/low-1/clear-update", map[string]any{}, 200},
+		{"/tasks/low-1/clear-update", map[string]any{}, 200}, // nothing left to clear
+		{"/tasks/low-1/split", map[string]any{"into": []string{"C", "D"}}, 201},
+	} {
+		call("POST", step.path, step.body, step.code)
+		var ev ChangeEvent
+		if err := json.Unmarshal(<-ch, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Key != "LOW-1" {
+			t.Errorf("%s published key %q, want LOW-1", step.path, ev.Key)
+		}
+	}
+
+	ref := call("POST", "/tasks/LOW-1/references", map[string]any{"to": "LOW-2", "note": "  why "}, 201)
+	if ref["note"] != "why" {
+		t.Errorf("reference note not trimmed: %q", ref["note"])
+	}
+	if got, ok := call("POST", "/tasks/LOW-2/cancel", map[string]any{}, 200)["impacted_dependents"].([]any); !ok || len(got) != 0 {
+		t.Errorf("cancel: impacted_dependents should be [], got %v", got)
+	}
+}

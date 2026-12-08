@@ -10,6 +10,9 @@ import (
 	"ptm/internal/store"
 )
 
+// canonicalKey is the stored form of a task key taken from a request path.
+func canonicalKey(key string) string { return strings.ToUpper(strings.TrimSpace(key)) }
+
 func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	q := r.URL.Query()
@@ -46,11 +49,12 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 		}
 		f.Kind = &k
 	}
-	if v := q.Get("needs_update"); v == "1" || v == "true" {
-		b := true
-		f.NeedsUpdate = &b
-	} else if v == "0" || v == "false" {
-		b := false
+	if v := q.Get("needs_update"); v != "" {
+		if v != "1" && v != "true" && v != "0" && v != "false" {
+			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid needs_update %q", v), "Valid: true, false, 1, 0.")
+			return
+		}
+		b := v == "1" || v == "true"
 		f.NeedsUpdate = &b
 	}
 	if v := q.Get("priority"); v != "" {
@@ -133,7 +137,7 @@ func (s *Server) handleBatchCreateTasks(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "tasks_batch_created", Key: key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "tasks_batch_created", Key: key})
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -152,7 +156,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_created", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_created", Key: t.Key})
 	writeJSON(w, http.StatusCreated, t)
 }
 
@@ -189,7 +193,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_updated", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_updated", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -198,16 +202,13 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	role, name := actorFromRequest(r)
-	deletedKey, impacted, err := s.store.DeleteTask(r.Context(), "", key, cascade, force, role, name)
+	res, err := s.store.DeleteTask(r.Context(), "", key, cascade, force, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_deleted", Key: deletedKey})
-	if impacted == nil {
-		impacted = []model.TaskRef{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": deletedKey, "impacted_dependents": impacted})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_deleted", Key: res.Deleted})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +226,7 @@ func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_started", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_started", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -250,7 +251,7 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_completed", Key: res.Task.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_completed", Key: res.Task.Key})
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -280,7 +281,7 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_resolved", Key: res.Task.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_resolved", Key: res.Task.Key})
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -300,7 +301,7 @@ func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_blocked", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_blocked", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -312,7 +313,7 @@ func (s *Server) handleUnblockTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_unblocked", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_unblocked", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -332,7 +333,10 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_cancelled", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_cancelled", Key: t.Key})
+	if impacted == nil {
+		impacted = []model.TaskRef{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":                t,
 		"impacted_dependents": impacted,
@@ -347,7 +351,7 @@ func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_reopened", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_reopened", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -366,7 +370,7 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_moved", Key: t.Key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_moved", Key: t.Key})
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -387,7 +391,7 @@ func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "task_split", Key: key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "task_split", Key: canonicalKey(key)})
 	writeJSON(w, http.StatusCreated, children)
 }
 
@@ -406,7 +410,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "comment_added", Key: c.TaskKey})
+	s.publish(r, ChangeEvent{Source: "api", Action: "comment_added", Key: c.TaskKey})
 	writeJSON(w, http.StatusCreated, c)
 }
 
@@ -427,7 +431,7 @@ func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "flagged_needs_update", Key: key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "flagged_needs_update", Key: canonicalKey(key)})
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -448,7 +452,7 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "cleared_needs_update", Key: key})
+	s.publish(r, ChangeEvent{Source: "api", Action: "cleared_needs_update", Key: canonicalKey(key)})
 	writeJSON(w, http.StatusOK, res)
 }
 

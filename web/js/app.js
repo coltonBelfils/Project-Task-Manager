@@ -7,6 +7,7 @@ import { renderInboxView } from './inbox.js';
 import { renderStaleView } from './stale.js';
 import { renderGraphView } from './graph.js';
 import { renderFeedbackView } from './feedback.js';
+import { swapKeepingDrafts } from './drafts.js';
 import { openInspector, closeInspector } from './inspector.js';
 import {
   initModals,
@@ -30,6 +31,13 @@ const cb = {
   switchProject: (key) => {
     setActiveProject(key);
     renderSidebar();
+  },
+  goToTask: async (key, projectKey) => {
+    if (projectKey !== state.activeProjectKey) {
+      cb.switchProject(projectKey);
+      await renderMain();
+    }
+    await cb.selectTask(key);
   },
   switchTab: async (tab) => {
     setActiveTab(tab);
@@ -100,8 +108,23 @@ function renderSidebar() {
   }
 }
 
+// The project that views and search are scoped to; '' means all projects.
+function searchScope() {
+  if (state.activeTab === 'dashboard' || state.activeTab === 'feedback') return '';
+  if ((state.activeTab === 'inbox' || state.activeTab === 'stale') && state.scopeAllProjects) return '';
+  return state.activeProjectKey || '';
+}
+
+let mainSeq = 0;
+
+// Each render fills its own container off-screen and is shown only if no newer render has
+// started, so a slow response never replaces a newer view.
 async function renderMain() {
-  const container = document.getElementById('main-content');
+  const seq = ++mainSeq;
+  const container = el('div');
+  const show = () => {
+    if (seq === mainSeq) swapKeepingDrafts(document.getElementById('main-content'), container);
+  };
   const titleEl = document.getElementById('view-title');
   const subEl = document.getElementById('view-subtitle');
 
@@ -110,8 +133,10 @@ async function renderMain() {
 
   if (state.filters.query && state.activeTab !== 'tree') {
     titleEl.textContent = `Search: "${state.filters.query}"`;
+    const scope = searchScope();
+    if (!scope) subEl.textContent = 'All Projects';
     try {
-      const hits = await api.search(state.filters.query, state.activeProjectKey || '');
+      const hits = await api.search(state.filters.query, scope);
       const list = el('div', { class: 'tree-list' });
       if (!hits.length) {
         list.append(el('p', { class: 'muted', text: 'No matching tasks found.' }));
@@ -126,8 +151,9 @@ async function renderMain() {
         }
       }
       container.replaceChildren(list);
+      show();
     } catch (err) {
-      showToast(err.message, true);
+      if (seq === mainSeq) showToast(err.message, true);
     }
     return;
   }
@@ -163,8 +189,9 @@ async function renderMain() {
         await renderDashboard(container, state, cb);
         break;
     }
+    show();
   } catch (err) {
-    showToast(err.message, true);
+    if (seq === mainSeq) showToast(err.message, true);
   }
 }
 
@@ -219,11 +246,13 @@ function initEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
+    const dialogOpen = Boolean(document.querySelector('dialog[open]'));
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      openCommandPalette(state);
+      if (!dialogOpen) openCommandPalette(state);
       return;
     }
+    if (dialogOpen || e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (e.key === 'n') {
@@ -237,12 +266,21 @@ function initEvents() {
     }
   });
 
+  // Replacing a field mid-composition would break IME input, so live updates wait for it.
+  let composing = false;
+  document.addEventListener('compositionstart', () => { composing = true; });
+  document.addEventListener('compositionend', () => { composing = false; });
+
   let sseTimer;
+  const liveRefresh = () => {
+    clearTimeout(sseTimer);
+    sseTimer = setTimeout(() => {
+      if (composing) liveRefresh();
+      else refresh().catch((err) => showToast(err.message, true));
+    }, 120);
+  };
   connectSSE(
-    () => {
-      clearTimeout(sseTimer);
-      sseTimer = setTimeout(() => refresh(), 120);
-    },
+    liveRefresh,
     (status) => {
       const ind = document.getElementById('sse-indicator');
       const lbl = document.getElementById('sse-label');
@@ -255,4 +293,4 @@ function initEvents() {
 initThemeToggle();
 initModals(state, cb);
 initEvents();
-refresh();
+refresh().catch((err) => showToast(err.message, true));

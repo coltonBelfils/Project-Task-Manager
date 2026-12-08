@@ -1,0 +1,326 @@
+// Headless browser tests for the Web UI. No npm packages: Node 22+ talks to Chromium over the
+// DevTools protocol, and every run uses a fresh temporary database.
+//
+//   make test-e2e            (set CHROME=/path/to/chrome if it is not found)
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const PTM = resolve(process.env.PTM_BIN || 'bin/ptm');
+const CHROME = process.env.CHROME || [
+  '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+].find(existsSync);
+if (!CHROME) throw new Error('Chromium not found; set CHROME=/path/to/chrome');
+
+const dir = mkdtempSync(join(tmpdir(), 'ptm-e2e-'));
+// Drop every inherited PTM_* variable so a test can never reach a real or remote database.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PTM_')));
+Object.assign(env, { HOME: dir, PTM_DB: join(dir, 'ptm.db'), PTM_FEEDBACK_DB: join(dir, 'feedback.db') });
+const cli = (...args) => {
+  const out = JSON.parse(execFileSync(PTM, [...args, '--json'], { env, cwd: dir, encoding: 'utf8' }));
+  return out.data;
+};
+
+const children = [];
+// Starts a process and resolves with the first match of pattern in its output.
+function start(cmd, args, pattern) {
+  const p = spawn(cmd, args, { env, cwd: dir });
+  children.push(p);
+  return new Promise((done, reject) => {
+    let out = '';
+    const onData = (d) => {
+      out += d;
+      const m = out.match(pattern);
+      if (m) done(m[1]);
+    };
+    p.stdout.on('data', onData);
+    p.stderr.on('data', onData);
+    p.on('error', reject);
+    p.on('exit', () => reject(new Error(`${cmd} exited early:\n${out}`)));
+  });
+}
+
+async function openPage(wsURL) {
+  const ws = new WebSocket(wsURL);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  let id = 0;
+  const pending = new Map();
+  const page = { errors: [], dialogs: [], answers: [] };
+  page.send = (method, params = {}) => new Promise((resolve, reject) => {
+    pending.set(++id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  ws.onmessage = ({ data }) => {
+    const m = JSON.parse(data);
+    if (m.id) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (m.error) p.reject(new Error(m.error.message));
+      else p.resolve(m.result);
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      const d = m.params.exceptionDetails;
+      page.errors.push(d.exception?.description || d.text);
+    } else if (m.method === 'Page.javascriptDialogOpening') {
+      // Answers are queued by the test: false dismisses, a string answers a prompt.
+      const answer = page.answers.length ? page.answers.shift() : false;
+      page.dialogs.push(m.params.message);
+      page.send('Page.handleJavaScriptDialog', {
+        accept: answer !== false, promptText: typeof answer === 'string' ? answer : '',
+      });
+    }
+  };
+  page.eval = async (expression) => {
+    const r = await page.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(`${r.exceptionDetails.exception?.description}\nin: ${expression}`);
+    return r.result.value;
+  };
+  page.until = async (expression, what = expression) => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await page.eval(`Boolean(${expression})`)) return;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`timed out waiting for: ${what}`);
+  };
+  page.type = (text) => page.send('Input.insertText', { text });
+  page.key = async (key, modifiers = 0) => {
+    const base = { key, modifiers, code: key.length === 1 ? `Key${key.toUpperCase()}` : key };
+    if (key === 'Enter') Object.assign(base, { windowsVirtualKeyCode: 13, text: '\r' });
+    else if (key.length === 1 && !modifiers) base.text = key;
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers });
+  };
+  // Focuses a field, selects its content and types over it.
+  page.fill = async (selector, text) => {
+    await page.until(`document.querySelector(${JSON.stringify(selector)})`);
+    await page.eval(`{ const f = document.querySelector(${JSON.stringify(selector)}); f.focus(); f.select(); }`);
+    await page.type(text);
+  };
+  page.click = async (selector, text = '') => {
+    const find = `[...document.querySelectorAll(${JSON.stringify(selector)})].find((n) => n.textContent.includes(${JSON.stringify(text)}))`;
+    await page.until(find, `${selector} "${text}"`);
+    await page.eval(`setTimeout(() => ${find}.click()), 0`); // a dialog would block eval
+    await new Promise((r) => setTimeout(r, 30));
+  };
+  await page.send('Page.enable');
+  await page.send('Runtime.enable');
+  return page;
+}
+
+const $ = (s) => `document.querySelector(${JSON.stringify(s)})`;
+const draft = (id) => `[data-draft="${id}"]`;
+const text = (s) => `(${$(s)}?.textContent || '')`;
+const inspecting = (key) => `document.getElementById('inspector-body').dataset.taskKey === '${key}'`;
+const tab = (name) => `[data-tab="${name}"]`;
+const CTRL = 2;
+
+let page;
+const tests = {
+  async 'creates a project and tasks'() {
+    await page.click('#btn-new-project');
+    await page.fill('#form-project [name=name]', 'Alpha');
+    await page.fill('#form-project [name=key]', 'AA');
+    await page.click('#form-project [type=submit]');
+    await page.until(`${text('#project-list')}.includes('AA')`);
+    await page.fill(draft('quick-add:AA'), 'First task');
+    await page.key('Enter');
+    await page.until(`${text('#main-content')}.includes('First task')`);
+    assert.equal(await page.eval(`${$(draft('quick-add:AA'))}.value`), '');
+    cli('project', 'create', 'Beta', '--key', 'BB');
+    cli('add', 'Beta parent', '-p', 'BB'); // BB-1
+  },
+
+  async 'shows CLI writes live and keeps unsaved text'() {
+    await page.click('.tree-title', 'First task');
+    await page.until(inspecting('AA-1'));
+    await page.fill(draft('comment:AA-1'), 'half a comm');
+    await page.fill(draft('quick-add:AA'), 'half a title');
+    await page.fill(draft('title:AA-1'), 'My unsaved title');
+    cli('add', 'From the CLI', '-p', 'AA'); // AA-2
+    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    assert.equal(await page.eval(`${$(draft('comment:AA-1'))}.value`), 'half a comm');
+    assert.equal(await page.eval(`${$(draft('quick-add:AA'))}.value`), 'half a title');
+    assert.equal(await page.eval('document.activeElement.dataset.draft'), 'title:AA-1');
+    assert.equal(cli('show', 'AA-1').title, 'First task', 'a live refresh must not save half-typed text');
+
+    cli('update', 'AA-1', '--title', 'CLI title');
+    await page.until(`${text('#inspector-body')}.includes('Changed elsewhere while you were editing: title')`);
+    assert.equal(await page.eval(`${$(draft('title:AA-1'))}.value`), 'My unsaved title');
+    await page.click('#inspector-body button', 'Discard my edits');
+    await page.until(`${$(draft('title:AA-1'))}.value === 'CLI title'`);
+  },
+
+  async 'saves inspector fields only when they changed'() {
+    const before = cli('show', 'AA-1').version;
+    for (const f of ['title', 'file_refs', 'tags', 'parent']) {
+      await page.eval(`${$(draft(`${f}:AA-1`))}.focus()`);
+      await page.eval('document.activeElement.blur()');
+    }
+    await page.fill(draft('tags:AA-1'), 'ui, web');
+    await page.eval('document.activeElement.blur()');
+    await page.until(`${$(draft('tags:AA-1'))}.defaultValue === 'ui, web'`);
+    const t = cli('show', 'AA-1');
+    assert.deepEqual([...t.tags].sort(), ['ui', 'web']);
+    assert.equal(t.version, before + 1);
+    // A rejected edit reports the error and puts the old value back.
+    await page.fill(draft('parent:AA-1'), 'AA-999');
+    await page.eval('document.activeElement.blur()');
+    await page.until(`${text('#toast-container')}.includes('AA-999')`);
+    await page.until(`${$(draft('parent:AA-1'))}.value === ''`);
+  },
+
+  async 'blocks, unblocks and cancels from the inspector'() {
+    page.answers.push('vendor reply');
+    await page.click('#inspector-body button', 'Block');
+    await page.until(`${text('.stale-banner')}.includes('vendor reply')`);
+    await page.click('#inspector-body button', 'Unblock');
+    await page.until(`!${$('.stale-banner')}`);
+    page.answers.push('not needed');
+    await page.click('#inspector-body button', 'Cancel Task');
+    await page.until(`${text('#inspector-body')}.includes('Reopen')`);
+    assert.equal(cli('show', 'AA-1').status, 'cancelled');
+  },
+
+  async 'filters the tree and hides empty toggles'() {
+    await page.until(`!${text('#main-content')}.includes('CLI title')`);
+    await page.eval(`{ const s = ${$('[aria-label="Status filter"]')}; s.value = 'cancelled'; s.dispatchEvent(new Event('change')); }`);
+    await page.until(`${text('.tree-list')}.includes('CLI title') && !${text('.tree-list')}.includes('From the CLI')`);
+    await page.eval(`{ const s = ${$('[aria-label="Status filter"]')}; s.value = 'open'; s.dispatchEvent(new Event('change')); }`);
+  },
+
+  async 'resolves a stale decision from the inbox after confirming'() {
+    cli('add', 'Pick a colour', '-p', 'AA', '--for', 'user', '--kind', 'decision'); // AA-3
+    cli('dep', 'add', 'AA-2', '--on', 'AA-3');
+    cli('flag-update', 'AA-3', '--reason', 'palette changed');
+    await page.click(tab('inbox'));
+    await page.fill(draft('resolve:AA-3'), 'Blue');
+    page.answers.push(false);
+    await page.key('Enter');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(cli('show', 'AA-3').status, 'todo', 'declining keeps the task open');
+    await page.eval(`${$(draft('resolve:AA-3'))}.focus()`);
+    page.answers.push(true);
+    await page.key('Enter');
+    await page.until(`${text('#main-content')}.includes('Nothing waiting on you')`);
+    assert.equal(cli('show', 'AA-3').resolution, 'Blue');
+  },
+
+  async 'triages stale tasks'() {
+    cli('flag-update', 'AA-2', '--reason', 'api changed');
+    await page.click(tab('stale'));
+    await page.until(`${text('#main-content')}.includes('api changed')`);
+    await page.click('#main-content button', 'Clear Subtree');
+    await page.until(`${text('#main-content')}.includes('Everything is up to date')`);
+    assert.equal(cli('show', 'AA-2').needs_update, false);
+  },
+
+  async 'command palette opens a task in another project'() {
+    await page.click(tab('tree'));
+    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    await page.key('k', CTRL);
+    await page.until(`${$('#dialog-cmd')}.open`);
+    await page.fill('#cmd-input', 'Beta parent');
+    await page.click('.cmd-item', 'BB-1');
+    await page.until(inspecting('BB-1'));
+    await page.until(`${text('#main-content')}.includes('Beta parent') && !${text('#main-content')}.includes('From the CLI')`);
+  },
+
+  async 'a subtask form picks the project of its parent'() {
+    await page.click('.proj-btn', 'AA');
+    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    await page.click('#inspector-body button', '+ Add Subtask');
+    await page.until(`${$('#dialog-task')}.open`);
+    assert.equal(await page.eval(`${$('#task-modal-project')}.value`), 'BB');
+    await page.eval(`${$('#dialog-task')}.close()`);
+  },
+
+  async 'shortcuts ignore modifiers and open dialogs'() {
+    await page.eval('document.activeElement.blur()');
+    await page.key('n', CTRL);
+    assert.equal(await page.eval(`${$('#dialog-task')}.open`), false);
+    await page.click('#btn-new-project');
+    await page.until(`${$('#dialog-project')}.open`);
+    await page.eval(`${$('#dialog-project [type=submit]')}.focus()`);
+    await page.key('n');
+    assert.equal(await page.eval(`${$('#dialog-task')}.open`), false);
+    await page.eval(`${$('#dialog-project')}.close()`);
+    await page.eval('document.activeElement.blur()');
+    await page.key('n');
+    await page.until(`${$('#dialog-task')}.open`);
+    await page.eval(`${$('#dialog-task')}.close()`);
+  },
+
+  async 'search covers all projects on global views'() {
+    await page.click(tab('dashboard'));
+    await page.fill('#global-search', 'Beta');
+    await page.until(`${text('#main-content')}.includes('Beta parent') && ${text('#view-subtitle')} === 'All Projects'`);
+    await page.eval(`{ const s = ${$('#global-search')}; s.value = ''; s.dispatchEvent(new Event('input')); }`);
+  },
+
+  async 'adds a staleness rule, draws it and removes it'() {
+    await page.click('.proj-btn', 'AA');
+    await page.click(tab('tree'));
+    cli('add', 'Rule source', '-p', 'AA'); // AA-4
+    await page.click('.tree-title', 'From the CLI');
+    await page.until(inspecting('AA-2'));
+    await page.fill(draft('rule_when:AA-2'), 'AA-4');
+    await page.fill(draft('rule_reason:AA-2'), 'API will change');
+    await page.key('Enter');
+    await page.until(`${text('#inspector-body')}.includes('Stale when AA-4 is done')`);
+    await page.click(tab('graph'));
+    await page.until(`document.querySelectorAll('.graph-edge-makes_stale').length === 1`);
+    await page.eval(`[...document.querySelectorAll('.graph-toolbar label')].find((n) => n.textContent === 'Staleness rules').click()`);
+    await page.until(`!document.querySelector('.graph-edge-makes_stale')`);
+    assert.deepEqual(cli('done', 'AA-4', '--resolution', 'done').flagged_stale, ['AA-2']);
+    await page.until(`${text('#inspector-body')}.includes('AA-4 was completed: API will change')`);
+    await page.click('#inspector-body [title="Remove rule"]');
+    await page.until(`!${text('#inspector-body')}.includes('Stale when AA-4')`);
+  },
+
+  async 'draws the graph, with cancelled tasks distinct'() {
+    await page.click(tab('graph'));
+    await page.until(`document.querySelectorAll('.graph-node').length >= 2`);
+    assert.ok(await page.eval(`${text('.graph-node.is-cancelled')}.includes('AA-1 · agent · cancelled')`));
+    assert.ok(await page.eval(`document.querySelector('.graph-node').getBoundingClientRect().width > 20`));
+  },
+};
+
+let failed = 0;
+try {
+  const url = await start(PTM, ['serve', '--port', '0'], /(http:\/\/\S+)/);
+  const devtools = await start(CHROME, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0',
+    `--user-data-dir=${join(dir, 'chrome')}`, '--window-size=1400,900', 'about:blank',
+  ], /DevTools listening on ws:\/\/([^/]+)\//);
+  const targets = await (await fetch(`http://${devtools}/json`)).json();
+  page = await openPage(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+  await page.send('Page.navigate', { url });
+  await page.until(`${text('#sse-label')} && !${text('#sse-label')}.includes('Connecting')`);
+  for (const [name, fn] of Object.entries(tests)) {
+    try {
+      await fn();
+      assert.deepEqual(page.errors, [], 'uncaught page errors');
+      console.log(`ok   ${name}`);
+    } catch (err) {
+      failed++;
+      console.log(`FAIL ${name}\n${err.stack}`);
+      break; // later tests build on earlier ones
+    }
+  }
+  if (process.env.SCREENSHOT) {
+    const { data } = await page.send('Page.captureScreenshot');
+    (await import('node:fs')).writeFileSync(process.env.SCREENSHOT, Buffer.from(data, 'base64'));
+  }
+} finally {
+  await Promise.all(children.map((p) => new Promise((r) => {
+    if (p.exitCode !== null) return r();
+    p.removeAllListeners('exit');
+    p.on('exit', r);
+    p.kill();
+  })));
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+process.exit(failed ? 1 : 0);

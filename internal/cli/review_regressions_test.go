@@ -215,3 +215,39 @@ func TestInvalidActorRejectedOnReadsAndWrites(t *testing.T) {
 		t.Fatalf("--actor agent list: %d %s", code, raw)
 	}
 }
+
+// PTM-95 and PTM-79: JSON shapes and labels.
+func TestCLIContractMismatches(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli.db")
+	must := func(args ...string) string {
+		t.Helper()
+		code, _, raw := runCLI(t, dbPath, append([]string{"-p", "CM"}, args...)...)
+		if code != model.ExitOK {
+			t.Fatalf("%v: exit %d: %s", args, code, raw)
+		}
+		return raw
+	}
+	runCLI(t, dbPath, "project", "create", "C", "--key", "CM")
+	for _, title := range []string{"One", "Two", "Three"} {
+		must("add", title)
+	}
+	compact := func(s string) string { return strings.Join(strings.Fields(s), "") }
+
+	if out := must("--json", "ref", "add", "CM-1", "CM-2", "--type", "see_also", "--note", "  why  "); !strings.Contains(out, `"relation_type": "see_also"`) || !strings.Contains(out, `"note": "why"`) {
+		t.Errorf("ref add JSON: %s", out)
+	}
+	if out := must("dep", "tree", "CM-1", "--direction", "DOWN"); !strings.Contains(out, "Dependents of CM-1") {
+		t.Errorf("dep tree label: %s", out)
+	}
+	if out := compact(must("--json", "cancel", "CM-2")); !strings.Contains(out, `"impacted_dependents":[]`) {
+		t.Errorf("cancel JSON: %s", out)
+	}
+	if out := compact(must("--json", "delete", "CM-2")); !strings.Contains(out, `"impacted_dependents":[]`) || !strings.Contains(out, `"removed_subtasks":[]`) {
+		t.Errorf("delete JSON: %s", out)
+	}
+	must("add", "Kid", "--parent", "CM-3")
+	must("cancel", "CM-4")
+	if out := must("delete", "CM-3"); !strings.Contains(out, "CM-4") {
+		t.Errorf("delete should name the removed subtask: %s", out)
+	}
+}

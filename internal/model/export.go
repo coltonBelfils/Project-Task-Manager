@@ -8,6 +8,7 @@ type ProjectExport struct {
 	References   []ExportReference  `json:"references"`
 	Comments     []ExportComment    `json:"comments"`
 	Notes        []ExportNote       `json:"notes"`
+	StaleRules   []ExportStaleRule  `json:"stale_rules,omitempty"`
 }
 
 // ExportProjectMeta captures project-level metadata for JSONL export/import.
@@ -72,6 +73,16 @@ type ExportReference struct {
 	CreatedAt    string       `json:"created_at"`
 }
 
+// ExportStaleRule captures a completion-triggered staleness rule.
+type ExportStaleRule struct {
+	When              string `json:"when"`
+	Target            string `json:"target"`
+	Reason            string `json:"reason,omitempty"`
+	IncludeDone       bool   `json:"include_done,omitempty"`
+	CascadeDependents bool   `json:"cascade_dependents,omitempty"`
+	CreatedAt         string `json:"created_at"`
+}
+
 // ExportComment captures a task comment.
 type ExportComment struct {
 	Task       string    `json:"task"`
@@ -101,6 +112,7 @@ type ImportCounts struct {
 	References   int `json:"references"`
 	Comments     int `json:"comments"`
 	Notes        int `json:"notes"`
+	StaleRules   int `json:"stale_rules,omitempty"`
 	Activity     int `json:"activity,omitempty"`
 }
 
@@ -121,4 +133,26 @@ type ImportResult struct {
 	RequiresForce bool              `json:"requires_force,omitempty"`
 	Imported      ImportCounts      `json:"imported"`
 	Replaced      []ReplacedProject `json:"replaced,omitempty"`
+}
+
+// StaleSummaryReminder follows operations that change task keys or counts wholesale.
+const StaleSummaryReminder = "Session summaries printed before this are out of date; run ptm next (ptm_next) for the current state."
+
+// ProjectRemoval reports what deleting or resetting a project removed (or, in a dry run, would).
+type ProjectRemoval struct {
+	ReplacedProject
+	OpenTasks int `json:"open_tasks"`
+	// ImpactedDependents are open tasks in other projects that lose a dependency.
+	ImpactedDependents []TaskRef `json:"impacted_dependents"`
+	DryRun             bool      `json:"dry_run,omitempty"`
+}
+
+// RekeyResult reports a project rename or a move of tasks between projects.
+type RekeyResult struct {
+	Project Project `json:"project"`
+	// Keys maps each old task key to its new one.
+	Keys map[string]string `json:"keys"`
+	// TextsUpdated counts the text fields where mentions of old keys were rewritten.
+	TextsUpdated int `json:"texts_updated"`
+	NotesMoved   int `json:"notes_moved,omitempty"`
 }

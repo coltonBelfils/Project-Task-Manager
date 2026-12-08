@@ -108,7 +108,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			}
 
 			if normFormat == "antigravity" {
-				msg := strings.TrimRight(formatPrimeReport(report, limit), "\n")
+				msg := strings.TrimRight(formatPrimeReport(report, limit, time.Now()), "\n")
 				return writeJSONStdout(a.Out, map[string]any{
 					"injectSteps": []any{
 						map[string]any{
@@ -123,7 +123,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			if a.JSONOutput {
 				return a.printJSON(report)
 			}
-			fmt.Fprint(a.Out, formatPrimeReport(report, limit))
+			fmt.Fprint(a.Out, formatPrimeReport(report, limit, time.Now()))
 			return nil
 		},
 	}
@@ -282,7 +282,7 @@ func truncateOneLine(s string, max int) string {
 	return s[:max-1] + "…"
 }
 
-func formatPrimeReport(r model.NextReport, readyLimit int) string {
+func formatPrimeReport(r model.NextReport, readyLimit int, at time.Time) string {
 	if readyLimit <= 0 {
 		readyLimit = 5
 	}
@@ -296,6 +296,8 @@ func formatPrimeReport(r model.NextReport, readyLimit int) string {
 	} else {
 		lines = append(lines, "PTM")
 	}
+	// A compaction summary can carry this text forward, so say when it was true.
+	lines = append(lines, fmt.Sprintf("Snapshot from %s; it goes out of date. Call ptm_next for the current state.", at.UTC().Format("2006-01-02 15:04 UTC")))
 
 	if len(r.Notes) > 0 {
 		lines = append(lines, "Pinned notes:")

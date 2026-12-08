@@ -222,6 +222,8 @@ func printImportResult(w io.Writer, res model.ImportResult, dir string) {
 	}
 	if res.DryRun {
 		fmt.Fprintln(w, "Nothing was written.")
+	} else if len(res.Replaced) > 0 {
+		fmt.Fprintln(w, model.StaleSummaryReminder)
 	}
 }
 

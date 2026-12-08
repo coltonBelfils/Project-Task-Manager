@@ -1,5 +1,6 @@
 import { api } from './api.js';
-import { el, renderMarkdownDOM, showToast } from './utils.js';
+import { clearDraft } from './drafts.js';
+import { confirmStale, el, renderMarkdownDOM, showToast } from './utils.js';
 
 export async function renderInboxView(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading user tasks...' }));
@@ -75,7 +76,9 @@ export async function renderInboxView(container, state, cb) {
         const val = e.target.elements.resolution.value.trim();
         if (!val) return;
         try {
-          const res = await api.resolveTask(item.key, val);
+          const res = await confirmStale((ack) => api.resolveTask(item.key, val, ack));
+          if (!res) return;
+          clearDraft(`resolve:${item.key}`);
           const unblocked = res.newly_unblocked?.length ? ` (${res.newly_unblocked.length} unblocked)` : '';
           showToast(`Resolved ${item.key}${unblocked}`);
           await cb.refresh();
@@ -84,7 +87,7 @@ export async function renderInboxView(container, state, cb) {
         }
       },
     }, [
-      el('input', { name: 'resolution', placeholder: 'Enter your decision or completion note...' }),
+      el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, placeholder: 'Enter your decision or completion note...' }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: 'Resolve & Unblock' }),
     ]);
     card.append(form);

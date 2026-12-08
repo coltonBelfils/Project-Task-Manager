@@ -1,0 +1,199 @@
+package api
+
+import (
+	"bufio"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"ptm/internal/db"
+	"ptm/internal/store"
+)
+
+// TestEveryRoute calls every registered route at least once, in an order that builds its own
+// data, and fails when a route in server.go is not in the list.
+func TestEveryRoute(t *testing.T) {
+	ts, _, _ := newFeedbackAPI(t)
+	steps := []struct {
+		route, path, body string
+		want              int
+	}{
+		{"POST /api/v1/projects", "", `{"key":"RT","name":"Routes"}`, 201},
+		{"POST /api/v1/projects", "", `{"key":"RT","name":"Again"}`, 409},
+		{"POST /api/v1/projects", "", `{bad`, 400},
+		{"GET /api/v1/projects", "", "", 200},
+		{"GET /api/v1/projects/{key}", "/api/v1/projects/RT", "", 200},
+		{"GET /api/v1/projects/{key}", "/api/v1/projects/NONE", "", 404},
+		{"PATCH /api/v1/projects/{key}", "/api/v1/projects/RT", `{"description":"d"}`, 200},
+		{"POST /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", `{"title":"one"}`, 201},
+		{"POST /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", `{"title":""}`, 400},
+		{"POST /api/v1/projects/{key}/tasks/batch", "/api/v1/projects/RT/tasks/batch", `{"tasks":[{"title":"two"},{"title":"three"},{"title":"four"}]}`, 201},
+		{"GET /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", "", 200},
+		{"GET /api/v1/tasks/{key}", "/api/v1/tasks/RT-1", "", 200},
+		{"GET /api/v1/tasks/{key}", "/api/v1/tasks/RT-99", "", 404},
+		{"PATCH /api/v1/tasks/{key}", "/api/v1/tasks/RT-1", `{"title":"uno"}`, 200},
+		{"PATCH /api/v1/tasks/{key}", "/api/v1/tasks/RT-1", `{"title":"x","expected_version":1}`, 409},
+		{"GET /api/v1/tasks/{key}/context", "/api/v1/tasks/RT-1/context", "", 200},
+
+		{"POST /api/v1/tasks/{key}/dependencies", "/api/v1/tasks/RT-2/dependencies", `{"depends_on":"RT-1"}`, 201},
+		{"POST /api/v1/tasks/{key}/dependencies", "/api/v1/tasks/RT-1/dependencies", `{"depends_on":"RT-2"}`, 409},
+		{"GET /api/v1/tasks/{key}/why-blocked", "/api/v1/tasks/RT-2/why-blocked", "", 200},
+		{"POST /api/v1/tasks/{key}/start", "/api/v1/tasks/RT-2/start", "", 422},
+		{"DELETE /api/v1/tasks/{key}/dependencies/{depKey}", "/api/v1/tasks/RT-2/dependencies/RT-1", "", 200},
+		{"POST /api/v1/tasks/{key}/references", "/api/v1/tasks/RT-2/references", `{"to":"RT-1"}`, 201},
+		{"DELETE /api/v1/tasks/{key}/references", "/api/v1/tasks/RT-2/references", `{"to":"RT-1"}`, 200},
+		{"POST /api/v1/tasks/{key}/invalidation-rules", "/api/v1/tasks/RT-2/invalidation-rules", `{"when":"RT-3","reason":"r"}`, 201},
+		{"POST /api/v1/tasks/{key}/invalidation-rules", "/api/v1/tasks/RT-2/invalidation-rules", `{"when":"RT-2"}`, 400},
+		{"GET /api/v1/tasks/{key}/invalidation-rules", "/api/v1/tasks/RT-2/invalidation-rules", "", 200},
+		{"DELETE /api/v1/tasks/{key}/invalidation-rules/{whenKey}", "/api/v1/tasks/RT-2/invalidation-rules/RT-3", "", 200},
+		{"DELETE /api/v1/tasks/{key}/invalidation-rules/{whenKey}", "/api/v1/tasks/RT-2/invalidation-rules/RT-3", "", 404},
+
+		{"POST /api/v1/tasks/{key}/start", "/api/v1/tasks/RT-1/start", "", 200},
+		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"reason":"wait"}`, 200},
+		{"POST /api/v1/tasks/{key}/unblock", "/api/v1/tasks/RT-1/unblock", "", 200},
+		{"POST /api/v1/tasks/{key}/done", "/api/v1/tasks/RT-1/done", `{"resolution":"ok"}`, 200},
+		{"POST /api/v1/tasks/{key}/reopen", "/api/v1/tasks/RT-1/reopen", "", 200},
+		{"POST /api/v1/tasks/{key}/cancel", "/api/v1/tasks/RT-1/cancel", `{"reason":"no"}`, 200},
+		{"POST /api/v1/tasks/{key}/flag-update", "/api/v1/tasks/RT-2/flag-update", `{"reason":"changed"}`, 200},
+		{"GET /api/v1/projects/{key}/stale", "/api/v1/projects/RT/stale", "", 200},
+		{"GET /api/v1/stale", "", "", 200},
+		{"POST /api/v1/tasks/{key}/clear-update", "/api/v1/tasks/RT-2/clear-update", `{}`, 200},
+		{"POST /api/v1/tasks/{key}/resolve", "/api/v1/tasks/RT-2/resolve", `{"resolution":"yes"}`, 200},
+		{"POST /api/v1/tasks/{key}/split", "/api/v1/tasks/RT-3/split", `{"into":["a","b"]}`, 201},
+		{"POST /api/v1/tasks/{key}/move", "/api/v1/tasks/RT-4/move", `{"parent":"RT-3"}`, 200},
+		{"POST /api/v1/tasks/{key}/comments", "/api/v1/tasks/RT-4/comments", `{"body":"hi"}`, 201},
+		{"DELETE /api/v1/tasks/{key}", "/api/v1/tasks/RT-4", "", 200},
+
+		{"GET /api/v1/projects/{key}/tree", "/api/v1/projects/RT/tree", "", 200},
+		{"GET /api/v1/projects/{key}/graph", "/api/v1/projects/RT/graph", "", 200},
+		{"GET /api/v1/projects/{key}/next", "/api/v1/projects/RT/next", "", 200},
+		{"GET /api/v1/projects/{key}/lint", "/api/v1/projects/RT/lint", "", 200},
+		{"GET /api/v1/user-queue", "", "", 200},
+		{"GET /api/v1/search", "/api/v1/search?q=two", "", 200},
+		{"GET /api/v1/activity", "/api/v1/activity?project=RT", "", 200},
+
+		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
+		{"GET /api/v1/feedback", "", "", 200},
+		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},
+		{"PATCH /api/v1/feedback/{id}", "/api/v1/feedback/1", `{"status":"acknowledged"}`, 200},
+		{"POST /api/v1/feedback/promote", "", `{"ids":[1],"project":"RT"}`, 201},
+		{"GET /api/v1/nope", "", "", 404},
+	}
+	hit := map[string]bool{"GET /api/v1/events": true} // TestEventsStreamEndsOnClose
+	for _, s := range steps {
+		method, path, _ := strings.Cut(s.route, " ")
+		if s.path != "" {
+			path = s.path
+		}
+		code, _, errCode := fbReq(t, ts, method, path, s.body)
+		if code != s.want {
+			t.Errorf("%s %s %s: status %d %s, want %d", method, path, s.body, code, errCode, s.want)
+		}
+		hit[s.route] = true
+	}
+
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := regexp.MustCompile(`HandleFunc\("([A-Z]+ /api/[^"]+)"`).FindAllSubmatch(src, -1)
+	if len(routes) < 40 {
+		t.Fatalf("found only %d routes in server.go", len(routes))
+	}
+	for _, m := range routes {
+		if !hit[string(m[1])] {
+			t.Errorf("route %s is not tested", m[1])
+		}
+	}
+}
+
+func webServer(t *testing.T, web fstest.MapFS) (*Server, *httptest.Server) {
+	t.Helper()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	srv := NewServer(store.NewLocal(conn), web)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return srv, ts
+}
+
+func TestEventsStreamEndsOnClose(t *testing.T) {
+	srv, ts := webServer(t, nil)
+	resp, err := ts.Client().Get(ts.URL + "/api/v1/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	lines := make(chan string, 64)
+	go func() {
+		defer close(lines)
+		for sc := bufio.NewScanner(resp.Body); sc.Scan(); {
+			lines <- sc.Text()
+		}
+	}()
+	waitFor := func(want string) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case l, open := <-lines:
+				if !open {
+					if want != "" {
+						t.Fatalf("stream ended before %q", want)
+					}
+					return
+				}
+				if want != "" && strings.Contains(l, want) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for %q", want)
+			}
+		}
+	}
+	waitFor("event: ready")
+	if code, _, _ := fbReq(t, ts, "POST", "/api/v1/projects", `{"key":"EV","name":"Events"}`); code != 201 {
+		t.Fatalf("create project: %d", code)
+	}
+	waitFor(`"key":"EV"`)
+	srv.Broadcaster().Close()
+	waitFor("") // the open stream ends, so shutdown does not hang on it
+}
+
+func TestStaticAndSPAFallback(t *testing.T) {
+	_, ts := webServer(t, fstest.MapFS{
+		"index.html": {Data: []byte("INDEX")},
+		"js/app.js":  {Data: []byte("APP")},
+	})
+	for _, c := range []struct {
+		method, path, body string
+		code               int
+	}{
+		{"GET", "/", "INDEX", 200},
+		{"GET", "/js/app.js", "APP", 200},
+		{"GET", "/project/LOW", "INDEX", 200},
+		{"GET", "/js/missing.js", "", 404},
+		{"GET", "/js", "", 404},
+		{"POST", "/", "", 405},
+	} {
+		req, _ := http.NewRequest(c.method, ts.URL+c.path, nil)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := bufio.NewReader(resp.Body).ReadString(0)
+		resp.Body.Close()
+		if resp.StatusCode != c.code || (c.body != "" && b != c.body) {
+			t.Errorf("%s %s: %d %q, want %d %q", c.method, c.path, resp.StatusCode, b, c.code, c.body)
+		}
+	}
+}

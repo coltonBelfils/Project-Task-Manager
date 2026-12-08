@@ -233,7 +233,7 @@ func TestAgentCannotCancelDeleteOrReassignUserTasks(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("cancel: %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "", d.Key, false, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+	if _, err := s.DeleteTask(ctx, "", d.Key, false, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("delete: %v", err)
 	}
 	ag := agent
@@ -245,7 +245,7 @@ func TestAgentCannotCancelDeleteOrReassignUserTasks(t *testing.T) {
 	if _, _, err := s.CancelTask(ctx, "", p.Key, "", false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("cancel subtree: %v", err)
 	}
-	if _, _, err := s.DeleteTask(ctx, "", p.Key, true, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+	if _, err := s.DeleteTask(ctx, "", p.Key, true, false, agent, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
 		t.Fatalf("delete subtree: %v", err)
 	}
 	if _, _, err := s.CancelTask(ctx, "", d.Key, "", false, user, ""); err != nil {
@@ -258,17 +258,17 @@ func TestDeleteReportsImpactedDependents(t *testing.T) {
 	pre := add(t, s, ctx, CreateTaskInput{Title: "Pre"})
 	post := add(t, s, ctx, CreateTaskInput{Title: "Post", DependsOn: []string{pre.Key}})
 	// PTM-78: an agent may not silently drop an open dependent's prerequisite.
-	if _, _, err := s.DeleteTask(ctx, "", pre.Key, false, false, agent, ""); appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), post.Key) {
+	if _, err := s.DeleteTask(ctx, "", pre.Key, false, false, agent, ""); appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), post.Key) {
 		t.Fatalf("agent delete without force: want CONFLICT naming %s, got %v", post.Key, err)
 	}
 	if got := status(t, s, ctx, pre.Key).Status; got != model.StatusTodo {
 		t.Fatalf("refused delete must leave the task, got %s", got)
 	}
-	_, impacted, err := s.DeleteTask(ctx, "", pre.Key, false, true, agent, "")
+	delRes, err := s.DeleteTask(ctx, "", pre.Key, false, true, agent, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(impacted) != 1 || impacted[0].Key != post.Key {
+	if impacted := delRes.ImpactedDependents; len(impacted) != 1 || impacted[0].Key != post.Key {
 		t.Fatalf("want %s impacted, got %+v", post.Key, impacted)
 	}
 	var payload string
@@ -281,8 +281,8 @@ func TestDeleteReportsImpactedDependents(t *testing.T) {
 	// A user may delete without force; they still get the dependents back.
 	pre2 := add(t, s, ctx, CreateTaskInput{Title: "Pre2"})
 	add(t, s, ctx, CreateTaskInput{Title: "Post2", DependsOn: []string{pre2.Key}})
-	if _, impacted, err := s.DeleteTask(ctx, "", pre2.Key, false, false, user, ""); err != nil || len(impacted) != 1 {
-		t.Fatalf("user delete: err=%v impacted=%+v", err, impacted)
+	if res, err := s.DeleteTask(ctx, "", pre2.Key, false, false, user, ""); err != nil || len(res.ImpactedDependents) != 1 {
+		t.Fatalf("user delete: err=%v res=%+v", err, res)
 	}
 }
 
@@ -673,4 +673,256 @@ func TestListStaleEnrichesNonStaleOrigin(t *testing.T) {
 	if origin.EffectiveState == "" || len(origin.Tags) != 1 {
 		t.Fatalf("non-stale origin missing computed fields: state=%q tags=%v", origin.EffectiveState, origin.Tags)
 	}
+}
+
+// PTM-68: store helpers propagate errors instead of discarding them.
+func TestPTM68StoreHelperErrorPropagation(t *testing.T) {
+	t.Run("scanTask malformed file_refs", func(t *testing.T) {
+		s, ctx := setupProject(t)
+		tk := add(t, s, ctx, CreateTaskInput{Title: "Bad refs"})
+		if _, err := s.db.ExecContext(ctx, `UPDATE tasks SET file_refs = '{bad' WHERE id = ?`, tk.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetTask(ctx, "", tk.Key); err == nil {
+			t.Fatalf("expected GetTask to fail on malformed file_refs JSON")
+		}
+	})
+
+	t.Run("GetContext ancestor walk error", func(t *testing.T) {
+		s, ctx := setupProject(t)
+		parent := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+		child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+		if _, err := s.db.ExecContext(ctx, `UPDATE tasks SET file_refs = '{bad' WHERE id = ?`, parent.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetContext(ctx, "", child.Key); err == nil {
+			t.Fatalf("expected GetContext to propagate ancestor scan error")
+		}
+	})
+
+	t.Run("syncAncestorsTx logActivityTx error", func(t *testing.T) {
+		s, ctx := setupProject(t)
+		parent := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+		child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+
+		createTrigger := `CREATE TRIGGER fail_auto_activity BEFORE INSERT ON activity_log
+			WHEN NEW.action IN ('auto_completed', 'auto_reopened')
+			BEGIN SELECT RAISE(ABORT, 'activity_log_fail'); END;`
+		dropTrigger := `DROP TRIGGER IF EXISTS fail_auto_activity`
+
+		if _, err := s.db.ExecContext(ctx, createTrigger); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CompleteTask(ctx, "", child.Key, "done", false, false, false, agent, ""); err == nil {
+			t.Fatalf("expected CompleteTask to fail when auto_completed logActivityTx fails")
+		}
+		if got := status(t, s, ctx, parent.Key).Status; got != model.StatusTodo {
+			t.Fatalf("expected parent rollback to todo, got %s", got)
+		}
+
+		if _, err := s.db.ExecContext(ctx, dropTrigger); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CompleteTask(ctx, "", child.Key, "done", false, false, false, agent, ""); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(t, s, ctx, parent.Key).Status; got != model.StatusDone {
+			t.Fatalf("expected parent to auto-complete to done, got %s", got)
+		}
+
+		if _, err := s.db.ExecContext(ctx, createTrigger); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ReopenTask(ctx, "", child.Key, agent, ""); err == nil {
+			t.Fatalf("expected ReopenTask to fail when auto_reopened logActivityTx fails")
+		}
+		if got := status(t, s, ctx, parent.Key).Status; got != model.StatusDone {
+			t.Fatalf("expected parent rollback to done, got %s", got)
+		}
+	})
+}
+
+// PTM-18: summary counters agree with the lists they summarize.
+func TestSummaryCountersMatchQueueAndStale(t *testing.T) {
+	s, ctx := setupProject(t)
+	u := model.OwnerUser
+	ready := add(t, s, ctx, CreateTaskInput{Title: "Ready decision", OwnerRole: u})
+	started := add(t, s, ctx, CreateTaskInput{Title: "Started by user", OwnerRole: u})
+	stale := add(t, s, ctx, CreateTaskInput{Title: "Stale decision", OwnerRole: u})
+	add(t, s, ctx, CreateTaskInput{Title: "Blocked decision", OwnerRole: u, DependsOn: []string{ready.Key}})
+	add(t, s, ctx, CreateTaskInput{Title: "Waits on started", DependsOn: []string{started.Key}})
+	doneTask := add(t, s, ctx, CreateTaskInput{Title: "Finished"})
+	if _, err := s.StartTask(ctx, "", started.Key, false, u, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "", doneTask.Key, "ok", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{stale.Key, doneTask.Key} {
+		if _, err := s.FlagNeedsUpdate(ctx, "", k, "changed", true, false, u, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := s.GetNext(ctx, "review", false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ProjectKey != "RV" {
+		t.Fatalf("project_key from slug: want RV, got %q", next.ProjectKey)
+	}
+	queue, err := s.GetUserQueue(ctx, "RV", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queue) != 3 || next.Summary.ReadyUser != 3 {
+		t.Fatalf("want 3 queued user tasks and ready_user=3, got %d and %d", len(queue), next.Summary.ReadyUser)
+	}
+	if len(next.BlockingUser) != 2 || next.Summary.UserBlocking != 2 {
+		t.Fatalf("want 2 blocking user tasks and user_blocking=2, got %d and %d", len(next.BlockingUser), next.Summary.UserBlocking)
+	}
+	groups, err := s.ListStale(ctx, "RV", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := 0
+	for _, g := range groups {
+		listed += len(g.Tasks)
+	}
+	if listed != 2 || next.Summary.NeedsUpdateCount != 2 || len(next.NeedsUpdate) != 2 {
+		t.Fatalf("stale: want 2 everywhere, got list=%d count=%d next=%d", listed, next.Summary.NeedsUpdateCount, len(next.NeedsUpdate))
+	}
+}
+
+// PTM-18: every section of GetNext comes from the same snapshot, even while another
+// connection is writing.
+func TestGetNextUsesOneSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snap.db")
+	open := func() *Store {
+		conn, err := db.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return NewLocal(conn)
+	}
+	reader, writer, ctx := open(), open(), context.Background()
+	if _, err := reader.CreateProject(ctx, CreateProjectInput{Key: "RV", Name: "Review"}); err != nil {
+		t.Fatal(err)
+	}
+	tk := add(t, reader, ctx, CreateTaskInput{Title: "Flips"})
+
+	stop, finished := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				finished <- nil
+				return
+			default:
+			}
+			if _, err := writer.StartTask(ctx, "", tk.Key, false, agent, ""); err != nil {
+				finished <- err
+				return
+			}
+			if _, err := writer.CompleteTask(ctx, "", tk.Key, "x", false, false, false, agent, ""); err != nil {
+				finished <- err
+				return
+			}
+			if _, err := writer.ReopenTask(ctx, "", tk.Key, agent, ""); err != nil {
+				finished <- err
+				return
+			}
+		}
+	}()
+	mismatches := 0
+	for i := 0; i < 150; i++ {
+		next, err := reader.GetNext(ctx, "RV", false, 10)
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		if len(next.InProgress) != next.Summary.InProgressCount || len(next.ReadyAgent) != next.Summary.ReadyAgent {
+			mismatches++
+		}
+	}
+	close(stop)
+	if err := <-finished; err != nil {
+		t.Fatalf("writer: %v", err)
+	}
+	if mismatches > 0 {
+		t.Fatalf("%d of 150 reports mixed two snapshots", mismatches)
+	}
+}
+
+// PTM-93: JSON punctuation in the stored file_refs never matches, and a tag/file hit does
+// not hide text matches. PTM-72: prefix mode finds partial words next to exact hits.
+func TestSearchPunctuationMergeAndPrefix(t *testing.T) {
+	s, ctx := setupProject(t)
+	add(t, s, ctx, CreateTaskInput{Title: "No files"})
+	add(t, s, ctx, CreateTaskInput{Title: "Has files", FileRefs: []string{"a.go", "b.go"}})
+	add(t, s, ctx, CreateTaskInput{Title: "Authentication flow"})
+	add(t, s, ctx, CreateTaskInput{Title: "auth helper"})
+	add(t, s, ctx, CreateTaskInput{Title: "Tagged", Tags: []string{"auth"}})
+	for _, mode := range []string{SearchWord, SearchPrefix, SearchSubstring} {
+		for _, q := range []string{"[", "]", `"`, `","`} {
+			res, err := s.SearchWithOptions(ctx, SearchOptions{ProjectKey: "RV", Query: q, Mode: mode})
+			if err != nil {
+				t.Fatalf("%s %q: %v", mode, q, err)
+			}
+			if len(res) != 0 {
+				t.Errorf("%s search for %q matched %d task(s)", mode, q, len(res))
+			}
+		}
+	}
+	for _, mode := range []string{SearchPrefix, SearchSubstring} {
+		res, err := s.SearchWithOptions(ctx, SearchOptions{ProjectKey: "RV", Query: "auth", Mode: mode})
+		if err != nil || len(res) != 3 {
+			t.Errorf("%s search for auth: want 3 tasks, got %d (err %v)", mode, len(res), err)
+		}
+	}
+}
+
+// PTM-79: deleting a parent reports the cancelled subtasks that go with it.
+func TestDeleteReportsRemovedSubtasks(t *testing.T) {
+	s, ctx := setupProject(t)
+	parent := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+	child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+	grand := add(t, s, ctx, CreateTaskInput{Title: "Grandchild", ParentRef: child.Key})
+	if _, _, err := s.CancelTask(ctx, "", child.Key, "", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.DeleteTask(ctx, "", parent.Key, false, false, agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := child.Key + "," + grand.Key
+	if res.Deleted != parent.Key || strings.Join(res.RemovedSubtasks, ",") != want {
+		t.Fatalf("want %s with removed %s, got %+v", parent.Key, want, res)
+	}
+	var payload string
+	if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM activity_log WHERE action = 'task_deleted'`).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload, `"removed_subtasks":["`+child.Key+`","`+grand.Key+`"]`) {
+		t.Fatalf("activity payload does not name removed subtasks: %s", payload)
+	}
+}
+
+func TestNoOpenWorkBelowCancelledAncestor(t *testing.T) {
+	s, ctx := setupProject(t)
+	epic := add(t, s, ctx, CreateTaskInput{Title: "epic"})
+	done := add(t, s, ctx, CreateTaskInput{Title: "done", ParentRef: epic.Key})
+	add(t, s, ctx, CreateTaskInput{Title: "open", ParentRef: epic.Key})
+	free := add(t, s, ctx, CreateTaskInput{Title: "free"})
+	complete(t, s, done.Key, false)
+	if _, _, err := s.CancelTask(ctx, "", epic.Key, "no", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "RV", Title: "late", ParentRef: done.Key})
+	wantCode(t, err, model.ErrCodeValidation)
+	_, err = s.BatchCreateTasks(ctx, BatchCreateTasksInput{ProjectKey: "RV", Tasks: []BatchTaskItem{{Title: "late", ParentRef: done.Key}}})
+	wantCode(t, err, model.ErrCodeValidation)
+	_, err = s.MoveTask(ctx, "", free.Key, done.Key, agent, "")
+	wantCode(t, err, model.ErrCodeValidation)
 }

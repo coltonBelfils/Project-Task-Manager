@@ -216,6 +216,11 @@ const (
 	EffectiveCancelled       EffectiveState = "cancelled"
 )
 
+var ValidEffectiveStates = []EffectiveState{
+	EffectiveReady, EffectiveBlockedByDeps, EffectiveBlockedExternal, EffectiveInProgress,
+	EffectiveNeedsUpdate, EffectiveComposite, EffectiveDone, EffectiveCancelled,
+}
+
 var ProjectKeyRegex = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
 
 // ProjectKeyRule describes valid project keys for help text and errors.
@@ -274,11 +279,14 @@ type Project struct {
 // ProjectSummary pairs a project with live task health counters.
 type ProjectSummary struct {
 	Project
-	TotalTasks       int `json:"total_tasks"`
-	OpenTasks        int `json:"open_tasks"`
-	ReadyAgent       int `json:"ready_agent"`
-	ReadyUser        int `json:"ready_user"`
-	UserBlocking     int `json:"user_blocking"`
+	TotalTasks int `json:"total_tasks"`
+	OpenTasks  int `json:"open_tasks"`
+	ReadyAgent int `json:"ready_agent"`
+	// ReadyUser counts what the user queue lists: unblocked user tasks awaiting the user,
+	// including started and needs_update ones. UserBlocking is the part that unblocks other work.
+	ReadyUser    int `json:"ready_user"`
+	UserBlocking int `json:"user_blocking"`
+	// NeedsUpdateCount counts every flagged task, including done ones flagged with include_done.
 	NeedsUpdateCount int `json:"needs_update_count"`
 	InProgressCount  int `json:"in_progress_count"`
 	DoneCount        int `json:"done_count"`
@@ -518,6 +526,10 @@ type TaskDetail struct {
 	References   []Reference `json:"references"`
 	ReferencedBy []Reference `json:"referenced_by"`
 	Comments     []Comment   `json:"comments"`
+	// StaleWhen are rules that flag this task when another is done; MakesStale are the
+	// rules that completing this task triggers.
+	StaleWhen  []InvalidationRule `json:"stale_when,omitempty"`
+	MakesStale []InvalidationRule `json:"makes_stale,omitempty"`
 }
 
 // ContextDossier is the single-call rich context returned to AI agents via `ptm context`.
@@ -532,6 +544,10 @@ type ContextDossier struct {
 	References      []Reference `json:"references"`
 	ReferencedBy    []Reference `json:"referenced_by"`
 	Comments        []Comment   `json:"comments"`
+	// StaleWhen are rules that flag this task when another is done; MakesStale are the
+	// rules that completing this task triggers.
+	StaleWhen  []InvalidationRule `json:"stale_when,omitempty"`
+	MakesStale []InvalidationRule `json:"makes_stale,omitempty"`
 	// Notes are project notes relevant to the task: pinned, or sharing a tag or file.
 	Notes []Note `json:"notes,omitempty"`
 }
@@ -571,6 +587,15 @@ type FlagUpdateResult struct {
 	FlaggedKeys        []string  `json:"flagged_keys"`
 	AlreadyDirectKeys  []string  `json:"already_direct_keys,omitempty"`
 	ImpactedDependents []TaskRef `json:"impacted_dependents,omitempty"`
+}
+
+// DeleteResult reports what a delete removed.
+type DeleteResult struct {
+	Deleted string `json:"deleted"`
+	// RemovedSubtasks are the keys of every descendant deleted along with the task
+	// (including cancelled ones, which do not need cascade).
+	RemovedSubtasks    []string  `json:"removed_subtasks"`
+	ImpactedDependents []TaskRef `json:"impacted_dependents"`
 }
 
 // ClearUpdateResult reports what happened when clearing needs_update flags.
@@ -701,7 +726,7 @@ type GraphNode struct {
 type GraphEdge struct {
 	From string `json:"from"`
 	To   string `json:"to"`
-	Type string `json:"type"` // "depends_on" | "parent" | "reference"
+	Type string `json:"type"` // "depends_on" | "parent" | "reference" | "makes_stale"
 	Note string `json:"note,omitempty"`
 }
 
@@ -764,6 +789,13 @@ func (e *AppError) Error() string {
 		return fmt.Sprintf("%s (hint: %s)", e.Message, e.Hint)
 	}
 	return e.Message
+}
+
+// ErrorCodes lists every AppError code.
+var ErrorCodes = []string{
+	ErrCodeGeneral, ErrCodeValidation, ErrCodeNotFound, ErrCodeUnauthorized, ErrCodeAccessDenied, ErrCodeForbidden,
+	ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch, ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask,
+	ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived, ErrCodeRateLimited,
 }
 
 func NewAppError(code, message, hint string) *AppError {

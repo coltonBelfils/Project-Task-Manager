@@ -362,6 +362,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"context",
 		"delete",
 		"dep",
+		"activity", // activity_test.go
 		"dep add",
 		"dep rm",
 		"dep tree",
@@ -383,6 +384,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"project list",
 		"project show",
 		"project update",
+		"project delete", "project merge", "project rename", "project reset", // project_lifecycle_test.go
 		"ready",
 		"ref",
 		"ref add",
@@ -397,6 +399,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"show",
 		"split",
 		"stale",
+		"stale-rule", "stale-rule add", "stale-rule list", "stale-rule rm", // stale_rule_test.go
 		"start",
 		"status",
 		"note", "note add", "note archive", "note edit", "note list", "note show", // notes_test.go
@@ -485,7 +488,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback" || fields[0] == "stale-rule") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

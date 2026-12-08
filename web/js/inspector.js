@@ -1,7 +1,11 @@
 import { api } from './api.js';
-import { el, makeTaskBadges, relTime, renderMarkdownDOM, showToast } from './utils.js';
+import { clearDraft, isDirty, isSwapping, swapKeepingDrafts } from './drafts.js';
+import { confirmStale, el, makeTaskBadges, relTime, renderMarkdownDOM, showToast } from './utils.js';
+
+let inspectSeq = 0;
 
 export function closeInspector(state) {
+  inspectSeq++;
   state.selectedTaskKey = '';
   document.getElementById('inspector-drawer').classList.add('hidden');
 }
@@ -14,17 +18,32 @@ export async function openInspector(taskKey, state, cb) {
     return;
   }
 
+  const seq = ++inspectSeq;
   state.selectedTaskKey = taskKey;
   drawer.classList.remove('hidden');
-  body.replaceChildren(el('p', { class: 'muted', text: `Loading ${taskKey}...` }));
+  const reloading = body.dataset.taskKey === taskKey;
+  if (!reloading) {
+    state.editingDescOf = '';
+    delete body.dataset.taskKey;
+    body.replaceChildren(el('p', { class: 'muted', text: `Loading ${taskKey}...` }));
+  }
 
   let detail;
   try {
     detail = await api.getTask(taskKey);
   } catch (err) {
+    if (seq !== inspectSeq) return;
+    if (reloading && err.code !== 'NOT_FOUND') {
+      showToast(err.message, true); // keep the panel, and anything typed in it
+      return;
+    }
+    delete body.dataset.taskKey;
     body.replaceChildren(el('p', { class: 'muted', text: err.message }));
     return;
   }
+  if (seq !== inspectSeq) return; // another task was selected meanwhile
+
+  const draftId = (field) => `${field}:${detail.key}`;
 
   const frag = document.createDocumentFragment();
 
@@ -33,12 +52,8 @@ export async function openInspector(taskKey, state, cb) {
     type: 'text',
     value: detail.title,
     style: 'font-weight:600;font-size:15px;',
-    onBlur: async () => {
-      const next = titleInput.value.trim();
-      if (next && next !== detail.title) {
-        await runUpdate({ title: next });
-      }
-    },
+    dataset: { draft: draftId('title') },
+    onBlur: saveOnBlur((val) => val.trim() && update({ title: val.trim() })),
   });
 
   frag.append(el('div', { class: 'inspector-header' }, [
@@ -78,21 +93,19 @@ export async function openInspector(taskKey, state, cb) {
             type: 'button',
             class: 'btn-xs',
             text: 'Clear This',
-            onClick: async () => {
+            onClick: () => act(async () => {
               await api.clearUpdate(detail.key, { recursive: false });
               showToast(`Cleared needs_update on ${detail.key}`);
-              await cb.refresh();
-            },
+            }),
           }),
           !detail.is_leaf ? el('button', {
             type: 'button',
             class: 'btn-xs',
             text: 'Clear Tree',
-            onClick: async () => {
+            onClick: () => act(async () => {
               const r = await api.clearUpdate(detail.key, { recursive: true });
               showToast(`Cleared ${r.cleared_keys?.length || 0} task(s)`);
-              await cb.refresh();
-            },
+            }),
           }) : null,
         ]),
       ]),
@@ -110,15 +123,7 @@ export async function openInspector(taskKey, state, cb) {
       type: 'button',
       class: 'btn',
       text: 'Start',
-      onClick: async () => {
-        let ack = false;
-        if (detail.needs_update) {
-          ack = confirm(`${detail.key} is flagged Needs Update (${detail.needs_update_reason || 'no reason given'}). Start anyway?`);
-          if (!ack) return;
-        }
-        try { await api.startTask(detail.key, ack); await cb.refresh(); }
-        catch (err) { showToast(err.message, true); }
-      },
+      onClick: () => act(() => confirmStale((ack) => api.startTask(detail.key, ack))),
     }));
   }
   if (detail.status !== 'done' && detail.status !== 'cancelled') {
@@ -132,13 +137,43 @@ export async function openInspector(taskKey, state, cb) {
             !confirm(`${detail.key} still has ${openKids} open subtask(s). Mark them ALL done too?`)) return;
         const resText = prompt('Resolution / outcome note (optional):', detail.resolution || '');
         if (resText === null) return;
-        try {
-          await api.doneTask(detail.key, { resolution: resText, by_user: true, complete_children: !detail.is_leaf && openKids > 0 });
-          showToast(`Completed ${detail.key}`);
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+        await act(async () => {
+          const res = await confirmStale((ack) => api.doneTask(detail.key, {
+            resolution: resText, by_user: true, complete_children: !detail.is_leaf && openKids > 0, ack_stale: ack,
+          }));
+          if (res) showToast(`Completed ${detail.key}`);
+        });
+      },
+    }));
+    actions.append(detail.status === 'blocked' ? el('button', {
+      type: 'button',
+      class: 'btn',
+      text: 'Unblock',
+      onClick: () => act(() => api.unblockTask(detail.key)),
+    }) : el('button', {
+      type: 'button',
+      class: 'btn',
+      text: 'Block',
+      onClick: async () => {
+        const reason = prompt(`What is ${detail.key} waiting for?`)?.trim();
+        if (reason) await act(() => api.blockTask(detail.key, reason));
+      },
+    }));
+    actions.append(el('button', {
+      type: 'button',
+      class: 'btn',
+      text: 'Cancel Task',
+      onClick: async () => {
+        const openKids = detail.children_open || 0;
+        if (openKids > 0 &&
+            !confirm(`${detail.key} still has ${openKids} open subtask(s). Cancel them ALL too?`)) return;
+        const reason = prompt(`Why cancel ${detail.key}? (optional)`);
+        if (reason === null) return;
+        await act(async () => {
+          const res = await api.cancelTask(detail.key, reason);
+          const waiting = res.impacted_dependents.map((d) => d.key).join(', ');
+          showToast(`Cancelled ${detail.key}${waiting ? `. Still waiting on it: ${waiting}` : ''}`);
+        });
       },
     }));
   } else {
@@ -146,10 +181,7 @@ export async function openInspector(taskKey, state, cb) {
       type: 'button',
       class: 'btn',
       text: 'Reopen',
-      onClick: async () => {
-        try { await api.reopenTask(detail.key); await cb.refresh(); }
-        catch (err) { showToast(err.message, true); }
-      },
+      onClick: () => act(() => api.reopenTask(detail.key)),
     }));
   }
   actions.append(el('button', {
@@ -191,21 +223,21 @@ export async function openInspector(taskKey, state, cb) {
 
   // Quick fields
   const controls = el('div', { class: 'inspector-controls' }, [
-    el('label', {}, ['Owner', el('select', { onChange: (e) => runUpdate({ owner_role: e.target.value }) }, [
+    el('label', {}, ['Owner', el('select', { onChange: (e) => saveSelect(e, { owner_role: e.target.value }, detail.owner_role) }, [
       el('option', { value: 'agent', text: 'Agent', selected: detail.owner_role === 'agent' }),
       el('option', { value: 'user', text: 'User', selected: detail.owner_role === 'user' }),
     ])]),
-    el('label', {}, ['Kind', el('select', { onChange: (e) => runUpdate({ kind: e.target.value }) },
+    el('label', {}, ['Kind', el('select', { onChange: (e) => saveSelect(e, { kind: e.target.value }, detail.kind) },
       ['task', 'decision', 'question', 'bug', 'chore', 'epic'].map((k) =>
         el('option', { value: k, text: k, selected: detail.kind === k })
       )
     )]),
-    el('label', {}, ['Priority', el('select', { onChange: (e) => runUpdate({ priority: Number(e.target.value) }) },
+    el('label', {}, ['Priority', el('select', { onChange: (e) => saveSelect(e, { priority: Number(e.target.value) }, detail.priority) },
       [[0, 'P0 Critical'], [1, 'P1 High'], [2, 'P2 Medium'], [3, 'P3 Low']].map(([p, lbl]) =>
         el('option', { value: p, text: lbl, selected: detail.priority === p })
       )
     )]),
-    el('label', {}, ['Difficulty', el('select', { onChange: (e) => runUpdate({ difficulty: e.target.value }) },
+    el('label', {}, ['Difficulty', el('select', { onChange: (e) => saveSelect(e, { difficulty: e.target.value }, detail.difficulty || '') },
       [['', 'Unset'], ['trivial', 'Trivial'], ['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard'], ['expert', 'Expert']].map(([d, lbl]) =>
         el('option', { value: d, text: lbl, selected: (detail.difficulty || '') === d })
       )
@@ -214,42 +246,37 @@ export async function openInspector(taskKey, state, cb) {
       type: 'text',
       value: detail.parent_key || '',
       placeholder: 'none (top-level)',
-      onBlur: async (e) => {
-        const val = e.target.value.trim();
-        if (val !== (detail.parent_key || '')) {
-          try {
-            await api.moveTask(detail.key, val || 'none');
-            await cb.refresh();
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        }
-      },
+      dataset: { draft: draftId('parent') },
+      onBlur: saveOnBlur((val) => val.trim() !== (detail.parent_key || '') && api.moveTask(detail.key, val.trim() || 'none')),
     })]),
   ]);
   frag.append(controls);
 
   // Description + Acceptance + Resolution
-  let editDesc = false;
   const descSec = el('div', { class: 'inspector-section' });
   const renderDesc = () => {
+    const editDesc = state.editingDescOf === detail.key;
     descSec.replaceChildren(el('div', { style: 'display:flex;justify-content:space-between;align-items:center;' }, [
       el('h3', { text: 'Description & Acceptance Criteria' }),
-      el('button', { type: 'button', class: 'btn-xs', text: editDesc ? 'Preview' : 'Edit', onClick: () => { editDesc = !editDesc; renderDesc(); } }),
+      el('button', { type: 'button', class: 'btn-xs', text: editDesc ? 'Preview' : 'Edit', onClick: () => { state.editingDescOf = editDesc ? '' : detail.key; renderDesc(); } }),
     ]));
     if (editDesc) {
-      const taDesc = el('textarea', { rows: 4, placeholder: 'Markdown description...' });
-      taDesc.value = detail.description || '';
-      const taAcc = el('textarea', { rows: 3, placeholder: 'Acceptance criteria...', style: 'margin-top:6px;' });
-      taAcc.value = detail.acceptance_criteria || '';
+      const taDesc = el('textarea', { rows: 4, placeholder: 'Markdown description...', text: detail.description || '', dataset: { draft: draftId('description') } });
+      const taAcc = el('textarea', { rows: 3, placeholder: 'Acceptance criteria...', style: 'margin-top:6px;', text: detail.acceptance_criteria || '', dataset: { draft: draftId('acceptance') } });
       const saveBtn = el('button', {
         type: 'button',
         class: 'btn btn-primary',
         style: 'margin-top:6px;',
         text: 'Save',
         onClick: async () => {
-          await runUpdate({ description: taDesc.value, acceptance_criteria: taAcc.value });
-          editDesc = false;
+          const payload = {};
+          if (isDirty(taDesc)) payload.description = taDesc.value;
+          if (isDirty(taAcc)) payload.acceptance_criteria = taAcc.value;
+          // On failure the editor stays open with the text in it.
+          await act(async () => {
+            if (Object.keys(payload).length) await update(payload);
+            state.editingDescOf = '';
+          });
         },
       });
       descSec.append(taDesc, taAcc, saveBtn);
@@ -278,19 +305,15 @@ export async function openInspector(taskKey, state, cb) {
     el('textarea', {
       rows: Math.max(2, (detail.file_refs || []).length),
       text: (detail.file_refs || []).join('\n'),
-      onBlur: (e) => {
-        const arr = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean);
-        runUpdate({ file_refs: arr });
-      },
+      dataset: { draft: draftId('file_refs') },
+      onBlur: saveOnBlur((val) => saveList('file_refs', val.split('\n'))),
     }),
     el('label', { class: 'muted', style: 'margin-top:6px;display:block;', text: 'Tags (comma-separated)' }),
     el('input', {
       type: 'text',
       value: (detail.tags || []).join(', '),
-      onBlur: (e) => {
-        const arr = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
-        runUpdate({ tags: arr });
-      },
+      dataset: { draft: draftId('tags') },
+      onBlur: saveOnBlur((val) => saveList('tags', val.split(','))),
     }),
   ]);
   frag.append(metaSec);
@@ -327,7 +350,7 @@ export async function openInspector(taskKey, state, cb) {
     el('div', { class: 'chip-list' }, [
       ...(detail.dependencies || []).map((d) => el('span', { class: 'chip' }, [
         el('a', { href: '#task-' + d.key, class: 'mono', text: `${d.key} (${d.status})`, onClick: (e) => { e.preventDefault(); cb.selectTask(d.key); } }),
-        el('button', { type: 'button', text: '×', title: 'Remove dependency', onClick: async () => { await api.removeDep(detail.key, d.key); await cb.refresh(); } }),
+        el('button', { type: 'button', text: '×', title: 'Remove dependency', onClick: () => act(() => api.removeDep(detail.key, d.key)) }),
       ])),
     ]),
     el('form', {
@@ -336,15 +359,13 @@ export async function openInspector(taskKey, state, cb) {
         e.preventDefault();
         const val = e.target.elements.dep.value.trim();
         if (!val) return;
-        try {
+        await act(async () => {
           await api.addDep(detail.key, val);
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+          clearDraft(draftId('dep'));
+        });
       },
     }, [
-      el('input', { name: 'dep', placeholder: 'Add dependency key (e.g. LOW-5)' }),
+      el('input', { name: 'dep', dataset: { draft: draftId('dep') }, placeholder: 'Add dependency key (e.g. LOW-5)' }),
       el('button', { type: 'submit', class: 'btn-xs', text: '+ Dep' }),
     ]),
     detail.dependents?.length ? el('div', { class: 'chip-list', style: 'margin-top:8px;' }, [
@@ -355,7 +376,7 @@ export async function openInspector(taskKey, state, cb) {
       el('span', { class: 'muted', text: 'Refs:' }),
       ...(detail.references || []).map((r) => el('span', { class: 'chip' }, [
         el('a', { href: '#task-' + r.to_key, text: `${r.relation_type} -> ${r.to_key}`, onClick: (e) => { e.preventDefault(); cb.selectTask(r.to_key); } }),
-        el('button', { type: 'button', text: '×', onClick: async () => { await api.removeRef(detail.key, r.to_key, r.relation_type); await cb.refresh(); } }),
+        el('button', { type: 'button', text: '×', onClick: () => act(() => api.removeRef(detail.key, r.to_key, r.relation_type)) }),
       ])),
       ...(detail.referenced_by || []).map((r) => el('button', { type: 'button', class: 'chip', text: `${r.from_key} (${r.relation_type})`, onClick: () => cb.selectTask(r.from_key) })),
     ]) : null,
@@ -366,20 +387,49 @@ export async function openInspector(taskKey, state, cb) {
         const to = e.target.elements.to.value.trim();
         const rt = e.target.elements.rt.value;
         if (!to) return;
-        try {
+        await act(async () => {
           await api.addRef(detail.key, to, rt, '');
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+          clearDraft(draftId('ref'));
+        });
       },
     }, [
-      el('input', { name: 'to', placeholder: 'Reference key (e.g. LOW-9)' }),
+      el('input', { name: 'to', dataset: { draft: draftId('ref') }, placeholder: 'Reference key (e.g. LOW-9)' }),
       el('select', { name: 'rt', style: 'width:auto;' }, ['related', 'see_also', 'supersedes', 'informed_by', 'duplicates', 'discovered_from'].map((t) => el('option', { value: t, text: t }))),
       el('button', { type: 'submit', class: 'btn-xs', text: '+ Ref' }),
     ]),
   ]);
   frag.append(relSec);
+
+  // Completion-triggered staleness rules
+  const ruleChip = (label, otherKey, r) => el('span', { class: 'chip', title: r.reason || '' }, [
+    el('a', { href: '#task-' + otherKey, text: label, onClick: (e) => { e.preventDefault(); cb.selectTask(otherKey); } }),
+    el('button', { type: 'button', text: '×', title: 'Remove rule', onClick: () => act(() => api.removeStaleRule(r.target_key, r.when_key)) }),
+  ]);
+  frag.append(el('div', { class: 'inspector-section' }, [
+    el('h3', { text: 'Staleness Rules' }),
+    el('div', { class: 'chip-list' }, [
+      ...(detail.stale_when || []).map((r) => ruleChip(`Stale when ${r.when_key} is done`, r.when_key, r)),
+      ...(detail.makes_stale || []).map((r) => ruleChip(`Makes ${r.target_key} stale when done`, r.target_key, r)),
+    ]),
+    el('form', {
+      class: 'resolve-inline',
+      onSubmit: async (e) => {
+        e.preventDefault();
+        const when = e.target.elements.when.value.trim();
+        const reason = e.target.elements.reason.value.trim();
+        if (!when) return;
+        await act(async () => {
+          await api.addStaleRule(detail.key, when, reason);
+          clearDraft(draftId('rule_when'));
+          clearDraft(draftId('rule_reason'));
+        });
+      },
+    }, [
+      el('input', { name: 'when', dataset: { draft: draftId('rule_when') }, placeholder: 'Needs update when this is done (e.g. LOW-5)' }),
+      el('input', { name: 'reason', dataset: { draft: draftId('rule_reason') }, placeholder: 'Why (optional)' }),
+      el('button', { type: 'submit', class: 'btn-xs', text: '+ Rule' }),
+    ]),
+  ]));
 
   // Comments
   const comSec = el('div', { class: 'inspector-section' }, [
@@ -397,26 +447,87 @@ export async function openInspector(taskKey, state, cb) {
         e.preventDefault();
         const bodyTxt = e.target.elements.body.value.trim();
         if (!bodyTxt) return;
-        await api.addComment(detail.key, bodyTxt);
-        await cb.refresh();
+        await act(async () => {
+          await api.addComment(detail.key, bodyTxt);
+          clearDraft(draftId('comment'));
+        });
       },
     }, [
-      el('input', { name: 'body', placeholder: 'Add comment...' }),
+      el('input', { name: 'body', dataset: { draft: draftId('comment') }, placeholder: 'Add comment...' }),
       el('button', { type: 'submit', class: 'btn', text: 'Post' }),
     ]),
   ]);
   frag.append(comSec);
 
-  body.replaceChildren(frag);
+  const conflicts = swapKeepingDrafts(body, frag);
+  body.dataset.taskKey = taskKey;
+  if (conflicts.length) {
+    const names = conflicts.map((n) => n.dataset.draft.split(':')[0].replace('_', ' ')).join(', ');
+    body.querySelector('.inspector-header').after(el('div', { class: 'stale-banner' }, [
+      el('strong', { text: `Changed elsewhere while you were editing: ${names}` }),
+      el('div', { style: 'margin:4px 0;', text: 'Your unsaved text is still here. Saving it replaces the newer version.' }),
+      el('button', {
+        type: 'button',
+        class: 'btn-xs',
+        text: 'Discard my edits',
+        onClick: () => {
+          for (const n of conflicts) n.value = n.defaultValue;
+          state.editingDescOf = '';
+          openInspector(taskKey, state, cb);
+        },
+      }),
+    ]));
+  }
 
-  async function runUpdate(payload) {
+  // Run an API action, then refresh. Errors become a toast; true means the action worked.
+  async function act(fn) {
     try {
-      // Optimistic concurrency: refuse to overwrite edits made since this panel loaded.
-      await api.updateTask(detail.key, { ...payload, expected_version: detail.version });
-      await cb.refresh();
+      await fn();
     } catch (err) {
-      showToast(err.code === 'VERSION_MISMATCH' ? `${detail.key} changed elsewhere; reloaded the latest version.` : err.message, true);
-      if (err.code === 'VERSION_MISMATCH') await cb.refresh();
+      const stale = err.code === 'VERSION_MISMATCH';
+      showToast(stale ? `${detail.key} changed elsewhere, so nothing was saved. Loaded the latest version.` : err.message, true);
+      if (stale) await cb.refresh().catch(() => {});
+      return false;
     }
+    await cb.refresh().catch((err) => showToast(err.message, true));
+    return true;
+  }
+
+  // Optimistic concurrency: refuse to overwrite edits made since this panel loaded.
+  function update(payload) {
+    return api.updateTask(detail.key, { ...payload, expected_version: detail.version });
+  }
+
+  function saveSelect(e, payload, previous) {
+    const sel = e.target;
+    return act(() => update(payload)).then((ok) => { if (!ok) sel.value = previous; });
+  }
+
+  function saveList(field, parts) {
+    const next = parts.map((s) => s.trim()).filter(Boolean);
+    return JSON.stringify(next) !== JSON.stringify(detail[field] || []) && update({ [field]: next });
+  }
+
+  // Save a field when focus leaves it, if it changed. send(value) returns the request, or
+  // something falsy when there is nothing to save. The old value comes back on failure.
+  function saveOnBlur(send) {
+    return async (e) => {
+      const field = e.target;
+      if (isSwapping() || !isDirty(field)) return;
+      const saved = field.defaultValue;
+      const request = send(field.value);
+      if (!request) {
+        field.value = saved;
+        return;
+      }
+      // Count the text as saved while the request runs, so a live update does not treat it as a draft.
+      const typed = field.value;
+      field.defaultValue = typed;
+      field.value = typed;
+      if (!(await act(() => request))) {
+        field.defaultValue = saved;
+        field.value = saved;
+      }
+    };
   }
 }

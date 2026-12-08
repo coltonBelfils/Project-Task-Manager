@@ -282,6 +282,9 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 		return tg.project, tg.project != nil
 	case name == "cwd":
 		return tg.cwd, tg.cwd != nil
+	case name == "to_project" || name == "into" || name == "confirm":
+		// Only for attacks: on the caller's own data these would delete or move the fixture.
+		return "VIC", tg.aggressive
 	case taskRefProps[name] && typ == "string":
 		return tg.task(i), true
 	case taskRefProps[name] && typ == "array": // tasks[].depends_on
@@ -420,6 +423,27 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 						calls++
 					}
 				}
+			}
+		}
+
+		// Every project lifecycle action aimed at the victim, whichever enum values came up above.
+		for _, ref := range []string{"VIC", "victim-proj"} {
+			attacks := []map[string]any{
+				{"action": "rename", "project": ref, "key": "STOLEN"},
+				{"action": "merge", "project": ref, "into": "ATK"},
+				{"action": "merge", "project": "ATK", "into": ref},
+				{"action": "reset", "project": ref},
+				{"action": "delete", "project": ref},
+				{"action": "reset", "project": ref, "confirm": "VIC"},
+				{"action": "delete", "project": ref, "confirm": "VIC"},
+			}
+			for _, args := range attacks {
+				reply := call(t, s, "tools/call", map[string]any{"name": "ptm_project", "arguments": args})
+				checkNoLeak(t, fmt.Sprintf("[%s] ptm_project %v", cfgName, args), reply)
+				if !strings.Contains(reply, "NOT_FOUND") {
+					t.Errorf("[%s] ptm_project %v: %s", cfgName, args, truncateForLog(reply))
+				}
+				calls++
 			}
 		}
 

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -158,10 +159,11 @@ func (a *App) newRefAddCmd() *cobra.Command {
 			}
 			if a.JSONOutput {
 				return a.printJSON(map[string]any{
-					"from": fromKey,
-					"to":   toKey,
-					"type": normType,
-					"note": note,
+					"from":          fromKey,
+					"to":            toKey,
+					"relation_type": normType,
+					"type":          normType, // older name, kept for existing scripts
+					"note":          strings.TrimSpace(note),
 				})
 			}
 			if a.Quiet {

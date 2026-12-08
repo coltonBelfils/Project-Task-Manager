@@ -58,8 +58,8 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 | `ptm_update` | Change tasks: fields, `parent`, deps, refs, `action` (block/unblock/cancel/reopen), `flag_stale`/`clear_stale`, `comment`; `items` for many |
 | `ptm_resolve` | Record the user's answer (`by_user: true`) |
 | `ptm_note` | Project memory that is not a task |
-| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency |
-| `ptm_project` | List, create or update projects |
+| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency. `removed_subtasks` lists subtasks deleted with it |
+| `ptm_project` | List, create, update, rename, merge, reset or delete projects |
 | `ptm_audit` | Health check: lint findings and recent activity |
 | `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `all` |
 | `ptm_feedback` | Tell the ptm maintainers what would make ptm work better for you: `{category, summary, tool, suggestion}`. Stored apart from your projects; it never changes tasks |
@@ -99,6 +99,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 ## Staleness
 
 - When a code change invalidates a plan, flag it: `ptm_update {task, flag_stale: "Parser AST moved to SideTable"}`. The task and its open subtasks become `needs_update` and drop out of ready work until refreshed. `include_done: true` also flags finished subtasks that need revisiting. `cascade_dependents: true` also flags tasks that depend on the subtree.
+- When you already know that finishing one task will change the plan of another, record a rule: `ptm_update {task: "LOW-45", stale_when: [{task: "LOW-42", reason: "Parser API will change"}]}`. Completing LOW-42 (directly, or automatically with its last subtask) flags LOW-45 and its open subtasks, and the reply lists them in `flagged_stale`. Tasks already flagged directly keep their own reason. `remove: true` deletes a rule. `ptm_show` lists a task's rules as `stale_when` and `makes_stale`. This is not a dependency: LOW-45 can still start first.
 - New tasks added or moved under a stale parent inherit the flag. Tasks moved out of the stale subtree lose it.
 - `ptm_done` lists `possibly_stale` tasks whose `file_refs` overlap what you just changed. That is the cheapest moment to catch drift, so check them.
 - To refresh a flagged task, fix its description, acceptance criteria and file refs to match the code, then clear the flag in the same call: `ptm_update {task, description: "...", clear_stale: true}`. Add `clear_recursive: true` to clear its subtree too. Subtasks that were flagged on their own keep their flag unless you add `force_all: true`.
@@ -123,6 +124,7 @@ When the plan changes broadly (a stack switch, a redesign):
 - `VALIDATION_ERROR`, `NOT_FOUND`
 - `CYCLE_DETECTED`, `CONFLICT`, `VERSION_MISMATCH`
 - Workflow guardrails (CLI exit `5`, HTTP 422), listed below
+- Project lifecycle: `ptm_project {action: "rename", project, key, renumber?}`, `{action: "merge", project, into}`, and `ptm_update {task, to_project, parent?}` to move one subtree. Tasks get new keys; links stay, and old keys mentioned in task text, comments and notes are rewritten (not in file or branch names, or the activity log). `reset` (tasks and notes) and `delete` (everything) cannot be undone: without `confirm: "<KEY>"` they only report what would go. Confirm only when the user asked for it. Both refuse while the project has open `for: user` tasks.
 - `PROJECT_ARCHIVED`: archived projects are read-only (tasks, dependencies, references, comments, notes). Reads, export and the project's own metadata still work. Unarchive with `ptm_project {action: "update", project, archived: false}` (CLI: `ptm project archive KEY --unarchive`), but only if the user wants that project active again.
 - `UNAUTHORIZED`, `ACCESS_DENIED`
 - `RATE_LIMITED` (CLI exit `5`, HTTP 429): too much feedback in a short time; what you already sent is recorded
@@ -165,6 +167,12 @@ ptm done --title "Fix README typo" --resolution "Corrected install path"   # log
 ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"   # repeat --files per ref; commas stay in the ref
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
+ptm stale-rule add LOW-45 --when LOW-42 --reason "Parser API will change"   # also: rm, list
+ptm project rename LOWTEMP LOW --renumber   # new key for the project and all its tasks
+ptm project merge LOWTEMP LOW           # move every task and note into another project
+ptm move TMP-3 --to-project LOW         # move one task with its subtasks (new keys, links kept)
+ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes to do it)
+ptm activity --limit 100                # activity log, newest first
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
 ptm feedback add "ptm next is long for hooks" --category efficiency --tool ptm_next --suggestion "..."
 ptm feedback list                       # open feedback (--status all, --tool, --since 7d)
@@ -194,7 +202,7 @@ Exit codes:
 - `5` workflow guardrail
 - `6` authentication or permission
 
-`ptm schema` prints every command, flag and enum.
+`ptm schema` prints every command, flag, enum and error code.
 
 ## Remote
 

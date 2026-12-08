@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -430,13 +431,25 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	return cmd
 }
 
+// describeRekey lists key changes in a stable order, e.g. "TMP-1 -> LOW-9, TMP-2 -> LOW-10".
+func describeRekey(keys map[string]string) string {
+	out := make([]string, 0, len(keys))
+	for from, to := range keys {
+		out = append(out, from+" -> "+to)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ", ")
+}
+
 func (a *App) newMoveCmd() *cobra.Command {
-	var parentRef string
+	var parentRef, dest string
 	cmd := &cobra.Command{
-		Use:   "move <id> --parent <parent-id|none>",
-		Short: "Reparent a task or promote it to top-level",
+		Use:   "move <id> [--parent <parent-id|none>] [--to-project <key>]",
+		Short: "Reparent a task, promote it to top-level, or move it to another project",
+		Long:  "With --to-project, the task and its subtasks move to that project and get new keys. Dependencies,\nreferences, comments and tags are kept, including links to tasks left behind.",
 		Example: `  ptm move LOW-14 --parent LOW-10
-  ptm move LOW-14 --parent none`,
+  ptm move LOW-14 --parent none
+  ptm move TMP-3 --to-project LOW --parent LOW-10`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.ensureStore()
@@ -446,6 +459,16 @@ func (a *App) newMoveCmd() *cobra.Command {
 			role, name, err := a.actor()
 			if err != nil {
 				return err
+			}
+			if dest != "" {
+				res, err := st.MoveTaskToProject(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], dest, parentRef, role, name)
+				if err != nil {
+					return err
+				}
+				return a.printRekey(res, "Moved "+describeRekey(res.Keys))
+			}
+			if !cmd.Flags().Changed("parent") {
+				return model.NewAppError(model.ErrCodeValidation, "pass --parent or --to-project", "")
 			}
 			t, err := st.MoveTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], parentRef, role, name)
 			if err != nil {
@@ -466,8 +489,8 @@ func (a *App) newMoveCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&parentRef, "parent", "", "Target parent key or 'none' for top-level (required)")
-	_ = cmd.MarkFlagRequired("parent")
+	cmd.Flags().StringVar(&parentRef, "parent", "", "Target parent key or 'none' for top-level")
+	cmd.Flags().StringVar(&dest, "to-project", "", "Move the task and its subtasks to this project")
 	return cmd
 }
 
@@ -655,6 +678,9 @@ func (a *App) printDoneResults(results []model.CompleteResult) error {
 		if len(res.AutoCompleted) > 0 {
 			fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
 		}
+		if len(res.FlaggedStale) > 0 {
+			fmt.Fprintf(a.Out, "Flagged needs_update by completion rules: %s\n", strings.Join(res.FlaggedStale, ", "))
+		}
 		if len(res.NewlyUnblocked) > 0 {
 			var keys []string
 			for _, u := range res.NewlyUnblocked {
@@ -712,6 +738,9 @@ func (a *App) newResolveCmd() *cobra.Command {
 			fmt.Fprintf(a.Out, "Resolved %s: %s\n", res.Task.Key, res.Task.Resolution)
 			if len(res.AutoCompleted) > 0 {
 				fmt.Fprintf(a.Out, "Auto-completed parents: %s\n", strings.Join(res.AutoCompleted, ", "))
+			}
+			if len(res.FlaggedStale) > 0 {
+				fmt.Fprintf(a.Out, "Flagged needs_update by completion rules: %s\n", strings.Join(res.FlaggedStale, ", "))
 			}
 			if len(res.NewlyUnblocked) > 0 {
 				var keys []string
@@ -860,6 +889,9 @@ func (a *App) newCancelCmd() *cobra.Command {
 				warnings = append(warnings, fmt.Sprintf("Downstream tasks depend on cancelled %s: %s", t.Key, strings.Join(keys, ", ")))
 			}
 			if a.JSONOutput {
+				if impacted == nil {
+					impacted = []model.TaskRef{}
+				}
 				return a.printJSON(map[string]any{
 					"task":                t,
 					"impacted_dependents": impacted,
@@ -928,26 +960,29 @@ func (a *App) newDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			deletedKey, impacted, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, force, role, name)
+			res, err := st.DeleteTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], cascade, force, role, name)
 			if err != nil {
 				return err
 			}
 			var warnings []string
-			if len(impacted) > 0 {
-				keys := make([]string, 0, len(impacted))
-				for _, imp := range impacted {
+			if len(res.ImpactedDependents) > 0 {
+				keys := make([]string, 0, len(res.ImpactedDependents))
+				for _, imp := range res.ImpactedDependents {
 					keys = append(keys, imp.Key)
 				}
-				warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", deletedKey, strings.Join(keys, ", ")))
+				warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", res.Deleted, strings.Join(keys, ", ")))
 			}
 			if a.JSONOutput {
-				return a.printJSON(map[string]any{"deleted": deletedKey, "impacted_dependents": impacted}, warnings...)
+				return a.printJSON(res, warnings...)
 			}
 			if a.Quiet {
-				fmt.Fprintln(a.Out, deletedKey)
+				fmt.Fprintln(a.Out, res.Deleted)
 				return nil
 			}
-			fmt.Fprintf(a.Out, "Deleted %s\n", deletedKey)
+			fmt.Fprintf(a.Out, "Deleted %s\n", res.Deleted)
+			if n := len(res.RemovedSubtasks); n > 0 {
+				fmt.Fprintf(a.Out, "Also deleted %d subtask(s): %s\n", n, strings.Join(res.RemovedSubtasks, ", "))
+			}
 			for _, w := range warnings {
 				fmt.Fprintf(a.Out, "Warning: %s\n", w)
 			}

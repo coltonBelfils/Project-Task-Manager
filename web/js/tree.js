@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { clearDraft } from './drafts.js';
 import { el, makeTaskBadges, showToast } from './utils.js';
 
 export async function renderTreeView(container, state, cb) {
@@ -10,6 +11,8 @@ export async function renderTreeView(container, state, cb) {
   const tree = await api.getTree(state.activeProjectKey);
   state.treeNodes = tree;
 
+  const projectKey = state.activeProjectKey;
+  const quickAddId = `quick-add:${projectKey}`;
   const frag = document.createDocumentFragment();
 
   // Filter bar
@@ -64,19 +67,18 @@ export async function renderTreeView(container, state, cb) {
     style: 'margin-bottom:12px;',
     onSubmit: async (e) => {
       e.preventDefault();
-      const input = e.target.elements.title;
-      const title = input.value.trim();
+      const title = e.target.elements.title.value.trim();
       if (!title) return;
       try {
-        await api.createTask(state.activeProjectKey, { title });
-        input.value = '';
+        await api.createTask(projectKey, { title });
+        clearDraft(quickAddId);
         await cb.refresh();
       } catch (err) {
         showToast(err.message, true);
       }
     },
   }, [
-    el('input', { name: 'title', placeholder: `Quick add task to ${state.activeProjectKey}...` }),
+    el('input', { name: 'title', dataset: { draft: quickAddId }, placeholder: `Quick add task to ${projectKey}...` }),
     el('button', { type: 'submit', class: 'btn btn-primary', text: 'Add' }),
   ]);
   frag.append(inlineWrap);
@@ -131,7 +133,7 @@ export async function renderTreeView(container, state, cb) {
     function renderNode(node, depth) {
       if (!visible.has(node.key)) return;
       count++;
-      const hasKids = node.children && node.children.length > 0;
+      const hasKids = (node.children || []).some((c) => visible.has(c.key));
       const collapsed = state.collapsedKeys.has(node.key);
 
       const row = el('div', {

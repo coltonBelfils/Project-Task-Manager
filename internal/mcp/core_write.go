@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"ptm/internal/model"
@@ -98,25 +99,36 @@ type refRemoval struct {
 	RelationType string `json:"relation_type"`
 }
 
+// staleWhenItem is one entry of ptm_update's stale_when list.
+type staleWhenItem struct {
+	Task              string `json:"task"`
+	Reason            string `json:"reason"`
+	IncludeDone       bool   `json:"include_done"`
+	CascadeDependents bool   `json:"cascade_dependents"`
+	Remove            bool   `json:"remove"`
+}
+
 // coreUpdateItem is one ptm_update change set: field edits plus structural changes and actions.
 type coreUpdateItem struct {
 	updateArgs
-	Parent            *string      `json:"parent"`
-	AddDeps           []string     `json:"add_deps"`
-	RemoveDeps        []string     `json:"remove_deps"`
-	RemoveRefs        []refRemoval `json:"remove_refs"`
-	Action            string       `json:"action"`
-	Reason            string       `json:"reason"`
-	WaitKind          string       `json:"wait_kind"`
-	WaitTarget        string       `json:"wait_target"`
-	FlagDependents    bool         `json:"flag_dependents"`
-	FlagStale         string       `json:"flag_stale"`
-	IncludeDone       bool         `json:"include_done"`
-	CascadeDependents bool         `json:"cascade_dependents"`
-	ClearStale        bool         `json:"clear_stale"`
-	ClearRecursive    bool         `json:"clear_recursive"`
-	ForceAll          bool         `json:"force_all"`
-	Comment           string       `json:"comment"`
+	Parent            *string         `json:"parent"`
+	AddDeps           []string        `json:"add_deps"`
+	RemoveDeps        []string        `json:"remove_deps"`
+	RemoveRefs        []refRemoval    `json:"remove_refs"`
+	Action            string          `json:"action"`
+	Reason            string          `json:"reason"`
+	WaitKind          string          `json:"wait_kind"`
+	WaitTarget        string          `json:"wait_target"`
+	FlagDependents    bool            `json:"flag_dependents"`
+	FlagStale         string          `json:"flag_stale"`
+	IncludeDone       bool            `json:"include_done"`
+	CascadeDependents bool            `json:"cascade_dependents"`
+	ClearStale        bool            `json:"clear_stale"`
+	ClearRecursive    bool            `json:"clear_recursive"`
+	ForceAll          bool            `json:"force_all"`
+	Comment           string          `json:"comment"`
+	ToProject         string          `json:"to_project"`
+	StaleWhen         []staleWhenItem `json:"stale_when"`
 }
 
 func (it coreUpdateItem) hasFieldEdits() bool {
@@ -131,6 +143,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 	props := s.legacyProps("ptm_update", "project", "cwd", "verbose")
 	return mergeProps(props, map[string]any{
 		"parent":      strProp("Move the task under this parent; \"none\" makes it top-level."),
+		"to_project":  strProp("Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there."),
 		"add_deps":    strArrayProp("Add prerequisites: this task waits until each of these is done."),
 		"remove_deps": strArrayProp("Remove prerequisites."),
 		"remove_refs": map[string]any{
@@ -153,6 +166,17 @@ func coreUpdateItemProps(s *Server) map[string]any {
 		"clear_recursive":    boolProp("With clear_stale: also clear subtasks flagged from here or above."),
 		"force_all":          boolProp("With clear_recursive: also clear subtasks flagged on their own."),
 		"comment":            strProp("Add a comment."),
+		"stale_when": map[string]any{
+			"type":        "array",
+			"description": "Rules: flag this task needs_update when another task is done ({task, reason?}; remove:true deletes the rule).",
+			"items": objSchema(map[string]any{
+				"task":               strProp("Task whose completion triggers the flag."),
+				"reason":             strProp("Why this plan will be out of date."),
+				"include_done":       boolProp("Also flag tasks already done."),
+				"cascade_dependents": boolProp("Also flag tasks that depend on this one."),
+				"remove":             boolProp("Delete the rule."),
+			}, "task"),
+		},
 	})
 }
 
@@ -200,7 +224,21 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		}
 		did = true
 	}
-	if it.Parent != nil {
+	if strings.TrimSpace(it.ToProject) != "" {
+		parent := ""
+		if it.Parent != nil {
+			parent = *it.Parent
+		}
+		res, err := s.store.MoveTaskToProject(ctx, projKey, key, it.ToProject, parent, role, name)
+		if err != nil {
+			return "", nil, err
+		}
+		for from, to := range res.Keys {
+			warnings = append(warnings, fmt.Sprintf("%s is now %s", from, to))
+		}
+		sort.Strings(warnings)
+		key, did = res.Keys[key], true
+	} else if it.Parent != nil {
 		if _, err := s.store.MoveTask(ctx, projKey, key, *it.Parent, role, name); err != nil {
 			return "", nil, err
 		}
@@ -277,6 +315,20 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		}
 		did = true
 	}
+	for _, r := range it.StaleWhen {
+		var err error
+		if r.Remove {
+			_, _, err = s.store.RemoveInvalidationRule(ctx, projKey, key, r.Task, role, name)
+		} else {
+			_, err = s.store.AddInvalidationRule(ctx, projKey, key, store.RuleInput{
+				WhenRef: r.Task, Reason: r.Reason, IncludeDone: r.IncludeDone, CascadeDependents: r.CascadeDependents,
+			}, role, name)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
 	if strings.TrimSpace(it.Comment) != "" {
 		if _, err := s.store.AddComment(ctx, projKey, key, it.Comment, role, name); err != nil {
 			return "", nil, err
@@ -285,7 +337,7 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 	}
 	if !did {
 		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("nothing to change on %s", key),
-			"Pass fields to edit, parent, add_deps/remove_deps, refs/remove_refs, action, flag_stale, clear_stale or comment.")
+			"Pass fields to edit, parent, add_deps/remove_deps, refs/remove_refs, action, flag_stale, clear_stale, stale_when or comment.")
 	}
 	return key, warnings, nil
 }

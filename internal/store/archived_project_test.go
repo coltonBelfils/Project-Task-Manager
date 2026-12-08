@@ -153,7 +153,7 @@ func TestArchivedProjectRefusesEveryWrite(t *testing.T) {
 		}},
 		{"reopen", func(f archivedFixture) error { _, err := f.s.ReopenTask(f.ctx, "", "ARC-5", agent, ""); return err }},
 		{"delete", func(f archivedFixture) error {
-			_, _, err := f.s.DeleteTask(f.ctx, "", "ARC-4", false, true, user, "")
+			_, err := f.s.DeleteTask(f.ctx, "", "ARC-4", false, true, user, "")
 			return err
 		}},
 		{"move", func(f archivedFixture) error {

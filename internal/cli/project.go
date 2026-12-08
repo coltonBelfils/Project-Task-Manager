@@ -14,7 +14,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 		Use:     "project",
 		Aliases: []string{"proj"},
 		Short:   "Manage tracked projects",
-		Long:    "Register, inspect, update, and archive projects stored in the ptm SQLite database.",
+		Long:    "Register, inspect, update, rename, merge, archive, reset, and delete projects stored in the ptm SQLite database.",
 	}
 	cmd.AddCommand(
 		a.newProjectCreateCmd(),
@@ -22,6 +22,10 @@ func (a *App) newProjectCmd() *cobra.Command {
 		a.newProjectShowCmd(),
 		a.newProjectUpdateCmd(),
 		a.newProjectArchiveCmd(),
+		a.newProjectRenameCmd(),
+		a.newProjectMergeCmd(),
+		a.newProjectResetCmd(),
+		a.newProjectDeleteCmd(),
 	)
 	return cmd
 }

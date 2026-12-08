@@ -50,7 +50,29 @@ func (s *Store) UserID() int64 {
 type Tx struct {
 	*sql.Tx
 	userID int64
+	// ruleFlagged collects the tasks flagged by completion rules in this transaction.
+	ruleFlagged []string
+	// graph caches loadAllTasksLightTx until the next write.
+	graph *lightGraph
 }
+
+// ExecContext runs a write, which makes the cached task graph out of date.
+func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	tx.graph = nil
+	return tx.Tx.ExecContext(ctx, query, args...)
+}
+
+// jsonList encodes values for "IN (SELECT value FROM json_each(?))", which takes a list of any
+// length as one parameter instead of hitting SQLite's variable limit.
+func jsonList[T any](values []T) string {
+	if len(values) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(values) // ids and keys always encode
+	return string(b)
+}
+
+func idList(ids []int64) string { return jsonList(ids) }
 
 // UserID returns the principal the transaction acts as.
 func (tx *Tx) UserID() int64 {
@@ -356,7 +378,9 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	t.NeedsUpdate = needsUpdate != 0
 	t.NeedsUpdateSource = model.StaleSource(staleSrc)
 	if fileRefsJSON != "" {
-		_ = json.Unmarshal([]byte(fileRefsJSON), &t.FileRefs)
+		if err := json.Unmarshal([]byte(fileRefsJSON), &t.FileRefs); err != nil {
+			return model.Task{}, fmt.Errorf("store: decode file_refs for task %s: %w", t.Key, err)
+		}
 	}
 	if t.FileRefs == nil {
 		t.FileRefs = []string{}
@@ -394,25 +418,22 @@ func loadTagsForTasksTx(ctx context.Context, tx *Tx, tasks []model.Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
-	ids := make([]any, 0, len(tasks))
-	placeholders := make([]string, 0, len(tasks))
+	ids := make([]int64, 0, len(tasks))
 	idxMap := make(map[int64][]int, len(tasks))
 	for i, t := range tasks {
 		if tasks[i].Tags == nil {
 			tasks[i].Tags = []string{}
 		}
 		ids = append(ids, t.ID)
-		placeholders = append(placeholders, "?")
 		idxMap[t.ID] = append(idxMap[t.ID], i)
 	}
-	q := fmt.Sprintf(`
+	rows, err := tx.QueryContext(ctx, `
 		SELECT tt.task_id, tg.name
 		FROM task_tags tt
 		JOIN tags tg ON tg.id = tt.tag_id
-		WHERE tt.task_id IN (%s)
+		WHERE tt.task_id IN (SELECT value FROM json_each(?))
 		ORDER BY tg.name ASC
-	`, strings.Join(placeholders, ","))
-	rows, err := tx.QueryContext(ctx, q, ids...)
+	`, idList(ids))
 	if err != nil {
 		return err
 	}

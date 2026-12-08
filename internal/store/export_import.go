@@ -154,6 +154,17 @@ func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.Pro
 		}
 		refRows.Close()
 
+		rules, err := queryRulesTx(ctx, tx, `WHERE t.project_id = ?`, proj.ID)
+		if err != nil {
+			return err
+		}
+		for _, r := range rules {
+			exp.StaleRules = append(exp.StaleRules, model.ExportStaleRule{
+				When: r.WhenKey, Target: r.TargetKey, Reason: r.Reason,
+				IncludeDone: r.IncludeDone, CascadeDependents: r.CascadeDependents, CreatedAt: r.CreatedAt,
+			})
+		}
+
 		comRows, err := tx.QueryContext(ctx, `
 			SELECT t.key, c.author_role, c.author_name, c.body, c.created_at
 			FROM task_comments c
@@ -228,6 +239,7 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			References:   len(exp.References),
 			Comments:     len(exp.Comments),
 			Notes:        len(exp.Notes),
+			StaleRules:   len(exp.StaleRules),
 		},
 	}
 	key, err := model.NormalizeProjectKey(exp.Project.Key)
@@ -496,6 +508,28 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			}
 		}
 
+		// Completion-triggered staleness rules.
+		for _, r := range exp.StaleRules {
+			target, ok := keyToID[strings.ToUpper(r.Target)]
+			if !ok {
+				continue
+			}
+			when, ok := keyToID[strings.ToUpper(r.When)]
+			if !ok {
+				wt, err := resolveTaskTx(ctx, tx, "", r.When)
+				if err != nil {
+					continue
+				}
+				when = wt.ID
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_invalidation_rules(when_task_id, target_task_id, reason, include_done, cascade_dependents, created_at)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`, when, target, r.Reason, r.IncludeDone, r.CascadeDependents, nonEmptyOr(r.CreatedAt, now)); err != nil {
+				return err
+			}
+		}
+
 		// Comments.
 		for _, c := range exp.Comments {
 			tid, ok := keyToID[strings.ToUpper(c.Task)]
@@ -588,6 +622,7 @@ func countProjectContentsTx(ctx context.Context, tx *Tx, projectID int64) (model
 		{&rp.Counts.References, `SELECT COUNT(*) FROM task_references r JOIN tasks t ON t.id = r.from_task_id WHERE t.project_id = ?`},
 		{&rp.Counts.Comments, `SELECT COUNT(*) FROM task_comments c JOIN tasks t ON t.id = c.task_id WHERE t.project_id = ?`},
 		{&rp.Counts.Notes, `SELECT COUNT(*) FROM notes WHERE project_id = ?`},
+		{&rp.Counts.StaleRules, `SELECT COUNT(*) FROM task_invalidation_rules r JOIN tasks t ON t.id = r.target_task_id WHERE t.project_id = ?`},
 		{&rp.Counts.Activity, `SELECT COUNT(*) FROM activity_log WHERE project_id = ?`},
 	}
 	for _, q := range queries {
@@ -613,7 +648,7 @@ func nullStr(s string) any {
 }
 
 // WriteExportDir writes a deterministic, diff-friendly JSONL export to dir:
-// project.json plus tasks.jsonl, dependencies.jsonl, references.jsonl, comments.jsonl, and notes.jsonl.
+// project.json plus tasks.jsonl, dependencies.jsonl, references.jsonl, comments.jsonl, notes.jsonl, and stale_rules.jsonl.
 func WriteExportDir(dir string, exp model.ProjectExport) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -637,7 +672,10 @@ func WriteExportDir(dir string, exp model.ProjectExport) error {
 	if err := writeJSONL(filepath.Join(dir, "comments.jsonl"), exp.Comments); err != nil {
 		return err
 	}
-	return writeJSONL(filepath.Join(dir, "notes.jsonl"), exp.Notes)
+	if err := writeJSONL(filepath.Join(dir, "notes.jsonl"), exp.Notes); err != nil {
+		return err
+	}
+	return writeJSONL(filepath.Join(dir, "stale_rules.jsonl"), exp.StaleRules)
 }
 
 func writeJSONL[T any](path string, items []T) error {
@@ -679,6 +717,9 @@ func ReadExportDir(dir string) (model.ProjectExport, error) {
 		return model.ProjectExport{}, err
 	}
 	if exp.Notes, err = readJSONL[model.ExportNote](filepath.Join(dir, "notes.jsonl")); err != nil {
+		return model.ProjectExport{}, err
+	}
+	if exp.StaleRules, err = readJSONL[model.ExportStaleRule](filepath.Join(dir, "stale_rules.jsonl")); err != nil {
 		return model.ProjectExport{}, err
 	}
 	return exp, nil

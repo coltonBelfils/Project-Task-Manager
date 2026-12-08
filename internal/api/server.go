@@ -229,6 +229,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{key}/dependencies/{depKey}", s.handleRemoveDependency)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/references", s.handleAddReference)
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{key}/references", s.handleRemoveReference)
+	s.mux.HandleFunc("GET /api/v1/tasks/{key}/invalidation-rules", s.handleListRules)
+	s.mux.HandleFunc("POST /api/v1/tasks/{key}/invalidation-rules", s.handleAddRule)
+	s.mux.HandleFunc("DELETE /api/v1/tasks/{key}/invalidation-rules/{whenKey}", s.handleRemoveRule)
 
 	// Global queues, search, activity, SSE
 	s.mux.HandleFunc("GET /api/v1/user-queue", s.handleUserQueue)

@@ -1,7 +1,14 @@
 BINARY := bin/ptm
 INSTALL_DIR ?= $(HOME)/.local/bin
 
-.PHONY: build build-lambda test test-unit test-integration test-fuzz test-cover vet install clean \
+# The race detector cannot run on 16K-page Linux kernels (Raspberry Pi 5: 47-bit addresses).
+ifeq ($(shell uname -s)-$(shell getconf PAGESIZE),Linux-16384)
+RACE ?=
+else
+RACE ?= -race
+endif
+
+.PHONY: build build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
 	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
 
 build:
@@ -12,13 +19,13 @@ build-lambda:
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" -o bin/lambda/bootstrap ./cmd/ptm-lambda
 
 test:
-	go test -race -v ./...
+	go test $(RACE) -v ./...
 
 test-unit:
-	go test -race ./internal/model ./internal/config ./internal/db ./internal/store
+	go test $(RACE) ./internal/model ./internal/config ./internal/db ./internal/store
 
 test-integration:
-	go test -race ./internal/api ./internal/cli ./internal/mcp
+	go test $(RACE) ./internal/api ./internal/cli ./internal/mcp
 
 test-fuzz:
 	@pkgs=$$(for f in $$(grep -rl "^func Fuzz" internal/ || true); do dirname "$$f"; done | sort -u); \
@@ -31,8 +38,12 @@ test-fuzz:
 		done; \
 	fi
 
+# Web UI in headless Chromium, against a temporary database. Needs Node 22+ and Chromium.
+test-e2e: build
+	node e2e/webui.mjs
+
 test-cover:
-	go test -race -coverprofile=coverage.out ./...
+	go test $(RACE) -coverprofile=coverage.out ./...
 	go tool cover -func=coverage.out
 
 vet:

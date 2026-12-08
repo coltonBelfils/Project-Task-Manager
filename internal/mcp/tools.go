@@ -432,50 +432,50 @@ func (s *Server) registerQueryTools() {
 		Name:        "ptm_list",
 		Description: "List tasks with filters for status, owner_role, kind, priority, difficulty, parent, tag, staleness, and readiness. Returns compact tasks by default (pass fields or compact=false for more), paged with limit/offset.",
 		InputSchema: objSchema(map[string]any{
-			"project":      projectProp(),
-			"cwd":          cwdProp(),
-			"all_projects": allProjectsProp(),
-			"status":       strProp("Filter by status.", statusEnums...),
-			"owner_role":   strProp("Filter by owner role.", ownerEnums...),
-			"kind":         strProp("Filter by task kind.", kindEnums...),
-			"priority":     intProp("Filter by priority (0=critical, 1=high, 2=medium, 3=low).", intPtr(0), intPtr(3)),
-			"difficulty":   strProp("Filter by difficulty ('none' matches unset difficulty).", diffFilterEnums...),
-			"parent":       strProp("Filter by direct parent task key."),
-			"top_level":    boolProp("Only top-level tasks (no parent)."),
-			"tag":          strProp("Filter by tag name."),
-			"needs_update": boolProp("True for only stale tasks, false to exclude stale tasks."),
-			"ready_only":   boolProp("Only unblocked ready leaf tasks."),
-			"blocked_only":    boolProp("Only blocked tasks."),
-			"leaves_only":     boolProp("Only leaf tasks."),
+			"project":           projectProp(),
+			"cwd":               cwdProp(),
+			"all_projects":      allProjectsProp(),
+			"status":            strProp("Filter by status.", statusEnums...),
+			"owner_role":        strProp("Filter by owner role.", ownerEnums...),
+			"kind":              strProp("Filter by task kind.", kindEnums...),
+			"priority":          intProp("Filter by priority (0=critical, 1=high, 2=medium, 3=low).", intPtr(0), intPtr(3)),
+			"difficulty":        strProp("Filter by difficulty ('none' matches unset difficulty).", diffFilterEnums...),
+			"parent":            strProp("Filter by direct parent task key."),
+			"top_level":         boolProp("Only top-level tasks (no parent)."),
+			"tag":               strProp("Filter by tag name."),
+			"needs_update":      boolProp("True for only stale tasks, false to exclude stale tasks."),
+			"ready_only":        boolProp("Only unblocked ready leaf tasks."),
+			"blocked_only":      boolProp("Only blocked tasks."),
+			"leaves_only":       boolProp("Only leaf tasks."),
 			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
-			"compact":      compactProp(),
-			"fields":       fieldsProp(),
-			"limit":        limitProp(100, 1000),
-			"offset":       offsetProp(),
+			"compact":           compactProp(),
+			"fields":            fieldsProp(),
+			"limit":             limitProp(100, 1000),
+			"offset":            offsetProp(),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project     string   `json:"project"`
-			CWD         string   `json:"cwd"`
-			AllProjects bool     `json:"all_projects"`
-			Status      *string  `json:"status"`
-			OwnerRole   *string  `json:"owner_role"`
-			Kind        *string  `json:"kind"`
-			Priority    *int     `json:"priority"`
-			Difficulty  *string  `json:"difficulty"`
-			Parent      string   `json:"parent"`
-			TopLevel    bool     `json:"top_level"`
-			Tag         string   `json:"tag"`
-			NeedsUpdate *bool    `json:"needs_update"`
-			ReadyOnly   bool     `json:"ready_only"`
+			Project         string   `json:"project"`
+			CWD             string   `json:"cwd"`
+			AllProjects     bool     `json:"all_projects"`
+			Status          *string  `json:"status"`
+			OwnerRole       *string  `json:"owner_role"`
+			Kind            *string  `json:"kind"`
+			Priority        *int     `json:"priority"`
+			Difficulty      *string  `json:"difficulty"`
+			Parent          string   `json:"parent"`
+			TopLevel        bool     `json:"top_level"`
+			Tag             string   `json:"tag"`
+			NeedsUpdate     *bool    `json:"needs_update"`
+			ReadyOnly       bool     `json:"ready_only"`
 			BlockedOnly     bool     `json:"blocked_only"`
 			LeavesOnly      bool     `json:"leaves_only"`
 			IncludeRolledUp bool     `json:"include_rolled_up"`
-			Compact     *bool    `json:"compact"`
-			Fields      []string `json:"fields"`
-			Limit       int      `json:"limit"`
-			Offset      int      `json:"offset"`
+			Compact         *bool    `json:"compact"`
+			Fields          []string `json:"fields"`
+			Limit           int      `json:"limit"`
+			Offset          int      `json:"offset"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -498,13 +498,13 @@ func (s *Server) registerQueryTools() {
 			}
 		}
 		f := store.ListTasksFilter{
-			ProjectKey:  projKey,
-			AllProjects: in.AllProjects,
-			ParentRef:   in.Parent,
-			TopLevel:    in.TopLevel,
-			Tag:         in.Tag,
-			NeedsUpdate: in.NeedsUpdate,
-			ReadyOnly:   in.ReadyOnly,
+			ProjectKey:      projKey,
+			AllProjects:     in.AllProjects,
+			ParentRef:       in.Parent,
+			TopLevel:        in.TopLevel,
+			Tag:             in.Tag,
+			NeedsUpdate:     in.NeedsUpdate,
+			ReadyOnly:       in.ReadyOnly,
 			BlockedOnly:     in.BlockedOnly,
 			LeavesOnly:      in.LeavesOnly,
 			IncludeRolledUp: in.IncludeRolledUp,
@@ -556,10 +556,10 @@ func (s *Server) registerQueryTools() {
 		Name:        "ptm_tree",
 		Description: "Return hierarchical task tree for a project or rooted under a specific task (supports compact, max_depth, and status filters).",
 		InputSchema: objSchema(map[string]any{
-			"project":   projectProp(),
-			"cwd":       cwdProp(),
-			"root":      strProp("Optional root task key to restrict the subtree."),
-			"compact":   boolProp("Return compact nodes ({key, title, kind, status, effective_state, owner_role, priority, children}) without descriptions or timestamps. Default true; pass false for full tasks (can be very large)."),
+			"project":           projectProp(),
+			"cwd":               cwdProp(),
+			"root":              strProp("Optional root task key to restrict the subtree."),
+			"compact":           boolProp("Return compact nodes ({key, title, kind, status, effective_state, owner_role, priority, children}) without descriptions or timestamps. Default true; pass false for full tasks (can be very large)."),
 			"max_depth":         intProp("Maximum tree depth to return (0 = roots only).", intPtr(0), nil),
 			"status":            strProp("Filter to tasks with this status (preserving ancestors that have matching descendants).", statusEnums...),
 			"include_rolled_up": boolProp("Include subtasks that were rolled up into a parent."),
@@ -1443,26 +1443,28 @@ func (s *Server) registerTaskMutationTools() {
 			return nil, err
 		}
 		ctx, rec := store.WithEffects(ctx)
-		deletedKey, impacted, err := s.store.DeleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Cascade, in.Force, s.opts.ActorRole, s.opts.ActorName)
+		res, err := s.store.DeleteTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Cascade, in.Force, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err
 		}
 		var warnings []string
-		if len(impacted) > 0 {
-			keys := make([]string, 0, len(impacted))
-			for _, imp := range impacted {
+		if len(res.ImpactedDependents) > 0 {
+			keys := make([]string, 0, len(res.ImpactedDependents))
+			for _, imp := range res.ImpactedDependents {
 				keys = append(keys, imp.Key)
 			}
-			warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", deletedKey, strings.Join(keys, ", ")))
+			warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", res.Deleted, strings.Join(keys, ", ")))
 		}
 		return struct {
-			Deleted string `json:"deleted"`
+			Deleted         string   `json:"deleted"`
+			RemovedSubtasks []string `json:"removed_subtasks,omitempty"`
 			model.WriteEffects
 			Warnings []string `json:"warnings,omitempty"`
 		}{
-			Deleted:      deletedKey,
-			WriteEffects: rec.Effects(deletedKey),
-			Warnings:     warnings,
+			Deleted:         res.Deleted,
+			RemovedSubtasks: res.RemovedSubtasks,
+			WriteEffects:    rec.Effects(res.Deleted),
+			Warnings:        warnings,
 		}, nil
 	})
 

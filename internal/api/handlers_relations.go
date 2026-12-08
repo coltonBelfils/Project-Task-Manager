@@ -2,8 +2,10 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func (s *Server) handleAddDependency(w http.ResponseWriter, r *http.Request) {
@@ -21,7 +23,7 @@ func (s *Server) handleAddDependency(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "dep_added", Key: taskKey})
+	s.publish(r, ChangeEvent{Source: "api", Action: "dep_added", Key: taskKey})
 	writeJSON(w, http.StatusCreated, map[string]any{"task": taskKey, "depends_on": depKey})
 }
 
@@ -34,7 +36,7 @@ func (s *Server) handleRemoveDependency(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "dep_removed", Key: taskKey})
+	s.publish(r, ChangeEvent{Source: "api", Action: "dep_removed", Key: taskKey})
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "task": taskKey, "depends_on": resolvedDepKey})
 }
 
@@ -55,12 +57,12 @@ func (s *Server) handleAddReference(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "ref_added", Key: fromKey})
+	s.publish(r, ChangeEvent{Source: "api", Action: "ref_added", Key: fromKey})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"from":          fromKey,
 		"to":            toKey,
 		"relation_type": normType,
-		"note":          body.Note,
+		"note":          strings.TrimSpace(body.Note),
 	})
 }
 
@@ -89,6 +91,51 @@ func (s *Server) handleRemoveReference(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	s.broadcaster.Publish(ChangeEvent{Source: "api", Action: "ref_removed", Key: fromKey})
+	s.publish(r, ChangeEvent{Source: "api", Action: "ref_removed", Key: fromKey})
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "from": fromKey, "to": toKey})
+}
+
+// handleListRules returns the rules that flag the task (stale_when) and those it triggers (makes_stale).
+func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	d, err := s.store.GetTask(r.Context(), "", r.PathValue("key"))
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stale_when": d.StaleWhen, "makes_stale": d.MakesStale})
+}
+
+// handleAddRule flags {key} needs_update when the task in the body's "when" is done.
+func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		When              string `json:"when"`
+		Reason            string `json:"reason"`
+		IncludeDone       bool   `json:"include_done"`
+		CascadeDependents bool   `json:"cascade_dependents"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
+	role, name := actorFromRequest(r)
+	rule, err := s.store.AddInvalidationRule(r.Context(), "", r.PathValue("key"), store.RuleInput{
+		WhenRef: body.When, Reason: body.Reason, IncludeDone: body.IncludeDone, CascadeDependents: body.CascadeDependents,
+	}, role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "stale_rule_added", Key: rule.TargetKey})
+	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (s *Server) handleRemoveRule(w http.ResponseWriter, r *http.Request) {
+	role, name := actorFromRequest(r)
+	target, when, err := s.store.RemoveInvalidationRule(r.Context(), "", r.PathValue("key"), r.PathValue("whenKey"), role, name)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "stale_rule_removed", Key: target})
+	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "target": target, "when": when})
 }

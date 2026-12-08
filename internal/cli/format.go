@@ -200,6 +200,7 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 			fmt.Fprintln(a.Out)
 		}
 	}
+	a.renderStaleRules(d.StaleWhen, d.MakesStale)
 	if len(d.Comments) > 0 {
 		fmt.Fprintln(a.Out, "\nComments:")
 		for _, c := range d.Comments {
@@ -209,6 +210,25 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 			}
 			fmt.Fprintf(a.Out, "  [%s %s] %s\n", who, c.CreatedAt, c.Body)
 		}
+	}
+}
+
+func (a *App) renderStaleRules(staleWhen, makesStale []model.InvalidationRule) {
+	if len(staleWhen)+len(makesStale) == 0 {
+		return
+	}
+	fmt.Fprintln(a.Out, "\nStaleness Rules:")
+	line := func(text, reason string) {
+		if reason != "" {
+			text += " — " + reason
+		}
+		fmt.Fprintln(a.Out, "  "+text)
+	}
+	for _, r := range staleWhen {
+		line(fmt.Sprintf("goes stale when %s is done (%s)", r.WhenKey, r.WhenTitle), r.Reason)
+	}
+	for _, r := range makesStale {
+		line(fmt.Sprintf("makes %s stale when done (%s)", r.TargetKey, r.TargetTitle), r.Reason)
 	}
 }
 
@@ -277,6 +297,7 @@ func (a *App) renderContextDossier(c model.ContextDossier) {
 			fmt.Fprintf(a.Out, "  <- (%s) %-8s %s %s\n", r.RelationType, r.FromKey, r.FromTitle, r.Note)
 		}
 	}
+	a.renderStaleRules(c.StaleWhen, c.MakesStale)
 	if len(c.Comments) > 0 {
 		fmt.Fprintln(a.Out, "\nComments:")
 		for _, cm := range c.Comments {
@@ -346,7 +367,7 @@ func (a *App) renderDepTree(root *model.DepTreeNode, dir string) {
 		return
 	}
 	label := "Prerequisites of"
-	if dir == "down" {
+	if strings.EqualFold(strings.TrimSpace(dir), "down") {
 		label = "Dependents of"
 	}
 	fmt.Fprintf(a.Out, "%s %s:\n", label, root.Key)

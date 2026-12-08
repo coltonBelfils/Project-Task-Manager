@@ -29,57 +29,62 @@ func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason str
 		if root.Status == model.StatusCancelled {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is cancelled", root.Key), "Reopen it first if its plan needs revisiting.")
 		}
-		res, err := flagSubtreeTx(ctx, tx, root.ID, root.ID, cleanReason, includeDone, roleStr, nameStr)
-		if err != nil {
-			return err
-		}
-		out = res
-
-		if cascadeDependents && len(res.ImpactedDependents) > 0 {
-			seen := make(map[string]bool, len(res.FlaggedKeys))
-			for _, k := range res.FlaggedKeys {
-				seen[k] = true
-			}
-			visited := map[string]bool{}
-			queue := append([]model.TaskRef(nil), res.ImpactedDependents...)
-			var finalImpacted []model.TaskRef
-			cascadeReason := fmt.Sprintf("Upstream dependency %s marked needs_update: %s", root.Key, cleanReason)
-			for len(queue) > 0 {
-				dep := queue[0]
-				queue = queue[1:]
-				if visited[dep.Key] {
-					continue
-				}
-				visited[dep.Key] = true
-				finalImpacted = append(finalImpacted, dep)
-				subRes, err := flagSubtreeTx(ctx, tx, dep.ID, root.ID, cascadeReason, includeDone, roleStr, nameStr)
-				if err != nil {
-					return err
-				}
-				for _, fk := range subRes.FlaggedKeys {
-					if !seen[fk] {
-						seen[fk] = true
-						out.FlaggedKeys = append(out.FlaggedKeys, fk)
-					}
-				}
-				for _, k := range subRes.AlreadyDirectKeys {
-					if !seen[k] {
-						seen[k] = true
-						out.AlreadyDirectKeys = append(out.AlreadyDirectKeys, k)
-					}
-				}
-				for _, nextDep := range subRes.ImpactedDependents {
-					if !visited[nextDep.Key] {
-						queue = append(queue, nextDep)
-					}
-				}
-			}
-			out.ImpactedDependents = finalImpacted
-		}
-
-		return nil
+		out, err = flagWithDependentsTx(ctx, tx, root.ID, cleanReason, includeDone, cascadeDependents, roleStr, nameStr)
+		return err
 	})
 	return out, err
+}
+
+// flagWithDependentsTx flags rootID's subtree and, with cascadeDependents, everything downstream of it.
+func flagWithDependentsTx(ctx context.Context, tx *Tx, rootID int64, reason string, includeDone, cascadeDependents bool, roleStr, nameStr string) (model.FlagUpdateResult, error) {
+	res, err := flagSubtreeTx(ctx, tx, rootID, rootID, reason, includeDone, roleStr, nameStr)
+	if err != nil {
+		return res, err
+	}
+	out := res
+
+	if cascadeDependents && len(res.ImpactedDependents) > 0 {
+		seen := make(map[string]bool, len(res.FlaggedKeys))
+		for _, k := range res.FlaggedKeys {
+			seen[k] = true
+		}
+		visited := map[string]bool{}
+		queue := append([]model.TaskRef(nil), res.ImpactedDependents...)
+		var finalImpacted []model.TaskRef
+		cascadeReason := fmt.Sprintf("Upstream dependency %s marked needs_update: %s", res.RootKey, reason)
+		for len(queue) > 0 {
+			dep := queue[0]
+			queue = queue[1:]
+			if visited[dep.Key] {
+				continue
+			}
+			visited[dep.Key] = true
+			finalImpacted = append(finalImpacted, dep)
+			subRes, err := flagSubtreeTx(ctx, tx, dep.ID, rootID, cascadeReason, includeDone, roleStr, nameStr)
+			if err != nil {
+				return out, err
+			}
+			for _, fk := range subRes.FlaggedKeys {
+				if !seen[fk] {
+					seen[fk] = true
+					out.FlaggedKeys = append(out.FlaggedKeys, fk)
+				}
+			}
+			for _, k := range subRes.AlreadyDirectKeys {
+				if !seen[k] {
+					seen[k] = true
+					out.AlreadyDirectKeys = append(out.AlreadyDirectKeys, k)
+				}
+			}
+			for _, nextDep := range subRes.ImpactedDependents {
+				if !visited[nextDep.Key] {
+					queue = append(queue, nextDep)
+				}
+			}
+		}
+		out.ImpactedDependents = finalImpacted
+	}
+	return out, nil
 }
 
 // ClearNeedsUpdate clears the needs_update flag on a task, and optionally recursively on

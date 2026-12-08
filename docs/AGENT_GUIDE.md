@@ -206,11 +206,11 @@ Exit codes:
 
 ## Remote
 
-- `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token.
+- `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token. `ptm serve` (web UI and `/api/v1`) needs the same token.
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
 - `ptm_feedback` works the same on a hosted server. The feedback goes to a separate database on the server, and only its admins (and you, for your own) can read it.
-- Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
+- Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). To keep the URL out of a shared repo, put it in `~/.config/ptm/prime-remote` and the token in `~/.config/ptm/token`: plain `ptm prime` then uses that server (other commands ignore the file). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
 
 ## Feedback
 

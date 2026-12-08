@@ -36,6 +36,8 @@ func (a *App) newPrimeCmd() *cobra.Command {
 		Long: `Outputs a concise summary of pinned notes, blocking user decisions, stale tasks,
 in-progress work, and top ready tasks sized for SessionStart / PreCompact hook injection.
 With --remote ($PTM_REMOTE_URL), fetches ptm_next from a hosted MCP HTTP server.
+Without either, and without --db or $PTM_DB, it uses the server URL in ~/.config/ptm/prime-remote
+(if that file exists) with the API token in ~/.config/ptm/token.
 With --format antigravity, reads optional SessionStart stdin JSON and emits {"injectSteps": [...]}.`,
 		Example: `  ptm prime
   ptm prime -p LOW
@@ -62,6 +64,13 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			url := strings.TrimSpace(remoteURL)
 			if url == "" {
 				url = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
+			}
+			if url == "" && a.DBPathFlag == "" && os.Getenv("PTM_DB") == "" {
+				var savedTokenFile string
+				url, savedTokenFile = savedPrimeRemote()
+				if url != "" && tokenFile == "" {
+					tokenFile = savedTokenFile
+				}
 			}
 
 			var report model.NextReport
@@ -172,6 +181,22 @@ func writeJSONStdout(w io.Writer, v any) error {
 	}
 	_, err = fmt.Fprintln(w, string(b))
 	return err
+}
+
+// savedPrimeRemote returns this machine's default server for ptm prime and its token file, or
+// "" when none is configured. Only prime reads it, so hooks shared through a repository can
+// use a server without redirecting commands that change data (as $PTM_REMOTE_URL does).
+func savedPrimeRemote() (url, tokenFile string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", ""
+	}
+	dir := filepath.Join(home, ".config", "ptm")
+	b, err := os.ReadFile(filepath.Join(dir, "prime-remote"))
+	if err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(string(b)), filepath.Join(dir, "token")
 }
 
 func resolvePrimeToken(flagToken, tokenFile string) (string, error) {

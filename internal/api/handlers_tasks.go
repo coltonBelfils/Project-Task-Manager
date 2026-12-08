@@ -79,7 +79,7 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 		f.Difficulty = &d
 	}
 
-	tasks, err := s.store.ListTasks(r.Context(), f)
+	tasks, err := s.st(r).ListTasks(r.Context(), f)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -110,7 +110,7 @@ func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.Status = &st
 	}
-	tree, err := s.store.GetTreeWithOptions(r.Context(), opts)
+	tree, err := s.st(r).GetTreeWithOptions(r.Context(), opts)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -132,7 +132,7 @@ func (s *Server) handleBatchCreateTasks(w http.ResponseWriter, r *http.Request) 
 	in.ProjectKey = key
 	in.ActorRole, in.ActorName = actorFromRequest(r)
 
-	res, err := s.store.BatchCreateTasks(r.Context(), in)
+	res, err := s.st(r).BatchCreateTasks(r.Context(), in)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -151,7 +151,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	in.ProjectKey = key
 	in.ActorRole, in.ActorName = actorFromRequest(r)
 
-	t, err := s.store.CreateTask(r.Context(), in)
+	t, err := s.st(r).CreateTask(r.Context(), in)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -162,7 +162,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	detail, err := s.store.GetTask(r.Context(), "", key)
+	detail, err := s.st(r).GetTask(r.Context(), "", key)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -172,7 +172,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTaskContext(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	ctxDossier, err := s.store.GetContext(r.Context(), "", key)
+	ctxDossier, err := s.st(r).GetContext(r.Context(), "", key)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -188,7 +188,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ActorRole, in.ActorName = actorFromRequest(r)
-	t, err := s.store.UpdateTask(r.Context(), "", key, in)
+	t, err := s.st(r).UpdateTask(r.Context(), "", key, in)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -202,7 +202,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	role, name := actorFromRequest(r)
-	res, err := s.store.DeleteTask(r.Context(), "", key, cascade, force, role, name)
+	res, err := s.st(r).DeleteTask(r.Context(), "", key, cascade, force, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -221,7 +221,7 @@ func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, err := s.store.StartTask(r.Context(), "", key, body.AckStale, role, name)
+	t, err := s.st(r).StartTask(r.Context(), "", key, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -246,7 +246,7 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 	if role == model.OwnerUser {
 		body.ByUser = true
 	}
-	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, body.AckStale, role, name)
+	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -276,7 +276,7 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 	if body.ByUser != nil {
 		byUser = *body.ByUser
 	}
-	res, err := s.store.CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
+	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -296,7 +296,7 @@ func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, err := s.store.BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
+	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -308,7 +308,7 @@ func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUnblockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	role, name := actorFromRequest(r)
-	t, err := s.store.UnblockTask(r.Context(), "", key, role, name)
+	t, err := s.st(r).UnblockTask(r.Context(), "", key, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -328,7 +328,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, impacted, err := s.store.CancelTask(r.Context(), "", key, body.Reason, body.FlagDependents, role, name)
+	t, impacted, err := s.st(r).CancelTask(r.Context(), "", key, body.Reason, body.FlagDependents, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -346,7 +346,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	role, name := actorFromRequest(r)
-	t, err := s.store.ReopenTask(r.Context(), "", key, role, name)
+	t, err := s.st(r).ReopenTask(r.Context(), "", key, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -365,7 +365,7 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, err := s.store.MoveTask(r.Context(), "", key, body.Parent, role, name)
+	t, err := s.st(r).MoveTask(r.Context(), "", key, body.Parent, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -386,7 +386,7 @@ func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	children, err := s.store.SplitTaskRich(r.Context(), "", key, body.Into, body.Chain, body.OwnerRole, role, name)
+	children, err := s.st(r).SplitTaskRich(r.Context(), "", key, body.Into, body.Chain, body.OwnerRole, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -405,7 +405,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	c, err := s.store.AddComment(r.Context(), "", key, body.Body, role, name)
+	c, err := s.st(r).AddComment(r.Context(), "", key, body.Body, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -426,7 +426,7 @@ func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	res, err := s.store.FlagNeedsUpdate(r.Context(), "", key, body.Reason, body.IncludeDone, body.CascadeDependents, role, name)
+	res, err := s.st(r).FlagNeedsUpdate(r.Context(), "", key, body.Reason, body.IncludeDone, body.CascadeDependents, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -447,7 +447,7 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	res, err := s.store.ClearNeedsUpdate(r.Context(), "", key, body.Recursive, body.ForceAll, body.Note, role, name)
+	res, err := s.st(r).ClearNeedsUpdate(r.Context(), "", key, body.Recursive, body.ForceAll, body.Note, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -457,7 +457,7 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWhyBlocked(w http.ResponseWriter, r *http.Request) {
-	exp, err := s.store.WhyBlocked(r.Context(), "", r.PathValue("key"))
+	exp, err := s.st(r).WhyBlocked(r.Context(), "", r.PathValue("key"))
 	if err != nil {
 		writeAppError(w, err)
 		return

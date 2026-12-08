@@ -298,7 +298,13 @@ try {
   const targets = await (await fetch(`http://${devtools}/json`)).json();
   page = await openPage(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
   await page.send('Page.navigate', { url });
-  await page.until(`${text('#sse-label')} && !${text('#sse-label')}.includes('Connecting')`);
+  // Nothing loads until you sign in with an API token.
+  const signIn = (token) => page.eval(`{ const f = document.getElementById('form-login'); f.elements.token.value = ${JSON.stringify(token)}; f.requestSubmit(); }`);
+  await page.until(`document.getElementById('dialog-login')?.open`);
+  await signIn('ptm_wrong');
+  await page.until(`${text('#login-error')}?.includes('not accepted')`);
+  await signIn(cli('token', 'create', '--name', 'e2e').token);
+  await page.until(`${text('#sse-label')} === 'Live sync' && !document.getElementById('dialog-login').open`);
   for (const [name, fn] of Object.entries(tests)) {
     try {
       await fn();

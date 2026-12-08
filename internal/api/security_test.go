@@ -22,7 +22,9 @@ func newTestAPI(t *testing.T) (*httptest.Server, *store.Store) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	st := store.NewLocal(conn)
-	ts := httptest.NewServer(NewServer(st, nil).Handler())
+	srv := NewServer(st, nil)
+	srv.noAuth = true
+	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, st
 }

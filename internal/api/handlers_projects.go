@@ -8,7 +8,7 @@ import (
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	includeArchived := r.URL.Query().Get("archived") == "1" || r.URL.Query().Get("archived") == "true"
-	projects, err := s.store.ListProjects(r.Context(), includeArchived)
+	projects, err := s.st(r).ListProjects(r.Context(), includeArchived)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -23,7 +23,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ActorRole, in.ActorName = actorFromRequest(r)
-	proj, err := s.store.CreateProject(r.Context(), in)
+	proj, err := s.st(r).CreateProject(r.Context(), in)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -34,7 +34,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	proj, err := s.store.GetProject(r.Context(), key)
+	proj, err := s.st(r).GetProject(r.Context(), key)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -50,7 +50,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.ActorRole, in.ActorName = actorFromRequest(r)
-	proj, err := s.store.UpdateProject(r.Context(), key, in)
+	proj, err := s.st(r).UpdateProject(r.Context(), key, in)
 	if err != nil {
 		writeAppError(w, err)
 		return

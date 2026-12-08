@@ -18,22 +18,23 @@ type ChangeEvent struct {
 	Key       string `json:"key,omitempty"`
 	Client    string `json:"client,omitempty"` // X-PTM-Client of the page that made the change
 	Timestamp string `json:"ts"`
+	UserID    int64  `json:"-"` // deliver only to this user; 0 means everyone
 }
 
 // Broadcaster fans out SSE change events to all connected browser clients.
 type Broadcaster struct {
 	mu      sync.Mutex
 	closed  bool
-	clients map[chan []byte]struct{}
+	clients map[chan []byte]int64 // subscriber's user ID
 }
 
 func NewBroadcaster() *Broadcaster {
 	return &Broadcaster{
-		clients: make(map[chan []byte]struct{}),
+		clients: make(map[chan []byte]int64),
 	}
 }
 
-func (b *Broadcaster) Subscribe() chan []byte {
+func (b *Broadcaster) Subscribe(userID int64) chan []byte {
 	ch := make(chan []byte, 16)
 	b.mu.Lock()
 	if b.closed {
@@ -41,7 +42,7 @@ func (b *Broadcaster) Subscribe() chan []byte {
 		close(ch)
 		return ch
 	}
-	b.clients[ch] = struct{}{}
+	b.clients[ch] = userID
 	b.mu.Unlock()
 	return ch
 }
@@ -90,7 +91,10 @@ func (b *Broadcaster) Publish(ev ChangeEvent) {
 	if b.closed {
 		return
 	}
-	for ch := range b.clients {
+	for ch, userID := range b.clients {
+		if ev.UserID != 0 && ev.UserID != userID {
+			continue
+		}
 		select {
 		case ch <- payload:
 		default:
@@ -105,6 +109,7 @@ func (s *Server) publish(r *http.Request, ev ChangeEvent) {
 	if id := r.Header.Get("X-PTM-Client"); len(id) <= 64 {
 		ev.Client = id
 	}
+	ev.UserID = s.st(r).UserID()
 	s.broadcaster.Publish(ev)
 }
 
@@ -150,7 +155,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch := s.broadcaster.Subscribe()
+	ch := s.broadcaster.Subscribe(s.st(r).UserID())
 	defer s.broadcaster.Unsubscribe(ch)
 
 	// Send initial connected ping.
@@ -171,6 +176,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, "event: change\ndata: %s\n\n", payload)
 			flusher.Flush()
 		case <-keepalive.C:
+			// A revoked token must not keep receiving events.
+			if !s.noAuth {
+				if _, err := s.authenticate(r, requestToken(r)); err != nil {
+					return
+				}
+			}
 			_, _ = fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
 		}

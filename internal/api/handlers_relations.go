@@ -18,7 +18,7 @@ func (s *Server) handleAddDependency(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	taskKey, depKey, err := s.store.AddDependency(r.Context(), "", key, body.DependsOn, role, name)
+	taskKey, depKey, err := s.st(r).AddDependency(r.Context(), "", key, body.DependsOn, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -31,7 +31,7 @@ func (s *Server) handleRemoveDependency(w http.ResponseWriter, r *http.Request) 
 	key := r.PathValue("key")
 	depKey := r.PathValue("depKey")
 	role, name := actorFromRequest(r)
-	taskKey, resolvedDepKey, err := s.store.RemoveDependency(r.Context(), "", key, depKey, role, name)
+	taskKey, resolvedDepKey, err := s.st(r).RemoveDependency(r.Context(), "", key, depKey, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -52,7 +52,7 @@ func (s *Server) handleAddReference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	fromKey, toKey, normType, err := s.store.AddReference(r.Context(), "", key, body.To, body.RelationType, body.Note, role, name)
+	fromKey, toKey, normType, err := s.st(r).AddReference(r.Context(), "", key, body.To, body.RelationType, body.Note, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -86,7 +86,7 @@ func (s *Server) handleRemoveReference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	role, name := actorFromRequest(r)
-	fromKey, toKey, err := s.store.RemoveReference(r.Context(), "", key, to, relType, role, name)
+	fromKey, toKey, err := s.st(r).RemoveReference(r.Context(), "", key, to, relType, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -97,7 +97,7 @@ func (s *Server) handleRemoveReference(w http.ResponseWriter, r *http.Request) {
 
 // handleListRules returns the rules that flag the task (stale_when) and those it triggers (makes_stale).
 func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
-	d, err := s.store.GetTask(r.Context(), "", r.PathValue("key"))
+	d, err := s.st(r).GetTask(r.Context(), "", r.PathValue("key"))
 	if err != nil {
 		writeAppError(w, err)
 		return
@@ -118,7 +118,7 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	rule, err := s.store.AddInvalidationRule(r.Context(), "", r.PathValue("key"), store.RuleInput{
+	rule, err := s.st(r).AddInvalidationRule(r.Context(), "", r.PathValue("key"), store.RuleInput{
 		WhenRef: body.When, Reason: body.Reason, IncludeDone: body.IncludeDone, CascadeDependents: body.CascadeDependents,
 	}, role, name)
 	if err != nil {
@@ -131,7 +131,7 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRemoveRule(w http.ResponseWriter, r *http.Request) {
 	role, name := actorFromRequest(r)
-	target, when, err := s.store.RemoveInvalidationRule(r.Context(), "", r.PathValue("key"), r.PathValue("whenKey"), role, name)
+	target, when, err := s.st(r).RemoveInvalidationRule(r.Context(), "", r.PathValue("key"), r.PathValue("whenKey"), role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return

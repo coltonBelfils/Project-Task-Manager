@@ -83,6 +83,8 @@ func TestEveryRoute(t *testing.T) {
 		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},
 		{"PATCH /api/v1/feedback/{id}", "/api/v1/feedback/1", `{"status":"acknowledged"}`, 200},
 		{"POST /api/v1/feedback/promote", "", `{"ids":[1],"project":"RT"}`, 201},
+		{"POST /api/v1/login", "", `{"token":"ptm_wrong"}`, 401},
+		{"POST /api/v1/logout", "", `{}`, 200},
 		{"GET /api/v1/nope", "", "", 404},
 	}
 	hit := map[string]bool{"GET /api/v1/events": true} // TestEventsStreamEndsOnClose
@@ -121,6 +123,7 @@ func webServer(t *testing.T, web fstest.MapFS) (*Server, *httptest.Server) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	srv := NewServer(store.NewLocal(conn), web)
+	srv.noAuth = true
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return srv, ts

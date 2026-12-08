@@ -50,6 +50,7 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 	st := store.NewLocal(conn)
 
 	srv := NewServer(st, nil)
+	srv.noAuth = true
 	pollCtx, cancelPoll := context.WithCancel(context.Background())
 	defer cancelPoll()
 	StartDataVersionPoller(pollCtx, st, srv.Broadcaster())
@@ -277,6 +278,7 @@ func TestAPIContractMismatches(t *testing.T) {
 	}
 	defer conn.Close()
 	srv := NewServer(store.NewLocal(conn), nil)
+	srv.noAuth = true
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	call := func(method, path string, body any, want int) map[string]any {
@@ -294,7 +296,7 @@ func TestAPIContractMismatches(t *testing.T) {
 
 	call("GET", "/projects/LOW/tasks?needs_update=maybe", nil, 400)
 
-	ch := srv.Broadcaster().Subscribe()
+	ch := srv.Broadcaster().Subscribe(store.LocalUserID)
 	defer srv.Broadcaster().Unsubscribe(ch)
 	for _, step := range []struct {
 		path string

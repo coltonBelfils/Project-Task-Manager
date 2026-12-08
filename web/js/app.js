@@ -1,4 +1,4 @@
-import { api, connectSSE } from './api.js';
+import { api, connectSSE, initLogin } from './api.js';
 import { state, setActiveProject, setActiveTab } from './state.js';
 import { el, showToast } from './utils.js';
 import { renderDashboard } from './dashboard.js';
@@ -292,5 +292,8 @@ function initEvents() {
 
 initThemeToggle();
 initModals(state, cb);
+initLogin();
 initEvents();
-refresh().catch((err) => showToast(err.message, true));
+refresh().catch((err) => {
+  if (err.code !== 'UNAUTHORIZED') showToast(err.message, true);
+});

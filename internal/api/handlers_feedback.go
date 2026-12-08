@@ -11,13 +11,12 @@ import (
 	"ptm/internal/store"
 )
 
-// feedbackFor opens the feedback database and works out who is looking (the store's user;
-// the local UI's user is an admin).
+// feedbackFor opens the feedback database and works out who is looking (the request's user).
 func (s *Server) feedbackFor(r *http.Request) (*feedback.Store, feedback.Viewer, model.User, error) {
 	if s.feedback == nil {
 		return nil, feedback.Viewer{}, model.User{}, model.NewAppError(model.ErrCodeGeneral, "feedback is not enabled on this server", "")
 	}
-	user, err := store.NewAccounts(s.store.DB()).UserByID(r.Context(), s.store.UserID())
+	user, err := store.NewAccounts(s.st(r).DB()).UserByID(r.Context(), s.st(r).UserID())
 	if err != nil {
 		return nil, feedback.Viewer{}, model.User{}, err
 	}
@@ -42,7 +41,7 @@ func (s *Server) handleListFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	if _, err := fb.SyncTasks(r.Context(), v, s.store); err != nil {
+	if _, err := fb.SyncTasks(r.Context(), v, s.st(r)); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -95,7 +94,7 @@ func (s *Server) handleGetFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	if _, err := fb.SyncTasks(r.Context(), v, s.store); err != nil {
+	if _, err := fb.SyncTasks(r.Context(), v, s.st(r)); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -192,7 +191,7 @@ func (s *Server) handlePromoteFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	res, err := fb.Promote(r.Context(), v, s.store, feedback.PromoteInput{
+	res, err := fb.Promote(r.Context(), v, s.st(r), feedback.PromoteInput{
 		IDs: body.IDs, ProjectKey: body.Project, Title: body.Title, ParentRef: body.Parent, ActorRole: role, ActorName: name,
 	})
 	if res.Task.Key != "" {

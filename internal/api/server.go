@@ -32,6 +32,7 @@ type Server struct {
 	webFS       fs.FS
 	mux         *http.ServeMux
 	anyHost     bool
+	noAuth      bool // tests only: run every request as store's user
 	feedback    feedback.Opener
 }
 
@@ -54,7 +55,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return s.hostGuard(csrfMiddleware(actorGuard(s.mux)))
+	return s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
 }
 
 // actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a
@@ -111,8 +112,8 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 	srv.SetFeedback(fb)
 	if !isLoopbackHost(host) {
 		srv.AllowAnyHost()
-		fmt.Fprintf(os.Stderr, "WARNING: binding to %q exposes the unauthenticated ptm API to your network.\n", host)
 	}
+	fmt.Fprintln(os.Stderr, "Sign in with an API token; create one with `ptm token create --name web`.")
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
 	StartDataVersionPoller(pollCtx, st, srv.broadcaster)
@@ -187,6 +188,10 @@ func openURL(url string) {
 }
 
 func (s *Server) registerRoutes() {
+	// Sign-in (the only API routes that work without a token)
+	s.mux.HandleFunc("POST /api/v1/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/logout", s.handleLogout)
+
 	// Projects
 	s.mux.HandleFunc("GET /api/v1/projects", s.handleListProjects)
 	s.mux.HandleFunc("POST /api/v1/projects", s.handleCreateProject)

@@ -61,7 +61,7 @@ Because your AI host spawns `ptm mcp` outside per-command terminal sandboxes, ag
 
 `ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can share one server.
 
-**Users, ownership and tokens.** A ptm database can hold many users. Every project belongs to exactly one user, and a user can see and change only their own projects. Keys, slugs and root paths are unique per user, so two users can both have a `PTM` project. Another user's project or task looks exactly like one that does not exist (`NOT_FOUND`). The database itself enforces that tasks, dependencies and references never cross owners. Clients authenticate with `Authorization: Bearer ptm_...`, a per-user API token checked against the database; only its SHA-256 digest is stored. Each request then runs as that user, and activity and comments record who did what (the actor name defaults to the user's handle). The built-in **`local`** user (an admin) owns everything created by the local CLI, the stdio MCP server and the web UI, so single-user setups work as before.
+**Users, ownership and tokens.** A ptm database can hold many users. Every project belongs to exactly one user, and a user can see and change only their own projects. Keys, slugs and root paths are unique per user, so two users can both have a `PTM` project. Another user's project or task looks exactly like one that does not exist (`NOT_FOUND`). The database itself enforces that tasks, dependencies and references never cross owners. Clients authenticate with `Authorization: Bearer ptm_...`, a per-user API token checked against the database; only its SHA-256 digest is stored. Each request then runs as that user, and activity and comments record who did what (the actor name defaults to the user's handle). The built-in **`local`** user (an admin) owns everything created by the local CLI and the stdio MCP server. The web UI acts as whoever signs in.
 
 ```sh
 ptm user add alice --name "Alice"            # admins only
@@ -145,13 +145,15 @@ ptm export --quiet && git add .ptm/
 
 ### Web UI security
 
-`ptm serve` has no login, so it only accepts requests that come from the machine itself:
+Every `ptm serve` API request needs an API token, on every address including loopback. Create one with `ptm token create --name web` and paste it into the sign-in dialog. Scripts send `Authorization: Bearer ptm_...` instead.
 
-- The `Host` header must be a loopback name (`127.0.0.1`, `localhost`, `[::1]`), which blocks DNS-rebinding attacks.
+- Each request runs as the token's user and sees only that user's projects.
+- The browser keeps the token in an `HttpOnly`, `SameSite=Strict` cookie for 90 days (`Secure` behind HTTPS). **Sign out** clears it, and `ptm token revoke` ends the session everywhere.
+- On a loopback bind the `Host` header must be a loopback name, which blocks DNS-rebinding attacks. Other binds (`--host`) skip this check. Use HTTPS or a private network such as Tailscale for them, because plain HTTP sends the token unencrypted.
 - Cross-site requests (`Origin` or `Sec-Fetch-Site` from another site) are rejected.
 - Writes must send `Content-Type: application/json`, so web pages can't forge them with simple form or `text/plain` posts.
 
-Binding to another address (`--host 0.0.0.0`) disables the Host check and prints a warning: anyone on that network can then read and change your tasks.
+Tokens protect the HTTP servers. The CLI and the stdio MCP server open the database file directly as `local`, so anyone who can read that file does not need a token.
 
 API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents calling the API directly should always send that header so the for:user guardrails apply.
 

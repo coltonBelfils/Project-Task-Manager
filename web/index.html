@@ -63,6 +63,7 @@
           <span class="sse-dot"></span>
           <span id="sse-label">Connecting...</span>
         </div>
+        <button id="btn-logout" class="btn-xs" type="button">Sign out</button>
         <button id="btn-cmd-palette" class="btn-xs" type="button" title="Command Palette (Cmd+K)">⌘K</button>
       </div>
     </aside>
@@ -90,6 +91,23 @@
   </div>
 
   <!-- New Project Modal -->
+  <dialog id="dialog-login" closedby="none" aria-labelledby="dialog-login-title">
+    <form id="form-login" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-login-title">Sign in to ptm</h2>
+      </div>
+      <input type="text" name="username" value="ptm" autocomplete="username" hidden>
+      <label>API token
+        <input type="password" name="token" required autofocus autocomplete="current-password" placeholder="ptm_...">
+      </label>
+      <p class="muted">Create one on the server with <code>ptm token create --name web</code>.</p>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-primary">Sign in</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="dialog-project" closedby="any" aria-labelledby="dialog-project-title">
     <form id="form-project" class="modal-form">
       <div class="modal-header">

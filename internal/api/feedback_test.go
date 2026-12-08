@@ -29,6 +29,7 @@ func newFeedbackAPI(t *testing.T) (*httptest.Server, *store.Store, *feedback.Sto
 	t.Cleanup(func() { _ = fb.Close() })
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
+	srv.noAuth = true
 	srv.SetFeedback(func() (*feedback.Store, error) { return fb, nil })
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

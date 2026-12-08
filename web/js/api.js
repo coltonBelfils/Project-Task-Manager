@@ -2,6 +2,32 @@
 // (crypto.randomUUID needs HTTPS, and ptm is often served over plain HTTP.)
 const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
+// Opens the sign-in dialog. Signing in reloads the page, so every view starts as that user.
+function showLogin() {
+  const dialog = document.getElementById('dialog-login');
+  if (!dialog.open) dialog.showModal();
+}
+
+export function initLogin() {
+  const form = document.getElementById('form-login');
+  const error = document.getElementById('login-error');
+  document.getElementById('dialog-login').addEventListener('cancel', (e) => e.preventDefault());
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    error.textContent = '';
+    try {
+      await request('POST', '/api/v1/login', { token: form.elements.token.value.trim() });
+      location.reload();
+    } catch (err) {
+      error.textContent = err.code === 'UNAUTHORIZED' ? 'That token was not accepted.' : err.message;
+    }
+  });
+  document.getElementById('btn-logout').addEventListener('click', async () => {
+    await request('POST', '/api/v1/logout', {});
+    location.reload();
+  });
+}
+
 async function request(method, path, body) {
   const opts = {
     method,
@@ -16,6 +42,7 @@ async function request(method, path, body) {
     const err = new Error(json?.error?.message || `HTTP ${resp.status}`);
     err.code = json?.error?.code;
     err.hint = json?.error?.hint;
+    if (err.code === 'UNAUTHORIZED') showLogin();
     // Archived projects are read-only: every toast that shows err.message should also say how to undo it.
     if (err.code === 'PROJECT_ARCHIVED' && err.hint) err.message += `. ${err.hint}`;
     throw err;

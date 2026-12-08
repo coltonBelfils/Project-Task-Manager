@@ -64,6 +64,31 @@ func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
 	}
 }
 
+// Every text agents start from must tell them to log work before doing it.
+func TestTeachingTextSaysLogFirst(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	session, rpcErr := srv.getPrompt("ptm_session_start", nil)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	for label, text := range map[string]string{
+		"serverInstructions":   serverInstructions,
+		"guide core":           docs.GuideCore(),
+		"AGENTS snippet":       docs.AgentsSnippet,
+		"SKILL.md":             docs.SkillMD,
+		"session_start prompt": session.Messages[0].Content.Text,
+	} {
+		for _, want := range []string{"every task", "before you start it", "placeholder", "atomic"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s lacks %q", label, want)
+			}
+		}
+		if strings.Contains(text, "Don't plan what you are about to") {
+			t.Errorf("%s still tells agents not to log quick work first", label)
+		}
+	}
+}
+
 func TestGuideTopicsResolve(t *testing.T) {
 	seen := map[string]bool{}
 	for _, topic := range docs.GuideTopics {

@@ -21,15 +21,17 @@ import (
 const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> on calls unless the server has a default.
 
 Every session:
-1. ptm_next first. Follow its pinned notes; raise blocking_user decisions with the user early; refresh needs_update tasks before working on them; then pick from ready_agent.
-2. ptm_start {task} claims it and returns its context (prerequisites and their resolutions, relevant notes). Read it before changing code.
-3. ptm_done {task, resolution, file_refs}: write the resolution for the next session (what changed, where, how verified). Check any possibly_stale tasks it lists.
+1. ptm_next first. Follow its pinned notes; raise blocking_user decisions with the user early; refresh needs_update tasks before working on them; then pick from ready_agent, unless the user gave you other work.
+2. Log every task the user gives you in ptm before you start it, even one you will finish in minutes. Check ptm_find for an existing task, then ptm_add the real plan, not a placeholder: atomic leaf tasks with description, acceptance_criteria and file_refs, wired with parent, depends_on and refs. One atomic change is one task. Add work you discover on the way before you do it.
+3. ptm_start {task} claims it and returns its context (prerequisites and their resolutions, relevant notes). Read it before changing code.
+4. ptm_done {task, resolution, file_refs}: write the resolution for the next session (what changed, where, how verified). Check any possibly_stale tasks it lists.
 
-Small unplanned work: ptm_done {title, resolution} logs it in one call. Multi-step work: ptm_add {tasks: [...]}.
+Work already finished without a task: ptm_done {title, resolution} records it. Never use it to skip logging first.
 Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
 Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
 If ptm cost you extra calls, confused you, or lacked something you needed, send one ptm_feedback {category, summary, tool, suggestion}; it is quick and never changes your tasks.
-Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.`
+Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.
+Asked to set up or refresh ptm in a repository? ptm_guide {topic: "setup", project} returns the files to write and the steps. It needs no ptm command on this machine.`
 
 // Options configures an MCP stdio Server instance.
 type Options struct {
@@ -390,19 +392,26 @@ func toolSuccessResult(data any) CallToolResult {
 }
 
 func toolErrorResult(err error) CallToolResult {
-	appErr := toAppError(err)
+	appErr := *toAppError(err)
+	appErr.Hint = mcpHint(appErr.Hint)
 	env := struct {
 		OK    bool            `json:"ok"`
 		Error *model.AppError `json:"error"`
 	}{
 		OK:    false,
-		Error: appErr,
+		Error: &appErr,
 	}
 	b, _ := json.MarshalIndent(env, "", "  ")
 	return CallToolResult{
 		Content: []ContentBlock{{Type: "text", Text: string(b)}},
 		IsError: true,
 	}
+}
+
+// setupGuide renders the setup steps. NoWorkingDirFallback is set for servers reached over
+// HTTP, whose clients cannot be assumed to have a ptm command.
+func (s *Server) setupGuide(project string) string {
+	return docs.SetupGuide(project, s.opts.NoWorkingDirFallback)
 }
 
 func toAppError(err error) *model.AppError {
@@ -619,10 +628,17 @@ var promptList = []Prompt{
 		},
 	},
 	{
+		Name:        "ptm_setup",
+		Description: "Set up or refresh ptm in the current repository (AGENTS.md section, skill). Needs no ptm command on your machine.",
+		Arguments: []PromptArgument{
+			{Name: "project", Description: "Optional project key."},
+		},
+	},
+	{
 		Name:        "ptm_guide",
 		Description: "Load the ptm agent guide (the core guide, a focused topic, or all of it).",
 		Arguments: []PromptArgument{
-			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, or all."},
+			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, feedback, setup, or all."},
 		},
 	},
 }
@@ -639,15 +655,27 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 		text := fmt.Sprintf(`Start your ptm session %s:
 1. Call ptm_next. Follow its pinned notes. Present any blocking_user decisions to the user with their options, and record answers with ptm_resolve {by_user: true} once they reply.
 2. Refresh needs_update tasks before working on them (fix the description, then ptm_update {clear_stale: true}). Handle due_for_review items (unblock, re-date, or cancel).
-3. Pick a ready_agent task, call ptm_start on it, and read the context it returns before changing code.
-4. Finish with ptm_done {task, resolution, file_refs}, and check any possibly_stale tasks it lists. Log small unplanned fixes with ptm_done {title, resolution}.
-5. When you need a decision only the user can make, use ptm_ask {question, context, options, blocks}, then ask them.`, scope)
+3. Log every task the user gives you in ptm before you start it, even a quick one: ptm_add atomic tasks with acceptance_criteria, file_refs, parent and depends_on, not a placeholder. With no new work from the user, pick a ready_agent task.
+4. Call ptm_start on the task, and read the context it returns before changing code.
+5. Finish with ptm_done {task, resolution, file_refs}, and check any possibly_stale tasks it lists.
+6. When you need a decision only the user can make, use ptm_ask {question, context, options, blocks}, then ask them.`, scope)
 		return GetPromptResult{
 			Description: "ptm AI agent session startup workflow",
 			Messages: []PromptMessage{
 				{
 					Role:    "user",
 					Content: ContentBlock{Type: "text", Text: text},
+				},
+			},
+		}, nil
+
+	case "ptm_setup":
+		return GetPromptResult{
+			Description: "Set up ptm in this repository",
+			Messages: []PromptMessage{
+				{
+					Role:    "user",
+					Content: ContentBlock{Type: "text", Text: "Set up ptm in this repository now by following these steps.\n\n" + s.setupGuide(strings.ToUpper(args["project"]))},
 				},
 			},
 		}, nil
@@ -660,6 +688,9 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 				Code:    codeInvalidParams,
 				Message: fmt.Sprintf("unknown guide topic %q (valid: %s)", topic, strings.Join(docs.GuideTopics, ", ")),
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(topic), "setup") {
+			content = s.setupGuide("")
 		}
 		return GetPromptResult{
 			Description: "ptm agent operational guide",

@@ -594,7 +594,7 @@ transaction (in order) with the same resolution, or none are.`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(title) != "" {
 				if len(args) > 0 {
-					return model.NewAppError(model.ErrCodeValidation, "pass task ids or --title, not both", "--title logs unplanned work as a new, already-done task.")
+					return model.NewAppError(model.ErrCodeValidation, "pass task ids or --title, not both", "--title records already-finished work as a new, already-done task.")
 				}
 				return nil
 			}
@@ -657,7 +657,7 @@ transaction (in order) with the same resolution, or none are.`,
 	cmd.Flags().BoolVar(&completeChildren, "complete-children", false, "Also mark all open descendant subtasks done")
 	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow completing even if marked needs_update")
 	cmd.Flags().StringArrayVar(&fileRefs, "file-ref", nil, "Replace the task's file references before completing (repeatable)")
-	cmd.Flags().StringVar(&title, "title", "", "Log unplanned work: create a task with this title, already done (needs --resolution)")
+	cmd.Flags().StringVar(&title, "title", "", "Record work already finished without a task: create a task with this title, already done (needs --resolution)")
 	cmd.Flags().StringVar(&parent, "parent", "", "With --title: parent task for the logged work")
 	return cmd
 }

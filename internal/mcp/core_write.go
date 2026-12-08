@@ -350,7 +350,7 @@ func (s *Server) registerCoreWriteTools() {
 	addProps["chain"] = boolProp("With split: make each subtask depend on the previous one.")
 	addDef := Tool{
 		Name: "ptm_add",
-		Description: "Plan work. One task: title (+ description, acceptance_criteria, file_refs, depends_on, parent …). " +
+		Description: "Plan work. Log every task the user gives you here before you start it, even a quick one, as atomic tasks with acceptance_criteria, file_refs and relationships, not a placeholder. One task: title (+ description, acceptance_criteria, file_refs, depends_on, parent …). " +
 			"Many at once: tasks:[…] with tmp_id and @tmp_id references for parent/depends_on/refs, created atomically. " +
 			"Break up an existing task: split:\"KEY\" with tasks (strings or objects) and optional chain. " +
 			"Plan in detail only what is coming soon; keep later work as coarse parent tasks. To ask the user something, use ptm_ask.",
@@ -544,7 +544,7 @@ func (s *Server) registerCoreWriteTools() {
 	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
 	doneProps := s.legacyProps("ptm_done")
 	doneProps["items"] = s.legacyProps("ptm_batch_done")["items"]
-	doneProps["title"] = strProp("Log work done without a planned task: creates it already done (needs resolution; no task).")
+	doneProps["title"] = strProp("Record work already finished without a task: creates it already done (needs resolution; no task).")
 	doneProps["parent"] = strProp("With title: parent task for the logged work.")
 	doneProps["kind"] = strProp("With title: task kind (default task).", "task", "bug", "chore")
 	doneProps["tags"] = strArrayProp("With title: tags.")
@@ -553,7 +553,7 @@ func (s *Server) registerCoreWriteTools() {
 		Name: "ptm_done",
 		Description: "Finish work and record what happened (the resolution is what later sessions rely on: say what changed, where, and how it was verified). " +
 			"task: complete one task (from todo or in_progress). items:[…]: complete several atomically. " +
-			"title (no task): log small unplanned work in one call. Pass file_refs with the files you changed: the reply lists open tasks " +
+			"title (no task): record work that was already finished without a task; normally log it with ptm_add before you start. Pass file_refs with the files you changed: the reply lists open tasks " +
 			"touching the same files (possibly_stale) so you can check whether their plans still hold.",
 		InputSchema: objSchema(doneProps),
 		Annotations: writeHints(false),
@@ -607,7 +607,7 @@ func (s *Server) registerCoreWriteTools() {
 				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale}, nil
 			})
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title logs unplanned work.")
+			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")
 		}
 	})
 

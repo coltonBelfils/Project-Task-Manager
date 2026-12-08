@@ -13,10 +13,10 @@
   - Improve ptm: `ptm_feedback`.
 
   It also provides resources and prompts, with full guardrails. The 40 older tool names (`ptm_context`, `ptm_batch_add`, `ptm_flag_update`, …) still work as hidden aliases. Replies are small: write tools return a short summary plus side effects on other tasks (auto-completed parents, newly unblocked tasks, `possibly_stale` tasks touching the same files), and list tools return compact, paged results. Running `ptm` as an MCP server lets agents in any workspace use `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.
-- **Three paths for agent work, from lightest to heaviest**:
-  - Log a finished, unplanned fix in one call (`ptm_done {title, resolution}` / `ptm done --title ... --resolution ...`).
-  - Claim and finish a planned task (`ptm_start` → `ptm_done`). Starting a task returns its full context.
-  - Plan multi-step work as an atomic graph (`ptm_add {tasks: [...]}`).
+- **Agents log every task before starting it**, even quick ones:
+  - Add the request as atomic tasks with acceptance criteria, file refs, parents and dependencies (`ptm_add {tasks: [...]}`, one transaction).
+  - Claim and finish each one (`ptm_start` → `ptm_done`). Starting a task returns its full context.
+  - Work that was finished without a task can still be recorded in one call (`ptm_done {title, resolution}` / `ptm done --title ... --resolution ...`).
 - **Archived projects are read-only**: `ptm project archive KEY` freezes a project. Writes to its tasks, dependencies, references, comments and notes fail with `PROJECT_ARCHIVED` (exit 5, HTTP 422), and a new dependency on one of its tasks is refused too. Reads, export and edits to the project's own metadata still work. `ptm project archive KEY --unarchive` makes it writable again.
 - **Project notes**: durable facts that are not tasks, such as conventions, gotchas and how to test or release (`ptm_note` / `ptm note add|list|show|edit|archive`). Pinned notes appear in every `ptm next`. Notes that share a tag or file with a task appear in that task's context.
 - **Agent feedback about ptm itself**: agents call `ptm_feedback {category, summary, tool, suggestion}` when ptm cost them extra calls, confused them, or lacked something. ptm also asks after repeated argument errors on one tool and once near the end of a session. Entries go to a separate SQLite file (`ptm-feedback.db` beside the main database, or `$PTM_FEEDBACK_DB`), never to your projects. Each entry carries the client name and the shape of its recent calls (tool, error code, timing, reply size; never arguments). Identical reports within 24 hours are merged, and limits apply (10 per session, 50 per user per day). Triage with `ptm feedback list|show|set-status|promote`, or in the Web UI's Agent Feedback view. `promote` turns entries into a task, and finishing that task closes them.
@@ -106,7 +106,7 @@ ptm context LOW-2 --json
 ptm start LOW-2
 ptm done LOW-2 --resolution "Implemented ThreadPool"
 ptm done LOW-5 LOW-6 --resolution "Covered by the pool rewrite"   # several at once, atomically
-ptm done --title "Fix README typo" --resolution "Corrected install path"   # log unplanned work in one step
+ptm done --title "Fix README typo" --resolution "Corrected install path"   # record work already finished without a task
 ptm why-blocked LOW-7                                                 # explain inherited blocks
 ptm search "pool" --match word                                        # word (default) | prefix | substring
 
@@ -159,7 +159,9 @@ API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents c
 
 ## Agent Integration
 
-Configure Antigravity, Claude Code, or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
+**Over MCP (no `ptm` command needed).** Once an agent is connected to a ptm server, tell it "set up ptm in this repository", or run the server's `ptm_setup` prompt. `ptm_guide {topic: "setup", project}` returns the `AGENTS.md` section, the skill file and the steps, and the agent writes them. Do the same to refresh a repository after ptm changes. On a hosted server the steps also remove `ptm prime` hooks and MCP entries that would need a local `ptm`.
+
+**With the CLI,** on a machine that runs `ptm` itself: configure Antigravity, Claude Code, or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
 
 ```sh
 ptm setup all                           # configure Antigravity, Claude Code, and Codex together

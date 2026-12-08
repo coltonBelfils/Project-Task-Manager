@@ -323,6 +323,9 @@ func formatPrimeReport(r model.NextReport, readyLimit int, at time.Time) string 
 	}
 	// A compaction summary can carry this text forward, so say when it was true.
 	lines = append(lines, fmt.Sprintf("Snapshot from %s; it goes out of date. Call ptm_next for the current state.", at.UTC().Format("2006-01-02 15:04 UTC")))
+	// Near the top so the line limit below never cuts it.
+	lines = append(lines, "Log every task the user gives you in ptm before you start it, even a quick one: ptm_add atomic tasks with acceptance_criteria, file_refs and dependencies, not a placeholder.",
+		"Workflow: ptm_add -> ptm_start {task} -> work -> ptm_done {task, resolution, file_refs} (ptm_ask for user decisions).")
 
 	if len(r.Notes) > 0 {
 		lines = append(lines, "Pinned notes:")
@@ -381,8 +384,6 @@ func formatPrimeReport(r model.NextReport, readyLimit int, at time.Time) string 
 	} else {
 		lines = append(lines, "Ready tasks: (none)")
 	}
-
-	lines = append(lines, "Workflow: ptm_start {task} -> work -> ptm_done {task, resolution, file_refs} (ptm_ask for user decisions).")
 
 	if len(lines) > maxPrimeLines {
 		kept := append([]string{}, lines[:maxPrimeLines-1]...)

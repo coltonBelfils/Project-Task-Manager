@@ -686,8 +686,8 @@ func TestResourcesAndPrompts(t *testing.T) {
 		Prompts []Prompt `json:"prompts"`
 	}
 	_ = json.Unmarshal(resps[8].Result, &pl)
-	if len(pl.Prompts) != 2 {
-		t.Fatalf("expected 2 prompts, got %+v", pl.Prompts)
+	if len(pl.Prompts) != 3 {
+		t.Fatalf("expected 3 prompts, got %+v", pl.Prompts)
 	}
 
 	var gp0, gp1 GetPromptResult

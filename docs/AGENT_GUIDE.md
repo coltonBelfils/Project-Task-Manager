@@ -23,15 +23,20 @@ Use the `ptm_*` MCP tools. Pass `cwd` (your workspace path) or `project` (a key 
 3. Do the work and verify it.
 4. **`ptm_done {task, resolution, file_refs}`**. The resolution is what the next session will rely on. Say what changed, where, and how you verified it. If the reply lists `possibly_stale` tasks (open tasks touching the same files), check each one. If its plan no longer holds, `ptm_update {task, flag_stale: "what changed"}`, or fix its description directly.
 
-### Pick the lightest path that fits
+### Log every task before you start it
 
-| Work | Calls |
-|---|---|
-| Small, unplanned (a fix you just made, a quick chore) | `ptm_done {title, resolution, file_refs}`: logged in one call |
-| A planned task | `ptm_start` → work → `ptm_done` |
-| Multi-step work | `ptm_add {tasks: [...]}` with `tmp_id` wiring, then the planned path per task |
+When the user gives you work, put it in ptm before you do anything else on it, even if you will finish it in two minutes. This covers changes, bug fixes, investigations, reviews and chores. A question you can answer without doing work is not a task.
 
-Don't plan what you are about to do in the next few minutes. Log it when it's done.
+1. **Check for an existing task** with `ptm_find {query}`. If there is one, use it and fill in what is missing.
+2. **Add the real plan, not a placeholder**, with `ptm_add`:
+   - Split the request into atomic leaves, each one change you can verify in one pass. Several leaves go under a parent, in one `ptm_add {tasks: [...]}` call. A request that is already one atomic change is one task; don't invent subtasks.
+   - Give each leaf an imperative `title`, a `description` (what the user asked for and why), `acceptance_criteria` and the `file_refs` you know.
+   - Wire the relationships: `parent` for decomposition, `depends_on` for real ordering, `refs` to related earlier work.
+   - If you must investigate before you can plan, log the investigation as the first task, then add the rest when you know it.
+3. **Work each leaf**: `ptm_start` → work → `ptm_done`, as you go rather than all at the end.
+4. **Keep the plan true.** Add work you discover on the way before you do it, and cancel leaves that turn out not to be needed.
+
+`ptm_done {title, resolution, file_refs}` creates a task that is already done. Use it only to record work that was already finished without a task, never as a way to skip logging first.
 
 ### When you need the user
 
@@ -54,14 +59,14 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 | `ptm_add` | Plan: one task, a batch (`tasks`), or `split` an existing task |
 | `ptm_ask` | Ask the user to decide something, blocking the work that waits on it |
 | `ptm_start` | Claim a task and get its context |
-| `ptm_done` | Finish tasks (`task` / `items`) or log unplanned work (`title`) |
+| `ptm_done` | Finish tasks (`task` / `items`) or record work that was finished without a task (`title`) |
 | `ptm_update` | Change tasks: fields, `parent`, deps, refs, `action` (block/unblock/cancel/reopen), `flag_stale`/`clear_stale`, `comment`; `items` for many |
 | `ptm_resolve` | Record the user's answer (`by_user: true`) |
 | `ptm_note` | Project memory that is not a task |
 | `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency. `removed_subtasks` lists subtasks deleted with it |
 | `ptm_project` | List, create, update, rename, merge, reset or delete projects |
 | `ptm_audit` | Health check: lint findings and recent activity |
-| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `all` |
+| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `setup` (put ptm into a repository), `all` |
 | `ptm_feedback` | Tell the ptm maintainers what would make ptm work better for you: `{category, summary, tool, suggestion}`. Stored apart from your projects; it never changes tasks |
 
 ## Planning
@@ -72,7 +77,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 - **Three kinds of link.**
   - `parent`: decomposition.
   - `depends_on` / `add_deps`: ordering. B waits until A is done; a cancelled A never counts as done.
-  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). When you add a task (`ptm_add`, `ptm_ask`) or log unplanned work (`ptm_done {title}`) while exactly one leaf task is `in_progress`, a `discovered_from` ref to that task is added automatically.
+  - `refs`: context only (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). When you add a task (`ptm_add`, `ptm_ask`) or record already-finished work (`ptm_done {title}`) while exactly one leaf task is `in_progress`, a `discovered_from` ref to that task is added automatically.
 - **Dependencies are inherited.** If a parent depends on X, every task under it waits for X. Depending on a parent means waiting for everything under it. `ptm_show {detail: "full"}` explains why a task is blocked, including the root blocker at the bottom of each chain. If a task is blocked only by where it sits, move it or move the dependency down.
 - **Deferring & self-clearing waits.** There is no "someday" status, because deferred work gets forgotten. Either depend on a milestone task, or `ptm_update {action: "block", reason, review_after: "YYYY-MM-DD"}` (surfaces under `due_for_review` after that date). For waits that unblock themselves automatically on `ptm_next`/`ptm_find`, pass `wait_kind` (`"date"`, `"gh_pr"`, `"gh_run"`) and `wait_target` (date, PR `#`, or workflow run id — optionally `owner/repo#id`). Hosted servers evaluate `date` waits only. Unblocking (by hand or when a wait clears) returns the task to the status it had when blocked, so a started task comes back `in_progress`.
 - **Many at once.** `ptm_add {tasks: [{tmp_id: "e", title: "...", kind: "epic"}, {title: "...", parent: "@e", depends_on: ["@a"]}]}` creates and wires the whole graph in one transaction.
@@ -157,13 +162,13 @@ Not guardrails but worth knowing: done refuses a task that is already done or ca
 
 ## CLI
 
-The CLI is for people, and for agents without MCP. Always pass `--json` from an agent. Inside a registered project directory the project is detected automatically; otherwise pass `-p KEY`.
+The CLI is for people on the machine that runs ptm, and for agents there without MCP. Always pass `--json` from an agent. Inside a registered project directory the project is detected automatically; otherwise pass `-p KEY`.
 
 ```sh
 ptm next --json
 ptm context LOW-2 --json && ptm start LOW-2
 ptm done LOW-2 --resolution "..." --file-ref src/pool.go
-ptm done --title "Fix README typo" --resolution "Corrected install path"   # log unplanned work
+ptm done --title "Fix README typo" --resolution "Corrected install path"   # record work already finished without a task
 ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"   # repeat --files per ref; commas stay in the ref
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
@@ -210,7 +215,8 @@ Exit codes:
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
 - `ptm_feedback` works the same on a hosted server. The feedback goes to a separate database on the server, and only its admins (and you, for your own) can read it.
-- Hosted setups can wire session hooks with `ptm setup claude --remote URL` (uses `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`). To keep the URL out of a shared repo, put it in `~/.config/ptm/prime-remote` and the token in `~/.config/ptm/token`: plain `ptm prime` then uses that server (other commands ignore the file). Note that Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
+- **Setting up a repository** needs only the MCP connection: `ptm_guide {topic: "setup", project}` (or the server's setup prompt) returns the AGENTS.md section, the skill file and the steps, and you write them. Run it again to refresh them after ptm changes. Nobody needs a `ptm` command or access to the server's machine.
+- Session hooks are optional and only for machines that run `ptm` themselves: `ptm setup claude --remote URL` wires `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`. To keep the URL out of a shared repo, put it in `~/.config/ptm/prime-remote` and the token in `~/.config/ptm/token`: plain `ptm prime` then uses that server (other commands ignore the file). Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
 
 ## Feedback
 

@@ -745,6 +745,9 @@ func (s *Server) registerQueryTools() {
 		if issues == nil {
 			issues = []model.LintIssue{}
 		}
+		for i := range issues {
+			issues[i].Hint = mcpHint(issues[i].Hint)
+		}
 		return issues, nil
 	})
 
@@ -815,14 +818,18 @@ func (s *Server) registerQueryTools() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, the three task paths, asking the user, notes, the 15 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual.",
+		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, logging work before starting it, asking the user, notes, the 15 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual. Asked to set up or refresh ptm in a repository: topic \"setup\" with project returns the files to write and the steps.",
 		InputSchema: objSchema(map[string]any{
-			"topic": strProp("Optional topic (default core).", docs.GuideTopics...),
+			"topic":   strProp("Optional topic (default core).", docs.GuideTopics...),
+			"project": strProp("With topic setup: the project key to put in AGENTS.md."),
+			"cwd":     cwdProp(),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Topic string `json:"topic"`
+			Topic   string `json:"topic"`
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -834,6 +841,13 @@ func (s *Server) registerQueryTools() {
 				fmt.Sprintf("unknown guide topic %q", in.Topic),
 				fmt.Sprintf("Valid topics: %s.", strings.Join(docs.GuideTopics, ", ")),
 			)
+		}
+		if strings.EqualFold(strings.TrimSpace(in.Topic), "setup") {
+			key := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+			if p, err := s.store.GetProject(ctx, key); key != "" && err == nil {
+				key = p.Key
+			}
+			content = s.setupGuide(key)
 		}
 		return map[string]any{
 			"topic":   strings.TrimSpace(in.Topic),

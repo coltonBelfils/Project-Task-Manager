@@ -20,6 +20,33 @@ var AgentsSnippet string
 //go:embed skill/SKILL.md
 var SkillMD string
 
+//go:embed SETUP.md
+var setupMD string
+
+// SetupGuide tells an agent how to write ptm's files into a repository using only its MCP
+// connection. project is the key to put in AGENTS.md ("" leaves <KEY> for the agent to fill
+// in). hosted adds the steps that remove hooks and config needing a local ptm command.
+func SetupGuide(project string, hosted bool) string {
+	if project = strings.TrimSpace(project); project == "" {
+		project = "<KEY>"
+	}
+	text := setupMD
+	const start, end = "<!-- remote:start -->\n", "<!-- remote:end -->\n"
+	if i, j := strings.Index(text, start), strings.Index(text, end); i >= 0 && j > i {
+		steps := ""
+		if hosted {
+			steps = text[i+len(start) : j]
+		}
+		text = text[:i] + steps + text[j+len(end):]
+	}
+	snippet := strings.Replace(strings.TrimSpace(AgentsSnippet), "passing `project` or `cwd`", "passing `project: \""+project+"\"`", 1)
+	return strings.TrimSpace(strings.NewReplacer(
+		"{{PROJECT}}", project,
+		"{{SNIPPET}}", snippet,
+		"{{SKILL}}", strings.TrimSpace(SkillMD),
+	).Replace(text))
+}
+
 // GuideTopics lists the valid guide topics in display order. "core" (the default) is the short
 // session-loop guide; "all" is the whole manual.
 var GuideTopics = []string{
@@ -33,6 +60,7 @@ var GuideTopics = []string{
 	"cli",
 	"remote",
 	"feedback",
+	"setup",
 	"all",
 }
 
@@ -84,6 +112,8 @@ func SelectGuideTopic(topic string) (string, bool) {
 		return GuideCore(), true
 	case "all", "full":
 		return AgentGuide, true
+	case "setup":
+		return SetupGuide("", false), true
 	}
 	header, ok := guideSections[t]
 	if !ok {

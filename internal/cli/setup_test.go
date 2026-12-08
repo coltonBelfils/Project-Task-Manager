@@ -232,7 +232,7 @@ func TestPrimeOutputBudgetAndSections(t *testing.T) {
 	if len(lines) > maxPrimeLines {
 		t.Fatalf("prime output exceeded %d lines (%d lines):\n%s", maxPrimeLines, len(lines), text)
 	}
-	for _, want := range []string{"PTM [BUSY]", "Pinned notes:", "Blocking user decisions", "Needs update", "In progress:", "Ready tasks:"} {
+	for _, want := range []string{"PTM [BUSY]", "Log every task the user gives you", "Workflow: ptm_add", "Pinned notes:", "Blocking user decisions", "Needs update", "In progress:", "Ready tasks:"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("prime output missing %q:\n%s", want, text)
 		}

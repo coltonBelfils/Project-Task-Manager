@@ -16,7 +16,7 @@ import (
 var coreTools = []string{
 	"ptm_next", "ptm_show", "ptm_find", "ptm_add", "ptm_ask", "ptm_start", "ptm_done",
 	"ptm_update", "ptm_resolve", "ptm_note", "ptm_delete", "ptm_project", "ptm_audit", "ptm_guide",
-	"ptm_feedback",
+	"ptm_team", "ptm_feedback",
 }
 
 // aliasReplacement names the core tool that replaces each hidden legacy tool.
@@ -145,8 +145,14 @@ func (s *Server) registerCoreReadTools() {
 			return s.forward(ctx, "ptm_user_queue", m, "project", "cwd", "all_projects")
 		}
 		next, err := s.forward(ctx, "ptm_next", m, "project", "cwd", "all_projects", "limit", "compact")
-		if err != nil || !rawBool(m, "all_projects") {
-			return next, err
+		if err != nil {
+			return nil, err
+		}
+		if !rawBool(m, "all_projects") {
+			if project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd")); project != "" {
+				return s.addTeamToNext(ctx, project, next)
+			}
+			return next, nil
 		}
 		projects, err := s.forward(ctx, "ptm_status", m, "all_projects")
 		if err != nil {

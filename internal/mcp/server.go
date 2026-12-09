@@ -28,6 +28,7 @@ Every session:
 
 Work already finished without a task: ptm_done {title, resolution} records it. Never use it to skip logging first.
 Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
+Other agents may be working here too: ptm_next lists them under team. If you were given an agent name, pass agent on every ptm call; otherwise, when others are here, get one with ptm_team {action: "join"}. Read ptm_guide {topic: "team"} before you work alongside them.
 Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
 If ptm cost you extra calls, confused you, or lacked something you needed, send one ptm_feedback {category, summary, tool, suggestion}; it is quick and never changes your tasks.
 Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.
@@ -287,7 +288,11 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
 		started := time.Now()
-		res, err := entry.handler(ctx, params.Arguments)
+		ctx, args, err := s.takeAgent(ctx, params.Name, params.Arguments)
+		var res any
+		if err == nil {
+			res, err = entry.handler(ctx, args)
+		}
 		var result CallToolResult
 		rec := callRecord{Tool: params.Name, OK: err == nil}
 		if err != nil {
@@ -301,7 +306,8 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			rec.ReplyBytes += len(c.Text)
 		}
 		s.sess.record(rec)
-		s.addFeedbackNudges(ctx, params.Name, params.Arguments, rec, &result)
+		s.addFeedbackNudges(ctx, params.Name, args, rec, &result)
+		s.attachMessages(ctx, &result)
 		if repl, ok := s.replacedBy[params.Name]; ok {
 			result.Content = append(result.Content, ContentBlock{Type: "text",
 				Text: fmt.Sprintf("Note: %s is deprecated and hidden from tools/list; use %s instead (see ptm_guide).", params.Name, repl)})
@@ -638,7 +644,7 @@ var promptList = []Prompt{
 		Name:        "ptm_guide",
 		Description: "Load the ptm agent guide (the core guide, a focused topic, or all of it).",
 		Arguments: []PromptArgument{
-			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, feedback, setup, or all."},
+			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, team, feedback, setup, or all."},
 		},
 	},
 }

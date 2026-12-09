@@ -541,11 +541,12 @@ func (a *App) newSplitCmd() *cobra.Command {
 }
 
 func (a *App) newStartCmd() *cobra.Command {
-	var ackStale bool
+	var ackStale, takeOver bool
+	var agent string
 	cmd := &cobra.Command{
 		Use:     "start <id>",
 		Short:   "Mark a ready leaf task as in_progress",
-		Long:    "Enforces guardrails: refuses composite parents, unfinished dependencies, for:user tasks (unless --actor user), and needs_update tasks (unless --ack-stale).",
+		Long:    "Enforces guardrails: refuses tasks another agent holds (unless --take-over), composite parents, unfinished dependencies, for:user tasks (unless --actor user), and needs_update tasks (unless --ack-stale).",
 		Example: `  ptm start LOW-42`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -557,7 +558,11 @@ func (a *App) newStartCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := st.StartTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], ackStale, role, name)
+			ctx := store.WithAgent(cmd.Context(), agent)
+			if takeOver {
+				ctx = store.WithTakeOver(ctx)
+			}
+			t, err := st.StartTask(ctx, a.optionalProjectKey(cmd.Context()), args[0], ackStale, role, name)
 			if err != nil {
 				return err
 			}
@@ -573,6 +578,8 @@ func (a *App) newStartCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&ackStale, "ack-stale", false, "Allow starting even if marked needs_update")
+	cmd.Flags().BoolVar(&takeOver, "take-over", false, "Take the task even though another agent holds it")
+	cmd.Flags().StringVar(&agent, "agent", "", "Agent name to claim the task for")
 	return cmd
 }
 

@@ -184,8 +184,10 @@ func (s *Server) registerTools() {
 	}
 	s.registerCoreReadTools()
 	s.registerCoreWriteTools()
+	s.registerTeamTool()
 	s.registerFeedbackTool()
 	s.finalizeToolSurface()
+	s.addAgentParam()
 }
 
 func (s *Server) registerQueryTools() {
@@ -818,7 +820,7 @@ func (s *Server) registerQueryTools() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, logging work before starting it, asking the user, notes, the 15 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual. Asked to set up or refresh ptm in a repository: topic \"setup\" with project returns the files to write and the steps.",
+		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, logging work before starting it, asking the user, notes, the 16 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual. Asked to set up or refresh ptm in a repository: topic \"setup\" with project returns the files to write and the steps.",
 		InputSchema: objSchema(map[string]any{
 			"topic":   strProp("Optional topic (default core).", docs.GuideTopics...),
 			"project": strProp("With topic setup: the project key to put in AGENTS.md."),

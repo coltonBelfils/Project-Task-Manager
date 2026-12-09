@@ -503,11 +503,12 @@ func (s *Server) registerCoreWriteTools() {
 	// ptm_start: claim a task and get everything needed to work on it.
 	startProps := s.legacyProps("ptm_start")
 	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
+	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
 		Name: "ptm_start",
 		Description: "Claim a ready task (marks it in_progress so others see it) and return its full context: ancestors, dependencies with " +
 			"the resolutions of finished prerequisites, dependents, references, comments and relevant project notes. " +
-			"Refuses for:user tasks, blocked tasks, parents with open subtasks and needs_update tasks (refresh with ptm_update first, or ack_stale).",
+			"Lists other agents working in the same files (overlaps). Refuses tasks another agent holds, for:user tasks, blocked tasks, parents with open subtasks and needs_update tasks (refresh with ptm_update first, or ack_stale).",
 		InputSchema: objSchema(startProps, "task"),
 		Annotations: writeHints(true),
 	}
@@ -516,7 +517,13 @@ func (s *Server) registerCoreWriteTools() {
 		if err != nil {
 			return nil, err
 		}
+		if rawBool(m, "take_over") {
+			ctx = store.WithTakeOver(ctx)
+		}
 		res, err := s.forward(ctx, "ptm_start", m, "task", "ack_stale", "project", "cwd", "verbose")
+		if err == nil {
+			res = s.addOverlaps(ctx, res)
+		}
 		if err != nil || rawBool(m, "brief") {
 			return res, err
 		}

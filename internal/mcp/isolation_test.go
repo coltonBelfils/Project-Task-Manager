@@ -34,6 +34,9 @@ const (
 	leakMarker = "VICTIMSECRET"
 	// victimActor is the victim's actor name in activity and comments.
 	victimActor = "victim-actor-name"
+	// victimAgent is the victim's agent on the team; attackerAgent is the attacker's own.
+	victimAgent   = "vicagent"
+	attackerAgent = "atkagent"
 )
 
 type isolationFixture struct {
@@ -105,6 +108,19 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 		Tags: &[]string{"classified"}, FileRefs: &[]string{"victim/" + leakMarker + ".go"}, Pinned: &pinned}, model.OwnerAgent, victimActor)
 	must(err)
 
+	// The victim's team: an agent with a claimed task, an exclusive file, a message and the merge turn.
+	claimed := add(victim, store.CreateTaskInput{ProjectKey: "VIC", Title: leakMarker + " claimed"})
+	_, err = victim.JoinTeam(ctx, model.JoinRequest{Project: "VIC", Name: victimAgent})
+	must(err)
+	_, err = victim.StartTask(store.WithAgent(ctx, victimAgent), "", claimed.Key, false, model.OwnerAgent, victimActor)
+	must(err)
+	_, err = victim.ClaimFiles(ctx, victimAgent, []string{"victim/" + leakMarker})
+	must(err)
+	_, err = victim.SendTeamMessage(ctx, store.SendInput{Project: "VIC", To: victimAgent, Body: leakMarker + " message"})
+	must(err)
+	_, _, err = victim.MergeStart(ctx, victimAgent, "main")
+	must(err)
+
 	// Attacker: their own SAME and ATK, so keys like SAME-1 and bare numbers resolve to
 	// something real on their side.
 	_, err = attacker.CreateProject(ctx, store.CreateProjectInput{Key: "SAME", Name: "attacker same"})
@@ -115,6 +131,8 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 		add(attacker, store.CreateTaskInput{ProjectKey: "SAME", Title: fmt.Sprintf("attacker task %d", i)})
 		add(attacker, store.CreateTaskInput{ProjectKey: "ATK", Title: fmt.Sprintf("attacker atk %d", i)})
 	}
+	_, err = attacker.JoinTeam(ctx, model.JoinRequest{Project: "ATK", Name: attackerAgent})
+	must(err)
 	return f
 }
 
@@ -134,6 +152,12 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM task_tags WHERE task_id IN ` + vt + ` ORDER BY task_id, tag_id`,
 		`SELECT * FROM task_comments WHERE task_id IN ` + vt + ` ORDER BY id`,
 		`SELECT * FROM notes WHERE project_id IN ` + vp + ` ORDER BY id`,
+		`SELECT * FROM agents WHERE owner_id = 2 ORDER BY id`,
+		`SELECT * FROM task_claims WHERE task_id IN ` + vt + ` ORDER BY task_id`,
+		`SELECT * FROM agent_files WHERE agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY agent_id, path`,
+		`SELECT * FROM team_messages WHERE project_id IN ` + vp + ` OR to_agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY id`,
+		`SELECT * FROM merge_turns WHERE project_id IN ` + vp + ` ORDER BY id`,
+		`SELECT * FROM team_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
 		`SELECT * FROM activity_log WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 	}
 	h := sha256.New()
@@ -261,6 +285,7 @@ var textProps = map[string]bool{
 	"acceptance_criteria": true, "note": true, "tmp_id": true, "query": true, "tag": true, "slug": true,
 	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
 	"summary": true, "details": true, "suggestion": true, "example": true,
+	"message": true, "branch": true, "commit": true,
 }
 
 // genValue builds a value for one schema property. i varies task references across calls.
@@ -278,6 +303,10 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 	}
 	typ, _ := prop["type"].(string)
 	switch {
+	case name == "agent":
+		return nil, false // a wrong agent fails every call; aimed at the victim separately
+	case name == "to" && tool == "ptm_team":
+		return victimAgent, true
 	case name == "project":
 		return tg.project, tg.project != nil
 	case name == "cwd":
@@ -445,6 +474,24 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 				}
 				calls++
 			}
+		}
+
+		// Every team action as the victim's agent, and aimed at it from the attacker's own.
+		for _, action := range []string{"status", "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "settings"} {
+			args := map[string]any{"action": action, "agent": victimAgent, "project": "VIC", "message": "x", "files": []string{"a"},
+				"gave_up": true, "git_flow": true, "timeout_seconds": 1}
+			reply := call(t, s, "tools/call", map[string]any{"name": "ptm_team", "arguments": args})
+			checkNoLeak(t, fmt.Sprintf("[%s] ptm_team %v", cfgName, args), reply)
+			if !strings.Contains(reply, "NOT_FOUND") {
+				t.Errorf("[%s] ptm_team %v: %s", cfgName, args, truncateForLog(reply))
+			}
+			calls++
+			if action == "leave" {
+				continue
+			}
+			args["agent"], args["to"], args["task"] = attackerAgent, victimAgent, f.victimKeys[0]
+			checkNoLeak(t, fmt.Sprintf("[%s] ptm_team %v", cfgName, args), call(t, s, "tools/call", map[string]any{"name": "ptm_team", "arguments": args}))
+			calls++
 		}
 
 		uris := []string{"ptm://projects", "ptm://guide", "ptm://schema"}

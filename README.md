@@ -4,12 +4,13 @@
 
 ## Key Features
 
-- **A small MCP surface for agents**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. It lists 15 tools, each covering one job:
+- **A small MCP surface for agents**: `ptm mcp` runs a zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio. It lists 16 tools, each covering one job:
   - Orient and read: `ptm_next`, `ptm_show`, `ptm_find`.
   - Plan and ask: `ptm_add`, `ptm_ask`.
   - Work: `ptm_start`, `ptm_done`, `ptm_update`, `ptm_resolve`, `ptm_delete`.
   - Remember: `ptm_note`.
   - Manage and check: `ptm_project`, `ptm_audit`, `ptm_guide`.
+  - Work with other agents: `ptm_team`.
   - Improve ptm: `ptm_feedback`.
 
   It also provides resources and prompts, with full guardrails. The 40 older tool names (`ptm_context`, `ptm_batch_add`, `ptm_flag_update`, …) still work as hidden aliases. Replies are small: write tools return a short summary plus side effects on other tasks (auto-completed parents, newly unblocked tasks, `possibly_stale` tasks touching the same files), and list tools return compact, paged results. Running `ptm` as an MCP server lets agents in any workspace use `~/.local/share/ptm/ptm.db` without hitting terminal sandbox restrictions.

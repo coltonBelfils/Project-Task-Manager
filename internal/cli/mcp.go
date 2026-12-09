@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -104,6 +105,7 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				AllowNoAuth:    noAuth,
 				AllowedOrigins: allowOrigins,
 				MCP:            opts,
+				LinkDir:        filepath.Join(filepath.Dir(dbPath), "link"),
 				Logger:         log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
 			})
 			if err != nil {

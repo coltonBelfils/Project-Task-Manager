@@ -178,6 +178,26 @@ func (s *Server) addOverlaps(ctx context.Context, res any) any {
 	return out
 }
 
+// addLinkNotice tells agents on a computer without ptm-link how to get it: at most once a day,
+// and never once it has connected from there or the user declined it. A failure here must not
+// fail ptm_next.
+func (s *Server) addLinkNotice(ctx context.Context, next any) any {
+	if s.opts.LinkInstall == "" || s.opts.ClientAddr == "" {
+		return next
+	}
+	if show, err := s.store.TakeLinkNotice(ctx, s.opts.ClientAddr); err != nil || !show {
+		return next
+	}
+	out, err := toMap(next)
+	if err != nil {
+		return next
+	}
+	out["install_link"] = "This computer does not run ptm-link, so agents here get team messages only with ptm replies, and idle ones are never woken. " +
+		"If the user works on this computer, tell them once. They install it with `" + s.opts.LinkInstall + "` (or you run it, with their OK). " +
+		`If they don't want it, call ptm_team {action: "settings", link_notice: false}. You see this at most once a day.`
+	return out
+}
+
 func mergeSteps(agent, branch string) []string {
 	return []string{
 		fmt.Sprintf("Fetch, then read what landed on %s since your branch started: the commits, and the resolutions of their tasks in ptm.", branch),
@@ -213,6 +233,7 @@ func (s *Server) registerTeamTool() {
 			"commit":          strProp("merge_done: the commit the branch is now at."),
 			"gave_up":         boolProp("merge_done: you did not merge; pass the turn on."),
 			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project. Only when the user asks."),
+			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),
 			"cwd":             cwdProp(),
 		}),
@@ -232,6 +253,7 @@ func (s *Server) registerTeamTool() {
 			Commit     string   `json:"commit"`
 			GaveUp     bool     `json:"gave_up"`
 			GitFlow    *bool    `json:"git_flow"`
+			LinkNotice *bool    `json:"link_notice"`
 			Project    string   `json:"project"`
 			CWD        string   `json:"cwd"`
 		}
@@ -272,8 +294,13 @@ func (s *Server) registerTeamTool() {
 			return map[string]any{"agent": a.Name, "agents": teamMembers(st.Agents, a.Name), "git_flow": st.GitFlow,
 				"note": fmt.Sprintf("Pass agent: %q on every ptm call. Messages to you arrive with the replies.", a.Name)}, nil
 		case "settings":
+			if in.LinkNotice != nil {
+				if err := s.store.DeclineLink(ctx, s.opts.ClientAddr, !*in.LinkNotice); err != nil || in.GitFlow == nil {
+					return ok, err
+				}
+			}
 			if in.GitFlow == nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "git_flow is required for settings", "")
+				return nil, model.NewAppError(model.ErrCodeValidation, "git_flow or link_notice is required for settings", "")
 			}
 			project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {

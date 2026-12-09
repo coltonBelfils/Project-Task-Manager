@@ -47,6 +47,11 @@ type Options struct {
 	// Feedback opens the separate feedback database for ptm_feedback; nil disables the tool's
 	// storage (calls fail with a clear error).
 	Feedback FeedbackOpener
+	// ClientAddr is the network address of the caller's computer, if known.
+	ClientAddr string
+	// LinkInstall is the command that installs ptm-link from this server. When set, ptm_next
+	// tells agents on a computer that has never run ptm-link how to get it (see addLinkNotice).
+	LinkInstall string
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)

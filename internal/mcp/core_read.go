@@ -150,15 +150,17 @@ func (s *Server) registerCoreReadTools() {
 		}
 		if !rawBool(m, "all_projects") {
 			if project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd")); project != "" {
-				return s.addTeamToNext(ctx, project, next)
+				if next, err = s.addTeamToNext(ctx, project, next); err != nil {
+					return nil, err
+				}
 			}
-			return next, nil
+			return s.addLinkNotice(ctx, next), nil
 		}
 		projects, err := s.forward(ctx, "ptm_status", m, "all_projects")
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"projects": projects, "next": next}, nil
+		return s.addLinkNotice(ctx, map[string]any{"projects": projects, "next": next}), nil
 	})
 
 	// ptm_show: one task, brief or full.

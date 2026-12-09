@@ -245,6 +245,7 @@ func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, l
 		return model.NextReport{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid remote URL %q: %v", baseURL, err), "")
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "ptm-prime") // the server leaves out what only an agent should read
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

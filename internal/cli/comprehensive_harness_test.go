@@ -163,8 +163,8 @@ func (e *cliTestEnv) assertDBIntegrity(t *testing.T) {
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 10 {
-		t.Fatalf("expected 10 schema migrations, got %d", migCount)
+	if migCount != 11 {
+		t.Fatalf("expected 11 schema migrations, got %d", migCount)
 	}
 }
 

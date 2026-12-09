@@ -106,6 +106,19 @@ func projectIDTx(ctx context.Context, tx *Tx, key string) (int64, error) {
 // its name; so does a named agent without a session key (one that runs without ptm-link).
 func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent, error) {
 	var out model.Agent
+	if strings.TrimSpace(in.Project) == "" && len(in.Paths) > 0 {
+		for _, path := range in.Paths {
+			if p, err := s.DetectProject(ctx, path); err != nil {
+				return out, err
+			} else if p != nil {
+				in.Project = p.Key
+				break
+			}
+		}
+		if in.Project == "" {
+			return out, model.NewAppError(model.ErrCodeNotFound, "no ptm project for this repository", "")
+		}
+	}
 	err := s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveWritableProjectTx(ctx, tx, in.Project)
 		if err != nil {

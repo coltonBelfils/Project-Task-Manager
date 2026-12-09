@@ -378,3 +378,50 @@ func TestHooksWithoutDaemon(t *testing.T) {
 		}
 	}
 }
+
+// User-level hooks pass no project: the main checkout's path finds it, and a repository
+// without one is left alone.
+func TestHooksFindTheirProject(t *testing.T) {
+	w := newWorld(t)
+	other := filepath.Join(filepath.Dir(w.repo), "other")
+	if err := os.MkdirAll(filepath.Join(other, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(thread, dir string) {
+		t.Setenv("T3CODE_THREAD_ID", thread)
+		var out strings.Builder
+		RunHook("claude", "", w.socket, strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"`+thread+`","cwd":"`+dir+`"}`), &out)
+	}
+	run("t-other", other)
+	w.until("the join fails", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:t-other"]
+		return s != nil && s.joining == nil && time.Until(s.retryJoin) > 5*time.Minute
+	})
+
+	// A linked worktree of the repository, somewhere else.
+	wt := filepath.Join(t.TempDir(), "wt")
+	if err := os.MkdirAll(filepath.Join(w.repo, ".git", "worktrees", "wt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.Join(w.repo, ".git", "worktrees", "wt")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := w.repo
+	if _, err := w.st.UpdateProject(context.Background(), "TM", store.UpdateProjectInput{RootPath: &root}); err != nil {
+		t.Fatal(err)
+	}
+	run("t-wt", wt)
+	if name := w.name("t-wt"); name == "" {
+		t.Fatal("no name")
+	}
+	w.d.mu.Lock()
+	defer w.d.mu.Unlock()
+	if s := w.d.sessions["t3:t-wt"]; s.project != "TM" || s.root != wt {
+		t.Fatalf("session %+v", s)
+	}
+}

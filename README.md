@@ -94,13 +94,17 @@ claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authoriz
 
 `ptm-link` connects the AI agents on one machine to the ptm server. It is only a client, with no database, so it can run on machines that must not run ptm itself.
 
+On each computer where agents work, the user runs one command. It downloads `ptm-link` to `~/.local/bin`, finds their API token (in `~/.config/ptm/token`, `$PTM_REMOTE_TOKEN`, or the MCP settings of their agents for this server; otherwise it asks), starts it in the background (systemd `--user` on Linux, launchd on macOS), adds its hooks to Claude Code, Antigravity and Codex, and waits until it is connected:
+
 ```sh
-make install-link     # builds it and copies it to ~/.local/bin (for a Mac: copy bin/ptm-link-darwin-arm64)
-ptm-link install      # runs it in the background: systemd --user on Linux, launchd on macOS
+curl -fsSL https://<host>/link/install.sh | sh     # the same address the MCP connection uses, without /mcp
 ptm-link status
+ptm-link uninstall                                  # stops it and removes its hooks
 ```
 
-It needs the server URL in `~/.config/ptm/prime-remote` (or `--server`) and, in `~/.config/ptm/token`, an API token of the user who owns the projects. Each repository also needs its hooks: ask an agent there to refresh the ptm setup with team message hooks.
+Run it again to update. The hooks belong to the user, not to a repository, so they work in every repository and worktree. Each finds its project from the `project: "KEY"` in AGENTS.md, or from the project's registered path. Agents on a computer that has never run `ptm-link` are told the command in `ptm_next`, at most once a day. They stop once it connects, or when the user declines it there.
+
+The server hands out the programs in `link/` next to its database. `make publish-link` builds them for Linux and macOS (arm64 and amd64) and copies them there. Without them there is no installer and no notice.
 
 | Agent | Between steps | Waking when idle | Edit checks |
 |---|---|---|---|

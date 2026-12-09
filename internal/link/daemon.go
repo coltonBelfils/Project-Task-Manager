@@ -27,6 +27,9 @@ const (
 	settling      = 15 * time.Second // a stopped agent may still look busy for a moment
 	wakeTick      = 500 * time.Millisecond
 	readPosBudget = 200 * time.Millisecond
+	// noProjectRetry is how long a session in a repository without a ptm project waits
+	// before it asks again.
+	noProjectRetry = 10 * time.Minute
 )
 
 // Daemon is the running ptm-link.
@@ -50,6 +53,7 @@ type session struct {
 	target                 Target
 	name                   string // "" until the server has registered it
 	root                   string
+	repo                   string // the main checkout of root's repository
 	state                  string
 	intro                  bool // tell the agent its name at the next chance
 	inbox                  []model.TeamMessage
@@ -234,7 +238,13 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if s.root == "" || req.Event == evStart {
 		s.root = req.Root
 	}
-	s.provider, s.project, s.active = req.Provider, req.Project, time.Now()
+	s.provider, s.active = req.Provider, time.Now()
+	if req.Project != "" {
+		s.project = req.Project
+	}
+	if req.Repo != "" {
+		s.repo = req.Repo
+	}
 	s.target.Thread, s.target.T3Home, s.target.Session, s.target.Dir = req.Thread, req.T3Home, req.Session, s.root
 	if req.Event == evStart {
 		s.intro = true
@@ -301,16 +311,24 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	d.mu.Lock()
 	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread}
+	if in.Project == "" {
+		in.Paths = slices.DeleteFunc([]string{s.root, s.repo}, func(p string) bool { return p == "" })
+	}
 	conn, target := s.connector(d), s.target
 	d.mu.Unlock()
 	var a model.Agent
 	err := d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &a)
 	d.mu.Lock()
 	s.joining = nil
-	if err != nil {
+	var app *model.AppError
+	switch {
+	case err != nil && in.Project == "" && errors.As(err, &app) && app.Code == model.ErrCodeNotFound:
+		s.retryJoin = time.Now().Add(noProjectRetry) // a repository that does not use ptm
+	case err != nil:
 		s.retryJoin = time.Now().Add(time.Minute)
 		d.Logf("join %s as %s: %v", in.Project, s.key, err)
-	} else {
+	default:
+		s.project = a.ProjectKey
 		s.name, s.reported = a.Name, time.Now()
 		s.dropRead(a.ReadPos)
 		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)

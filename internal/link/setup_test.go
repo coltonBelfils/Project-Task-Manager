@@ -1,0 +1,136 @@
+package link
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestInstallAndRemoveHooks(t *testing.T) {
+	home := t.TempDir()
+	claude := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(claude), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mine := `{
+  "theme": "dark",
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "old/ptm-link hook claude -p X"}, {"type": "command", "command": "lint"}]}]
+  },
+  "model": "opus"
+}
+`
+	if err := os.WriteFile(claude, []byte(mine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o755); err != nil { // Antigravity, without a config folder yet
+		t.Fatal(err)
+	}
+	exe := "/home/u/.local/bin/ptm-link"
+	agents, err := InstallHooks(home, exe)
+	if err != nil || strings.Join(agents, ",") != "Claude Code,Antigravity" {
+		t.Fatalf("agents %v, %v", agents, err)
+	}
+	first, _ := os.ReadFile(claude)
+	text := string(first)
+	if !(strings.Index(text, `"theme"`) < strings.Index(text, `"hooks"`) && strings.Index(text, `"hooks"`) < strings.Index(text, `"model"`)) {
+		t.Fatalf("order changed:\n%s", text)
+	}
+	for _, want := range []string{"say done", `"lint"`, `"matcher": "Bash"`, "hook claude; fi", "Edit|Write|MultiEdit|NotebookEdit"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("settings lack %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "old/ptm-link") || strings.Count(text, "hook claude") != 5 {
+		t.Fatalf("expected exactly the five new hooks:\n%s", text)
+	}
+	if st, _ := os.Stat(claude); st.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", st.Mode())
+	}
+	if b, _ := os.ReadFile(claude + ".before-ptm-link"); string(b) != mine {
+		t.Error("no backup of the original")
+	}
+	agy, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json"))
+	var parsed map[string]map[string]json.RawMessage
+	if err != nil || json.Unmarshal(agy, &parsed) != nil || len(parsed["ptm-link"]) != 3 || !strings.Contains(string(agy), `decision\":\"allow`) {
+		t.Fatalf("antigravity hooks: %s %v", agy, err)
+	}
+
+	// Again: nothing changes.
+	if _, err := InstallHooks(home, exe); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(claude); string(again) != text {
+		t.Fatalf("not idempotent:\n%s", again)
+	}
+
+	if err := RemoveHooks(home); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(claude)
+	if strings.Contains(string(after), "ptm-link") || !strings.Contains(string(after), "say done") || !strings.Contains(string(after), `"lint"`) {
+		t.Fatalf("after removal:\n%s", after)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json")); strings.Contains(string(b), "ptm-link") {
+		t.Fatalf("antigravity hooks left: %s", b)
+	}
+	if _, err := InstallHooks(home, "/it's/here"); err == nil {
+		t.Fatal("accepted a path that breaks the hook command")
+	}
+}
+
+func TestTokenCandidates(t *testing.T) {
+	home := t.TempDir()
+	tok := func(c string) string { return "ptm_" + strings.Repeat(c, 64) }
+	write := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".claude.json", `{"mcpServers":{"ptm":{"url":"https://pi.example.ts.net:8443/mcp","headers":{"Authorization":"Bearer `+tok("a")+`"}}}}`)
+	write(".gemini/config/mcp_config.json", `{"mcpServers":{"other":{"serverUrl":"https://elsewhere.example/mcp","headers":{"Authorization":"Bearer `+tok("b")+`"}}}}`)
+	write(".config/ptm/token", tok("c")+"\n")
+	env := map[string]string{"PTM_TOKEN": tok("a")}
+	got := TokenCandidates(home, "https://pi.example.ts.net:8443", func(k string) string { return env[k] })
+	var list []string
+	for _, c := range got {
+		list = append(list, c.Token[4:5]+"@"+c.From)
+	}
+	if strings.Join(list, " ") != "c@~/.config/ptm/token a@$PTM_TOKEN" {
+		t.Fatalf("candidates: %v", list)
+	}
+
+	path, err := SaveToken(home, tok("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); strings.TrimSpace(string(b)) != tok("a") {
+		t.Fatal("not saved")
+	}
+	if b, _ := os.ReadFile(path + ".bak"); strings.TrimSpace(string(b)) != tok("c") {
+		t.Fatal("old token not kept")
+	}
+}
+
+func TestProjectFromAgentsMD(t *testing.T) {
+	dir := t.TempDir()
+	for body, want := range map[string]string{
+		"# Repo\n<!-- ptm:start -->\n- Use the ptm MCP server, passing `project: \"LOW\"`.\n<!-- ptm:end -->\n": "LOW",
+		"## Project Task Tracking (ptm)\npassing `project` or `cwd`\n":                                          "",
+		"Other text that says project: \"NOPE\"\n":                                                              "",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectIn(dir); got != want {
+			t.Errorf("%q: got %q, want %q", body, got, want)
+		}
+	}
+}

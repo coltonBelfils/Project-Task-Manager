@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,15 +22,17 @@ import (
 	"ptm/internal/link"
 	"ptm/internal/link/agy"
 	"ptm/internal/link/t3"
+	"ptm/internal/model"
 )
 
 const usage = `ptm-link carries ptm team messages to the AI agents on this machine.
 
+  ptm-link setup --server URL             set everything up: token, background service, agent hooks
   ptm-link install                        run it in the background from now on (systemd or launchd)
-  ptm-link uninstall                      stop that
+  ptm-link uninstall                      stop it and remove its agent hooks
   ptm-link status                         is it connected, and which agents does it know
   ptm-link run                            run it in this terminal
-  ptm-link hook claude|codex|antigravity -p KEY   called by the agents' hooks
+  ptm-link hook claude|codex|antigravity [-p KEY]   called by the agents' hooks
 
 The server address comes from --server, $PTM_LINK_SERVER or ~/.config/ptm/prime-remote.
 The API token comes from $PTM_REMOTE_TOKEN or ~/.config/ptm/token. It must belong to the ptm
@@ -100,6 +103,15 @@ func run(args []string) error {
 		b, _ := json.MarshalIndent(r.Status, "", "  ")
 		fmt.Println(string(b))
 		return nil
+	case "setup":
+		server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")
+		host, _ := os.Hostname()
+		host, _, _ = strings.Cut(host, ".")
+		machine := fs.String("machine", host, "name of this machine")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return setup(strings.TrimRight(*server, "/"), *machine)
 	case "run", "install":
 		server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")
 		host, _ := os.Hostname()
@@ -232,12 +244,132 @@ func install(server, machine string) error {
 }
 
 func uninstall() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	if err := link.RemoveHooks(home); err != nil {
+		return err
+	}
 	path, _, stop, err := service()
 	if err != nil {
 		return err
 	}
-	if err := runAll(stop); err != nil {
+	if _, err := os.Stat(path); err == nil {
+		if err := runAll(stop); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	fmt.Println("ptm-link is stopped and its agent hooks are removed. The program itself is", must(os.Executable()))
+	return nil
+}
+
+func must(s string, _ error) string { return s }
+
+// setup makes ptm-link work on this computer: it finds and checks the API token, starts the
+// background service, gives the agents their hooks, and waits until it is connected.
+func setup(server, machine string) error {
+	if server == "" {
+		return errors.New("pass --server URL: the address of your ptm server")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
 		return err
 	}
-	return os.Remove(path)
+	ctx := context.Background()
+	tok, handle := "", ""
+	for _, c := range link.TokenCandidates(home, server, os.Getenv) {
+		h, err := (link.Client{Server: server, Token: c.Token}).Me(ctx)
+		var app *model.AppError
+		if err != nil && !errors.As(err, &app) {
+			return fmt.Errorf("cannot reach the ptm server at %s: %w", server, err)
+		}
+		if err == nil {
+			tok, handle = c.Token, h
+			fmt.Printf("Using the API token from %s (ptm user %s).\n", c.From, h)
+			break
+		}
+	}
+	for tok == "" {
+		t, err := askToken()
+		if err != nil {
+			return fmt.Errorf("no API token found on this computer, and none could be asked for (%v). Save yours in ~/.config/ptm/token and run this again", err)
+		}
+		h, err := (link.Client{Server: server, Token: t}).Me(ctx)
+		if err != nil {
+			fmt.Println("The server did not accept that token:", err)
+			continue
+		}
+		tok, handle = t, h
+		fmt.Printf("Signed in as ptm user %s.\n", h)
+	}
+	path, err := link.SaveToken(home, tok)
+	if err != nil {
+		return err
+	}
+	fmt.Println("Saved the token in", path)
+
+	if err := install(server, machine); err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	agents, err := link.InstallHooks(home, exe)
+	if err != nil {
+		return err
+	}
+	if len(agents) == 0 {
+		fmt.Println("No Claude Code, Antigravity or Codex settings found. Run this again after installing one.")
+	} else {
+		fmt.Println("Hooks added for:", strings.Join(agents, ", "))
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		r, _ := link.Ask(socketPath(), link.Request{Event: "status"}, 2*time.Second)
+		if st, ok := r.Status.(map[string]any); ok && st["connected"] == true {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("ptm-link started but has not connected to the server yet; check ptm-link status in a minute")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	fmt.Printf("\nptm-link is connected to %s as machine %q for ptm user %s.\n", server, machine, handle)
+	fmt.Println("Restart open agent sessions so that they load the hooks.")
+	return nil
+}
+
+// askToken reads a token from the terminal without echoing it.
+func askToken() (string, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", err
+	}
+	defer tty.Close()
+	fmt.Fprint(tty, "Paste your ptm API token (it starts with ptm_; it is in your agent's MCP settings): ")
+	stty := func(arg string) {
+		c := exec.Command("stty", arg)
+		c.Stdin = tty
+		_ = c.Run()
+	}
+	stty("-echo")
+	defer stty("echo")
+	line, err := bufio.NewReader(tty).ReadString('\n')
+	fmt.Fprintln(tty)
+	if t := strings.TrimSpace(line); t != "" {
+		return t, nil
+	}
+	if err == nil {
+		err = errors.New("no token entered")
+	}
+	return "", err
 }

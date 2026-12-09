@@ -38,6 +38,7 @@ type Request struct {
 	Thread   string    `json:"thread,omitempty"`
 	T3Home   string    `json:"t3_home,omitempty"`
 	Root     string    `json:"root"`
+	Repo     string    `json:"repo,omitempty"` // the main checkout, when Root is a linked worktree
 	Subagent bool      `json:"subagent,omitempty"`
 	Files    []FileRef `json:"files,omitempty"`
 	PID      int       `json:"pid,omitempty"` // the hook's own process
@@ -99,9 +100,16 @@ func parseHook(provider, project string, raw []byte) (req Request, event string,
 	if in.CWD == "" {
 		in.CWD, _ = os.Getwd()
 	}
-	req.Root, _ = checkout(in.CWD)
+	var gitDir string
+	req.Root, gitDir = checkout(in.CWD)
 	if req.Root == "" {
 		req.Root = in.CWD
+	}
+	if filepath.Base(gitDir) == ".git" {
+		req.Repo = filepath.Dir(gitDir)
+	}
+	if req.Project == "" {
+		req.Project = projectIn(req.Root)
 	}
 	if req.Event == evEdit {
 		if req.Files = editedFiles(in.CWD, args); len(req.Files) == 0 {
@@ -139,6 +147,34 @@ func checkout(dir string) (root, repo string) {
 		}
 		dir = up
 	}
+}
+
+// agentsProject finds the key in the ptm section of AGENTS.md, which tells agents to pass
+// project: "KEY". Without it the server matches the checkout's path to a project.
+var agentsProject = regexp.MustCompile(`project: \\?"([A-Z][A-Z0-9]{1,9})\\?"`)
+
+func projectIn(root string) string {
+	f, err := os.Open(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, 256<<10))
+	text := string(b)
+	if i := strings.Index(text, "<!-- ptm:start -->"); i >= 0 {
+		text = text[i:]
+		if j := strings.Index(text, "<!-- ptm:end -->"); j >= 0 {
+			text = text[:j]
+		}
+	} else if i := strings.Index(text, "## Project Task Tracking"); i >= 0 {
+		text = text[i:]
+	} else {
+		return ""
+	}
+	if m := agentsProject.FindStringSubmatch(text); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 var patchFile = regexp.MustCompile(`(?m)^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$`)

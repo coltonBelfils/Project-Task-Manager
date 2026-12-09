@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,7 +70,8 @@ func (c Client) stream(ctx context.Context, machine string, handle func(model.St
 	defer cancel(nil)
 	dead := time.AfterFunc(45*time.Second, func() { cancel(errors.New("no data for 45 seconds")) })
 	defer dead.Stop()
-	resp, err := c.request(ctx, "GET", "/v1/team/stream?machine="+url.QueryEscape(machine), nil)
+	q := url.Values{"machine": {machine}, "addr": localAddrs()}
+	resp, err := c.request(ctx, "GET", "/v1/team/stream?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -86,4 +88,21 @@ func (c Client) stream(ctx context.Context, machine string, handle func(model.St
 		dead.Reset(45 * time.Second)
 		handle(l)
 	}
+}
+
+// localAddrs lists this machine's network addresses, so that the server knows agents calling
+// from any of them need no word about installing ptm-link.
+func localAddrs() []string {
+	addrs, _ := net.InterfaceAddrs()
+	var out []string
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.IsLoopback() || n.IP.IsLinkLocalUnicast() || n.IP.IsMulticast() {
+			continue
+		}
+		if out = append(out, n.IP.String()); len(out) == 16 {
+			break
+		}
+	}
+	return out
 }

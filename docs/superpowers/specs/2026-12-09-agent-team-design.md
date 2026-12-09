@@ -180,8 +180,28 @@ project. An agent the user interrupted is not woken by other agents.
   then Codex. A provider without hooks gets messages through its connector and ptm replies.
 - Interrupts do not run the stop hook. After 2 minutes without activity the app asks the
   connector for the thread's real state.
-- The existing setup guide gains a step that writes these hooks, only for projects that use
-  the local client.
+- The hooks are the user's own, not a repository's (changed 2026-12-09, PTM-204): setup writes
+  them into `~/.claude/settings.json`, `~/.gemini/config/hooks.json` and `~/.codex/hooks.json`,
+  so they work in every repository and worktree with nothing committed. A hook finds its project
+  from `project: "KEY"` in the ptm section of AGENTS.md, or the server matches the checkout or
+  its main repository to a project's path. A repository without a project is asked about again
+  only every 10 minutes.
+
+#### Installing it
+
+- The server hands out an installer: `curl -fsSL <server>/link/install.sh | sh`, at the same
+  address as MCP. The script and the programs (`/link/ptm-link-<os>-<arch>`) need no token and
+  hold no data. They come from `link/` next to the database (`make publish-link`); without them
+  there is no installer.
+- The script downloads the program to `~/.local/bin` and runs `ptm-link setup`: find the token
+  (ptm's token file, the environment, then agents' MCP settings, only from files that name this
+  server's host), check it with `/v1/me`, save it, start the service, write the hooks, and wait
+  until the stream is connected. Running it again updates everything.
+- Telling users who lack it: the stream reports the computer's addresses, and the server keeps
+  them per user. `ptm_next` from an address that has never run `ptm-link` carries a short
+  `install_link` notice with the command, at most once a day. It never comes again once `ptm-link`
+  has connected from that address, or after `ptm_team {action: "settings", link_notice: false}`.
+  `ptm prime` session hooks do not use the notice up.
 - Outside T3, an idle Antigravity conversation is woken by resuming it with `agy`, but only if
   no other process has it open.
 

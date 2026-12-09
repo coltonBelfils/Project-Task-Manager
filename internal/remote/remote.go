@@ -55,6 +55,9 @@ type Config struct {
 	// MCP is the template for each request's MCP server. An empty ActorName defaults to the
 	// authenticated user's handle.
 	MCP mcp.Options
+	// LinkDir holds the ptm-link programs the installer hands out (GET /link/...); empty or
+	// without programs, there is no installer and agents hear nothing about ptm-link.
+	LinkDir string
 	// Logger receives one line per request and non-fatal errors; nil disables logging.
 	Logger *log.Logger
 }
@@ -195,6 +198,8 @@ func (a *App) refreshIfReplaced() error {
 //	GET    /v1/users/{user}/tokens          list a user's tokens
 //	POST   /v1/users/{user}/tokens          create a token (the secret is returned once)
 //	DELETE /v1/users/{user}/tokens/{token}  revoke a token by ID or prefix
+//	GET    /link/install.sh                 the ptm-link installer (no auth)
+//	GET    /link/ptm-link-{os}-{arch}       the ptm-link program (no auth)
 //	GET    /v1/team/stream                  agents and messages for ?machine=, pushed as NDJSON
 //	POST   /v1/team/join, event, wake       what ptm-link reports and asks
 //	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
@@ -209,6 +214,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
+	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
 	mux.Handle("/mcp", a.guard(false, a.serveMCP))
 	mux.Handle("GET /v1/me", a.guard(false, a.serveMe))
 	mux.Handle("GET /v1/users", a.guard(false, a.serveListUsers))
@@ -320,6 +327,11 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore
+	opts.ClientAddr = clientAddr(r)
+	// ptm prime runs at session start and shows only its own summary, so it would hide the notice.
+	if !strings.HasPrefix(r.UserAgent(), "ptm-prime") {
+		opts.LinkInstall = a.installCommand(r)
+	}
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)

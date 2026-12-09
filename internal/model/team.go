@@ -148,6 +148,8 @@ type JoinRequest struct {
 	Worktree   string `json:"worktree,omitempty"`
 	Thread     string `json:"thread,omitempty"`
 	ThreadURL  string `json:"thread_url,omitempty"`
+	// Paths find the project when Project is empty: the checkout and its main repository.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,

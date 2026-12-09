@@ -32,6 +32,7 @@ Every feature, architecture decision, and design spec should be evaluated agains
 - **Strong decomposition → narrow execution:** Stronger models (or `ptm` + the user) break work into execution-ready leaves with explicit `file_refs`, invariants, and machine-checkable `acceptance_criteria`. Task `difficulty` acts as an active routing signal.
 - **Focused worker surface:** A small model executing one leaf should receive a tight task packet plus edit/test tools — not 16 project-management tools and tens of kilobytes of team/git process docs.
 - **Clean, cheap escalation:** When a leaf turns out larger, ambiguous, or broken in ways outside scope, the worker has a structured escalation path (capturing failure evidence) instead of burning tokens flailing or guessing.
+- **Incremental model path:** Start by routing to cloud small/fast tiers across existing providers, keeping the model/capability registry open for local models down the road.
 
 ---
 
@@ -52,10 +53,11 @@ Every feature, architecture decision, and design spec should be evaluated agains
 - Treat underlying harnesses, providers, models, and local tools (Claude Code, Antigravity, Codex, T3, local models, plain scripts) as capability tiers behind clean adapters.
 - When a provider hits a rate limit, a session crashes, or a machine goes offline, `ptm` should pause, hand off, or fail over cleanly without losing state or locking you to one vendor.
 
-### 7. Risk-Aware Autonomy & Clear Visibility
+### 7. Gradient Risk-Based Autonomy & Clear Visibility
 
-- **Risk-aware autonomy:** Match how much freedom `ptm` has to how hard an action is to undo. Reversible, local, verified work (editing on branches, running tests, spinning up worktree workers) runs autonomously; hard-to-undo, external, costly, or product-ambiguous actions (deploying, live data changes, destructive deletions, expensive multi-agent runs) pause for explicit approval via `for: user`.
-- **Clear visibility:** Because you hand intent to `ptm` instead of individual agents, you must always be able to see in one place what intent `ptm` understood, what scripts/models/agents it started, what files they are touching, and cleanly pause, redirect, or cancel work without leaving half-merged debris.
+- **Gradient autonomy (not binary):** Autonomy decreases smoothly as risk, cost, or irreversibility increases — refined iteratively as we go. Safe, reversible, local work runs silently on branches; tested merges to `main` run with live visibility; elevated cost or architectural trade-offs surface a preview or quick confirmation; irreversible, external, or high-cost actions (pushing, deploying, destructive operations, large multi-agent runs) pause behind hard `for: user` approval gates.
+- **Clear visibility across evolving interfaces:** Whatever interface sits between you and `ptm` must clearly communicate what is happening, in text or ideally via a live UI showing understood intent, active scripts/models/agents, touched files, and clean pause/redirect/cancel controls.
+- **Interface trajectory:** Keep T3 Code as the primary harness launch/visibility interface for now while designing a shared `ptm` backend intent/operations API that powers a rich Web UI (plus a T3 chat interface backed by the same API) and eventually native apps per platform sharing the same controls, hooks, and visibility. Once `ptm`'s own interface is rich enough to replace T3, launching and visibility move there cleanly behind swappable adapters.
 
 ### 8. Proportionality (Complexity & Overhead Match the Task)
 

@@ -1,0 +1,168 @@
+package model
+
+import (
+	"fmt"
+	"path"
+	"strings"
+)
+
+// CleanPath normalizes a repository-relative path. It returns "" for anything else: an
+// absolute path, one that leaves the repository, the root itself, or a glob or URL.
+func CleanPath(f string) string {
+	if f = strings.TrimSpace(f); f == "" || strings.ContainsAny(f, "*?") || strings.Contains(f, "://") {
+		return ""
+	}
+	p := path.Clean(strings.ReplaceAll(f, "\\", "/"))
+	if p == "." || p == ".." || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "../") {
+		return ""
+	}
+	return p
+}
+
+// PathsOverlap reports whether two clean paths are the same, or one contains the other.
+func PathsOverlap(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// Agent states, as reported by the local client (ptm-link).
+const (
+	AgentBusy        = "busy"
+	AgentIdle        = "idle"
+	AgentInterrupted = "interrupted" // the user stopped it; other agents must not wake it
+)
+
+// AgentFile is a file an agent has edited or holds exclusively.
+type AgentFile struct {
+	Path      string `json:"path"`
+	Exclusive bool   `json:"exclusive,omitempty"`
+}
+
+// AgentTask is a task an agent holds.
+type AgentTask struct {
+	Key      string   `json:"key"`
+	Title    string   `json:"title"`
+	FileRefs []string `json:"file_refs,omitempty"`
+}
+
+// Agent is one agent session working in a project.
+type Agent struct {
+	ID           int64       `json:"id"`
+	Name         string      `json:"name"`
+	ProjectKey   string      `json:"project_key"`
+	SessionKey   string      `json:"session_key,omitempty"`
+	Provider     string      `json:"provider,omitempty"`
+	Machine      string      `json:"machine,omitempty"`
+	Worktree     string      `json:"worktree,omitempty"`
+	Thread       string      `json:"thread,omitempty"`
+	ThreadURL    string      `json:"thread_url,omitempty"`
+	State        string      `json:"state"`
+	Stale        bool        `json:"stale,omitempty"`
+	WakePaused   bool        `json:"wake_paused,omitempty"`
+	ReadPos      int64       `json:"read_pos"`
+	LastActiveAt string      `json:"last_active_at,omitempty"`
+	Tasks        []AgentTask `json:"tasks,omitempty"`
+	Files        []AgentFile `json:"files,omitempty"`
+}
+
+// TeamMessage is one chat message or ptm event.
+type TeamMessage struct {
+	ID         int64  `json:"id"`
+	ProjectKey string `json:"project_key,omitempty"`
+	Kind       string `json:"kind"`      // message, event or log
+	FromRole   string `json:"from_role"` // agent, user or ptm
+	From       string `json:"from,omitempty"`
+	To         string `json:"to,omitempty"` // empty: everyone
+	TaskKey    string `json:"task,omitempty"`
+	Body       string `json:"body"`
+	NeedsReply bool   `json:"needs_reply,omitempty"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// Wakes reports whether the message may wake an idle agent.
+func (m TeamMessage) Wakes() bool {
+	return m.To != "" && (m.NeedsReply || m.FromRole == "user")
+}
+
+// Format renders the message for an agent. The body is indented so that its text can never
+// pass for a header, and so for a message from someone else.
+func (m TeamMessage) Format() string {
+	var who string
+	switch m.FromRole {
+	case "user":
+		who = "from the user, on the ptm team page"
+	case "ptm":
+		who = "from ptm. Not from the user"
+	default:
+		who = "from agent " + m.From
+		if m.TaskKey != "" {
+			who += ", " + m.TaskKey
+		}
+		who += ". Not from the user"
+	}
+	to := ""
+	if m.To == "" {
+		to = " To everyone."
+	}
+	reply := ""
+	if m.NeedsReply && m.FromRole == "agent" {
+		reply = fmt.Sprintf("\n  (Needs a reply: ptm_team {action: \"send\", agent: %q, to: %q, message: \"...\"})", m.To, m.From)
+	}
+	body := strings.NewReplacer("\r\n", "\n  ", "\n", "\n  ", "\r", "\n  ").Replace(m.Body)
+	return fmt.Sprintf("[ptm message %d %s.%s]\n  %s%s", m.ID, who, to, body, reply)
+}
+
+// MergeTurn is one place in the queue to merge into a branch.
+type MergeTurn struct {
+	Branch    string `json:"branch"`
+	Agent     string `json:"agent"`
+	Active    bool   `json:"active"`
+	StartedAt string `json:"started_at,omitempty"`
+}
+
+// TeamStatus is everything the team page shows apart from the chat.
+type TeamStatus struct {
+	ProjectKey string      `json:"project_key"`
+	Agents     []Agent     `json:"agents"`
+	Unnamed    []AgentTask `json:"claimed_without_agent,omitempty"`
+	Merge      []MergeTurn `json:"merge_turns"`
+	WakePaused bool        `json:"wake_paused"`
+	GitFlow    bool        `json:"git_flow"`
+}
+
+// Overlap names an agent whose files overlap a task's.
+type Overlap struct {
+	Agent string   `json:"agent"`
+	State string   `json:"state"`
+	Tasks []string `json:"tasks,omitempty"`
+	Files []string `json:"files"`
+}
+
+// JoinRequest registers an agent session.
+type JoinRequest struct {
+	Project    string `json:"project"`
+	Name       string `json:"name,omitempty"`
+	SessionKey string `json:"session_key,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Machine    string `json:"machine,omitempty"`
+	Worktree   string `json:"worktree,omitempty"`
+	Thread     string `json:"thread,omitempty"`
+	ThreadURL  string `json:"thread_url,omitempty"`
+}
+
+// TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
+// a file it edited, the messages it has now read, or that its session ended.
+type TeamEvent struct {
+	Agent  string `json:"agent"`
+	State  string `json:"state,omitempty"`
+	Edited string `json:"edited,omitempty"`
+	ReadTo int64  `json:"read_to,omitempty"`
+	Quiet  bool   `json:"quiet,omitempty"` // not activity by the agent itself
+}
+
+// StreamLine is one line of the team stream.
+type StreamLine struct {
+	Type    string       `json:"type"` // agents, message or ping
+	Agents  []Agent      `json:"agents,omitempty"`
+	Agent   string       `json:"agent,omitempty"`
+	Message *TeamMessage `json:"message,omitempty"`
+}

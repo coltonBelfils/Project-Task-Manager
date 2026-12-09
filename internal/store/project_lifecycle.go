@@ -34,6 +34,7 @@ func (s *Store) ResetProject(ctx context.Context, keyOrSlug string, dryRun bool,
 			`DELETE FROM tasks WHERE project_id = ?`,
 			`DELETE FROM tags WHERE project_id = ?`,
 			`DELETE FROM notes WHERE project_id = ?`,
+			`DELETE FROM team_messages WHERE project_id = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, p.ID); err != nil {
 				return err

@@ -430,7 +430,8 @@ func autoLinkDiscoveredFromTx(ctx context.Context, tx *Tx, projectID, newTaskID 
 		  AND NOT EXISTS (
 		    SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'cancelled')
 		  )
-	`, projectID, newTaskID)
+		  AND (? = '' OR t.id IN (SELECT c.task_id FROM task_claims c JOIN agents a ON a.id = c.agent_id WHERE LOWER(a.name) = LOWER(?) AND a.left_at IS NULL))
+	`, projectID, newTaskID, AgentFrom(ctx), AgentFrom(ctx))
 	if err != nil {
 		return err
 	}
@@ -1332,6 +1333,10 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 				fmt.Sprintf("%s is blocked by unfinished dependencies: %s", t.Key, strings.Join(keys, ", ")),
 				"Complete blocking tasks first (or inspect them with `ptm context "+t.Key+"`).",
 			)
+		}
+
+		if err := claimTaskTx(ctx, tx, t, actorRole); err != nil {
+			return err
 		}
 
 		now := nowUTC()

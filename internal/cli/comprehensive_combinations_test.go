@@ -479,7 +479,12 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 					return fail(model.ExitValidation, model.ErrCodeValidation)
 				case "agent_blocked_external", "agent_todo_dep_blocked", "agent_todo_inherited_dep_blocked":
 					return fail(model.ExitGuardrail, model.ErrCodeGuardrailBlocked)
-				case "agent_todo_ready", "agent_in_progress":
+				case "agent_in_progress":
+					if actor != "user" {
+						return fail(model.ExitConflict, model.ErrCodeConflict) // someone else has it
+					}
+					return okStatus(model.StatusInProgress)
+				case "agent_todo_ready":
 					return okStatus(model.StatusInProgress)
 				}
 				return fail(model.ExitGeneral, "")
@@ -504,6 +509,11 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 					return fail(model.ExitValidation, model.ErrCodeValidation)
 				case "agent_blocked_external", "agent_todo_dep_blocked", "agent_todo_inherited_dep_blocked":
 					return fail(model.ExitGuardrail, model.ErrCodeGuardrailBlocked)
+				case "agent_in_progress":
+					if actor != "user" {
+						return fail(model.ExitConflict, model.ErrCodeConflict)
+					}
+					return okStatus(model.StatusInProgress)
 				default:
 					return okStatus(model.StatusInProgress)
 				}

@@ -1,0 +1,1118 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"ptm/internal/model"
+)
+
+const (
+	// claimStaleAfter is how long an agent can be inactive before others may take its tasks.
+	claimStaleAfter = 2 * time.Hour
+	// mergeTurnExpiry is how long an inactive agent keeps the merge turn.
+	mergeTurnExpiry = 15 * time.Minute
+	// agentHiddenAfter hides inactive agents that hold nothing; agentGoneAfter frees their name.
+	agentHiddenAfter = 24 * time.Hour
+	agentGoneAfter   = 7 * 24 * time.Hour
+	messageRetention = 30 * 24 * time.Hour
+	// maxWakesPerHour is the runaway guard on agents waking one agent.
+	maxWakesPerHour = 60
+	maxMessageRunes = 4000
+	defaultBranch   = "main"
+)
+
+var agentNames = strings.Fields(`blue green red amber violet teal coral indigo olive silver
+	copper jade ruby cobalt ivory plum sage bronze pearl onyx cedar maple willow aspen
+	falcon heron otter lynx badger raven comet ember river canyon harbor meadow`)
+
+type agentCtxKey struct{}
+
+// WithAgent names the agent a context acts as, for claims, authorship and discovered_from.
+func WithAgent(ctx context.Context, name string) context.Context {
+	if name = strings.TrimSpace(name); name == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, agentCtxKey{}, name)
+}
+
+// AgentFrom returns the agent name set by WithAgent, or "".
+func AgentFrom(ctx context.Context) string {
+	name, _ := ctx.Value(agentCtxKey{}).(string)
+	return name
+}
+
+type takeOverCtxKey struct{}
+
+// WithTakeOver lets StartTask take a task another agent holds.
+func WithTakeOver(ctx context.Context) context.Context {
+	return context.WithValue(ctx, takeOverCtxKey{}, true)
+}
+
+func olderThan(ts string, d time.Duration) bool {
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	return err != nil || time.Since(t) > d
+}
+
+func ago(ts string) string {
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		return "at an unknown time"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	default:
+		return fmt.Sprintf("%d h ago", int(d.Hours()))
+	}
+}
+
+const agentCols = `a.id, a.name, p.key, a.session_key, a.provider, a.machine, a.worktree, a.thread, a.thread_url,
+	a.state, a.wake_paused, a.read_pos, a.last_active_at`
+
+func scanAgent(r rowScanner) (model.Agent, error) {
+	var a model.Agent
+	err := r.Scan(&a.ID, &a.Name, &a.ProjectKey, &a.SessionKey, &a.Provider, &a.Machine, &a.Worktree, &a.Thread, &a.ThreadURL,
+		&a.State, &a.WakePaused, &a.ReadPos, &a.LastActiveAt)
+	a.Stale = olderThan(a.LastActiveAt, claimStaleAfter)
+	return a, err
+}
+
+func agentByNameTx(ctx context.Context, tx *Tx, name string) (model.Agent, error) {
+	a, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+		WHERE a.owner_id = ? AND LOWER(a.name) = LOWER(?) AND a.left_at IS NULL`, tx.userID, strings.TrimSpace(name)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("no agent named %q is on the team", name),
+			`Join with ptm_team {action: "join"} to get a name, or see who is here with ptm_team {action: "status"}.`)
+	}
+	return a, err
+}
+
+func projectIDTx(ctx context.Context, tx *Tx, key string) (int64, error) {
+	p, err := resolveProjectTx(ctx, tx, key)
+	return p.ID, err
+}
+
+// JoinTeam registers an agent session and gives it a name. A session that joined before keeps
+// its name; so does a named agent without a session key (one that runs without ptm-link).
+func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent, error) {
+	var out model.Agent
+	err := s.withTx(ctx, func(tx *Tx) error {
+		p, err := resolveWritableProjectTx(ctx, tx, in.Project)
+		if err != nil {
+			return err
+		}
+		now := nowUTC()
+		name := strings.ToLower(strings.TrimSpace(in.Name))
+		for _, c := range name {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') || len(name) > 24 {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid agent name %q", in.Name), "Use up to 24 letters, digits or dashes, or leave it out to get one.")
+			}
+		}
+		if name == "user" || name == "ptm" || name == "unnamed" || name == "all" || name == "everyone" {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("agent name %q is reserved", name), "")
+		}
+		live, err := liveAgentsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		taken := map[string]bool{}
+		for _, a := range live {
+			bySession := in.SessionKey != "" && a.SessionKey == in.SessionKey
+			byName := in.SessionKey == "" && name != "" && a.SessionKey == "" && a.Name == name
+			if bySession || byName {
+				out = a
+			} else if olderThan(a.LastActiveAt, agentGoneAfter) {
+				if err := leaveTx(ctx, tx, a.ID); err != nil {
+					return err
+				}
+			} else {
+				taken[a.Name] = true
+			}
+		}
+		if out.ID != 0 {
+			_, err := tx.ExecContext(ctx, `UPDATE agents SET project_id = ?, last_active_at = ?,
+				provider = COALESCE(NULLIF(?, ''), provider), machine = COALESCE(NULLIF(?, ''), machine),
+				worktree = COALESCE(NULLIF(?, ''), worktree), thread = COALESCE(NULLIF(?, ''), thread),
+				thread_url = COALESCE(NULLIF(?, ''), thread_url) WHERE id = ?`,
+				p.ID, now, in.Provider, in.Machine, in.Worktree, in.Thread, in.ThreadURL, out.ID)
+			if err != nil {
+				return err
+			}
+			out, err = agentByNameTx(ctx, tx, out.Name)
+			return err
+		}
+		if name != "" && taken[name] {
+			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("another agent is already named %q", name), "Leave name out to get a free one.")
+		}
+		for i := 0; name == ""; i++ {
+			// Start each project somewhere else in the list so names differ between projects.
+			n := agentNames[(int(p.ID)*7+i)%len(agentNames)]
+			if i >= len(agentNames) {
+				n = fmt.Sprintf("%s-%d", n, i/len(agentNames)+1)
+			}
+			if !taken[n] {
+				name = n
+			}
+		}
+		var last int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM team_messages`).Scan(&last); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agents(owner_id, project_id, name, session_key, provider, machine, worktree,
+			thread, thread_url, read_pos, joined_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			tx.userID, p.ID, name, in.SessionKey, in.Provider, in.Machine, in.Worktree, in.Thread, in.ThreadURL, last, now, now); err != nil {
+			return err
+		}
+		out, err = agentByNameTx(ctx, tx, name)
+		return err
+	})
+	return out, err
+}
+
+func liveAgentsTx(ctx context.Context, tx *Tx) ([]model.Agent, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+		WHERE a.owner_id = ? AND a.left_at IS NULL ORDER BY a.id`, tx.userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// leaveTx frees an agent's name, files and merge turns. Its tasks stay in progress, held by a
+// name that no longer answers, so they can be taken over.
+func leaveTx(ctx context.Context, tx *Tx, id int64) error {
+	for _, q := range []string{
+		`UPDATE agents SET left_at = last_active_at WHERE id = ?`,
+		`DELETE FROM agent_files WHERE agent_id = ?`,
+		`DELETE FROM merge_turns WHERE agent_id = ?`,
+		`UPDATE task_claims SET agent_id = NULL, claimed_at = '' WHERE agent_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LeaveTeam ends an agent's membership.
+func (s *Store) LeaveTeam(ctx context.Context, name string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		if err := leaveTx(ctx, tx, a.ID); err != nil {
+			return err
+		}
+		return advanceMergeTurnsTx(ctx, tx, pid)
+	})
+}
+
+// TouchAgent records activity and returns the agent.
+func (s *Store) TouchAgent(ctx context.Context, name string) (model.Agent, error) {
+	return s.ReportAgent(ctx, model.TeamEvent{Agent: name})
+}
+
+// ReportAgent applies what ptm-link (or an MCP call) knows about an agent.
+func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agent, error) {
+	var out model.Agent
+	err := s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, ev.Agent)
+		if err != nil {
+			return err
+		}
+		switch ev.State {
+		case "", model.AgentBusy, model.AgentIdle, model.AgentInterrupted:
+		default:
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid agent state %q", ev.State), "")
+		}
+		active := nowUTC()
+		if ev.Quiet {
+			active = a.LastActiveAt
+		}
+		// A read position only moves forward, and never past a message that exists.
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_active_at = ?, state = COALESCE(NULLIF(?, ''), state),
+			read_pos = MAX(read_pos, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM team_messages))) WHERE id = ?`,
+			active, ev.State, ev.ReadTo, a.ID); err != nil {
+			return err
+		}
+		if p := cleanFile(ev.Edited); p != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_files(agent_id, path, created_at) VALUES (?, ?, ?)
+				ON CONFLICT DO NOTHING`, a.ID, p, nowUTC()); err != nil {
+				return err
+			}
+		}
+		out, err = agentByNameTx(ctx, tx, a.Name)
+		return err
+	})
+	return out, err
+}
+
+// loadHoldingsTx fills in the agents' tasks and files.
+func loadHoldingsTx(ctx context.Context, tx *Tx, agents []model.Agent) error {
+	for i := range agents {
+		a := &agents[i]
+		a.Tasks, a.Files = nil, nil
+		tasks, err := claimedTasksTx(ctx, tx, `c.agent_id = ?`, a.ID)
+		if err != nil {
+			return err
+		}
+		a.Tasks = tasks
+		rows, err := tx.QueryContext(ctx, `SELECT path, exclusive FROM agent_files WHERE agent_id = ? ORDER BY path`, a.ID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var f model.AgentFile
+			if err := rows.Scan(&f.Path, &f.Exclusive); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			a.Files = append(a.Files, f)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func claimedTasksTx(ctx context.Context, tx *Tx, where string, arg any) ([]model.AgentTask, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.key, t.title, t.file_refs FROM task_claims c JOIN tasks t ON t.id = c.task_id
+		WHERE `+where+` ORDER BY c.claimed_at, t.id`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.AgentTask
+	for rows.Next() {
+		var t model.AgentTask
+		var refs string
+		if err := rows.Scan(&t.Key, &t.Title, &refs); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(refs), &t.FileRefs)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ListAgents returns every live agent of the user that was active in the last day or still
+// holds a task, with its tasks and files. project "" means all projects.
+func (s *Store) ListAgents(ctx context.Context, project string) ([]model.Agent, error) {
+	out := []model.Agent{}
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		out, err = listAgentsTx(ctx, tx, project)
+		return err
+	})
+	return out, err
+}
+
+func listAgentsTx(ctx context.Context, tx *Tx, project string) ([]model.Agent, error) {
+	live, err := liveAgentsTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if project != "" {
+		p, err := resolveProjectTx(ctx, tx, project)
+		if err != nil {
+			return nil, err
+		}
+		live = slices.DeleteFunc(live, func(a model.Agent) bool { return a.ProjectKey != p.Key })
+	}
+	if err := loadHoldingsTx(ctx, tx, live); err != nil {
+		return nil, err
+	}
+	out := slices.DeleteFunc(live, func(a model.Agent) bool {
+		return len(a.Tasks) == 0 && olderThan(a.LastActiveAt, agentHiddenAfter)
+	})
+	if out == nil {
+		out = []model.Agent{}
+	}
+	return out, nil
+}
+
+// TeamStatus returns who is working in a project, the merge queue and the team settings.
+func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatus, error) {
+	out := model.TeamStatus{Merge: []model.MergeTurn{}}
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		p, err := resolveProjectTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		out.ProjectKey = p.Key
+		if out.Agents, err = listAgentsTx(ctx, tx, p.Key); err != nil {
+			return err
+		}
+		if out.Unnamed, err = claimedTasksTx(ctx, tx, `c.agent_id IS NULL AND t.project_id = ?`, p.ID); err != nil {
+			return err
+		}
+		if out.WakePaused, out.GitFlow, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
+			return err
+		}
+		turns, err := mergeTurnsTx(ctx, tx, p.ID)
+		for _, t := range turns {
+			out.Merge = append(out.Merge, t.MergeTurn)
+		}
+		return err
+	})
+	return out, err
+}
+
+func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, gitFlow bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow FROM team_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
+// SetTeamSettings changes a project's team settings; nil leaves one as it is.
+func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused, gitFlow *bool) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		p, err := resolveWritableProjectTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		w, g, err := teamSettingsTx(ctx, tx, p.ID)
+		if err != nil {
+			return err
+		}
+		if wakePaused != nil {
+			w = *wakePaused
+		}
+		if gitFlow != nil {
+			g = *gitFlow
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow) VALUES (?, ?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow`, p.ID, w, g)
+		return err
+	})
+}
+
+// claimTaskTx gives t to the context's agent (or an unnamed caller), refusing when someone
+// else holds it. It runs inside StartTask's transaction, so two starts cannot both succeed.
+func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole) error {
+	var me *model.Agent
+	if name := AgentFrom(ctx); name != "" {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		me = &a
+	}
+	var holderID sql.NullInt64
+	var holder, claimedAt string
+	err := tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder, &claimedAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	held := err == nil
+	mine := held && me != nil && holderID.Valid && holderID.Int64 == me.ID
+	if held && !mine {
+		if role == model.OwnerUser {
+			return nil // the user may touch any task; whoever works on it keeps it
+		}
+		if takeOver, _ := ctx.Value(takeOverCtxKey{}).(bool); !takeOver {
+			lastActive := claimedAt
+			if holderID.Valid {
+				if err := tx.QueryRowContext(ctx, `SELECT last_active_at FROM agents WHERE id = ?`, holderID.Int64).Scan(&lastActive); err != nil {
+					return err
+				}
+			}
+			return heldError(t.Key, holder, holderID.Valid, lastActive, me != nil)
+		}
+		if holderID.Valid {
+			by := "another agent"
+			if me != nil {
+				by = me.Name
+			}
+			if _, err := addMessageTx(ctx, tx, message{projectID: t.ProjectID, kind: "event", role: "ptm", toID: holderID.Int64, to: holder,
+				task: t.Key, body: fmt.Sprintf("%s took over %s from you. Stop working on it.", by, t.Key)}); err != nil {
+				return err
+			}
+		}
+		// Deleted rather than updated, so the old holder's files are released with its last claim.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
+			return err
+		}
+	}
+	var agentID any
+	holder = "unnamed"
+	if role == model.OwnerUser {
+		holder = "user"
+	}
+	if me != nil {
+		agentID, holder = me.ID, me.Name
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_claims(task_id, agent_id, holder, claimed_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(task_id) DO UPDATE SET claimed_at = excluded.claimed_at`, t.ID, agentID, holder, nowUTC()); err != nil {
+		return err
+	}
+	if me == nil || mine {
+		return nil
+	}
+	_, err = addMessageTx(ctx, tx, message{projectID: t.ProjectID, kind: "log", role: "ptm", task: t.Key,
+		body: fmt.Sprintf("%s started %s: %s", me.Name, t.Key, t.Title)})
+	return err
+}
+
+func heldError(key, holder string, named bool, lastActive string, callerNamed bool) error {
+	stale := olderThan(lastActive, claimStaleAfter)
+	var msg, hint string
+	switch {
+	case named:
+		msg = fmt.Sprintf("%s is already being worked on by agent %s, last active %s", key, holder, ago(lastActive))
+		hint = fmt.Sprintf(`Pick another task, or ask them: ptm_team {action: "send", to: %q, message: "..."}.`, holder)
+		if !callerNamed {
+			hint += fmt.Sprintf(" If you are %s, pass agent: %q.", holder, holder)
+		}
+	case holder == "user":
+		msg = fmt.Sprintf("%s was started by the user, %s", key, ago(lastActive))
+		hint = "Pick another task, or ask the user."
+	default:
+		msg = fmt.Sprintf("%s is already in progress, started %s by an agent that gave no name", key, ago(lastActive))
+		hint = `If that was you, carry on; ptm_show {detail: "full"} has its context. Otherwise pick another task.`
+	}
+	if stale {
+		hint += " The holder looks gone, so you may take it with take_over: true. Check for its unfinished branch or edits first."
+	} else {
+		hint += " Use take_over: true only if the user says so."
+	}
+	return model.NewAppError(model.ErrCodeConflict, msg, hint)
+}
+
+// ReleaseClaim frees a task for other agents and returns it to todo (a control for the user).
+func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		t, err := resolveWritableTaskTx(ctx, tx, project, ref)
+		if err != nil {
+			return err
+		}
+		var holderID sql.NullInt64
+		var holder string
+		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder)
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.NewAppError(model.ErrCodeNotFound, t.Key+" is not claimed", "")
+		}
+		if err != nil {
+			return err
+		}
+		if holderID.Valid {
+			if _, err := addMessageTx(ctx, tx, message{projectID: t.ProjectID, kind: "event", role: "ptm", toID: holderID.Int64, to: holder,
+				task: t.Key, body: fmt.Sprintf("The user released your claim on %s. Stop working on it.", t.Key)}); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, nowUTC(), t.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
+			return err
+		}
+		if t.ParentID != nil {
+			_, _, err = syncAncestorsTx(ctx, tx, t.ParentID, string(model.OwnerUser), "")
+		}
+		return err
+	})
+}
+
+// OverlapsWith lists live agents, other than the context's, whose files overlap refs.
+func (s *Store) OverlapsWith(ctx context.Context, project string, refs []string) ([]model.Overlap, error) {
+	agents, err := s.ListAgents(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	return Overlaps(agents, AgentFrom(ctx), refs), nil
+}
+
+// Overlaps lists the agents in agents, except self and stale ones, whose files overlap refs.
+func Overlaps(agents []model.Agent, self string, refs []string) []model.Overlap {
+	var out []model.Overlap
+	for _, a := range agents {
+		if a.Stale || strings.EqualFold(a.Name, self) {
+			continue
+		}
+		o := model.Overlap{Agent: a.Name, State: a.State}
+		add := func(f string) {
+			p := cleanFile(f)
+			if p == "" || slices.Contains(o.Files, p) {
+				return
+			}
+			if slices.ContainsFunc(refs, func(r string) bool {
+				c := cleanFile(r)
+				return c != "" && model.PathsOverlap(c, p)
+			}) {
+				o.Files = append(o.Files, p)
+			}
+		}
+		for _, t := range a.Tasks {
+			o.Tasks = append(o.Tasks, t.Key)
+			for _, f := range t.FileRefs {
+				add(f)
+			}
+		}
+		for _, f := range a.Files {
+			add(f.Path)
+		}
+		if len(o.Files) > 0 {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// ClaimFiles makes files exclusively the agent's, refusing any that another live agent holds
+// exclusively or has edited.
+func (s *Store) ClaimFiles(ctx context.Context, name string, files []string) (model.Agent, error) {
+	var out model.Agent
+	err := s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			return model.NewAppError(model.ErrCodeValidation, "files is required", "List repository-relative paths.")
+		}
+		team, err := listAgentsTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			p := cleanFile(f)
+			if p == "" {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%q is not a repository-relative file or directory", f), "")
+			}
+			for _, o := range team {
+				if o.ID == a.ID || o.Stale {
+					continue
+				}
+				for _, held := range o.Files {
+					if model.PathsOverlap(p, held.Path) {
+						return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("agent %s is already working in %s", o.Name, held.Path),
+							fmt.Sprintf(`Agree with them first: ptm_team {action: "send", to: %q, needs_reply: true, message: "..."}.`, o.Name))
+					}
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_files(agent_id, path, exclusive, created_at) VALUES (?, ?, 1, ?)
+				ON CONFLICT DO UPDATE SET exclusive = 1`, a.ID, p, nowUTC()); err != nil {
+				return err
+			}
+		}
+		agents := []model.Agent{a}
+		err = loadHoldingsTx(ctx, tx, agents)
+		out = agents[0]
+		return err
+	})
+	return out, err
+}
+
+// ReleaseFiles gives up the agent's hold on files; none means all of them.
+func (s *Store) ReleaseFiles(ctx context.Context, name string, files []string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if len(files) == 0 {
+			_, err := tx.ExecContext(ctx, `DELETE FROM agent_files WHERE agent_id = ?`, a.ID)
+			return err
+		}
+		for _, f := range files {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM agent_files WHERE agent_id = ? AND path = ?`, a.ID, cleanFile(f)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// cleanFile normalizes a file ref or path to a repository-relative path, or returns "".
+func cleanFile(f string) string {
+	if p := fileRefPath(f); p != "" {
+		f = p
+	}
+	return model.CleanPath(f)
+}
+
+// message is a team message about to be stored.
+type message struct {
+	projectID  int64
+	kind, role string
+	fromID     int64
+	from       string
+	toID       int64
+	to         string
+	task, body string
+	needsReply bool
+}
+
+func nullID(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
+}
+
+func addMessageTx(ctx context.Context, tx *Tx, m message) (int64, error) {
+	cutoff := time.Now().UTC().Add(-messageRetention).Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM team_messages WHERE project_id = ? AND created_at < ?`, m.projectID, cutoff); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO team_messages(project_id, kind, from_role, from_agent_id, from_name, to_agent_id, to_name,
+		task_key, body, needs_reply, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.projectID, m.kind, m.role, nullID(m.fromID), m.from, nullID(m.toID), m.to, m.task, m.body, m.needsReply, nowUTC())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// SendInput is a chat message. From is the sending agent, or "" for the user.
+type SendInput struct {
+	Project    string
+	From       string
+	To         string // empty: everyone in the project
+	Task       string
+	Body       string
+	NeedsReply bool
+}
+
+// SendTeamMessage posts a chat message.
+func (s *Store) SendTeamMessage(ctx context.Context, in SendInput) (model.TeamMessage, error) {
+	var out model.TeamMessage
+	err := s.withTx(ctx, func(tx *Tx) error {
+		body := strings.TrimSpace(in.Body)
+		if body == "" {
+			return model.NewAppError(model.ErrCodeValidation, "message is required", "")
+		}
+		if len([]rune(body)) > maxMessageRunes {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("message is longer than %d characters", maxMessageRunes), "Say what the other agent needs to act on; put detail in the task.")
+		}
+		m := message{kind: "message", role: "user", from: "user", body: body, needsReply: in.NeedsReply}
+		project := in.Project
+		if in.From != "" {
+			a, err := agentByNameTx(ctx, tx, in.From)
+			if err != nil {
+				return err
+			}
+			m.role, m.from, m.fromID, project = "agent", a.Name, a.ID, a.ProjectKey
+		}
+		if to := strings.TrimSpace(in.To); to != "" && !strings.EqualFold(to, "everyone") && !strings.EqualFold(to, "all") {
+			b, err := agentByNameTx(ctx, tx, to)
+			if err != nil {
+				return err
+			}
+			if b.ID == m.fromID {
+				return model.NewAppError(model.ErrCodeValidation, "that is you", "")
+			}
+			m.to, m.toID = b.Name, b.ID
+			if project == "" {
+				project = b.ProjectKey
+			}
+		} else if in.NeedsReply {
+			return model.NewAppError(model.ErrCodeValidation, "needs_reply only applies to one agent", "Name the agent in to.")
+		}
+		p, err := resolveWritableProjectTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		m.projectID = p.ID
+		if in.Task != "" {
+			t, err := resolveTaskTx(ctx, tx, p.Key, in.Task)
+			if err != nil {
+				return err
+			}
+			m.task = t.Key
+		}
+		id, err := addMessageTx(ctx, tx, m)
+		if err != nil {
+			return err
+		}
+		msgs, err := messagesTx(ctx, tx, `m.id = ?`, "", 1, id)
+		if err == nil {
+			out = msgs[0]
+		}
+		return err
+	})
+	return out, err
+}
+
+func messagesTx(ctx context.Context, tx *Tx, where, order string, limit int, args ...any) ([]model.TeamMessage, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT m.id, p.key, m.kind, m.from_role, m.from_name, m.to_name, m.task_key, m.body, m.needs_reply, m.created_at
+		FROM team_messages m JOIN projects p ON p.id = m.project_id WHERE p.owner_id = ? AND `+where+` ORDER BY m.id `+order+` LIMIT ?`,
+		append(append([]any{tx.userID}, args...), limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.TeamMessage{}
+	for rows.Next() {
+		var m model.TeamMessage
+		if err := rows.Scan(&m.ID, &m.ProjectKey, &m.Kind, &m.FromRole, &m.From, &m.To, &m.TaskKey, &m.Body, &m.NeedsReply, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// TeamMessages returns a project's newest messages, oldest first. before 0 means the latest.
+func (s *Store) TeamMessages(ctx context.Context, project string, before int64, limit int) ([]model.TeamMessage, error) {
+	var out []model.TeamMessage
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		p, err := resolveProjectTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		if before <= 0 {
+			before = 1 << 62
+		}
+		out, err = messagesTx(ctx, tx, `m.project_id = ? AND m.id < ?`, "DESC", limit, p.ID, before)
+		slices.Reverse(out)
+		return err
+	})
+	return out, err
+}
+
+func unreadTx(ctx context.Context, tx *Tx, a model.Agent, after int64, limit int) ([]model.TeamMessage, error) {
+	return messagesTx(ctx, tx, `m.id > ? AND m.kind != 'log' AND COALESCE(m.from_agent_id, 0) != ?
+		AND (m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_name = '' AND p.key = ?))`, "", limit, max(after, a.ReadPos), a.ID, a.ID, a.ProjectKey)
+}
+
+// UnreadMessages returns messages the agent has not read, after id after, oldest first.
+func (s *Store) UnreadMessages(ctx context.Context, name string, after int64, limit int) ([]model.TeamMessage, error) {
+	var out []model.TeamMessage
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		out, err = unreadTx(ctx, tx, a, after, limit)
+		return err
+	})
+	return out, err
+}
+
+// TakeUnread returns the agent's unread messages and marks them read.
+func (s *Store) TakeUnread(ctx context.Context, name string, limit int) ([]model.TeamMessage, error) {
+	out, err := s.UnreadMessages(ctx, name, 0, limit)
+	if err != nil || len(out) == 0 {
+		return out, err
+	}
+	_, err = s.ReportAgent(ctx, model.TeamEvent{Agent: name, ReadTo: out[len(out)-1].ID})
+	return out, err
+}
+
+type mergeTurn struct {
+	model.MergeTurn
+	id, agentID int64
+	lastActive  string
+}
+
+func mergeTurnsTx(ctx context.Context, tx *Tx, projectID int64) ([]mergeTurn, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.branch, a.name, a.id, COALESCE(t.started_at, ''), a.last_active_at
+		FROM merge_turns t JOIN agents a ON a.id = t.agent_id WHERE t.project_id = ? ORDER BY t.branch, t.id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []mergeTurn
+	for rows.Next() {
+		var t mergeTurn
+		if err := rows.Scan(&t.id, &t.Branch, &t.Agent, &t.agentID, &t.StartedAt, &t.lastActive); err != nil {
+			return nil, err
+		}
+		t.Active = t.StartedAt != ""
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// advanceMergeTurnsTx drops expired turns and starts the next one on each branch, telling
+// the agent whose turn it now is.
+func advanceMergeTurnsTx(ctx context.Context, tx *Tx, projectID int64) error {
+	turns, err := mergeTurnsTx(ctx, tx, projectID)
+	if err != nil {
+		return err
+	}
+	expired := map[string]string{} // branch -> agent whose turn ran out
+	decided := map[string]bool{}
+	for _, t := range turns {
+		if decided[t.Branch] {
+			continue
+		}
+		if t.Active && olderThan(t.StartedAt, mergeTurnExpiry) && olderThan(t.lastActive, mergeTurnExpiry) {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM merge_turns WHERE id = ?`, t.id); err != nil {
+				return err
+			}
+			if _, err := addMessageTx(ctx, tx, message{projectID: projectID, kind: "event", role: "ptm", toID: t.agentID, to: t.Agent,
+				body: fmt.Sprintf("Your turn to merge into %s expired. Call merge_start again before you merge or push.", t.Branch)}); err != nil {
+				return err
+			}
+			expired[t.Branch] = t.Agent
+			continue
+		}
+		decided[t.Branch] = true
+		if t.Active {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE merge_turns SET started_at = ? WHERE id = ?`, nowUTC(), t.id); err != nil {
+			return err
+		}
+		body := fmt.Sprintf("It is your turn to merge into %s. Call ptm_team {action: \"merge_start\", agent: %q, branch: %q} for the steps.", t.Branch, t.Agent, t.Branch)
+		if who := expired[t.Branch]; who != "" {
+			body += fmt.Sprintf(" %s's turn expired part-way, so check the state of %s first.", who, t.Branch)
+		}
+		if _, err := addMessageTx(ctx, tx, message{projectID: projectID, kind: "event", role: "ptm", toID: t.agentID, to: t.Agent, body: body, needsReply: true}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SweepMergeTurns passes on expired merge turns in all of the user's projects.
+func (s *Store) SweepMergeTurns(ctx context.Context) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT t.project_id FROM merge_turns t JOIN projects p ON p.id = t.project_id WHERE p.owner_id = ?`, tx.userID)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := advanceMergeTurnsTx(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func branchName(b string) string {
+	if b = strings.TrimSpace(b); b == "" {
+		return defaultBranch
+	}
+	return b
+}
+
+// MergeStart queues the agent to merge into branch. ahead lists the agents before it; none
+// means it has the turn. expired names an agent whose turn ran out just now.
+func (s *Store) MergeStart(ctx context.Context, name, branch string) (ahead []string, expired string, err error) {
+	branch = branchName(branch)
+	err = s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_active_at = ? WHERE id = ?`, nowUTC(), a.ID); err != nil {
+			return err
+		}
+		before, err := mergeTurnsTx(ctx, tx, pid)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO merge_turns(project_id, branch, agent_id, created_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT DO NOTHING`, pid, branch, a.ID, nowUTC()); err != nil {
+			return err
+		}
+		var last int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM team_messages`).Scan(&last); err != nil {
+			return err
+		}
+		if err := advanceMergeTurnsTx(ctx, tx, pid); err != nil {
+			return err
+		}
+		// The reply already says it is the caller's turn, so the notice would be a repeat.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM team_messages WHERE id > ? AND to_agent_id = ? AND needs_reply = 1`, last, a.ID); err != nil {
+			return err
+		}
+		after, err := mergeTurnsTx(ctx, tx, pid)
+		if err != nil {
+			return err
+		}
+		for _, t := range before {
+			if t.Branch == branch && t.Active && !slices.ContainsFunc(after, func(u mergeTurn) bool { return u.id == t.id }) {
+				expired = t.Agent
+			}
+		}
+		for _, t := range after {
+			if t.Branch != branch {
+				continue
+			}
+			if t.agentID == a.ID {
+				break
+			}
+			ahead = append(ahead, t.Agent)
+		}
+		return nil
+	})
+	return ahead, expired, err
+}
+
+// MergeDoneInput ends a merge turn. An empty Commit means the agent gave it up.
+type MergeDoneInput struct {
+	Agent, Branch, Commit, Task string
+	Files                       []string
+}
+
+// MergeDone ends the agent's turn (or place in the queue), tells everyone what changed, and
+// passes the turn on.
+func (s *Store) MergeDone(ctx context.Context, in MergeDoneInput) error {
+	branch := branchName(in.Branch)
+	return s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, in.Agent)
+		if err != nil {
+			return err
+		}
+		pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		var active bool
+		err = tx.QueryRowContext(ctx, `SELECT started_at IS NOT NULL FROM merge_turns WHERE project_id = ? AND branch = ? AND agent_id = ?`, pid, branch, a.ID).Scan(&active)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if in.Commit != "" && !active {
+			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("it is not your turn to merge into %s", branch),
+				fmt.Sprintf("Your turn may have expired. Call merge_start, then check that %s still holds everyone's work before going on.", branch))
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM merge_turns WHERE project_id = ? AND branch = ? AND agent_id = ?`, pid, branch, a.ID); err != nil {
+			return err
+		}
+		if in.Commit != "" {
+			what := ""
+			if in.Task != "" {
+				t, err := resolveTaskTx(ctx, tx, a.ProjectKey, in.Task)
+				if err != nil {
+					return err
+				}
+				in.Task, what = t.Key, " "+t.Key
+			}
+			body := fmt.Sprintf("%s merged%s into %s (%s).", a.Name, what, branch, in.Commit)
+			if n := len(in.Files); n > 0 {
+				body += " Files: " + strings.Join(in.Files[:min(n, 20)], ", ")
+				if n > 20 {
+					body += fmt.Sprintf(" and %d more", n-20)
+				}
+				body += "."
+			}
+			if r := []rune(body); len(r) > maxMessageRunes {
+				body = string(r[:maxMessageRunes])
+			}
+			if _, err := addMessageTx(ctx, tx, message{projectID: pid, kind: "event", role: "ptm", fromID: a.ID, task: in.Task, body: body}); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM agent_files WHERE agent_id = ?`, a.ID); err != nil {
+				return err
+			}
+		}
+		return advanceMergeTurnsTx(ctx, tx, pid)
+	})
+}
+
+// ReleaseMergeTurn removes an agent from a merge queue (a control for the user).
+func (s *Store) ReleaseMergeTurn(ctx context.Context, name, branch string) error {
+	return s.MergeDone(ctx, MergeDoneInput{Agent: name, Branch: branch})
+}
+
+// AllowWake decides whether a message from fromRole may wake an agent, and counts it. Only
+// wakes by other agents count towards the runaway guard.
+func (s *Store) AllowWake(ctx context.Context, name, fromRole string) (bool, error) {
+	if fromRole == "user" {
+		return true, nil
+	}
+	allowed := false
+	err := s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		paused, _, err := teamSettingsTx(ctx, tx, pid)
+		if err != nil || paused || a.WakePaused || a.State == model.AgentInterrupted {
+			return err
+		}
+		if fromRole != "agent" {
+			allowed = true
+			return nil
+		}
+		hourAgo := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM agent_wakes WHERE agent_id = ? AND at < ?`, a.ID, hourAgo); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM agent_wakes WHERE agent_id = ?`, a.ID).Scan(&n); err != nil {
+			return err
+		}
+		if n >= maxWakesPerHour {
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET wake_paused = 1 WHERE id = ?`, a.ID); err != nil {
+				return err
+			}
+			_, err := addMessageTx(ctx, tx, message{projectID: pid, kind: "log", role: "ptm",
+				body: fmt.Sprintf("Paused waking %s: other agents woke it %d times in an hour. Resume it here if that was intended.", a.Name, n)})
+			return err
+		}
+		allowed = true
+		_, err = tx.ExecContext(ctx, `INSERT INTO agent_wakes(agent_id, at) VALUES (?, ?)`, a.ID, nowUTC())
+		return err
+	})
+	return allowed && err == nil, err
+}
+
+// ResumeWaking lifts the runaway guard from an agent and starts its count again.
+func (s *Store) ResumeWaking(ctx context.Context, name string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM agent_wakes WHERE agent_id = ?`, a.ID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE agents SET wake_paused = 0 WHERE id = ?`, a.ID)
+		return err
+	})
+}

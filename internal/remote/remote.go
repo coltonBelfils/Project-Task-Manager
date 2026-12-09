@@ -195,6 +195,8 @@ func (a *App) refreshIfReplaced() error {
 //	GET    /v1/users/{user}/tokens          list a user's tokens
 //	POST   /v1/users/{user}/tokens          create a token (the secret is returned once)
 //	DELETE /v1/users/{user}/tokens/{token}  revoke a token by ID or prefix
+//	GET    /v1/team/stream                  agents and messages for ?machine=, pushed as NDJSON
+//	POST   /v1/team/join, event, wake       what ptm-link reports and asks
 //	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
 //	GET    /v1/feedback/{id}                one piece of feedback
 //	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
@@ -219,6 +221,10 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
 	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
 	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
+	mux.Handle("GET /v1/team/stream", a.guard(true, a.serveTeamStream))
+	mux.Handle("POST /v1/team/join", a.guard(false, teamCall(a, teamJoin)))
+	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, teamEvent)))
+	mux.Handle("POST /v1/team/wake", a.guard(false, teamCall(a, teamWake)))
 	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
 	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
 	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))
@@ -253,7 +259,7 @@ func bearerToken(r *http.Request) string {
 // guard enforces the Origin allowlist, makes sure the current database is open, and
 // authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
 // request uses the same database it authenticated against; an exclusive handler (the
-// restore) takes the locks it needs itself.
+// restore, the team stream) takes the locks it needs itself.
 func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {

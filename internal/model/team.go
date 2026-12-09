@@ -150,13 +150,24 @@ type JoinRequest struct {
 }
 
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
-// a file it edited, the messages it has now read, or that its session ended.
+// a file it edited, or the messages it has now read.
 type TeamEvent struct {
 	Agent  string `json:"agent"`
 	State  string `json:"state,omitempty"`
 	Edited string `json:"edited,omitempty"`
 	ReadTo int64  `json:"read_to,omitempty"`
 	Quiet  bool   `json:"quiet,omitempty"` // not activity by the agent itself
+}
+
+// WakeRequest asks whether a message from FromRole (agent, user or ptm) may wake an agent.
+type WakeRequest struct {
+	Agent    string `json:"agent"`
+	FromRole string `json:"from_role"`
+}
+
+// WakeReply answers a WakeRequest.
+type WakeReply struct {
+	Allowed bool `json:"allowed"`
 }
 
 // StreamLine is one line of the team stream.

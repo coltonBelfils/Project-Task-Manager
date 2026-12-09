@@ -1116,3 +1116,13 @@ func (s *Store) ResumeWaking(ctx context.Context, name string) error {
 		return err
 	})
 }
+
+// TeamHead returns a number that changes when any team message is added. It is cheap enough
+// to check several times a second.
+func (s *Store) TeamHead(ctx context.Context) (int64, error) {
+	var head int64
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM team_messages`).Scan(&head)
+	})
+	return head, err
+}

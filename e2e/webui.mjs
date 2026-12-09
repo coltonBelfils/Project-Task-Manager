@@ -24,6 +24,15 @@ const cli = (...args) => {
   return out.data;
 };
 
+// Calls one MCP tool on the same database. mcp returns its result, mcpText everything the agent reads.
+const mcpText = async (name, args) => {
+  const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const { result } = JSON.parse(execFileSync(PTM, ['mcp'], { env, cwd: dir, encoding: 'utf8', input: `${input}\n` }));
+  if (result.isError) throw new Error(result.content[0].text);
+  return result.content.map((c) => c.text).join('\n');
+};
+const mcp = async (name, args) => JSON.parse((await mcpText(name, args)).split('\n[ptm message')[0]);
+
 const children = [];
 // Starts a process and resolves with the first match of pattern in its output.
 function start(cmd, args, pattern) {
@@ -278,6 +287,33 @@ const tests = {
     await page.until(`${text('#inspector-body')}.includes('AA-4 was completed: API will change')`);
     await page.click('#inspector-body [title="Remove rule"]');
     await page.until(`!${text('#inspector-body')}.includes('Stale when AA-4')`);
+  },
+
+  async 'shows the agent team, and sends messages as the user'() {
+    const { name } = await mcp('ptm_team', { action: 'join', project: 'AA' }).then((r) => ({ name: r.agent }));
+    const key = cli('add', 'Team task', '-p', 'AA', '--files', 'src/a.go').key;
+    await mcp('ptm_start', { task: key, agent: name });
+    await mcp('ptm_team', { action: 'send', agent: name, message: 'Renaming <b>StartTask</b>' });
+    await page.click(tab('team'));
+    await page.until(`${text('.team-agent')}?.includes(${JSON.stringify(name)}) && ${text('.team-agent')}.includes('Team task')`);
+    assert.ok(await page.eval(`${text('.team-log')}.includes('Renaming <b>StartTask</b>')`));
+    // A half-typed message survives an update from an agent.
+    await page.fill(draft('team:AA'), 'Hold on');
+    await mcp('ptm_team', { action: 'send', agent: name, message: 'Second' });
+    await page.until(`${text('.team-log')}.includes('Second')`);
+    assert.equal(await page.eval(`document.querySelector('${draft('team:AA')}').value`), 'Hold on');
+    await page.key('Enter');
+    await page.until(`${text('.team-log .from-user')}?.includes('Hold on')`);
+    assert.equal(await page.eval(`document.querySelector('${draft('team:AA')}').value`), '');
+    await page.eval(`document.querySelector('[aria-label^="Git workflow"]').click()`);
+    await page.until(`document.querySelector('[aria-label^="Git workflow"]').checked`);
+    const got = await mcpText('ptm_next', { project: 'AA', agent: name });
+    assert.ok(got.includes('git_flow') && got.includes('from the user, on the ptm team page') && got.includes('Hold on'));
+    if (process.env.TEAM_SCREENSHOT) {
+      const { data } = await page.send('Page.captureScreenshot');
+      (await import('node:fs')).writeFileSync(process.env.TEAM_SCREENSHOT, Buffer.from(data, 'base64'));
+    }
+    cli('cancel', key);
   },
 
   async 'draws the graph, with cancelled tasks distinct'() {

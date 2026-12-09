@@ -7,6 +7,7 @@ import { renderInboxView } from './inbox.js';
 import { renderStaleView } from './stale.js';
 import { renderGraphView } from './graph.js';
 import { renderFeedbackView } from './feedback.js';
+import { renderTeamView } from './team.js';
 import { swapKeepingDrafts } from './drafts.js';
 import { openInspector, closeInspector } from './inspector.js';
 import {
@@ -177,6 +178,10 @@ async function renderMain() {
       case 'graph':
         titleEl.textContent = 'Dependency Graph';
         await renderGraphView(container, state, cb);
+        break;
+      case 'team':
+        titleEl.textContent = 'Agent Team';
+        await renderTeamView(container, state, cb);
         break;
       case 'feedback':
         titleEl.textContent = 'Agent Feedback';

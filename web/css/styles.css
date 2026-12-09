@@ -464,3 +464,21 @@ dialog::backdrop {
 
 .form-error { color: var(--danger-color); margin: 0; }
 .form-error:empty { display: none; }
+
+/* Agent team */
+.team { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.4fr); gap: 20px; align-items: start; }
+@media (max-width: 1000px) { .team { grid-template-columns: minmax(0, 1fr); } }
+.team h3 { margin: 14px 0 8px; font-size: 14px; }
+.team section > h3:first-child { margin-top: 0; }
+.team-agent { margin-bottom: 10px; }
+.team-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.team-files, .team-body { overflow-wrap: anywhere; }
+.team-dot { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--wip-color); }
+.team-dot.busy { background: var(--wip-color); }
+.team-dot.interrupted, .team-dot.stale { border-color: var(--user-color); }
+.team-toggle { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 13px; }
+.team-log { display: flex; flex-direction: column-reverse; gap: 10px; height: 60vh; overflow-y: auto; margin-bottom: 10px; }
+.team-msg { border-left: 3px solid var(--border, #ccc); padding-left: 10px; font-size: 13px; }
+.team-msg.from-user { border-left-color: var(--user-color); }
+.team-msg.from-agent { border-left-color: var(--wip-color); }
+.team-body { white-space: pre-wrap; }

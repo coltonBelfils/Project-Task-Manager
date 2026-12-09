@@ -78,6 +78,16 @@ func TestEveryRoute(t *testing.T) {
 		{"GET /api/v1/search", "/api/v1/search?q=two", "", 200},
 		{"GET /api/v1/activity", "/api/v1/activity?project=RT", "", 200},
 
+		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/RT/team", "", 200},
+		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/NONE/team", "", 404},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/send", `{"message":"hello"}`, 200},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/settings", `{"wake_paused":true}`, 200},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/resume", `{"agent":"nobody"}`, 404},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/remove", `{"agent":"nobody"}`, 404},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/release-turn", `{"agent":"nobody"}`, 404},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/release-task", `{"task":"RT-999"}`, 404},
+		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/nope", `{}`, 404},
+
 		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
 		{"GET /api/v1/feedback", "", "", 200},
 		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},

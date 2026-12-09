@@ -89,6 +89,8 @@ export const api = {
   },
   triageFeedback: (id, body) => request('PATCH', `/api/v1/feedback/${encodeURIComponent(id)}`, body),
   promoteFeedback: (ids, project, title) => request('POST', '/api/v1/feedback/promote', { ids, project, title }),
+  getTeam: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/team`),
+  teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
   getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
 };
 

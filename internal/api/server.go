@@ -245,6 +245,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
+	// Agents working together in a project
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/team", s.handleGetTeam)
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/team/{action}", s.handleTeamAction)
+
 	// Agent feedback about ptm (separate database)
 	s.mux.HandleFunc("GET /api/v1/feedback", s.handleListFeedback)
 	s.mux.HandleFunc("POST /api/v1/feedback", s.handleAddFeedback)

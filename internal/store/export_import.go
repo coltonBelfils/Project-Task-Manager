@@ -459,6 +459,17 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			}
 		}
 
+		// Backfill unnamed claims for imported in_progress leaf tasks.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO task_claims(task_id, agent_id, holder, claimed_at)
+			SELECT t.id, NULL, 'unnamed', t.updated_at
+			FROM tasks t
+			WHERE t.project_id = ? AND t.status = 'in_progress'
+			  AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status != 'cancelled')
+		`, projID); err != nil {
+			return err
+		}
+
 		// Dependencies.
 		for _, d := range exp.Dependencies {
 			tid, ok := keyToID[strings.ToUpper(d.Task)]

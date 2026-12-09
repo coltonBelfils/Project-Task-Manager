@@ -158,12 +158,28 @@ func TestCompleteReportsPossiblyStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]bool{}
-	for _, r := range res.PossiblyStale {
-		got[r.Key] = true
+	if len(res.PossiblyStale) != 1 || res.PossiblyStale[0].Key != overlap.Key {
+		t.Fatalf("possibly_stale = %+v, want only %s", res.PossiblyStale, overlap.Key)
 	}
-	if len(got) != 2 || !got[overlap.Key] || !got[dir.Key] {
-		t.Fatalf("possibly_stale = %+v", res.PossiblyStale)
+	if len(res.PossiblyStaleDirs) != 1 || res.PossiblyStaleDirs[0].Key != dir.Key {
+		t.Fatalf("possibly_stale_dirs = %+v, want only %s", res.PossiblyStaleDirs, dir.Key)
+	}
+
+	// Many broad directory-prefix tasks must not crowd out an exact-file match.
+	for range 15 {
+		add(t, s, ctx, CreateTaskInput{Title: "Broad tests task", FileRefs: []string{"tests/"}})
+	}
+	exactLater := add(t, s, ctx, CreateTaskInput{Title: "Exact foo test", FileRefs: []string{"tests/foo_test.go"}})
+	doneTest := add(t, s, ctx, CreateTaskInput{Title: "Update foo test", FileRefs: []string{"tests/foo_test.go"}})
+	res2, err := s.CompleteTask(ctx, "", doneTest.Key, "done", false, false, false, agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.PossiblyStale) != 1 || res2.PossiblyStale[0].Key != exactLater.Key {
+		t.Fatalf("exact match crowded out: possibly_stale = %+v", res2.PossiblyStale)
+	}
+	if len(res2.PossiblyStaleDirs) != 5 {
+		t.Fatalf("possibly_stale_dirs len = %d, want 5", len(res2.PossiblyStaleDirs))
 	}
 }
 

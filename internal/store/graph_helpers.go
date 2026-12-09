@@ -139,6 +139,19 @@ func computeEffectiveStatesTx(ctx context.Context, tx *Tx, tasks []model.Task) e
 		t.ChildrenDone = done
 		t.ChildrenOpen = open
 		t.IsLeaf = total == 0
+		if t.Status == model.StatusInProgress {
+			if !t.IsLeaf {
+				t.ClaimedBy = ""
+				t.ClaimedLastActive = ""
+			} else {
+				if t.ClaimedBy == "" {
+					t.ClaimedBy = "unnamed"
+				}
+				if t.ClaimedLastActive == "" {
+					t.ClaimedLastActive = t.UpdatedAt
+				}
+			}
+		}
 
 		// Collect blocking dependencies from self + ancestors, plus any externally blocked ancestor.
 		var blockers []model.TaskRef

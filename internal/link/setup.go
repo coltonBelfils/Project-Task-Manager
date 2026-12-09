@@ -145,7 +145,7 @@ func hookFiles(home string) []hookFile {
 
 // Event name -> tool matcher ("" for none) of the hooks Claude Code and Codex run.
 var (
-	claudeEvents = map[string]string{"SessionStart": "", "UserPromptSubmit": "", "PreToolUse": "Edit|Write|MultiEdit|NotebookEdit", "PostToolUse": "", "Stop": ""}
+	claudeEvents = map[string]string{"SessionStart": "", "UserPromptSubmit": "", "PreToolUse": "Edit|Write|MultiEdit|NotebookEdit", "PostToolUse": "", "Stop": "", "StopFailure": ""}
 	codexEvents  = map[string]string{"SessionStart": "", "UserPromptSubmit": "", "PreToolUse": "apply_patch|Edit|Write", "PostToolUse": "", "Stop": "", "Interrupt": ""}
 )
 

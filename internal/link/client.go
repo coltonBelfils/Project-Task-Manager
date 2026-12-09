@@ -6,10 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
@@ -44,8 +44,13 @@ func (c Client) request(ctx context.Context, method, path string, body []byte) (
 	if json.NewDecoder(resp.Body).Decode(&e) == nil && e.Error != nil {
 		return nil, e.Error
 	}
-	return nil, fmt.Errorf("the ptm server answered %s", resp.Status)
+	return nil, statusError(resp.Status)
 }
+
+// statusError is an HTTP answer from the server that carried no ptm error.
+type statusError string
+
+func (e statusError) Error() string { return "the ptm server answered " + string(e) }
 
 func (c Client) call(ctx context.Context, path string, timeout time.Duration, in, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -70,7 +75,8 @@ func (c Client) stream(ctx context.Context, machine string, handle func(model.St
 	defer cancel(nil)
 	dead := time.AfterFunc(45*time.Second, func() { cancel(errors.New("no data for 45 seconds")) })
 	defer dead.Stop()
-	q := url.Values{"machine": {machine}, "addr": localAddrs()}
+	// os and arch tell the server which build to offer (see Updater).
+	q := url.Values{"machine": {machine}, "addr": localAddrs(), "os": {runtime.GOOS}, "arch": {runtime.GOARCH}}
 	resp, err := c.request(ctx, "GET", "/v1/team/stream?"+q.Encode(), nil)
 	if err != nil {
 		return err

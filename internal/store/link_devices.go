@@ -5,11 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"time"
 )
-
-// linkNoticeEvery is how often agents on a computer without ptm-link hear about it.
-const linkNoticeEvery = 24 * time.Hour
 
 // maxLinkAddrs caps the addresses one ptm-link connection may report.
 const maxLinkAddrs = 16
@@ -33,28 +29,22 @@ func (s *Store) LinkSeen(ctx context.Context, addrs []string) error {
 	})
 }
 
-// TakeLinkNotice reports whether an agent calling from addr should hear about ptm-link now:
-// never once ptm-link has connected from there or the user declined it, and at most once a
-// day otherwise. A true answer counts as telling them.
-func (s *Store) TakeLinkNotice(ctx context.Context, addr string) (bool, error) {
+// LinkNoticeDue reports whether agents calling from addr should hear about ptm-link: until it
+// has connected from there, or the user declined it there.
+func (s *Store) LinkNoticeDue(ctx context.Context, addr string) (bool, error) {
 	if addr = strings.TrimSpace(addr); addr == "" {
 		return false, nil
 	}
 	show := false
 	err := s.withTx(ctx, func(tx *Tx) error {
-		var linked, noticed, declined sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT linked_at, noticed_at, declined_at FROM link_devices WHERE owner_id = ? AND addr = ?`,
-			tx.userID, addr).Scan(&linked, &noticed, &declined)
+		var linked, declined sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT linked_at, declined_at FROM link_devices WHERE owner_id = ? AND addr = ?`,
+			tx.userID, addr).Scan(&linked, &declined)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if linked.Valid || declined.Valid || (noticed.Valid && !olderThan(noticed.String, linkNoticeEvery)) {
-			return nil
-		}
-		show = true
-		_, err = tx.ExecContext(ctx, `INSERT INTO link_devices(owner_id, addr, noticed_at) VALUES (?, ?, ?)
-			ON CONFLICT(owner_id, addr) DO UPDATE SET noticed_at = excluded.noticed_at`, tx.userID, addr, nowUTC())
-		return err
+		show = !linked.Valid && !declined.Valid
+		return nil
 	})
 	return show, err
 }
@@ -73,4 +63,17 @@ func (s *Store) DeclineLink(ctx context.Context, addr string, declined bool) err
 			ON CONFLICT(owner_id, addr) DO UPDATE SET declined_at = excluded.declined_at`, tx.userID, addr, at)
 		return err
 	})
+}
+
+// LinkSeenAt is when ptm-link last connected from addr, or "" if it never has.
+func (s *Store) LinkSeenAt(ctx context.Context, addr string) (string, error) {
+	var at sql.NullString
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT linked_at FROM link_devices WHERE owner_id = ? AND addr = ?`, tx.userID, strings.TrimSpace(addr)).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return at.String, err
 }

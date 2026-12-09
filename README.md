@@ -23,10 +23,11 @@
 - **Agent feedback about ptm itself**: agents call `ptm_feedback {category, summary, tool, suggestion}` when ptm cost them extra calls, confused them, or lacked something. ptm also asks after repeated argument errors on one tool and once near the end of a session. Entries go to a separate SQLite file (`ptm-feedback.db` beside the main database, or `$PTM_FEEDBACK_DB`), never to your projects. Each entry carries the client name and the shape of its recent calls (tool, error code, timing, reply size; never arguments). Identical reports within 24 hours are merged, and limits apply (10 per session, 50 per user per day). Triage with `ptm feedback list|show|set-status|promote`, or in the Web UI's Agent Feedback view. `promote` turns entries into a task, and finishing that task closes them.
 - **Several agents at once**: agents in one project have names, real task claims, and messages (`ptm_team`).
   - `ptm_start` refuses a task another agent holds and lists agents working in the same files.
-  - Messages arrive with ptm replies. With [`ptm-link`](#ptm-link-team-messages-on-your-machine) they also arrive between an agent's steps, and wake idle agents.
+  - An agent that started a task it should not finish now hands it back with `ptm_update {task, action: "release", reason}` (`ptm release <id> --agent NAME`): it returns to `todo`, unclaimed.
+  - Messages arrive with ptm replies. With [`ptm-link`](#ptm-link-team-messages-on-your-machine) they also arrive between an agent's steps, wake idle agents, and surface provider token/rate-limit interruptions (`rate_limited` with best-effort `resume_at`) so peers know why an agent stopped and wakes pause until reset.
   - The Web UI's Agent Team page shows who is doing what, every message, and whose turn it is to merge. You can write to agents there, pause waking, and release tasks.
-  - An optional per-project git workflow gives each agent its own worktree and branch, and one merge turn at a time.
-- **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked. Decisions should be atomic, one question each: `ptm_ask`/`ptm_add` warn when one looks bundled, and a decision split into sub-decisions resolves itself once the user has answered every part.
+  - A per-project git workflow (on by default, with an opt-out toggle) gives each agent its own worktree and branch, and one merge turn at a time.
+- **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked. If the user later changes their answer, the same call appends a dated amendment (the original stays) and flags every open task that depends on the decision `needs_update`. Decisions should be atomic, one question each: `ptm_ask`/`ptm_add` warn when one looks bundled, and a decision split into sub-decisions resolves itself once the user has answered every part.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`) and `priority` (`0`–`3`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish. Finished epics can be rolled up (`ptm rollup <id>` / `ptm_update {action: "rollup"}`) to summarize subtasks into the epic's resolution and hide leaves from default listings (`--include-rolled-up` / `include_rolled_up: true`).
@@ -44,6 +45,7 @@
 ```sh
 make build       # Builds ./bin/ptm
 make install     # Installs to ~/.local/bin/ptm
+make deploy      # On the server: vet, test, install ptm and ptm-link, publish ptm-link builds, restart services
 ```
 
 ## MCP Server Setup (Recommended for Agents)
@@ -102,7 +104,9 @@ ptm-link status
 ptm-link uninstall                                  # stops it and removes its hooks
 ```
 
-Run it again to update. The hooks belong to the user, not to a repository, so they work in every repository and worktree. Each finds its project from the `project: "KEY"` in AGENTS.md, or from the project's registered path. Agents on a computer that has never run `ptm-link` are told the command in `ptm_next`, at most once a day. They stop once it connects, or when the user declines it there.
+It keeps itself up to date: when it connects, and whenever the server publishes a new build (`make publish-link`), the server offers the build for its system with a SHA-256 hash. If that differs from the running program, `ptm-link` downloads it from the same server, checks the hash, replaces itself, refreshes its hooks and restarts in place. `ptm-link status` shows its build. To keep a computer on its own build (a development build, say), create `~/.config/ptm/link-no-update` or set `$PTM_LINK_NO_UPDATE`. A `ptm-link` from before self-update cannot do this: agents on that computer are told, ahead of every `ptm_next`, to rerun the install command once.
+
+The hooks belong to the user, not to a repository, so they work in every repository and worktree. Each finds its project from the `project: "KEY"` in AGENTS.md, or from the project's registered path. Agents on a computer that has never run `ptm-link` are told the command ahead of every `ptm_next` reply (and the `ptm prime` session summary), and in the MCP server instructions, until it connects from there or the user declines it there.
 
 The server hands out the programs in `link/` next to its database. `make publish-link` builds them for Linux and macOS (arm64 and amd64) and copies them there. Without them there is no installer and no notice.
 

@@ -37,6 +37,9 @@ const usage = `ptm-link carries ptm team messages to the AI agents on this machi
 The server address comes from --server, $PTM_LINK_SERVER or ~/.config/ptm/prime-remote.
 The API token comes from $PTM_REMOTE_TOKEN or ~/.config/ptm/token. It must belong to the ptm
 user who owns the projects.
+
+It updates itself when the server has a newer build. To stop that on this computer, create
+~/.config/ptm/link-no-update or set $PTM_LINK_NO_UPDATE.
 `
 
 func main() {
@@ -137,7 +140,34 @@ func run(args []string) error {
 		defer stop()
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
 			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf}}
-		return d.Run(ctx, socketPath())
+		updated := false
+		if exe, why := updatable(); why != "" {
+			log.Printf("not updating itself: %s", why)
+		} else {
+			d.Update = &link.Updater{Exe: exe, Logf: log.Printf, Refresh: refreshHooks,
+				Done: func() { updated = true; stop() }}
+			log.Printf("build %.12s; updates itself from the server", d.Update.Build())
+		}
+		if err := d.Run(ctx, socketPath()); err != nil || !updated {
+			return err
+		}
+		// Start the new program in this process, so a service manager sees no exit.
+		return syscall.Exec(d.Update.Exe, append([]string{d.Update.Exe}, args...), os.Environ())
+	case "hooks":
+		// The new program sets up its hooks after an update.
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		_, err = link.InstallHooks(home, exe)
+		return err
 	case "uninstall":
 		return uninstall()
 	case "help", "-h", "--help":
@@ -372,4 +402,38 @@ func askToken() (string, error) {
 		err = errors.New("no token entered")
 	}
 	return "", err
+}
+
+// updatable returns the program to replace when the server offers a new build, or why
+// ptm-link must not update itself.
+func updatable() (exe, why string) {
+	if os.Getenv("PTM_LINK_NO_UPDATE") != "" {
+		return "", "$PTM_LINK_NO_UPDATE is set"
+	}
+	home, _ := os.UserHomeDir()
+	if _, err := os.Stat(filepath.Join(home, ".config", "ptm", "link-no-update")); err == nil {
+		return "", "~/.config/ptm/link-no-update exists"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err.Error()
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	if strings.HasPrefix(exe, filepath.Clean(os.TempDir())+string(filepath.Separator)) {
+		return "", "it runs from a temporary directory (go run)"
+	}
+	return exe, ""
+}
+
+// refreshHooks lets the new program set up its own hooks, which may differ from the old one's.
+func refreshHooks(ctx context.Context, exe string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, exe, "hooks").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

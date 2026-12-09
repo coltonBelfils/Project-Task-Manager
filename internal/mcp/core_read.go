@@ -127,12 +127,13 @@ func (s *Server) registerCoreReadTools() {
 			"(blocking_user first), stale tasks to refresh, work in progress, blocked tasks due for review, and the top ready tasks. " +
 			"section:\"user\" returns the full user queue sorted by how much work each item unblocks.",
 		InputSchema: objSchema(map[string]any{
-			"project":      projectProp(),
-			"cwd":          cwdProp(),
-			"all_projects": allProjectsProp(),
-			"section":      strProp("Optional: \"user\" for the full queue of user decisions/tasks.", "user"),
-			"limit":        intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
-			"compact":      boolProp("Compact tasks (default true). Pass false for full tasks."),
+			"project":       projectProp(),
+			"cwd":           cwdProp(),
+			"all_projects":  allProjectsProp(),
+			"section":       strProp("Optional: \"user\" for the full queue of user decisions/tasks.", "user"),
+			"limit":         intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
+			"compact":       boolProp("Compact tasks (default true; omits user-task descriptions — use ptm_show, section:\"user\", or compact:false for full options)."),
+			"include_notes": boolProp("Include pinned project notes (default true). Pass false once you have read them in this session."),
 		}),
 		Annotations: roHints(),
 	}
@@ -147,6 +148,9 @@ func (s *Server) registerCoreReadTools() {
 		next, err := s.forward(ctx, "ptm_next", m, "project", "cwd", "all_projects", "limit", "compact")
 		if err != nil {
 			return nil, err
+		}
+		if _, ok := m["include_notes"]; ok && !rawBool(m, "include_notes") {
+			next = stripNextNotes(next)
 		}
 		if !rawBool(m, "all_projects") {
 			if project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd")); project != "" {
@@ -170,11 +174,12 @@ func (s *Server) registerCoreReadTools() {
 			"detail:\"full\" adds everything needed to work on it: ancestors, inherited dependencies with the resolutions of finished prerequisites, " +
 			"relevant project notes, and why it is blocked (when it is). deps:\"up\"|\"down\" adds the dependency tree.",
 		InputSchema: objSchema(map[string]any{
-			"task":    strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
-			"detail":  strProp("brief (default) or full.", "brief", "full"),
-			"deps":    strProp("Optional dependency tree: up (prerequisites) or down (dependents).", "up", "down"),
-			"project": projectProp(),
-			"cwd":     cwdProp(),
+			"task":          strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
+			"detail":        strProp("brief (default) or full.", "brief", "full"),
+			"deps":          strProp("Optional dependency tree: up (prerequisites) or down (dependents).", "up", "down"),
+			"include_notes": boolProp("On detail:\"full\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles."),
+			"project":       projectProp(),
+			"cwd":           cwdProp(),
 		}, "task"),
 		Annotations: roHints(),
 	}
@@ -184,6 +189,10 @@ func (s *Server) registerCoreReadTools() {
 			return nil, err
 		}
 		detail := rawString(m, "detail")
+		includeNotes := true
+		if _, ok := m["include_notes"]; ok {
+			includeNotes = rawBool(m, "include_notes")
+		}
 		var out map[string]any
 		if detail == "full" {
 			dossier, err := s.forward(ctx, "ptm_context", m, "task", "project", "cwd")
@@ -192,6 +201,7 @@ func (s *Server) registerCoreReadTools() {
 			}
 			out = map[string]any{"context": dossier}
 			if d, ok := dossier.(model.ContextDossier); ok {
+				out["context"] = shapeContext(d, includeNotes)
 				switch d.Task.EffectiveState {
 				case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
 				default:

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -125,8 +126,332 @@ func TestTeamFilesAndMergeTurn(t *testing.T) {
 		t.Fatalf("next in line was not told: %s", got)
 	}
 	expectToolAppError(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings"}, model.ErrCodeValidation)
+	// git_flow is on by default in ptm_next, ptm_team join, and ptm_start.
+	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); !strings.Contains(got, "git_flow") || !strings.Contains(got, "initializing git") {
+		t.Fatalf("next lacks default git_flow guidance: %s", got)
+	}
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "join"}); !strings.Contains(got, `"git_flow":true`) || !strings.Contains(got, "git_flow_note") {
+		t.Fatalf("join lacks default git_flow guidance: %s", got)
+	}
+	tk := addTask(t, srv, map[string]any{"title": "Work in worktree"})
+	if got := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": tk.Key, "agent": a}); !strings.Contains(got, "git_flow") || !strings.Contains(got, "initializing git") {
+		t.Fatalf("start lacks default git_flow guidance: %s", got)
+	}
+	// Turning git_flow off removes git_flow guidance from ptm_next and ptm_start.
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "git_flow": false}, nil)
+	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); strings.Contains(got, `"git_flow"`) {
+		t.Fatalf("next still has git_flow after opt-out: %s", got)
+	}
+	tk2 := addTask(t, srv, map[string]any{"title": "Work without git_flow"})
+	if got := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": tk2.Key, "agent": b}); strings.Contains(got, `"git_flow"`) {
+		t.Fatalf("start still has git_flow after opt-out: %s", got)
+	}
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "git_flow": true}, nil)
 	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); !strings.Contains(got, "git_flow") {
-		t.Fatalf("next lacks git_flow: %s", got)
+		t.Fatalf("next lacks git_flow after re-enabling: %s", got)
+	}
+}
+
+func TestStartWithoutAgentJoins(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	one := addTask(t, srv, map[string]any{"title": "One"})
+	two := addTask(t, srv, map[string]any{"title": "Two"})
+	var r struct {
+		Agent string `json:"agent"`
+		Note  string `json:"agent_note"`
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": one.Key, "brief": true}, &r)
+	if r.Agent == "" || !strings.Contains(r.Note, r.Agent) {
+		t.Fatalf("start reply: %+v", r)
+	}
+	var status struct {
+		Agents  []teamMember      `json:"agents"`
+		Unnamed []model.AgentTask `json:"claimed_without_agent"`
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB"}, &status)
+	if len(status.Agents) != 1 || status.Agents[0].Name != r.Agent || len(status.Agents[0].Tasks) != 1 || len(status.Unnamed) != 0 {
+		t.Fatalf("status: %+v", status)
+	}
+
+	// A refused start leaves no agent behind; one that passes agent gets no new name.
+	expectToolAppError(t, srv, "ptm_start", map[string]any{"project": "FB", "task": one.Key}, model.ErrCodeConflict)
+	text := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": two.Key, "agent": r.Agent})
+	if strings.Contains(text, "agent_note") {
+		t.Fatalf("named start got a name: %s", text)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB"}, &status)
+	if len(status.Agents) != 1 {
+		t.Fatalf("agents after refused start: %+v", status.Agents)
+	}
+
+	// A claim made without any agent (the CLI, or an old client) shows in ptm_next.
+	three := addTask(t, srv, map[string]any{"title": "Three"})
+	if _, err := srv.store.StartTask(context.Background(), "FB", three.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	var next struct {
+		Team struct {
+			Unnamed []model.AgentTask `json:"claimed_without_agent"`
+			Note    string            `json:"unnamed_note"`
+		} `json:"team"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	if len(next.Team.Unnamed) != 1 || next.Team.Unnamed[0].Key != three.Key || !strings.Contains(next.Team.Note, "join") {
+		t.Fatalf("next team: %+v", next.Team)
+	}
+}
+
+func TestTeamPing(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	var r map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "ping"}, &r)
+	if !strings.HasPrefix(r["link"].(string), "unknown") || !strings.HasPrefix(r["hooks"].(string), "unknown") {
+		t.Fatalf("ping without agent or address: %+v", r)
+	}
+
+	a := join(t, srv)
+	srv.opts.ClientAddr = "100.64.0.1"
+	text := allText(t, srv, "ptm_team", map[string]any{"action": "ping", "agent": a})
+	if !strings.Contains(text, "not installed") || !strings.Contains(text, `"hooks":"none`) || strings.Contains(text, "[ptm message") {
+		t.Fatalf("ping without link: %s", text)
+	}
+	// The test message is held back from the ping reply and comes with the next one.
+	if got := allText(t, srv, "ptm_team", map[string]any{"action": "read", "agent": a}); !strings.Contains(got, "Ping:") {
+		t.Fatalf("test message did not come next: %s", got)
+	}
+
+	srv.opts.LinkState = func() (bool, bool) { return true, false }
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "ping", "agent": a}, &r)
+	if !strings.HasPrefix(r["link"].(string), "connected") {
+		t.Fatalf("ping with link: %+v", r)
+	}
+}
+
+func TestNextAndShowIncludeClaimHolder(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	a := join(t, srv)
+	named := addTask(t, srv, map[string]any{"title": "Named claim"})
+	unnamed := addTask(t, srv, map[string]any{"title": "Unnamed claim"})
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": named.Key, "agent": a, "brief": true}, nil)
+	if _, err := srv.store.StartTask(context.Background(), "FB", unnamed.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var next compactNext
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	seen := map[string]model.CompactTask{}
+	for _, tk := range next.InProgress {
+		seen[tk.Key] = tk
+	}
+	if seen[named.Key].ClaimedBy != a || seen[named.Key].ClaimedLastActive == "" {
+		t.Fatalf("expected named claim holder in ptm_next, got %+v", seen[named.Key])
+	}
+	if seen[unnamed.Key].ClaimedBy != "unnamed" || seen[unnamed.Key].ClaimedLastActive == "" {
+		t.Fatalf("expected unnamed claim holder in ptm_next, got %+v", seen[unnamed.Key])
+	}
+
+	var brief model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": named.Key}, &brief)
+	if brief.ClaimedBy != a || brief.ClaimedLastActive == "" {
+		t.Fatalf("expected claimed_by=%s in ptm_show brief, got %+v", a, brief.Task)
+	}
+	var full struct {
+		Context model.ContextDossier `json:"context"`
+	}
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": unnamed.Key, "detail": "full"}, &full)
+	if full.Context.Task.ClaimedBy != "unnamed" || full.Context.Task.ClaimedLastActive == "" {
+		t.Fatalf("expected claimed_by=unnamed in ptm_show full, got %+v", full.Context.Task)
+	}
+}
+
+func TestHooklessAndUnwakeableNotes(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	hookless := join(t, srv) // SessionKey == ""
+	peer := join(t, srv)
+
+	var sendResp, waitResp, mergeResp map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "send", "agent": hookless, "to": peer, "message": "ping?", "needs_reply": true}, &sendResp)
+	if note, _ := sendResp["note"].(string); !strings.Contains(note, "no ptm-link hooks") || !strings.Contains(note, "do not end your turn") {
+		t.Fatalf("hookless send note: %q", note)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "wait", "agent": hookless, "timeout_seconds": 1}, &waitResp)
+	if note, _ := waitResp["note"].(string); !strings.Contains(note, "cannot be woken") || !strings.Contains(note, `action: "read"`) {
+		t.Fatalf("hookless wait note: %q", note)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "merge_start", "agent": peer}, nil)
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "merge_start", "agent": hookless}, &mergeResp)
+	if note, _ := mergeResp["note"].(string); !strings.Contains(note, "cannot be woken") || !strings.Contains(note, `action: "read"`) {
+		t.Fatalf("hookless merge_start note: %q", note)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "merge_done", "agent": hookless, "gave_up": true}, nil)
+
+	// Hooked but unwakeable (no T3 thread and not antigravity).
+	hookedNoWake, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{Project: "FB", SessionKey: "claude:s1", Provider: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.LinkState = func() (bool, bool) { return true, false }
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "send", "agent": hookedNoWake.Name, "to": peer, "message": "status?", "needs_reply": true}, &sendResp)
+	if note, _ := sendResp["note"].(string); !strings.Contains(note, "cannot be woken after ending its turn") {
+		t.Fatalf("hooked unwakeable send note: %q", note)
+	}
+
+	// Hooked and wakeable (T3 thread + active link).
+	wakeable, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{Project: "FB", SessionKey: "t3:th1", Provider: "claude", Thread: "th1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "send", "agent": wakeable.Name, "to": peer, "message": "wakeable?", "needs_reply": true}, &sendResp)
+	if note, _ := sendResp["note"].(string); !strings.Contains(note, "wake you if you end your turn") {
+		t.Fatalf("wakeable send note: %q", note)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "wait", "agent": wakeable.Name, "timeout_seconds": 1}, &waitResp)
+	if note, _ := waitResp["note"].(string); !strings.Contains(note, "end your turn: a message that needs you will arrive later") {
+		t.Fatalf("wakeable wait note: %q", note)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "merge_start", "agent": wakeable.Name}, &mergeResp)
+	if note, _ := mergeResp["note"].(string); !strings.Contains(note, "end your turn or do other work meanwhile") {
+		t.Fatalf("wakeable merge_start note: %q", note)
+	}
+}
+
+func TestTeamStatusAndSendWakeDiagnostics(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	caller := join(t, srv)
+	hookless := join(t, srv)
+	wakeable, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th2", Provider: "claude", Machine: "mac", Thread: "th2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.ReportAgent(context.Background(), model.TeamEvent{Agent: wakeable.Name, State: model.AgentIdle}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.ReportAgent(context.Background(), model.TeamEvent{Agent: hookless, WakeError: "old error", Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+
+	// Send to hookless recipient surfaces recipient_can_wake=false, wake_note, wake_error.
+	var sendHookless map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "send", "agent": caller, "to": hookless, "message": "hello?", "needs_reply": true,
+	}, &sendHookless)
+	if sendHookless["recipient_can_wake"] != false || !strings.Contains(sendHookless["recipient_wake_note"].(string), "no session hooks") ||
+		sendHookless["recipient_wake_error"] != "old error" || sendHookless["recipient_last_active"] == "" {
+		t.Fatalf("send hookless diagnostics: %+v", sendHookless)
+	}
+
+	// Send to connected wakeable recipient reports recipient_can_wake=true.
+	var sendWakeable map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "send", "agent": caller, "to": wakeable.Name, "message": "wake up?", "needs_reply": true,
+	}, &sendWakeable)
+	if sendWakeable["recipient_can_wake"] != true || sendWakeable["recipient_state"] != model.AgentIdle || sendWakeable["recipient_wake_note"] != nil {
+		t.Fatalf("send wakeable diagnostics: %+v", sendWakeable)
+	}
+
+	// Offline machine surfaces in both status and send.
+	srv.opts.MachineLinked = func(string) bool { return false }
+	var status struct {
+		Agents []teamMember `json:"agents"`
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB"}, &status)
+	byName := map[string]teamMember{}
+	for _, m := range status.Agents {
+		byName[m.Name] = m
+	}
+	w := byName[wakeable.Name]
+	if w.CanWake || !strings.Contains(w.WakeNote, "ptm-link is not connected on mac") || w.Unread != 1 || w.LastActiveAt == "" || w.LastActive == "" {
+		t.Fatalf("status diagnostics for offline machine: %+v", w)
+	}
+	h := byName[hookless]
+	if h.CanWake || h.WakeError != "old error" || h.Unread != 1 {
+		t.Fatalf("status diagnostics for hookless: %+v", h)
+	}
+}
+
+func TestRateLimitedAgentSurfacesInStatusNextAndSend(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	caller := join(t, srv)
+	limited, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th3", Provider: "claude", Machine: "mac", Thread: "th3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+
+	future := time.Now().UTC().Add(25 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+	if _, err := srv.store.ReportAgent(context.Background(), model.TeamEvent{
+		Agent:      limited.Name,
+		State:      model.AgentRateLimited,
+		StatusNote: "rate_limit (resets at " + future + ")",
+		ResumeAt:   future,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var status struct {
+		Agents []teamMember `json:"agents"`
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB"}, &status)
+	var m teamMember
+	for _, a := range status.Agents {
+		if a.Name == limited.Name {
+			m = a
+		}
+	}
+	if m.State != model.AgentRateLimited || m.CanWake || !strings.Contains(m.WakeNote, "rate limited until "+future) ||
+		m.StatusNote == "" || m.ResumeAt != future {
+		t.Fatalf("status for rate-limited member: %+v", m)
+	}
+
+	var next struct {
+		Team struct {
+			Agents []teamMember `json:"agents"`
+		} `json:"team"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	found := false
+	for _, a := range next.Team.Agents {
+		if a.Name == limited.Name {
+			found = true
+			if a.State != model.AgentRateLimited || a.CanWake || a.ResumeAt != future {
+				t.Fatalf("ptm_next team agent for rate-limited member: %+v", a)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("rate-limited agent missing from ptm_next")
+	}
+
+	var sendResp map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "send", "agent": caller, "to": limited.Name, "message": "whenever you're back", "needs_reply": true,
+	}, &sendResp)
+	if sendResp["recipient_state"] != model.AgentRateLimited || sendResp["recipient_can_wake"] != false ||
+		sendResp["recipient_resume_at"] != future || sendResp["recipient_status_note"] == "" ||
+		!strings.Contains(sendResp["recipient_wake_note"].(string), "rate limited") {
+		t.Fatalf("send diagnostics for rate-limited recipient: %+v", sendResp)
+	}
+
+	// Once resume_at has passed, can_wake returns true again.
+	past := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second).Format(time.RFC3339)
+	if _, err := srv.store.ReportAgent(context.Background(), model.TeamEvent{
+		Agent:      limited.Name,
+		State:      model.AgentRateLimited,
+		StatusNote: "rate_limit",
+		ResumeAt:   past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sendResp2 map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "send", "agent": caller, "to": limited.Name, "message": "ready now?", "needs_reply": true,
+	}, &sendResp2)
+	if sendResp2["recipient_can_wake"] != true || sendResp2["recipient_wake_note"] != nil {
+		t.Fatalf("expected can_wake=true after resume_at passed: %+v", sendResp2)
 	}
 }

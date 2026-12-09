@@ -368,3 +368,295 @@ func TestDiscoveredFromUsesTheCallersTask(t *testing.T) {
 		t.Fatalf("refs %+v", d.References)
 	}
 }
+
+func TestReleaseTaskHandsItBack(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "blue")
+	join(t, s, "green")
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Harder than it looked"})
+	release := func(name string) error {
+		_, err := s.ReleaseTask(WithAgent(ctx, name), "", tk.Key, "needs a design change", agent, "")
+		return err
+	}
+	if err := release("blue"); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("todo task: %v", err)
+	}
+	if err := start(s, "blue", tk.Key); err != nil {
+		t.Fatal(err)
+	}
+	if err := release("green"); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("another agent's task: %v", err)
+	}
+	if err := release(""); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("unnamed caller on a named claim: %v", err)
+	}
+	if err := release("blue"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetTask(ctx, "", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Task.Status != model.StatusTodo {
+		t.Fatalf("status after release: %s", got.Task.Status)
+	}
+	st, _ := s.TeamStatus(ctx, "RV")
+	for _, a := range st.Agents {
+		if len(a.Tasks) != 0 {
+			t.Fatalf("still claimed: %+v", a)
+		}
+	}
+	// Ready again: another agent may start it.
+	if err := start(s, "green", tk.Key); err != nil {
+		t.Fatalf("start after release: %v", err)
+	}
+	// The user may release any agent's task; an agent may not release the user's.
+	if _, err := s.ReleaseTask(ctx, "", tk.Key, "", model.OwnerUser, ""); err != nil {
+		t.Fatalf("user release: %v", err)
+	}
+	if _, err := s.StartTask(ctx, "", tk.Key, false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := release("blue"); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("user's task: %v", err)
+	}
+	// An unnamed agent releases its own unnamed claim.
+	other := add(t, s, ctx, CreateTaskInput{Title: "Two"})
+	if err := start(s, "", other.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReleaseTask(ctx, "", other.Key, "", agent, ""); err != nil {
+		t.Fatalf("unnamed release: %v", err)
+	}
+}
+
+func TestGitFlowDefaultsToTrueWithOptOut(t *testing.T) {
+	s, ctx := setupProject(t)
+	st, err := s.TeamStatus(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.GitFlow {
+		t.Fatal("expected GitFlow to default to true on a fresh project")
+	}
+	yes, no := true, false
+	if err := s.SetTeamSettings(ctx, "RV", &yes, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.TeamStatus(ctx, "RV")
+	if err != nil || !st.WakePaused || !st.GitFlow {
+		t.Fatalf("updating wake_paused should preserve git_flow=true: %+v err=%v", st, err)
+	}
+	if err := s.SetTeamSettings(ctx, "RV", nil, &no); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.TeamStatus(ctx, "RV")
+	if err != nil || st.GitFlow || !st.WakePaused {
+		t.Fatalf("opt-out should disable git_flow while preserving wake_paused: %+v err=%v", st, err)
+	}
+}
+
+func TestClaimlessInProgressVisibilityAndRecovery(t *testing.T) {
+	s, ctx := setupProject(t)
+	parent := add(t, s, ctx, CreateTaskInput{Title: "Epic", Kind: model.KindEpic})
+	leaf := add(t, s, ctx, CreateTaskInput{Title: "Legacy leaf", ParentRef: parent.Key})
+	// Simulate pre-010 in_progress state with no task_claims row on leaf or parent.
+	if _, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'in_progress' WHERE id IN (?, ?)`, parent.ID, leaf.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := s.TeamStatus(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Unnamed) != 1 || st.Unnamed[0].Key != leaf.Key {
+		t.Fatalf("expected only %s in Unnamed (not composite parent %s), got %+v", leaf.Key, parent.Key, st.Unnamed)
+	}
+
+	// StartTask treats a claimless in_progress leaf as held until take_over: true.
+	join(t, s, "blue")
+	if err := start(s, "blue", leaf.Key); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("expected conflict on claimless in_progress leaf, got %v", err)
+	}
+	if _, err := s.StartTask(WithTakeOver(WithAgent(ctx, "blue")), "", leaf.Key, false, agent, ""); err != nil {
+		t.Fatalf("take_over on claimless in_progress leaf: %v", err)
+	}
+
+	// ReleaseClaim also handles a claimless in_progress leaf.
+	leaf2 := add(t, s, ctx, CreateTaskInput{Title: "Legacy leaf 2"})
+	if _, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'in_progress' WHERE id = ?`, leaf2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseClaim(ctx, "RV", leaf2.Key); err != nil {
+		t.Fatalf("ReleaseClaim on claimless in_progress leaf: %v", err)
+	}
+	if d, err := s.GetTask(ctx, "RV", leaf2.Key); err != nil || d.Status != model.StatusTodo {
+		t.Fatalf("expected leaf2 back to todo, got %+v err=%v", d, err)
+	}
+
+	// Blocking then unblocking a started leaf preserves its unnamed claim in TeamStatus.
+	leaf3 := add(t, s, ctx, CreateTaskInput{Title: "Blocked started leaf"})
+	if _, err := s.StartTask(ctx, "RV", leaf3.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTask(ctx, "RV", leaf3.Key, "waiting", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UnblockTask(ctx, "RV", leaf3.Key, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.TeamStatus(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Unnamed) != 1 || st.Unnamed[0].Key != leaf3.Key {
+		t.Fatalf("expected unblocked started leaf %s in Unnamed, got %+v", leaf3.Key, st.Unnamed)
+	}
+}
+
+func TestUnreadAndWakeError(t *testing.T) {
+	s, ctx := setupProject(t)
+	a := join(t, s, "blue")
+	b := join(t, s, "green")
+
+	// Direct + broadcast unread messages count toward b.Unread (self-sent excluded).
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: a.Name, To: b.Name, Body: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: a.Name, Body: "broadcast"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.TeamStatus(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotB model.Agent
+	for _, ag := range st.Agents {
+		if ag.Name == b.Name {
+			gotB = ag
+		}
+	}
+	if gotB.Unread != 2 {
+		t.Fatalf("expected Unread=2 for %s, got %+v", b.Name, gotB)
+	}
+
+	// Quiet WakeError preserves last_active_at and records wake_error/wake_error_at.
+	prevActive := gotB.LastActiveAt
+	updated, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, WakeError: "t3 is unreachable", Quiet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.WakeError != "t3 is unreachable" || updated.WakeErrorAt == "" || updated.LastActiveAt != prevActive {
+		t.Fatalf("quiet WakeError update: %+v (prevActive=%s)", updated, prevActive)
+	}
+
+	// Non-quiet activity clears WakeError.
+	cleared, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentBusy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.WakeError != "" || cleared.WakeErrorAt != "" {
+		t.Fatalf("expected WakeError cleared on activity, got %+v", cleared)
+	}
+}
+
+func TestRateLimitedStateWakeAndAutoClear(t *testing.T) {
+	s, ctx := setupProject(t)
+	a := join(t, s, "blue")
+	b := join(t, s, "green")
+
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentRateLimited, ResumeAt: "not-a-time"}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("expected validation error for invalid resume_at, got %v", err)
+	}
+
+	future := time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339)
+	secretNote := "rate_limit with ptm_" + strings.Repeat("a", 32) + " sk-secretkey12345 AIzaSyDummyKeyValue12345678 Bearer supersecrettoken"
+	limited, err := s.ReportAgent(ctx, model.TeamEvent{
+		Agent:      b.Name,
+		State:      model.AgentRateLimited,
+		StatusNote: secretNote,
+		ResumeAt:   future,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limited.State != model.AgentRateLimited || limited.ResumeAt != future {
+		t.Fatalf("unexpected rate_limited state: %+v", limited)
+	}
+	if strings.Contains(limited.StatusNote, "aaaa") || strings.Contains(limited.StatusNote, "sk-secretkey") || strings.Contains(limited.StatusNote, "AIza") || strings.Contains(limited.StatusNote, "supersecrettoken") {
+		t.Fatalf("expected secrets redacted in StatusNote, got %q", limited.StatusNote)
+	}
+
+	// AllowWake blocks agent/ptm wakes while rate limited with empty or future resume_at, allows user.
+	if ok, err := s.AllowWake(ctx, b.Name, "agent"); err != nil || ok {
+		t.Fatalf("expected agent wake blocked during rate limit, ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.AllowWake(ctx, b.Name, "ptm"); err != nil || ok {
+		t.Fatalf("expected ptm wake blocked during rate limit, ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.AllowWake(ctx, b.Name, "user"); err != nil || !ok {
+		t.Fatalf("expected user wake allowed during rate limit, ok=%v err=%v", ok, err)
+	}
+
+	// ReadTo-only and Quiet reports while rate_limited preserve StatusNote and ResumeAt.
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: a.Name, To: b.Name, Body: "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, ReadTo: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetAgent(ctx, b.Name); err != nil || got.StatusNote == "" || got.ResumeAt != future || got.State != model.AgentRateLimited {
+		t.Fatalf("ReadTo report unexpectedly cleared rate limit: %+v err=%v", got, err)
+	}
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetAgent(ctx, b.Name); err != nil || got.StatusNote == "" || got.ResumeAt != future {
+		t.Fatalf("Quiet report unexpectedly cleared rate limit: %+v err=%v", got, err)
+	}
+
+	// heldError surfaces rate-limited info on a claimed task.
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Held while limited"})
+	if err := start(s, b.Name, tk.Key); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(s, a.Name, tk.Key); err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected conflict error noting rate limited holder, got %v", err)
+	}
+
+	// Once resume_at is in the past, AllowWake permits agent wakes again.
+	past := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentRateLimited, StatusNote: "rate_limit", ResumeAt: past}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AllowWake(ctx, b.Name, "agent"); err != nil || !ok {
+		t.Fatalf("expected agent wake allowed once resume_at elapsed, ok=%v err=%v", ok, err)
+	}
+
+	// Empty resume_at while rate_limited blocks wakes until cleared or resumed.
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentRateLimited, StatusNote: "rate_limit"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AllowWake(ctx, b.Name, "agent"); err != nil || ok {
+		t.Fatalf("expected agent wake blocked with empty resume_at, ok=%v err=%v", ok, err)
+	}
+	if err := s.ResumeWaking(ctx, b.Name); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := s.GetAgent(ctx, b.Name)
+	if err != nil || resumed.State != model.AgentIdle || resumed.StatusNote != "" || resumed.ResumeAt != "" {
+		t.Fatalf("expected ResumeWaking to reset rate_limited to idle, got %+v err=%v", resumed, err)
+	}
+
+	// Non-quiet activity clears rate_limited state, status_note, and resume_at.
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentRateLimited, StatusNote: "rate_limit", ResumeAt: future}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.ReportAgent(ctx, model.TeamEvent{Agent: b.Name, State: model.AgentBusy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.State != model.AgentBusy || active.StatusNote != "" || active.ResumeAt != "" {
+		t.Fatalf("expected busy transition to clear rate limit metadata, got %+v", active)
+	}
+}

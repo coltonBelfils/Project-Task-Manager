@@ -1,13 +1,19 @@
 package remote
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
+
+	"ptm/internal/model"
 )
 
 // The ptm-link installer. GET /link/install.sh returns a script that downloads ptm-link for the
@@ -149,4 +155,43 @@ func (a *App) serveLinkBinary(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, name, st.ModTime(), f)
+}
+
+// linkBuild is the published ptm-link program called file, with its hash. The hash is cached
+// until the file changes (make publish-link replaces it with a rename).
+func (a *App) linkBuild(file string) (model.LinkBuild, bool) {
+	if file == "" || a.cfg.LinkDir == "" || !linkBinary.MatchString(file) {
+		return model.LinkBuild{}, false
+	}
+	path := filepath.Join(a.cfg.LinkDir, file)
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return model.LinkBuild{}, false
+	}
+	a.buildsMu.Lock()
+	defer a.buildsMu.Unlock()
+	if c, ok := a.builds[file]; ok && c.size == st.Size() && c.mod.Equal(st.ModTime()) {
+		return model.LinkBuild{File: file, SHA256: c.sha}, true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return model.LinkBuild{}, false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return model.LinkBuild{}, false
+	}
+	if a.builds == nil {
+		a.builds = map[string]cachedBuild{}
+	}
+	c := cachedBuild{size: st.Size(), mod: st.ModTime(), sha: hex.EncodeToString(h.Sum(nil))}
+	a.builds[file] = c
+	return model.LinkBuild{File: file, SHA256: c.sha}, true
+}
+
+type cachedBuild struct {
+	size int64
+	mod  time.Time
+	sha  string
 }

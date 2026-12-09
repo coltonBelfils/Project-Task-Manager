@@ -74,6 +74,14 @@ type App struct {
 
 	feedbackMu sync.Mutex
 	feedback   *feedback.Store
+
+	// links counts the open ptm-link streams by user, computer address, and machine name.
+	linksMu      sync.Mutex
+	links        map[linkAddr]*linkCount
+	linkMachines map[linkMachine]int
+	// builds caches the hashes of the published ptm-link programs.
+	buildsMu sync.Mutex
+	builds   map[string]cachedBuild
 }
 
 // SplitList splits a comma- or whitespace-separated list, dropping empty entries.
@@ -328,10 +336,10 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore
 	opts.ClientAddr = clientAddr(r)
-	// ptm prime runs at session start and shows only its own summary, so it would hide the notice.
-	if !strings.HasPrefix(r.UserAgent(), "ptm-prime") {
-		opts.LinkInstall = a.installCommand(r)
-	}
+	addr := opts.ClientAddr
+	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }
+	opts.MachineLinked = func(machine string) bool { return a.machineLinked(user.ID, machine) }
+	opts.LinkInstall = a.installCommand(r)
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)

@@ -330,6 +330,12 @@ func fileRefPath(ref string) string {
 // refsOverlap reports whether two file-ref lists touch the same file, or one names a
 // directory that contains a file the other names.
 func refsOverlap(a, b []string) bool {
+	exact, dir := classifyRefsOverlap(a, b)
+	return exact || dir
+}
+
+// classifyRefsOverlap distinguishes exact file matches from directory-prefix matches.
+func classifyRefsOverlap(a, b []string) (exact, dir bool) {
 	for _, x := range a {
 		px := fileRefPath(x)
 		if px == "" || px == "." {
@@ -340,28 +346,33 @@ func refsOverlap(a, b []string) bool {
 			if py == "" || py == "." {
 				continue
 			}
-			if px == py || strings.HasPrefix(py, px+"/") || strings.HasPrefix(px, py+"/") {
-				return true
+			if px == py {
+				return true, false
+			}
+			if strings.HasPrefix(py, px+"/") || strings.HasPrefix(px, py+"/") {
+				dir = true
 			}
 		}
 	}
-	return false
+	return false, dir
 }
 
 // possiblyStaleTx lists open, not-yet-flagged tasks in t's project (other than t and its
-// ancestors and descendants) whose file_refs overlap t's. At most 10 are returned.
-func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) ([]model.TaskRef, error) {
+// ancestors and descendants) whose file_refs overlap t's. Exact-file matches (up to 10) are
+// separated from directory-prefix matches (up to 5) so broad directory refs cannot crowd out
+// exact file hits.
+func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []model.TaskRef, err error) {
 	if len(t.FileRefs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	skip := map[int64]bool{t.ID: true}
 	anc, err := ancestorIDsTx(ctx, tx, t.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	desc, err := getDescendantIDsTx(ctx, tx, t.ID, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, id := range append(anc, desc...) {
 		skip[id] = true
@@ -373,29 +384,32 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) ([]model.TaskRef
 		  AND needs_update = 0 AND file_refs != '[]'
 		ORDER BY task_num`, t.ProjectID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var out []model.TaskRef
 	for rows.Next() {
 		var r model.TaskRef
 		var refsJSON string
 		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &r.Status, &r.OwnerRole, &r.Kind, &r.Priority, &r.Difficulty, &refsJSON); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if skip[r.ID] {
 			continue
 		}
 		var refs []string
 		_ = json.Unmarshal([]byte(refsJSON), &refs)
-		if refsOverlap(t.FileRefs, refs) {
-			out = append(out, r)
-			if len(out) == 10 {
-				break
-			}
+		isExact, isDir := classifyRefsOverlap(t.FileRefs, refs)
+		switch {
+		case isExact && len(exact) < 10:
+			exact = append(exact, r)
+		case !isExact && isDir && len(dirs) < 5:
+			dirs = append(dirs, r)
+		}
+		if len(exact) == 10 && len(dirs) == 5 {
+			break
 		}
 	}
-	return out, rows.Err()
+	return exact, dirs, rows.Err()
 }
 
 // LogCompletedTask records work that was done without a planned task: it creates the task

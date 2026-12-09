@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 11 {
-		t.Fatalf("expected 11 migrations applied, got %d", count)
+	if count != 13 {
+		t.Fatalf("expected 13 migrations applied, got %d", count)
 	}
 }
 
@@ -617,5 +617,78 @@ func TestMigrationSkipsBackupForNewAndMemoryDBAndPrunesOld(t *testing.T) {
 		if _, err := os.Stat(fmt.Sprintf("%s.bak-v%d", base, removed)); !os.IsNotExist(err) {
 			t.Fatalf("expected old backup v%d to be pruned", removed)
 		}
+	}
+}
+
+func TestMigration013RebuildsAgentsSafely(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "m13.db")
+
+	rawConn, err := sql.Open("sqlite", buildDSN(dbPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 12); err != nil {
+		t.Fatalf("migrateTo(12): %v", err)
+	}
+	now := "2026-12-09T20:00:00Z"
+	if _, err := rawConn.Exec(`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'TM', 'tm', 'Team', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO tasks(id, project_id, task_num, key, title, status, created_at, updated_at) VALUES (1, 1, 1, 'TM-1', 'Work', 'in_progress', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO agents(id, owner_id, project_id, name, session_key, state, joined_at, last_active_at) VALUES (1, 1, 1, 'blue', 'claude:s1', 'busy', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO task_claims(task_id, agent_id, holder, claimed_at) VALUES (1, 1, 'blue', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO agent_files(agent_id, path, exclusive, created_at) VALUES (1, 'a.go', 1, ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO merge_turns(project_id, branch, agent_id, created_at) VALUES (1, 'main', 1, ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 13): %v", err)
+	}
+	defer conn.Close()
+
+	var fkViolations int
+	rows, err := conn.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		fkViolations++
+	}
+	_ = rows.Close()
+	if fkViolations != 0 {
+		t.Fatalf("expected 0 foreign key violations, got %d", fkViolations)
+	}
+
+	var claimAgentID int64
+	var fileCount, turnCount int
+	if err := conn.QueryRow(`SELECT agent_id FROM task_claims WHERE task_id = 1`).Scan(&claimAgentID); err != nil || claimAgentID != 1 {
+		t.Fatalf("task_claims broken after v13: agent_id=%d err=%v", claimAgentID, err)
+	}
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM agent_files WHERE agent_id = 1`).Scan(&fileCount); err != nil || fileCount != 1 {
+		t.Fatalf("agent_files count=%d err=%v", fileCount, err)
+	}
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM merge_turns WHERE agent_id = 1`).Scan(&turnCount); err != nil || turnCount != 1 {
+		t.Fatalf("merge_turns count=%d err=%v", turnCount, err)
+	}
+
+	if _, err := conn.Exec(`UPDATE agents SET state = 'rate_limited', status_note = 'rate_limit', resume_at = ? WHERE id = 1`, now); err != nil {
+		t.Fatalf("failed to set rate_limited after v13: %v", err)
 	}
 }

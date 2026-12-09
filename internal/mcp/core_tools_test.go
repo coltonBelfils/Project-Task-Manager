@@ -273,6 +273,46 @@ func TestUpdateCombinedIsAtomic(t *testing.T) {
 	}
 }
 
+func TestUpdateReleaseReturnsStartedTaskToTodo(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	a := addTask(t, srv, map[string]any{"project": "FB", "title": "Looked easy"})
+	expectToolAppError(t, srv, "ptm_update", map[string]any{"project": "FB", "task": a.Key, "action": "release"}, model.ErrCodeValidation)
+	var started struct {
+		Agent string `json:"agent"`
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": a.Key}, &started)
+	var r writeReply
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": a.Key, "action": "release", "reason": "needs a design change", "comment": "found X", "agent": started.Agent}, &r)
+	if r.Status != model.StatusTodo {
+		t.Fatalf("release: %+v", r)
+	}
+	var d model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": a.Key}, &d)
+	if d.Status != model.StatusTodo || len(d.Comments) != 1 {
+		t.Fatalf("after release: %+v comments=%d", d.Task, len(d.Comments))
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": a.Key}, nil)
+}
+
+func TestResolveAmendsAnsweredDecision(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	var ask writeReply
+	mustToolJSON(t, srv, "ptm_ask", map[string]any{"project": "FB", "question": "Ship it?", "context": "c"}, &ask)
+	dep := addTask(t, srv, map[string]any{"title": "Ship", "depends_on": []string{ask.Key}})
+	mustToolJSON(t, srv, "ptm_resolve", map[string]any{"project": "FB", "task": ask.Key, "resolution": "Yes", "by_user": true}, nil)
+	expectToolAppError(t, srv, "ptm_resolve", map[string]any{"project": "FB", "task": ask.Key, "resolution": "No"}, model.ErrCodeGuardrailUserTask)
+	var r writeReply
+	mustToolJSON(t, srv, "ptm_resolve", map[string]any{"project": "FB", "task": ask.Key, "resolution": "Yes, but Friday", "by_user": true}, &r)
+	if len(r.FlaggedStale) != 1 || r.FlaggedStale[0] != dep.Key {
+		t.Fatalf("flagged: %+v", r)
+	}
+	var d model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": ask.Key}, &d)
+	if !strings.HasPrefix(d.Resolution, "Yes\n\nAmended ") || !strings.HasSuffix(d.Resolution, "Yes, but Friday") {
+		t.Fatalf("resolution: %q", d.Resolution)
+	}
+}
+
 func TestUpdateActionsKeepUserGuardrails(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	var ask writeReply
@@ -425,4 +465,73 @@ func TestArchivedProjectRefusesWritesOverMCP(t *testing.T) {
 	expectToolAppError(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add", "title": "N"}, model.ErrCodeProjectArchived)
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "archived": false}, nil)
 	addTask(t, srv, map[string]any{"title": "After unarchive"})
+}
+
+func TestCompactUserItemsAndIncludeNotes(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "description": "secret-project-desc"}, nil)
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add", "title": "Pinned rule", "body": "pinned-body-text", "pinned": true}, nil)
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add", "title": "Lexer gotcha", "body": "lexer-body-text", "file_refs": []string{"lex/"}}, nil)
+
+	var ask writeReply
+	mustToolJSON(t, srv, "ptm_ask", map[string]any{"project": "FB", "question": "Which DB?", "context": "verbose-decision-context", "options": []string{"SQLite", "Postgres"}}, &ask)
+	for i := range 7 {
+		addTask(t, srv, map[string]any{"title": "Waiter " + string(rune('A'+i)), "depends_on": []string{ask.Key}})
+	}
+
+	// Default compact ptm_next omits user-task descriptions and caps waiting_tasks at 5.
+	compactRaw := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"})
+	if strings.Contains(compactRaw, "verbose-decision-context") {
+		t.Fatalf("compact ptm_next should omit user-task description: %s", compactRaw)
+	}
+	if !strings.Contains(compactRaw, "pinned-body-text") {
+		t.Fatalf("default ptm_next should include pinned notes: %s", compactRaw)
+	}
+	var next compactNext
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	if len(next.BlockingUser) != 1 || next.BlockingUser[0].WaitingCount != 7 || len(next.BlockingUser[0].WaitingTasks) != 5 {
+		t.Fatalf("expected waiting_count=7 and waiting_tasks capped at 5, got %+v", next.BlockingUser)
+	}
+
+	// ptm_next {include_notes: false} omits notes; compact:false and section:user retain description.
+	noNotesNext := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB", "include_notes": false})
+	if strings.Contains(noNotesNext, "pinned-body-text") {
+		t.Fatalf("ptm_next include_notes:false should omit notes: %s", noNotesNext)
+	}
+	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB", "compact": false}); !strings.Contains(got, "verbose-decision-context") {
+		t.Fatalf("ptm_next compact:false should include description: %s", got)
+	}
+	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB", "section": "user"}); !strings.Contains(got, "verbose-decision-context") {
+		t.Fatalf("ptm_next section:user should include description: %s", got)
+	}
+
+	// ptm_show detail:full trims project metadata and supports include_notes:false -> note_titles.
+	work := addTask(t, srv, map[string]any{"title": "Lexer fix", "file_refs": []string{"lex/scan.go"}})
+	showFullRaw := rawTool(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "full"})
+	if strings.Contains(showFullRaw, "secret-project-desc") || strings.Contains(showFullRaw, "root_path") {
+		t.Fatalf("ptm_show full should trim project metadata: %s", showFullRaw)
+	}
+	if !strings.Contains(showFullRaw, "pinned-body-text") || !strings.Contains(showFullRaw, "lexer-body-text") {
+		t.Fatalf("ptm_show full should include notes by default: %s", showFullRaw)
+	}
+
+	showNoNotesRaw := rawTool(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "full", "include_notes": false})
+	if strings.Contains(showNoNotesRaw, "pinned-body-text") || strings.Contains(showNoNotesRaw, "lexer-body-text") {
+		t.Fatalf("ptm_show include_notes:false should omit note bodies: %s", showNoNotesRaw)
+	}
+	var showNoNotes struct {
+		Context shapedContext `json:"context"`
+	}
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "full", "include_notes": false}, &showNoNotes)
+	if showNoNotes.Context.Project.Key != "FB" || len(showNoNotes.Context.NoteTitles) != 2 ||
+		!strings.Contains(strings.Join(showNoNotes.Context.NoteTitles, "\n"), "Pinned rule (pinned)") ||
+		!strings.Contains(strings.Join(showNoNotes.Context.NoteTitles, "\n"), "Lexer gotcha") {
+		t.Fatalf("unexpected shaped context without notes: %+v", showNoNotes.Context)
+	}
+
+	// ptm_start respects include_notes:false and trims context.project too.
+	startNoNotesRaw := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": work.Key, "include_notes": false})
+	if strings.Contains(startNoNotesRaw, "secret-project-desc") || strings.Contains(startNoNotesRaw, "pinned-body-text") || !strings.Contains(startNoNotesRaw, `"note_titles"`) {
+		t.Fatalf("ptm_start include_notes:false unexpected reply: %s", startNoNotesRaw)
+	}
 }

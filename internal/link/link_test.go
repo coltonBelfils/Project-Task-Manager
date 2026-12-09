@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -264,7 +265,8 @@ func TestMessagesReachBusyStoppingAndIdleAgents(t *testing.T) {
 	w.agy("two", "Stop", `,"terminationReason":"USER_CANCELED"`)
 	w.until("the server knows", func() bool {
 		ag, _ := w.st.ListAgents(context.Background(), "TM")
-		return len(ag) == 2 && ag[1].State == model.AgentInterrupted
+		// Joins run in the background, so either agent may have registered first.
+		return slices.ContainsFunc(ag, func(x model.Agent) bool { return x.Name == b && x.State == model.AgentInterrupted })
 	})
 	w.send(a, b, "agent calling", true)
 	time.Sleep(3 * wakeTick)
@@ -424,4 +426,136 @@ func TestHooksFindTheirProject(t *testing.T) {
 	if s := w.d.sessions["t3:t-wt"]; s.project != "TM" || s.root != wt {
 		t.Fatalf("session %+v", s)
 	}
+}
+
+func TestIntroFlagsStaleToolsAndOldInstructions(t *testing.T) {
+	root := t.TempDir()
+	d := &Daemon{}
+	intro := func() string {
+		s := &session{name: "blue", project: "TM", intro: true, root: root}
+		r, _ := d.introLocked(s)
+		return r.Text
+	}
+	if got := intro(); !strings.Contains(got, `agent: "blue"`) || !strings.Contains(got, "restart the session") || strings.Contains(got, "refresh") {
+		t.Fatalf("intro without AGENTS.md: %s", got)
+	}
+	old := "# Repo\n\n## Project Task Tracking (ptm)\n\nStart every session with `ptm_next`.\n"
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := intro(); !strings.Contains(got, "AGENTS.md has ptm instructions from before") || !strings.Contains(got, `ptm_guide {topic: "setup", project: "TM"}`) {
+		t.Fatalf("intro with old AGENTS.md: %s", got)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(old+"- read `ptm_guide {topic: \"team\"}`\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := intro(); strings.Contains(got, "refresh") {
+		t.Fatalf("intro with current AGENTS.md: %s", got)
+	}
+}
+
+func TestWakeErrorReportedAndCleared(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	w.agy("two", "PreInvocation", "")
+	a, b := w.name("one"), w.name("two")
+
+	w.t3.set(model.AgentIdle, nil)
+	w.agy("two", "Stop", "")
+	w.until("b is idle", func() bool {
+		ag, _ := w.st.ListAgents(context.Background(), "TM")
+		return slices.ContainsFunc(ag, func(x model.Agent) bool { return x.Name == b && x.State == model.AgentIdle })
+	})
+
+	// Failing connector reports wake_error without altering last_active_at.
+	w.t3.set("", errors.New("t3 connector offline"))
+	w.send(a, b, "need answer", true)
+	w.until("wake_error recorded", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), b)
+		return err == nil && strings.Contains(ag.WakeError, "t3 connector offline")
+	})
+
+	// Next real activity clears wake_error.
+	w.t3.set(model.AgentIdle, nil)
+	w.agy("two", "PreInvocation", "")
+	w.until("wake_error cleared", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), b)
+		return err == nil && ag.WakeError == ""
+	})
+}
+
+func TestRateLimitHookPausesWakeAndRecovers(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	w.agy("two", "PreInvocation", "")
+	a, b := w.name("one"), w.name("two")
+	w.t3.set(model.AgentIdle, nil)
+
+	// Claude StopFailure sets rate_limited, status_note, and future resume_at while pausing agent wakes.
+	future := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
+	stopReply := w.claude("one", "StopFailure", `,"error":"rate_limit","error_details":"Rate limit reached until `+future.Format(time.RFC3339)+`"`)
+	if stopReply != "{}\n" {
+		t.Fatalf("claude StopFailure reply = %q, want {}", stopReply)
+	}
+	w.until("a is rate_limited with resume_at", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), a)
+		return err == nil && ag.State == model.AgentRateLimited &&
+			strings.Contains(ag.StatusNote, "rate_limit") && ag.ResumeAt == future.Format(time.RFC3339)
+	})
+
+	w.send(b, a, "can you check this?", true)
+	time.Sleep(750 * time.Millisecond)
+	if strings.Contains(w.t3.got(), "one:") {
+		t.Fatalf("rate-limited agent should not be woken before resume_at: %s", w.t3.got())
+	}
+
+	// Antigravity MAX_TOKEN_BUDGET_EXCEEDED sets rate_limited and returns {"decision":""}.
+	agyReply := w.agy("two", "Stop", `,"terminationReason":"MAX_TOKEN_BUDGET_EXCEEDED"`)
+	if agyReply != "{\"decision\":\"\"}\n" {
+		t.Fatalf("antigravity token budget Stop reply = %q", agyReply)
+	}
+	w.until("b is rate_limited", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), b)
+		return err == nil && ag.State == model.AgentRateLimited && ag.StatusNote == "max_token_budget_exceeded"
+	})
+
+	// User ResumeWaking clears rate_limited on the server and ptm-link adopts idle without reverting.
+	if err := w.st.ResumeWaking(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	w.until("daemon adopts resumed state for b", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:two"]
+		return s != nil && s.state == model.AgentIdle
+	})
+
+	// Once resume_at passes, ptm-link wakes the waiting agent automatically.
+	soon := time.Now().UTC().Add(1200 * time.Millisecond).Truncate(time.Second)
+	if _, err := w.st.ReportAgent(context.Background(), model.TeamEvent{
+		Agent: a, State: model.AgentRateLimited, StatusNote: "rate_limit", ResumeAt: soon.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.d.mu.Lock()
+	if s := w.d.sessions["t3:one"]; s != nil {
+		s.resumeAt = soon
+		s.nextWake = soon
+	}
+	w.d.mu.Unlock()
+	w.until("a is woken after resume_at passes", func() bool {
+		return strings.Contains(w.t3.got(), "one:") && strings.Contains(w.t3.got(), "can you check this?")
+	})
+
+	// Real hook activity clears any rate_limited state, status_note, and resume_at.
+	w.claude("one", "StopFailure", `,"error":"rate_limit","error_details":"resets in 20 minutes"`)
+	w.until("a re-enters rate_limited", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), a)
+		return err == nil && ag.State == model.AgentRateLimited
+	})
+	w.claude("one", "UserPromptSubmit", "")
+	w.until("a clears rate_limited on hook activity", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), a)
+		return err == nil && ag.State == model.AgentBusy && ag.StatusNote == "" && ag.ResumeAt == ""
+	})
 }

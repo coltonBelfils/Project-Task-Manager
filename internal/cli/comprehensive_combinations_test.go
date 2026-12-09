@@ -454,6 +454,14 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 		return expectation{exitCode: exitCode, errCode: errCode}
 	}
 
+	// The user (or an agent passing --by-user) amends an answered for:user task; it stays done.
+	amendAnswer := func(actor string) expectation {
+		if actor != "user" {
+			return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
+		}
+		return okStatus(model.StatusDone)
+	}
+
 	commands := []cmdSpec{
 		{
 			name:  "start",
@@ -524,8 +532,10 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			build: func(k string) []string { return []string{"done", k, "--resolution", "ok"} },
 			check: func(s, actor string) expectation {
 				switch s {
-				case "agent_cancelled", "agent_done", "user_done":
+				case "agent_cancelled", "agent_done":
 					return fail(model.ExitValidation, model.ErrCodeValidation)
+				case "user_done":
+					return amendAnswer(actor)
 				case "user_todo_decision", "user_todo_stale":
 					if actor != "user" {
 						return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
@@ -551,9 +561,12 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 				return []string{"done", k, "--by-user", "--ack-stale", "--complete-children", "--resolution", "ok"}
 			},
 			check: func(s, _ string) expectation {
+				actor := "user" // --by-user
 				switch s {
-				case "agent_cancelled", "agent_done", "user_done":
+				case "agent_cancelled", "agent_done":
 					return fail(model.ExitValidation, model.ErrCodeValidation)
+				case "user_done":
+					return amendAnswer(actor)
 				case "agent_blocked_external", "agent_todo_dep_blocked", "agent_todo_inherited_dep_blocked":
 					return fail(model.ExitGuardrail, model.ErrCodeGuardrailBlocked)
 				default:
@@ -566,8 +579,10 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			build: func(k string) []string { return []string{"done", k, "--complete-children", "--resolution", "ok"} },
 			check: func(s, actor string) expectation {
 				switch s {
-				case "agent_cancelled", "agent_done", "user_done":
+				case "agent_cancelled", "agent_done":
 					return fail(model.ExitValidation, model.ErrCodeValidation)
+				case "user_done":
+					return amendAnswer(actor)
 				case "user_todo_decision", "user_todo_stale":
 					if actor != "user" {
 						return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
@@ -598,8 +613,10 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 			build: func(k string) []string { return []string{"resolve", k, "--resolution", "ok"} },
 			check: func(s, actor string) expectation {
 				switch s {
-				case "agent_cancelled", "agent_done", "user_done":
+				case "agent_cancelled", "agent_done":
 					return fail(model.ExitValidation, model.ErrCodeValidation)
+				case "user_done":
+					return amendAnswer(actor)
 				case "user_todo_decision", "user_todo_stale":
 					if actor != "user" {
 						return fail(model.ExitGuardrail, model.ErrCodeGuardrailUserTask)
@@ -625,9 +642,12 @@ func TestComprehensiveStateCommandMatrix(t *testing.T) {
 				return []string{"resolve", k, "--by-user", "--ack-stale", "--resolution", "ok"}
 			},
 			check: func(s, _ string) expectation {
+				actor := "user" // --by-user
 				switch s {
-				case "agent_cancelled", "agent_done", "user_done":
+				case "agent_cancelled", "agent_done":
 					return fail(model.ExitValidation, model.ErrCodeValidation)
+				case "user_done":
+					return amendAnswer(actor)
 				case "agent_blocked_external", "agent_todo_dep_blocked", "agent_todo_inherited_dep_blocked":
 					return fail(model.ExitGuardrail, model.ErrCodeGuardrailBlocked)
 				case "agent_composite_open_children", "agent_composite_with_user_child":
@@ -866,6 +886,7 @@ func TestComprehensiveMultiCommandPipelines(t *testing.T) {
 		env.mustJSON("start", parts[0].Key)
 		env.mustJSON("block", parts[0].Key, "--reason", "Waiting")
 		env.mustJSON("unblock", parts[0].Key)
+		env.mustJSON("release", parts[0].Key)
 		env.mustJSON("start", parts[0].Key)
 		env.mustJSON("done", parts[0].Key, "--resolution", "Step 1 ok")
 		env.mustJSON("reopen", parts[0].Key)

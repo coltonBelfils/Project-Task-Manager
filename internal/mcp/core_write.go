@@ -154,8 +154,8 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action":             strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "rollup"),
-		"reason":             strProp("Reason for block or cancel."),
+		"action":             strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "rollup"),
+		"reason":             strProp("Reason for block, cancel or release."),
 		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
 		"wait_target":        strProp("With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run."),
 		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
@@ -192,9 +192,9 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		return "", nil, err
 	}
 	switch it.Action {
-	case "", "block", "unblock", "cancel", "reopen", "rollup":
+	case "", "block", "unblock", "cancel", "reopen", "release", "rollup":
 	default:
-		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel, reopen or rollup.")
+		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel, reopen, release or rollup.")
 	}
 	did := false
 	var warnings []string
@@ -207,6 +207,11 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		did = true
 	case "unblock":
 		if _, err := s.store.UnblockTask(ctx, projKey, key, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	case "release":
+		if _, err := s.store.ReleaseTask(ctx, projKey, key, it.Reason, role, name); err != nil {
 			return "", nil, err
 		}
 		did = true
@@ -503,6 +508,7 @@ func (s *Server) registerCoreWriteTools() {
 	// ptm_start: claim a task and get everything needed to work on it.
 	startProps := s.legacyProps("ptm_start")
 	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
+	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
 	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
 		Name: "ptm_start",
@@ -520,11 +526,17 @@ func (s *Server) registerCoreWriteTools() {
 		if rawBool(m, "take_over") {
 			ctx = store.WithTakeOver(ctx)
 		}
+		ctx, joined := s.joinForStart(ctx, m)
 		res, err := s.forward(ctx, "ptm_start", m, "task", "ack_stale", "project", "cwd", "verbose")
-		if err == nil {
-			res = s.addOverlaps(ctx, res)
+		if err != nil && joined != "" {
+			_ = s.store.LeaveTeam(ctx, joined) // the name was only for this claim
 		}
-		if err != nil || rawBool(m, "brief") {
+		brief := rawBool(m, "brief")
+		if err == nil {
+			res = s.addTeamToStart(ctx, res, brief)
+			res = withJoinedAgent(res, joined)
+		}
+		if err != nil || brief {
 			return res, err
 		}
 		out, err := toMap(res)
@@ -544,7 +556,15 @@ func (s *Server) registerCoreWriteTools() {
 		if err != nil {
 			return nil, err
 		}
-		out["context"] = dossier
+		includeNotes := true
+		if _, ok := m["include_notes"]; ok {
+			includeNotes = rawBool(m, "include_notes")
+		}
+		if d, ok := dossier.(model.ContextDossier); ok {
+			out["context"] = shapeContext(d, includeNotes)
+		} else {
+			out["context"] = dossier
+		}
 		return out, nil
 	})
 
@@ -611,7 +631,7 @@ func (s *Server) registerCoreWriteTools() {
 				if err != nil {
 					return writeOutcome{}, err
 				}
-				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale}, nil
+				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs}, nil
 			})
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")
@@ -632,7 +652,7 @@ func (s *Server) registerCoreWriteTools() {
 	updProps["verbose"] = verboseProp()
 	updDef := Tool{
 		Name: "ptm_update",
-		Description: "Change existing tasks: edit fields; move (parent); add_deps/remove_deps; refs/remove_refs; action block|unblock|cancel|reopen; " +
+		Description: "Change existing tasks: edit fields; move (parent); add_deps/remove_deps; refs/remove_refs; action block|unblock|cancel|reopen|release; " +
 			"flag_stale (code changed under a plan: flags the subtree needs_update) and clear_stale (after refreshing it); comment. " +
 			"One call is atomic: if any part fails nothing changes. Use items:[…] to change many tasks at once (replanning).",
 		InputSchema: objSchema(updProps),

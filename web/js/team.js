@@ -7,10 +7,26 @@ const view = { to: '', scroll: 0 };
 
 const button = (text, onClick, cls = 'btn') => el('button', { type: 'button', class: cls, text, onClick });
 
+function relUntil(iso) {
+  const parsed = Date.parse(iso);
+  if (!iso || Number.isNaN(parsed)) return iso || '';
+  const diffSec = Math.round((parsed - Date.now()) / 1000);
+  if (diffSec <= 0) return 'now';
+  if (diffSec < 60) return 'in <1m';
+  if (diffSec < 3600) return `in ${Math.floor(diffSec / 60)}m`;
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  return m ? `in ${h}h ${m}m` : `in ${h}h`;
+}
+
 function agentCard(a, act, cb) {
-  const state = a.stale ? 'gone quiet' : a.state;
+  const state = a.stale ? 'gone quiet' : (a.state === 'rate_limited' ? 'rate limited' : a.state);
   const files = (a.files || []).map((f) => f.path + (f.exclusive ? ' (exclusive)' : ''));
   const url = /^https:\/\//.test(a.thread_url || '') ? a.thread_url : '';
+  let limitLine = '';
+  if (a.status_note && a.resume_at) limitLine = `${a.status_note} (${relUntil(a.resume_at)})`;
+  else if (a.status_note) limitLine = a.status_note;
+  else if (a.resume_at) limitLine = `Resets ${relUntil(a.resume_at)}`;
   return el('div', { class: 'card team-agent' }, [
     el('div', { class: 'team-head' }, [
       el('span', { class: `team-dot ${a.stale ? 'stale' : a.state}` }),
@@ -23,6 +39,12 @@ function agentCard(a, act, cb) {
     ...(a.tasks || []).map((t) => taskRow(t, act, cb)),
     files.length ? el('div', { class: 'muted team-files', text: `Files: ${files.slice(0, 12).join(', ')}${files.length > 12 ? ` and ${files.length - 12} more` : ''}` }) : null,
     el('div', { class: 'muted', text: `Last active ${relTime(a.last_active_at)}` }),
+    limitLine ? el('div', { class: 'muted', text: limitLine }) : null,
+    a.wake_error ? el('div', { class: 'muted', text: `Last wake failed: ${a.wake_error}` }) : null,
+    a.state === 'rate_limited' && !a.wake_paused ? el('div', { class: 'team-head' }, [
+      el('span', { text: a.resume_at ? `Provider rate/token limit hit; wakes paused until reset (${relUntil(a.resume_at)}).` : 'Provider rate/token limit hit; automated wakes paused.' }),
+      button('Resume', () => act('resume', { agent: a.name })),
+    ]) : null,
     a.wake_paused ? el('div', { class: 'team-head' }, [
       el('span', { text: 'Other agents woke it too often, so waking it is paused.' }),
       button('Resume', () => act('resume', { agent: a.name })),

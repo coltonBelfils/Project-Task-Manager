@@ -475,7 +475,7 @@ dialog::backdrop {
 .team-files, .team-body { overflow-wrap: anywhere; }
 .team-dot { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--wip-color); }
 .team-dot.busy { background: var(--wip-color); }
-.team-dot.interrupted, .team-dot.stale { border-color: var(--user-color); }
+.team-dot.interrupted, .team-dot.rate_limited, .team-dot.stale { border-color: var(--user-color); }
 .team-toggle { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 13px; }
 .team-log { display: flex; flex-direction: column-reverse; gap: 10px; height: 60vh; overflow-y: auto; margin-bottom: 10px; }
 .team-msg { border-left: 3px solid var(--border, #ccc); padding-left: 10px; font-size: 13px; }

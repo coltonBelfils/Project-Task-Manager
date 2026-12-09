@@ -74,6 +74,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			}
 
 			var report model.NextReport
+			var notice string // what the server says before the report, such as the ptm-link notice
 			if url != "" {
 				tok, err := resolvePrimeToken(token, tokenFile)
 				if err != nil {
@@ -84,7 +85,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 				if cwd == "" {
 					cwd, _ = os.Getwd()
 				}
-				report, err = fetchRemoteNext(cmd.Context(), url, tok, projKey, cwd, limit)
+				report, notice, err = fetchRemoteNext(cmd.Context(), url, tok, projKey, cwd, limit)
 				if err != nil {
 					return err
 				}
@@ -117,7 +118,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			}
 
 			if normFormat == "antigravity" {
-				msg := strings.TrimRight(formatPrimeReport(report, limit, time.Now()), "\n")
+				msg := strings.TrimRight(notice+formatPrimeReport(report, limit, time.Now()), "\n")
 				return writeJSONStdout(a.Out, map[string]any{
 					"injectSteps": []any{
 						map[string]any{
@@ -132,7 +133,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 			if a.JSONOutput {
 				return a.printJSON(report)
 			}
-			fmt.Fprint(a.Out, formatPrimeReport(report, limit, time.Now()))
+			fmt.Fprint(a.Out, notice+formatPrimeReport(report, limit, time.Now()))
 			return nil
 		},
 	}
@@ -217,7 +218,9 @@ func mcpEndpointURL(base string) string {
 	return u + "/mcp"
 }
 
-func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, limit int) (model.NextReport, error) {
+// fetchRemoteNext gets ptm_next from a hosted server. notice is any text the server puts
+// before the report, ending in a newline.
+func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, limit int) (report model.NextReport, notice string, err error) {
 	args := map[string]any{
 		"limit":   limit,
 		"compact": false,
@@ -238,14 +241,14 @@ func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, l
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return model.NextReport{}, err
+		return model.NextReport{}, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mcpEndpointURL(baseURL), bytes.NewReader(body))
 	if err != nil {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid remote URL %q: %v", baseURL, err), "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid remote URL %q: %v", baseURL, err), "")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "ptm-prime") // the server leaves out what only an agent should read
+	req.Header.Set("User-Agent", "ptm-prime")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -253,19 +256,19 @@ func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, l
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("remote ptm prime request failed: %v", err), "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("remote ptm prime request failed: %v", err), "")
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return model.NextReport{}, err
+		return model.NextReport{}, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeUnauthorized, "remote server rejected token (401 Unauthorized)", "Check $PTM_TOKEN / $PTM_REMOTE_TOKEN.")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeUnauthorized, "remote server rejected token (401 Unauthorized)", "Check $PTM_TOKEN / $PTM_REMOTE_TOKEN.")
 	}
 	if resp.StatusCode >= 400 {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("remote server returned %s: %s", resp.Status, strings.TrimSpace(string(respBytes))), "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("remote server returned %s: %s", resp.Status, strings.TrimSpace(string(respBytes))), "")
 	}
 
 	var rpc struct {
@@ -281,23 +284,27 @@ func fetchRemoteNext(ctx context.Context, baseURL, token, project, cwd string, l
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(respBytes, &rpc); err != nil {
-		return model.NextReport{}, fmt.Errorf("decode remote MCP response: %w", err)
+		return model.NextReport{}, "", fmt.Errorf("decode remote MCP response: %w", err)
 	}
 	if rpc.Error != nil {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeGeneral, rpc.Error.Message, "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeGeneral, rpc.Error.Message, "")
 	}
 	if rpc.Result == nil || len(rpc.Result.Content) == 0 {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeGeneral, "empty result from remote ptm_next", "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeGeneral, "empty result from remote ptm_next", "")
 	}
-	text := rpc.Result.Content[0].Text
+	content := rpc.Result.Content
+	for len(content) > 1 && !strings.HasPrefix(strings.TrimSpace(content[0].Text), "{") {
+		notice += strings.TrimSpace(content[0].Text) + "\n"
+		content = content[1:]
+	}
+	text := content[0].Text
 	if rpc.Result.IsError {
-		return model.NextReport{}, model.NewAppError(model.ErrCodeGeneral, text, "")
+		return model.NextReport{}, "", model.NewAppError(model.ErrCodeGeneral, text, "")
 	}
-	var report model.NextReport
 	if err := json.Unmarshal([]byte(text), &report); err != nil {
-		return model.NextReport{}, fmt.Errorf("decode remote NextReport: %w", err)
+		return model.NextReport{}, "", fmt.Errorf("decode remote NextReport: %w", err)
 	}
-	return report, nil
+	return report, notice, nil
 }
 
 func truncateOneLine(s string, max int) string {

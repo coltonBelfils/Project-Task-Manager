@@ -8,7 +8,7 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-link install-link publish-linkbuild-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
+.PHONY: build build-link install-link publish-link deploy build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
 	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
 
 build:
@@ -77,6 +77,27 @@ install: build
 	rm -f $(INSTALL_DIR)/ptm
 	install -m 755 $(BINARY) $(INSTALL_DIR)/ptm
 	@echo "Installed ptm to $(INSTALL_DIR)/ptm"
+
+# Deploy to the machine that hosts the ptm server (systemd --user services): check, install ptm
+# and ptm-link, publish the ptm-link builds that every computer's ptm-link updates itself to,
+# then restart the services this machine has and fail unless they are all running.
+DEPLOY_SERVICES ?= ptm-mcp ptm-web ptm-link
+
+deploy:
+	go vet ./...
+	go test ./...
+	$(MAKE) install install-link publish-link
+	@services=""; has_link=0; for s in $(DEPLOY_SERVICES); do \
+		systemctl --user cat $$s >/dev/null 2>&1 && { services="$$services $$s"; [ "$$s" = "ptm-link" ] && has_link=1; }; \
+	done; \
+	if [ "$$has_link" = "1" ]; then $(INSTALL_DIR)/ptm-link hooks || exit 1; fi; \
+	if [ -z "$$services" ]; then echo "No ptm services here: installed and published only."; exit 0; fi; \
+	echo "Restarting:$$services"; \
+	systemctl --user restart $$services || exit 1; \
+	sleep 2; failed=""; \
+	for s in $$services; do systemctl --user is-active --quiet $$s || failed="$$failed $$s"; done; \
+	if [ -n "$$failed" ]; then echo "Not running:$$failed (see journalctl --user -u <service>)" >&2; exit 1; fi; \
+	echo "Deployed. Running:$$services. Every ptm-link updates itself to the new build within a minute."
 
 clean:
 	rm -rf bin/ coverage.out deploy/aws/.build

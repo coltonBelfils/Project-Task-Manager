@@ -21,6 +21,7 @@ const (
 	evStep   = "step"   // between two steps
 	evStop   = "stop"   // about to end the turn
 	evAbort  = "abort"  // the user interrupted the turn
+	evFail   = "fail"   // the turn ended due to a provider error or quota limit
 )
 
 // FileRef is a file about to be edited: its checkout, and its path inside it.
@@ -40,8 +41,11 @@ type Request struct {
 	Root     string    `json:"root"`
 	Repo     string    `json:"repo,omitempty"` // the main checkout, when Root is a linked worktree
 	Subagent bool      `json:"subagent,omitempty"`
-	Files    []FileRef `json:"files,omitempty"`
-	PID      int       `json:"pid,omitempty"` // the hook's own process
+	Files       []FileRef `json:"files,omitempty"`
+	PID         int       `json:"pid,omitempty"` // the hook's own process
+	StatusNote  string    `json:"status_note,omitempty"`
+	RateLimited bool      `json:"rate_limited,omitempty"`
+	ResumeAt    string    `json:"resume_at,omitempty"`
 }
 
 // Reply is what the hook passes on to the agent.
@@ -54,11 +58,15 @@ type Reply struct {
 
 // hookInput covers the fields of every provider's hook input that ptm-link uses.
 type hookInput struct {
-	Event     string          `json:"hook_event_name"`
-	Session   string          `json:"session_id"`
-	CWD       string          `json:"cwd"`
-	AgentID   string          `json:"agent_id"`
-	ToolInput json.RawMessage `json:"tool_input"`
+	Event        string          `json:"hook_event_name"`
+	Session      string          `json:"session_id"`
+	CWD          string          `json:"cwd"`
+	AgentID      string          `json:"agent_id"`
+	ToolInput    json.RawMessage `json:"tool_input"`
+	Error        string          `json:"error"`
+	ErrorType    string          `json:"error_type"`
+	ErrorMessage string          `json:"error_message"`
+	ErrorDetails json.RawMessage `json:"error_details"`
 
 	AgyEvent   string   `json:"hookEventName"`
 	AgySession string   `json:"conversationId"`
@@ -72,12 +80,16 @@ type hookInput struct {
 
 var events = map[string]string{
 	"SessionStart": evStart, "UserPromptSubmit": evPrompt, "PreToolUse": evEdit,
-	"PostToolUse": evStep, "PreInvocation": evStep, "Stop": evStop, "Interrupt": evAbort,
+	"PostToolUse": evStep, "PreInvocation": evStep, "Stop": evStop, "StopFailure": evFail, "Interrupt": evAbort,
 }
 
 // parseHook turns a provider's hook input into a Request. ok is false when there is nothing
 // to report. event is the provider's own event name.
 func parseHook(provider, project string, raw []byte) (req Request, event string, ok bool) {
+	return parseHookAt(provider, project, raw, time.Now())
+}
+
+func parseHookAt(provider, project string, raw []byte, now time.Time) (req Request, event string, ok bool) {
 	var in hookInput
 	if json.Unmarshal(raw, &in) != nil {
 		return req, "", false
@@ -94,8 +106,16 @@ func parseHook(provider, project string, raw []byte) (req Request, event string,
 		}
 	}
 	req.Event = events[event]
-	if req.Event == evStop && in.Ended == "USER_CANCELED" {
-		req.Event = evAbort
+	if req.Event == evStop {
+		switch in.Ended {
+		case "USER_CANCELED":
+			req.Event = evAbort
+		case "MAX_TOKEN_BUDGET_EXCEEDED", "ERROR":
+			req.Event = evFail
+		}
+	}
+	if req.Event == evFail {
+		req.RateLimited, req.StatusNote, req.ResumeAt = classifyFailure(provider, in.Ended, in.Error, in.ErrorType, in.ErrorMessage, in.ErrorDetails, now)
 	}
 	if in.CWD == "" {
 		in.CWD, _ = os.Getwd()

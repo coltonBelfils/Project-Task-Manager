@@ -1396,6 +1396,20 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 				"Reopen it first with `ptm reopen "+t.Key+"`.",
 			)
 		}
+		if t.Status == model.StatusDone && t.OwnerRole == model.OwnerUser {
+			if actorRole != model.OwnerUser {
+				return model.NewAppError(
+					model.ErrCodeGuardrailUserTask,
+					fmt.Sprintf("%s is already answered, and only the user can change the answer", t.Key),
+					"If the user changed or refined their answer, record it with ptm_resolve (by_user: true): it is added to the resolution as a dated amendment.",
+				)
+			}
+			if err := amendResolutionTx(ctx, tx, t, resolution, recordedBy, roleStr, nameStr); err != nil {
+				return err
+			}
+			targetKey = t.Key
+			return nil
+		}
 		if t.Status == model.StatusDone {
 			return model.NewAppError(
 				model.ErrCodeValidation,
@@ -1537,16 +1551,25 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			return err
 		}
 
-		var root string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(root_path, '') FROM projects WHERE id = ?`, t.ProjectID).Scan(&root); err != nil {
-			return err
+		if !skipFileRefCheck(ctx) {
+			var root string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(root_path, '') FROM projects WHERE id = ?`, t.ProjectID).Scan(&root); err != nil {
+				return err
+			}
+			if name := AgentFrom(ctx); name != "" {
+				var wt string
+				if err := tx.QueryRowContext(ctx, `SELECT worktree FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?) AND left_at IS NULL`, tx.userID, name).Scan(&wt); err == nil && isLocalDir(wt) {
+					root = wt
+				}
+			}
+			res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
 		}
-		res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
-		stale, err := possiblyStaleTx(ctx, tx, t)
+		exact, dirs, err := possiblyStaleTx(ctx, tx, t)
 		if err != nil {
 			return err
 		}
-		res.PossiblyStale = stale
+		res.PossiblyStale = exact
+		res.PossiblyStaleDirs = dirs
 
 		targetKey = t.Key
 		return nil
@@ -1721,12 +1744,21 @@ func restoreAfterUnblockTx(ctx context.Context, tx *Tx, taskID int64, actorRole,
 		return err
 	}
 	if prev == model.StatusInProgress {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET status = 'in_progress'
 			WHERE id = ? AND status = 'todo'
 			  AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id AND c.status != 'cancelled')
-		`, taskID); err != nil {
+		`, taskID)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_claims(task_id, agent_id, holder, claimed_at)
+				VALUES (?, NULL, 'unnamed', ?)
+			`, taskID, nowUTC()); err != nil {
+				return err
+			}
 		}
 	}
 	var parentID sql.NullInt64
@@ -1873,6 +1905,50 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 	}
 	detail, err := s.GetTask(ctx, projectKey, key)
 	return detail.Task, impacted, err
+}
+
+// amendResolutionTx records the user's change to the answer of a resolved for:user task: the
+// amendment is appended to the resolution under a dated heading, so the original answer stays
+// readable, and every open task that depends on it is flagged needs_update, because it was
+// planned on the old answer.
+func amendResolutionTx(ctx context.Context, tx *Tx, t model.Task, amendment, recordedBy, roleStr, nameStr string) error {
+	amendment = strings.TrimSpace(amendment)
+	if amendment == "" {
+		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already answered; pass the amendment as resolution", t.Key), "")
+	}
+	now := nowUTC()
+	resText := fmt.Sprintf("Amended %s: %s", now[:10], amendment)
+	if prev := strings.TrimSpace(t.Resolution); prev != "" {
+		resText = prev + "\n\n" + resText
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET resolution = ?, version = version + 1, updated_at = ? WHERE id = ?`, resText, now, t.ID); err != nil {
+		return err
+	}
+	impacted, err := findImpactedDependentsForSetTx(ctx, tx, []int64{t.ID})
+	if err != nil {
+		return err
+	}
+	reason := fmt.Sprintf("The user amended the answer to %s: %s", t.Key, amendment)
+	var flagged []string
+	for _, dep := range impacted {
+		res, err := flagSubtreeTx(ctx, tx, dep.ID, dep.ID, reason, false, roleStr, nameStr)
+		if err != nil {
+			return err
+		}
+		flagged = append(flagged, res.FlaggedKeys...)
+	}
+	payload := map[string]any{
+		"key":                 t.Key,
+		"amendment":           amendment,
+		"previous_resolution": t.Resolution,
+	}
+	if recordedBy != roleStr {
+		payload["recorded_by"] = recordedBy
+	}
+	if len(flagged) > 0 {
+		payload["flagged_stale"] = flagged
+	}
+	return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_resolution_amended", payload)
 }
 
 // ReopenTask moves a done or cancelled task back to todo and syncs ancestors.

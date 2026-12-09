@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"ptm/internal/model"
@@ -76,6 +77,9 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
+	goos, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
+	// A ptm-link that does not say what it runs on predates self-update.
+	defer a.linkOpen(principal(ctx).ID, machine, addrs, goos == "")()
 	stopping, _ := ctx.Value(stoppingKey{}).(<-chan struct{})
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
@@ -89,6 +93,9 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, sent: map[int64]int64{}, head: -1}
+	if goos != "" {
+		s.build = "ptm-link-" + goos + "-" + arch
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-store")
 	tick := time.NewTicker(teamTick)
@@ -122,6 +129,7 @@ type teamStream struct {
 	last                  []model.Agent
 	started               bool
 	sent                  map[int64]int64 // agent ID -> newest message sent on this connection
+	build, offered        string          // the ptm-link program for this client, and the hash last offered
 	agentsAt, pingAt, swp time.Time
 }
 
@@ -159,6 +167,11 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		}
 		s.pingAt = now
 		lines = append(lines, model.StreamLine{Type: "ping"})
+		// On connect, and whenever a new build is published.
+		if b, ok := a.linkBuild(s.build); ok && b.SHA256 != s.offered {
+			s.offered = b.SHA256
+			lines = append(lines, model.StreamLine{Type: "update", Update: &b})
+		}
 	}
 	st := store.ForUser(a.conn, s.user)
 	if now.Sub(s.swp) >= teamSweep {
@@ -182,6 +195,7 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	}
 	for i := range agents {
 		agents[i].LastActiveAt = "" // changes with every step of every agent
+		agents[i].WakeErrorAt = ""
 	}
 	if !s.started || !reflect.DeepEqual(agents, s.last) {
 		s.started, s.last = true, agents
@@ -207,3 +221,87 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	}
 	return lines, nil
 }
+
+// linkOpen records that a ptm-link stream from these addresses and machine is open, and returns the
+// function that records it closed. outdated: that ptm-link cannot update itself.
+func (a *App) linkOpen(user int64, machine string, addrs []string, outdated bool) func() {
+	a.linksMu.Lock()
+	defer a.linksMu.Unlock()
+	if a.links == nil {
+		a.links = map[linkAddr]*linkCount{}
+	}
+	if a.linkMachines == nil {
+		a.linkMachines = map[linkMachine]int{}
+	}
+	machine = strings.TrimSpace(machine)
+	if machine != "" {
+		a.linkMachines[linkMachine{user, machine}]++
+	}
+	for _, ad := range addrs {
+		k := linkAddr{user, strings.TrimSpace(ad)}
+		if a.links[k] == nil {
+			a.links[k] = &linkCount{}
+		}
+		a.links[k].open++
+		if outdated {
+			a.links[k].outdated++
+		}
+	}
+	return func() {
+		a.linksMu.Lock()
+		defer a.linksMu.Unlock()
+		if machine != "" {
+			mk := linkMachine{user, machine}
+			if a.linkMachines[mk] <= 1 {
+				delete(a.linkMachines, mk)
+			} else {
+				a.linkMachines[mk]--
+			}
+		}
+		for _, ad := range addrs {
+			k := linkAddr{user, strings.TrimSpace(ad)}
+			c := a.links[k]
+			if c == nil {
+				continue
+			}
+			c.open--
+			if outdated {
+				c.outdated--
+			}
+			if c.open <= 0 {
+				delete(a.links, k)
+			}
+		}
+	}
+}
+
+// machineLinked reports whether a ptm-link stream of the user's is open from machine.
+func (a *App) machineLinked(user int64, machine string) bool {
+	if strings.TrimSpace(machine) == "" {
+		return false
+	}
+	a.linksMu.Lock()
+	defer a.linksMu.Unlock()
+	return a.linkMachines[linkMachine{user, strings.TrimSpace(machine)}] > 0
+}
+
+// linkState reports whether a ptm-link stream of the user's is open from addr, and whether
+// one of those is a ptm-link too old to update itself.
+func (a *App) linkState(user int64, addr string) (connected, outdated bool) {
+	a.linksMu.Lock()
+	defer a.linksMu.Unlock()
+	c := a.links[linkAddr{user, strings.TrimSpace(addr)}]
+	return c != nil && c.open > 0, c != nil && c.outdated > 0
+}
+
+type linkAddr struct {
+	user int64
+	addr string
+}
+
+type linkMachine struct {
+	user    int64
+	machine string
+}
+
+type linkCount struct{ open, outdated int }

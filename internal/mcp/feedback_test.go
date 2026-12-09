@@ -376,6 +376,26 @@ func TestDoneWarnsAboutMissingFileRefs(t *testing.T) {
 	if len(fixedDone.Warnings) != 0 || fixedDone.Task == nil || len(fixedDone.Task.FileRefs) != 1 || fixedDone.Task.FileRefs[0] != "src/export.ts" {
 		t.Fatalf("expected file_refs replaced with no warning, got %+v", fixedDone)
 	}
+
+	// Remote non-loopback HTTP requests skip server-local file checks even when root exists locally.
+	srv.opts.ClientAddr = "100.64.0.1"
+	remoteTask := addTask(t, srv, map[string]any{"title": "Remote work", "file_refs": []string{"does/not/exist.go"}})
+	var remoteDone writeReply
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": remoteTask.Key, "resolution": "ok"}, &remoteDone)
+	if len(remoteDone.Warnings) != 0 {
+		t.Fatalf("expected no missing-file warning for remote client, got %+v", remoteDone.Warnings)
+	}
+	srv.opts.ClientAddr = ""
+
+	// Projects whose root_path does not exist on the server host skip missing-file warnings too.
+	missingRoot := filepath.Join(t.TempDir(), "mac-only-checkout")
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "root_path": missingRoot}, nil)
+	nonLocalTask := addTask(t, srv, map[string]any{"title": "Mac work", "file_refs": []string{"editors/nvim/init.lua"}})
+	var nonLocalDone writeReply
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": nonLocalTask.Key, "resolution": "ok"}, &nonLocalDone)
+	if len(nonLocalDone.Warnings) != 0 {
+		t.Fatalf("expected no missing-file warning when root_path does not exist on host, got %+v", nonLocalDone.Warnings)
+	}
 }
 
 func TestUserParentIsNotAutoCompleted(t *testing.T) {

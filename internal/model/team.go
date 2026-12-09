@@ -28,7 +28,8 @@ func PathsOverlap(a, b string) bool {
 const (
 	AgentBusy        = "busy"
 	AgentIdle        = "idle"
-	AgentInterrupted = "interrupted" // the user stopped it; other agents must not wake it
+	AgentInterrupted = "interrupted"  // the user stopped it; other agents must not wake it
+	AgentRateLimited = "rate_limited" // provider quota/rate limit hit; paused until resume_at or activity
 )
 
 // AgentFile is a file an agent has edited or holds exclusively.
@@ -58,7 +59,12 @@ type Agent struct {
 	State        string      `json:"state"`
 	Stale        bool        `json:"stale,omitempty"`
 	WakePaused   bool        `json:"wake_paused,omitempty"`
+	WakeError    string      `json:"wake_error,omitempty"`
+	WakeErrorAt  string      `json:"wake_error_at,omitempty"`
+	StatusNote   string      `json:"status_note,omitempty"`
+	ResumeAt     string      `json:"resume_at,omitempty"`
 	ReadPos      int64       `json:"read_pos"`
+	Unread       int         `json:"unread,omitempty"`
 	LastActiveAt string      `json:"last_active_at,omitempty"`
 	Tasks        []AgentTask `json:"tasks,omitempty"`
 	Files        []AgentFile `json:"files,omitempty"`
@@ -153,13 +159,18 @@ type JoinRequest struct {
 }
 
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
-// a file it edited, or the messages it has now read.
+// a file it edited, the messages it has now read, or a runtime wake failure.
 type TeamEvent struct {
-	Agent  string `json:"agent"`
-	State  string `json:"state,omitempty"`
-	Edited string `json:"edited,omitempty"`
-	ReadTo int64  `json:"read_to,omitempty"`
-	Quiet  bool   `json:"quiet,omitempty"` // not activity by the agent itself
+	Agent           string `json:"agent"`
+	State           string `json:"state,omitempty"`
+	Edited          string `json:"edited,omitempty"`
+	ReadTo          int64  `json:"read_to,omitempty"`
+	WakeError       string `json:"wake_error,omitempty"`
+	ClearWakeError  bool   `json:"clear_wake_error,omitempty"`
+	StatusNote      string `json:"status_note,omitempty"`
+	ResumeAt        string `json:"resume_at,omitempty"`
+	ClearStatusNote bool   `json:"clear_status_note,omitempty"`
+	Quiet           bool   `json:"quiet,omitempty"` // not activity by the agent itself
 }
 
 // WakeRequest asks whether a message from FromRole (agent, user or ptm) may wake an agent.
@@ -175,8 +186,15 @@ type WakeReply struct {
 
 // StreamLine is one line of the team stream.
 type StreamLine struct {
-	Type    string       `json:"type"` // agents, message or ping
+	Type    string       `json:"type"` // agents, message, ping or update
+	Update  *LinkBuild   `json:"update,omitempty"`
 	Agents  []Agent      `json:"agents,omitempty"`
 	Agent   string       `json:"agent,omitempty"`
 	Message *TeamMessage `json:"message,omitempty"`
+}
+
+// LinkBuild is the ptm-link program the server hands out for one OS and architecture.
+type LinkBuild struct {
+	File   string `json:"file"`   // served at /link/<file>
+	SHA256 string `json:"sha256"` // hex
 }

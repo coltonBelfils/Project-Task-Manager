@@ -24,6 +24,27 @@ import (
 
 type effectsRecorderKey struct{}
 
+type skipFileRefCheckKey struct{}
+
+// WithSkipFileRefCheck disables server-side filesystem checking of file_refs (for remote
+// callers whose workspace lives on another computer).
+func WithSkipFileRefCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipFileRefCheckKey{}, true)
+}
+
+func skipFileRefCheck(ctx context.Context) bool {
+	v, _ := ctx.Value(skipFileRefCheckKey{}).(bool)
+	return v
+}
+
+func isLocalDir(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
 // EffectsRecorder accumulates side effects across the write transactions run with its context.
 type EffectsRecorder struct {
 	mu   sync.Mutex
@@ -233,9 +254,9 @@ func diffEffects(before, after effectsSnapshot) model.WriteEffects {
 
 // missingFileRefs returns the file refs that look like paths but do not exist under root.
 // Refs may carry a ":symbol" or ":line" suffix, which is ignored. Globs, URLs and refs that do
-// not look like paths are skipped. An empty root disables the check.
+// not look like paths are skipped. An empty or non-local root disables the check.
 func missingFileRefs(root string, refs []string) []string {
-	if strings.TrimSpace(root) == "" {
+	if !isLocalDir(root) {
 		return nil
 	}
 	var missing []string

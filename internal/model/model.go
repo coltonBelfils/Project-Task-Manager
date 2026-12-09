@@ -341,9 +341,11 @@ type Task struct {
 	ChildrenTotal  int            `json:"children_total"`
 	ChildrenDone   int            `json:"children_done"`
 	ChildrenOpen   int            `json:"children_open"`
-	EffectiveState EffectiveState `json:"effective_state"`
-	BlockingDeps   []TaskRef      `json:"blocking_deps,omitempty"`
-	UnblocksCount  int            `json:"unblocks_count"`
+	EffectiveState    EffectiveState `json:"effective_state"`
+	ClaimedBy         string         `json:"claimed_by,omitempty"`
+	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
+	BlockingDeps      []TaskRef      `json:"blocking_deps,omitempty"`
+	UnblocksCount     int            `json:"unblocks_count"`
 }
 
 // TaskRef is a compact task pointer used in dependencies, queues, and rollups.
@@ -414,8 +416,10 @@ type CompactTask struct {
 	Title          string         `json:"title"`
 	Kind           Kind           `json:"kind"`
 	Status         Status         `json:"status"`
-	EffectiveState EffectiveState `json:"effective_state"`
-	OwnerRole      OwnerRole      `json:"owner_role"`
+	EffectiveState    EffectiveState `json:"effective_state"`
+	ClaimedBy         string         `json:"claimed_by,omitempty"`
+	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
+	OwnerRole         OwnerRole      `json:"owner_role"`
 	Priority       Priority       `json:"priority"`
 	Difficulty     Difficulty     `json:"difficulty,omitempty"`
 	ParentKey      string         `json:"parent_key,omitempty"`
@@ -434,8 +438,10 @@ func CompactTaskOf(t Task) CompactTask {
 		Title:          t.Title,
 		Kind:           t.Kind,
 		Status:         t.Status,
-		EffectiveState: t.EffectiveState,
-		OwnerRole:      t.OwnerRole,
+		EffectiveState:    t.EffectiveState,
+		ClaimedBy:         t.ClaimedBy,
+		ClaimedLastActive: t.ClaimedLastActive,
+		OwnerRole:         t.OwnerRole,
 		Priority:       t.Priority,
 		Difficulty:     t.Difficulty,
 		ParentKey:      t.ParentKey,
@@ -632,9 +638,11 @@ type CompleteResult struct {
 	FlaggedStale   []string  `json:"flagged_stale,omitempty"`
 	// MissingFileRefs lists file_refs that do not exist under the project's root_path.
 	MissingFileRefs []string `json:"missing_file_refs,omitempty"`
-	// PossiblyStale lists open tasks whose file_refs overlap the completed task's: their plans
+	// PossiblyStale lists open tasks whose file_refs match the completed task's files: their plans
 	// may no longer match the code. Review them and flag the ones that need it.
 	PossiblyStale []TaskRef `json:"possibly_stale,omitempty"`
+	// PossiblyStaleDirs lists open tasks whose directory-prefix file_refs overlap the completed task's.
+	PossiblyStaleDirs []TaskRef `json:"possibly_stale_dirs,omitempty"`
 }
 
 // EffectRef is a minimal task pointer used in write side-effect reports.

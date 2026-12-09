@@ -381,7 +381,8 @@ func TestComprehensiveLifecycleAndCommentCommands(t *testing.T) {
 		t.Fatalf("unexpected quiet unblock: %q", q)
 	}
 
-	// start --ack-stale on flagged task.
+	// release unblocked started task, then start --ack-stale on flagged task.
+	env.mustJSON("release", c1.Key)
 	env.mustJSON("flag-update", c1.Key, "--reason", "Check stale")
 	env.expectError(model.ExitGuardrail, model.ErrCodeGuardrailStaleTask, "--json", "start", c1.Key)
 	startStale := decodeTask(t, env.mustJSON("start", c1.Key, "--ack-stale").Data)

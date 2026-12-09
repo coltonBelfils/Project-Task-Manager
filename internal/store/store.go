@@ -320,7 +320,9 @@ const taskSelectCols = `
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.rolled_up_into_id, COALESCE(roll.key, ''),
-	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, '')
+	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, ''),
+	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.name, NULLIF(tc.holder, ''), '') ELSE '' END,
+	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.last_active_at, NULLIF(tc.claimed_at, ''), '') ELSE '' END
 `
 
 // ownedBy is the SQL predicate restricting projects (alias p) to the transaction's principal;
@@ -334,6 +336,8 @@ const taskFromJoins = `
 	LEFT JOIN tasks par ON par.id = t.parent_id
 	LEFT JOIN tasks orig ON orig.id = t.needs_update_origin_id
 	LEFT JOIN tasks roll ON roll.id = t.rolled_up_into_id
+	LEFT JOIN task_claims tc ON tc.task_id = t.id
+	LEFT JOIN agents ca ON ca.id = tc.agent_id AND ca.left_at IS NULL
 `
 
 func scanTask(sc rowScanner) (model.Task, error) {
@@ -353,6 +357,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&rolledUpIntoID, &t.RolledUpIntoKey,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
+		&t.ClaimedBy, &t.ClaimedLastActive,
 	)
 	if err != nil {
 		return model.Task{}, err

@@ -236,7 +236,7 @@ func (s *Server) registerQueryTools() {
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
 			"limit":        intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
-			"compact":      boolProp("Return compact tasks (default true). User items keep their description so options can be shown to the user. Pass false for full tasks."),
+			"compact":      boolProp("Return compact tasks (default true; omits user-task descriptions — pass compact:false for full tasks)."),
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -1263,17 +1263,17 @@ func (s *Server) registerTaskMutationTools() {
 			if detail, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
 				t = detail.Task
 			}
-			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale}, nil
+			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs}, nil
 		})
 	})
 
 	// 24. ptm_resolve
 	s.registerTool(Tool{
 		Name:        "ptm_resolve",
-		Description: "Record the user's answer or completion for a decision/user task and report newly unblocked tasks.",
+		Description: "Record the user's answer or completion for a decision/user task and report newly unblocked tasks. On one already answered, by_user: true records the user's changed or refined answer: it is appended to the resolution as a dated amendment, and the open tasks that depend on it are flagged needs_update.",
 		InputSchema: objSchema(map[string]any{
 			"task":       strProp("Task key to resolve."),
-			"resolution": strProp("Recorded user decision, answer, or outcome (required)."),
+			"resolution": strProp("Recorded user decision, answer, or outcome (required). On an answered task: the amendment only, not the whole answer again."),
 			"by_user":    boolProp("Confirm the answer was provided by the human user (required for for:user tasks unless server actor is user)."),
 			"ack_stale":  boolProp("Allow resolving even if marked needs_update."),
 			"project":    projectProp(),

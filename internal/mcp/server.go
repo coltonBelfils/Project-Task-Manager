@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -28,11 +29,19 @@ Every session:
 
 Work already finished without a task: ptm_done {title, resolution} records it. Never use it to skip logging first.
 Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
-Other agents may be working here too: ptm_next lists them under team. If you were given an agent name, pass agent on every ptm call; otherwise, when others are here, get one with ptm_team {action: "join"}. Read ptm_guide {topic: "team"} before you work alongside them.
+Other agents may be working here too: ptm_next lists them under team. If you were given an agent name, pass agent on every ptm call; otherwise ptm_start gives you one (or get one with ptm_team {action: "join"}). Read ptm_guide {topic: "team"} before you work alongside them.
 Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
 If ptm cost you extra calls, confused you, or lacked something you needed, send one ptm_feedback {category, summary, tool, suggestion}; it is quick and never changes your tasks.
 Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.
 Asked to set up or refresh ptm in a repository? ptm_guide {topic: "setup", project} returns the files to write and the steps. It needs no ptm command on this machine.`
+
+// instructions are the server instructions, with the ptm-link notice when it is due.
+func (s *Server) instructions(ctx context.Context) string {
+	if n := s.linkNotice(ctx); n != "" {
+		return serverInstructions + "\n\n" + n
+	}
+	return serverInstructions
+}
 
 // Options configures an MCP stdio Server instance.
 type Options struct {
@@ -49,6 +58,11 @@ type Options struct {
 	Feedback FeedbackOpener
 	// ClientAddr is the network address of the caller's computer, if known.
 	ClientAddr string
+	// LinkState reports whether ptm-link holds a connection to this server from the caller's
+	// computer right now, and whether that ptm-link is too old to update itself. nil: unknown.
+	LinkState func() (connected, outdated bool)
+	// MachineLinked reports whether ptm-link holds an open stream from the named machine. nil: unknown.
+	MachineLinked func(machine string) bool
 	// LinkInstall is the command that installs ptm-link from this server. When set, ptm_next
 	// tells agents on a computer that has never run ptm-link how to get it (see addLinkNotice).
 	LinkInstall string
@@ -256,7 +270,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 					"name":    "ptm",
 					"version": s.opts.Version,
 				},
-				"instructions": serverInstructions,
+				"instructions": s.instructions(ctx),
 			},
 		}
 
@@ -293,6 +307,11 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
 		started := time.Now()
+		hold := new(bool)
+		ctx = context.WithValue(ctx, holdMessagesKey{}, hold)
+		if s.opts.ClientAddr != "" && !isLoopbackAddr(s.opts.ClientAddr) {
+			ctx = store.WithSkipFileRefCheck(ctx)
+		}
 		ctx, args, err := s.takeAgent(ctx, params.Name, params.Arguments)
 		var res any
 		if err == nil {
@@ -393,12 +412,16 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 }
 
 func toolSuccessResult(data any) CallToolResult {
+	var lead []ContentBlock
+	if lr, ok := data.(leadReply); ok {
+		lead, data = []ContentBlock{{Type: "text", Text: lr.lead}}, lr.data
+	}
 	b, err := json.Marshal(data)
 	if err != nil {
 		return toolErrorResult(err)
 	}
 	return CallToolResult{
-		Content: []ContentBlock{{Type: "text", Text: string(b)}},
+		Content: append(lead, ContentBlock{Type: "text", Text: string(b)}),
 	}
 }
 
@@ -423,6 +446,11 @@ func toolErrorResult(err error) CallToolResult {
 // HTTP, whose clients cannot be assumed to have a ptm command.
 func (s *Server) setupGuide(project string) string {
 	return docs.SetupGuide(project, s.opts.NoWorkingDirFallback)
+}
+
+func isLoopbackAddr(addr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(addr))
+	return ip != nil && ip.IsLoopback()
 }
 
 func toAppError(err error) *model.AppError {

@@ -39,13 +39,13 @@ func TestInstallAndRemoveHooks(t *testing.T) {
 	if !(strings.Index(text, `"theme"`) < strings.Index(text, `"hooks"`) && strings.Index(text, `"hooks"`) < strings.Index(text, `"model"`)) {
 		t.Fatalf("order changed:\n%s", text)
 	}
-	for _, want := range []string{"say done", `"lint"`, `"matcher": "Bash"`, "hook claude; fi", "Edit|Write|MultiEdit|NotebookEdit"} {
+	for _, want := range []string{"say done", `"lint"`, `"matcher": "Bash"`, `"StopFailure"`, "hook claude; fi", "Edit|Write|MultiEdit|NotebookEdit"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("settings lack %q:\n%s", want, text)
 		}
 	}
-	if strings.Contains(text, "old/ptm-link") || strings.Count(text, "hook claude") != 5 {
-		t.Fatalf("expected exactly the five new hooks:\n%s", text)
+	if strings.Contains(text, "old/ptm-link") || strings.Count(text, "hook claude") != 6 {
+		t.Fatalf("expected exactly the six new hooks:\n%s", text)
 	}
 	if st, _ := os.Stat(claude); st.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", st.Mode())
@@ -76,6 +76,9 @@ func TestInstallAndRemoveHooks(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json")); strings.Contains(string(b), "ptm-link") {
 		t.Fatalf("antigravity hooks left: %s", b)
+	}
+	if _, ok := codexEvents["StopFailure"]; ok {
+		t.Fatal("codexEvents must not register StopFailure")
 	}
 	if _, err := InstallHooks(home, "/it's/here"); err == nil {
 		t.Fatal("accepted a path that breaks the hook command")

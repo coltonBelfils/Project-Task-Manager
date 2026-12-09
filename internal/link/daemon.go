@@ -39,6 +39,8 @@ type Daemon struct {
 	T3      Connector
 	Agy     Connector
 	Logf    func(string, ...any)
+	// Update replaces ptm-link with the build the server offers. nil: never.
+	Update *Updater
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -63,6 +65,10 @@ type session struct {
 	active, reported       time.Time
 	checked, retryJoin     time.Time
 	nextWake               time.Time
+	lastWakeErr            string
+	statusNote             string
+	resumeAt               time.Time
+	synced                 bool
 	waking                 bool
 	joining                chan struct{} // closed when the running join ends
 }
@@ -164,7 +170,16 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			s := d.sessions[a.SessionKey]
 			if s == nil { // ptm-link was restarted
 				s = &session{key: a.SessionKey, provider: a.Provider, project: a.ProjectKey, root: a.Worktree, name: a.Name, state: a.State,
+					statusNote: a.StatusNote, synced: true,
 					target: Target{Thread: a.Thread, Dir: a.Worktree}, warned: map[string]bool{}, active: time.Now()}
+				if a.ResumeAt != "" {
+					if t, err := time.Parse(time.RFC3339Nano, a.ResumeAt); err == nil {
+						s.resumeAt = t
+					}
+				}
+				if a.State == model.AgentRateLimited && !s.resumeAt.IsZero() {
+					s.nextWake = s.resumeAt
+				}
 				if rest, ok := strings.CutPrefix(a.SessionKey, a.Provider+":"); ok {
 					s.target.Session = rest
 				}
@@ -174,9 +189,30 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				s.name = a.Name // its join reply is still on the way
 			}
 			s.dropRead(a.ReadPos)
-			if a.State != s.state && time.Since(s.reported) > 10*time.Second { // a report was lost
+			switch {
+			case a.State == s.state:
+				s.synced = true
+			case s.synced && s.state == model.AgentRateLimited && a.State != model.AgentRateLimited:
+				// The user (or external recovery) cleared the rate limit on the server; adopt it.
+				s.state = a.State
+				s.statusNote = a.StatusNote
+				s.resumeAt = time.Time{}
+				if a.ResumeAt != "" {
+					if t, err := time.Parse(time.RFC3339Nano, a.ResumeAt); err == nil {
+						s.resumeAt = t
+					}
+				}
+				s.nextWake = time.Time{}
+			case !s.synced && time.Since(s.reported) > 10*time.Second: // a report was lost
 				s.reported = time.Now()
-				d.report(ctx, model.TeamEvent{Agent: s.name, State: s.state, Quiet: true})
+				ev := model.TeamEvent{Agent: s.name, State: s.state, Quiet: true}
+				if s.state == model.AgentRateLimited {
+					ev.StatusNote = s.statusNote
+					if !s.resumeAt.IsZero() {
+						ev.ResumeAt = s.resumeAt.UTC().Format(time.RFC3339)
+					}
+				}
+				d.report(ctx, ev)
 			}
 		}
 		// An agent the server no longer knows joins again at its next hook.
@@ -184,6 +220,10 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			if s.name != "" && time.Since(s.active) > time.Minute && !slices.ContainsFunc(l.Agents, func(a model.Agent) bool { return a.SessionKey == k }) {
 				delete(d.sessions, k)
 			}
+		}
+	case "update":
+		if d.Update != nil && l.Update != nil {
+			d.Update.Offer(ctx, d.Client, *l.Update)
 		}
 	case "message":
 		for _, s := range d.sessions {
@@ -280,6 +320,38 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if req.Subagent {
 		return Reply{}, nil // messages are for the agent itself, not its helpers
 	}
+	if req.Event == evFail {
+		state := model.AgentIdle
+		if req.RateLimited {
+			state = model.AgentRateLimited
+		}
+		var resumeAt time.Time
+		if req.ResumeAt != "" {
+			if t, err := time.Parse(time.RFC3339Nano, req.ResumeAt); err == nil {
+				resumeAt = t
+			}
+		}
+		d.mu.Lock()
+		s.state = state
+		s.statusNote = req.StatusNote
+		s.resumeAt = resumeAt
+		s.reported = time.Now()
+		s.synced = false
+		if state == model.AgentRateLimited && !resumeAt.IsZero() && resumeAt.After(s.nextWake) {
+			s.nextWake = resumeAt
+		}
+		name := s.name
+		d.mu.Unlock()
+		if name != "" {
+			d.report(ctx, model.TeamEvent{
+				Agent:      name,
+				State:      state,
+				StatusNote: req.StatusNote,
+				ResumeAt:   req.ResumeAt,
+			})
+		}
+		return Reply{}, nil
+	}
 	if req.Event == evStop {
 		if req.Provider == "antigravity" && req.Thread == "" {
 			pid := agentPID(req.PID, "agy")
@@ -331,6 +403,13 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 		s.project = a.ProjectKey
 		s.name, s.reported = a.Name, time.Now()
 		s.dropRead(a.ReadPos)
+		if s.state == model.AgentRateLimited {
+			ev := model.TeamEvent{Agent: a.Name, State: model.AgentRateLimited, StatusNote: s.statusNote}
+			if !s.resumeAt.IsZero() {
+				ev.ResumeAt = s.resumeAt.UTC().Format(time.RFC3339)
+			}
+			d.report(ctx, ev)
+		}
 		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
 	}
 	d.mu.Unlock()
@@ -350,6 +429,8 @@ func (d *Daemon) introLocked(s *session) (Reply, func(bool)) {
 	s.intro = false
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are agent %q on the team of ptm project %s. Pass agent: %q on every ptm tool call.", s.name, s.project, s.name)
+	b.WriteString(" If your ptm tools have no agent parameter, or ptm_guide has no team topic, this session loaded its ptm tools before the ptm server was updated:" +
+		" tell the user to restart the session (or reconnect the ptm MCP server), and work without agent until then.")
 	var others []string
 	for _, a := range d.agents {
 		if !strings.EqualFold(a.ProjectKey, s.project) || a.Name == s.name || a.Stale {
@@ -363,6 +444,9 @@ func (d *Daemon) introLocked(s *session) (Reply, func(bool)) {
 	}
 	if len(others) > 0 {
 		fmt.Fprintf(&b, " Also here: %s. Read ptm_guide {topic: \"team\"} before you change code.", strings.Join(others, ", "))
+	}
+	if f := outdatedAgentsFile(s.root); f != "" {
+		fmt.Fprintf(&b, " This repository's %s has ptm instructions from before ptm supported agent teams: offer the user to refresh them with ptm_guide {topic: \"setup\", project: %q}.", f, s.project)
 	}
 	return Reply{Text: b.String()}, func(ok bool) {
 		if !ok {
@@ -415,8 +499,20 @@ func (d *Daemon) report(ctx context.Context, ev model.TeamEvent) {
 	go func() {
 		for try := range 3 {
 			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &model.Agent{})
+			if err == nil {
+				if ev.State != "" {
+					d.mu.Lock()
+					for _, s := range d.sessions {
+						if s.name == ev.Agent && s.state == ev.State {
+							s.synced = true
+						}
+					}
+					d.mu.Unlock()
+				}
+				return
+			}
 			var app *model.AppError
-			if err == nil || errors.As(err, &app) {
+			if errors.As(err, &app) {
 				return
 			}
 			if try == 2 {
@@ -434,8 +530,13 @@ func (d *Daemon) setState(ctx context.Context, s *session, state string) {
 	d.mu.Lock()
 	tell := s.name != "" && (s.state != state || time.Since(s.reported) > reportEvery)
 	s.state = state
+	if state != model.AgentRateLimited {
+		s.statusNote = ""
+		s.resumeAt = time.Time{}
+	}
 	if tell {
 		s.reported = time.Now()
+		s.synced = false
 	}
 	name := s.name
 	d.mu.Unlock()
@@ -533,6 +634,9 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 		}()
 	}
 	s.state = model.AgentBusy
+	s.statusNote = ""
+	s.resumeAt = time.Time{}
+	s.synced = false
 	return Reply{}
 }
 
@@ -608,6 +712,12 @@ func (d *Daemon) tick(ctx context.Context) {
 					s.checked, s.waking = now, true
 					go d.check(ctx, s)
 				}
+			case s.state == model.AgentRateLimited:
+				role := wakeRole(s.inbox, model.TeamMessage.Wakes)
+				if d.online && role != "" && now.After(s.nextWake) && (role == "user" || (!s.resumeAt.IsZero() && !now.Before(s.resumeAt))) {
+					s.waking = true
+					go d.wake(ctx, s)
+				}
 			case d.online && now.After(s.nextWake) && wakeRole(s.inbox, model.TeamMessage.Wakes) != "":
 				s.waking = true
 				go d.wake(ctx, s)
@@ -633,20 +743,35 @@ func (d *Daemon) check(ctx context.Context, s *session) {
 	}
 }
 
-var errSettling = errors.New("the turn is still ending")
+var (
+	errSettling  = errors.New("the turn is still ending")
+	errAgentBusy = errors.New("the agent is busy")
+)
 
 // wake starts a new turn for an idle agent with everything waiting for it.
 func (d *Daemon) wake(ctx context.Context, s *session) {
 	err := d.tryWake(ctx, s)
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	s.waking = false
 	s.nextWake = time.Now()
-	if err == errSettling {
+	var wakeErr, name string
+	switch {
+	case err == nil:
+		s.lastWakeErr = ""
+	case errors.Is(err, errSettling):
 		s.nextWake = time.Now().Add(2 * time.Second)
-	} else if err != nil {
+	case errors.Is(err, errAgentBusy):
+	default:
 		s.nextWake = time.Now().Add(wakeRetry)
 		d.Logf("cannot wake %s: %v", s.name, err)
+		if msg := err.Error(); msg != s.lastWakeErr {
+			s.lastWakeErr = msg
+			wakeErr, name = msg, s.name
+		}
+	}
+	d.mu.Unlock()
+	if wakeErr != "" && name != "" {
+		d.report(ctx, model.TeamEvent{Agent: name, WakeError: wakeErr, Quiet: true})
 	}
 }
 
@@ -668,12 +793,15 @@ func (d *Daemon) tryWake(ctx context.Context, s *session) error {
 	}
 	if state != model.AgentIdle {
 		d.setState(ctx, s, state)
-		if state == model.AgentBusy || role != "user" {
+		if state == model.AgentBusy {
+			return errAgentBusy
+		}
+		if role != "user" {
 			return fmt.Errorf("it is %s", state)
 		}
 	}
 	if !d.allowWake(ctx, name, role, 10*time.Second) {
-		return errors.New("waking is paused, or the agent was interrupted")
+		return errors.New("waking is paused, or the agent is interrupted or rate limited")
 	}
 	d.mu.Lock()
 	if s.active != was {
@@ -706,7 +834,11 @@ func (d *Daemon) status() any {
 		out = append(out, fmt.Sprintf("%s %s %s %s (%d waiting)", s.project, s.name, s.state, k, len(s.inbox)))
 	}
 	slices.Sort(out)
-	return map[string]any{"connected": d.online, "server": d.Client.Server, "machine": d.Machine, "agents": out}
+	st := map[string]any{"connected": d.online, "server": d.Client.Server, "machine": d.Machine, "agents": out, "updates": d.Update != nil}
+	if d.Update != nil {
+		st["build"] = short(d.Update.Build())
+	}
+	return st
 }
 
 // agentPID finds the ancestor of pid whose program is named name, or 0.
@@ -729,4 +861,25 @@ func agentPID(pid int, name string) int {
 		}
 	}
 	return 0
+}
+
+// outdatedAgentsFile names the agent instructions file in root whose ptm section predates
+// agent teams (it never mentions the team guide), or "".
+func outdatedAgentsFile(root string) string {
+	if root == "" {
+		return ""
+	}
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		b, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || len(b) > 1<<20 {
+			continue
+		}
+		if text := string(b); strings.Contains(text, "## Project Task Tracking (ptm)") {
+			if !strings.Contains(text, `topic: "team"`) {
+				return name
+			}
+			return ""
+		}
+	}
+	return ""
 }

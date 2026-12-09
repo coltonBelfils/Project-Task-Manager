@@ -705,6 +705,13 @@ func (a *App) printDoneResults(results []model.CompleteResult) error {
 			}
 			fmt.Fprintf(a.Out, "Possibly stale (open tasks touching the same files): %s\n", strings.Join(keys, "; "))
 		}
+		if len(res.PossiblyStaleDirs) > 0 {
+			var keys []string
+			for _, r := range res.PossiblyStaleDirs {
+				keys = append(keys, fmt.Sprintf("%s (%s)", r.Key, r.Title))
+			}
+			fmt.Fprintf(a.Out, "Possibly stale (broad directory overlap): %s\n", strings.Join(keys, "; "))
+		}
 	}
 	return nil
 }
@@ -949,6 +956,43 @@ func (a *App) newReopenCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func (a *App) newReleaseCmd() *cobra.Command {
+	var agent, reason string
+	cmd := &cobra.Command{
+		Use:   "release <id>",
+		Short: "Hand a task you started back to todo, unclaimed",
+		Long:  "Moves an in_progress task back to todo and drops its claim. An agent can release only a task it holds; the user (--actor user) can release any.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			role, name, err := a.actor()
+			if err != nil {
+				return err
+			}
+			ctx := store.WithAgent(cmd.Context(), agent)
+			t, err := st.ReleaseTask(ctx, a.optionalProjectKey(cmd.Context()), args[0], reason, role, name)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(t)
+			}
+			if a.Quiet {
+				fmt.Fprintln(a.Out, t.Key)
+				return nil
+			}
+			fmt.Fprintf(a.Out, "Released %s\n", t.Key)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&agent, "agent", "", "Agent name that holds the task")
+	cmd.Flags().StringVar(&reason, "reason", "", "Why the task is handed back")
+	return cmd
 }
 
 func (a *App) newDeleteCmd() *cobra.Command {

@@ -72,15 +72,18 @@ type writeReply struct {
 	model.WriteEffects
 	// PossiblyStale lists open tasks touching the same files as a task just completed.
 	PossiblyStale []model.TaskRef `json:"possibly_stale,omitempty"`
-	Warnings      []string        `json:"warnings,omitempty"`
+	// PossiblyStaleDirs lists open tasks whose directory-prefix file_refs overlap the completed task's.
+	PossiblyStaleDirs []model.TaskRef `json:"possibly_stale_dirs,omitempty"`
+	Warnings          []string        `json:"warnings,omitempty"`
 	Task          *model.Task     `json:"task,omitempty"`
 }
 
 // writeOutcome is what a single-task write handler hands back to buildWriteReply.
 type writeOutcome struct {
-	task          model.Task
-	warnings      []string
-	possiblyStale []model.TaskRef
+	task              model.Task
+	warnings          []string
+	possiblyStale     []model.TaskRef
+	possiblyStaleDirs []model.TaskRef
 }
 
 // runWrite executes fn with side-effect recording and builds the short (or verbose) reply.
@@ -96,6 +99,7 @@ func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context
 		Warnings:     out.warnings,
 	}
 	reply.PossiblyStale = out.possiblyStale
+	reply.PossiblyStaleDirs = out.possiblyStaleDirs
 	reply.Warnings = append(reply.Warnings, placementWarnings(out.task, reply.WriteEffects)...)
 	if verbose {
 		t := out.task
@@ -136,8 +140,9 @@ type multiWriteReply struct {
 type itemSummary struct {
 	TmpID string `json:"tmp_id,omitempty"`
 	taskSummary
-	MissingFileRefs []string        `json:"missing_file_refs,omitempty"`
-	PossiblyStale   []model.TaskRef `json:"possibly_stale,omitempty"`
+	MissingFileRefs   []string        `json:"missing_file_refs,omitempty"`
+	PossiblyStale     []model.TaskRef `json:"possibly_stale,omitempty"`
+	PossiblyStaleDirs []model.TaskRef `json:"possibly_stale_dirs,omitempty"`
 }
 
 func summarizeTasks(tasks []model.Task, tmpByKey map[string]string) []itemSummary {
@@ -193,7 +198,7 @@ var taskFieldNames = func() []string {
 	// omitempty fields that the zero value above does not show
 	names = append(names, "project_key", "parent_key", "difficulty", "needs_update_source",
 		"needs_update_origin_key", "needs_update_reason", "needs_update_at", "completed_at",
-		"tags", "blocking_deps", "review_after")
+		"tags", "blocking_deps", "review_after", "claimed_by", "claimed_last_active")
 	sort.Strings(names)
 	return dedupeStrings(names)
 }()
@@ -318,7 +323,6 @@ func shapedPage(tasks []model.Task, offset, limit int, compact *bool, fields []s
 
 type compactUserItem struct {
 	model.CompactTask
-	Description  string   `json:"description,omitempty"`
 	WaitingTasks []string `json:"waiting_tasks,omitempty"`
 	WaitingCount int      `json:"waiting_count,omitempty"`
 }
@@ -345,12 +349,12 @@ type compactNext struct {
 	Notes        []model.Note          `json:"notes,omitempty"`
 }
 
-const maxWaitingKeys = 10
+const maxWaitingKeys = 5
 
 func compactUserItems(items []model.UserQueueItem) []compactUserItem {
 	out := make([]compactUserItem, 0, len(items))
 	for _, it := range items {
-		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), Description: it.Description, WaitingCount: len(it.WaitingTasks)}
+		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks)}
 		for i, w := range it.WaitingTasks {
 			if i == maxWaitingKeys {
 				break
@@ -360,6 +364,70 @@ func compactUserItems(items []model.UserQueueItem) []compactUserItem {
 		out = append(out, c)
 	}
 	return out
+}
+
+type compactProject struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+type shapedContext struct {
+	Project         compactProject           `json:"project"`
+	Task            model.Task               `json:"task"`
+	Ancestors       []model.TaskRef          `json:"ancestors"`
+	Children        []model.Task             `json:"children"`
+	OwnDependencies []model.TaskRef          `json:"own_dependencies"`
+	InheritedDeps   []model.TaskRef          `json:"inherited_dependencies"`
+	Unblocks        []model.TaskRef          `json:"unblocks"`
+	References      []model.Reference        `json:"references"`
+	ReferencedBy    []model.Reference        `json:"referenced_by"`
+	Comments        []model.Comment          `json:"comments"`
+	StaleWhen       []model.InvalidationRule `json:"stale_when,omitempty"`
+	MakesStale      []model.InvalidationRule `json:"makes_stale,omitempty"`
+	Notes           []model.Note             `json:"notes,omitempty"`
+	NoteTitles      []string                 `json:"note_titles,omitempty"`
+}
+
+func shapeContext(d model.ContextDossier, includeNotes bool) shapedContext {
+	out := shapedContext{
+		Project:         compactProject{Key: d.Project.Key, Name: d.Project.Name},
+		Task:            d.Task,
+		Ancestors:       d.Ancestors,
+		Children:        d.Children,
+		OwnDependencies: d.OwnDependencies,
+		InheritedDeps:   d.InheritedDeps,
+		Unblocks:        d.Unblocks,
+		References:      d.References,
+		ReferencedBy:    d.ReferencedBy,
+		Comments:        d.Comments,
+		StaleWhen:       d.StaleWhen,
+		MakesStale:      d.MakesStale,
+	}
+	if includeNotes {
+		out.Notes = d.Notes
+		return out
+	}
+	for _, n := range d.Notes {
+		label := fmt.Sprintf("#%d %s", n.ID, n.Title)
+		if n.Pinned {
+			label += " (pinned)"
+		}
+		out.NoteTitles = append(out.NoteTitles, label)
+	}
+	return out
+}
+
+func stripNextNotes(v any) any {
+	switch r := v.(type) {
+	case compactNext:
+		r.Notes = nil
+		return r
+	case model.NextReport:
+		r.Notes = nil
+		return r
+	default:
+		return v
+	}
 }
 
 func compactTasks(tasks []model.Task) []model.CompactTask {

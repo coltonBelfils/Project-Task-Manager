@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -76,13 +77,76 @@ func ago(ts string) string {
 	}
 }
 
+// FormatAgo formats an RFC3339Nano timestamp as a human-readable relative age.
+func FormatAgo(ts string) string { return ago(ts) }
+
+func formatUntilAt(ts string, now time.Time) string {
+	t, err := time.Parse(time.RFC3339Nano, ts)
+	if err != nil {
+		return ""
+	}
+	d := t.Sub(now)
+	switch {
+	case d <= 0:
+		return "now"
+	case d < time.Minute:
+		return "in <1m"
+	case d < time.Hour:
+		return fmt.Sprintf("in %dm", int(d.Minutes()))
+	default:
+		h := int(d / time.Hour)
+		m := int((d % time.Hour) / time.Minute)
+		if m == 0 {
+			return fmt.Sprintf("in %dh", h)
+		}
+		return fmt.Sprintf("in %dh %dm", h, m)
+	}
+}
+
+// FormatUntil formats an RFC3339Nano future timestamp as a human-readable countdown.
+func FormatUntil(ts string) string { return formatUntilAt(ts, time.Now()) }
+
+// RateLimitBlocksWake reports whether a rate-limited agent should still pause automated wakes at now.
+func RateLimitBlocksWake(a model.Agent, now time.Time) bool {
+	if a.State != model.AgentRateLimited {
+		return false
+	}
+	if a.ResumeAt == "" {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339Nano, a.ResumeAt)
+	if err != nil {
+		return true
+	}
+	return now.Before(t)
+}
+
+var statusSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
+}
+
+func cleanStatusNote(s string) string {
+	s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	for _, pat := range statusSecretPatterns {
+		s = pat.ReplaceAllString(s, "[redacted]")
+	}
+	if r := []rune(s); len(r) > 240 {
+		s = string(r[:240])
+	}
+	return s
+}
+
 const agentCols = `a.id, a.name, p.key, a.session_key, a.provider, a.machine, a.worktree, a.thread, a.thread_url,
-	a.state, a.wake_paused, a.read_pos, a.last_active_at`
+	a.state, a.wake_paused, a.wake_error, a.wake_error_at, a.status_note, a.resume_at, a.read_pos, a.last_active_at`
 
 func scanAgent(r rowScanner) (model.Agent, error) {
 	var a model.Agent
 	err := r.Scan(&a.ID, &a.Name, &a.ProjectKey, &a.SessionKey, &a.Provider, &a.Machine, &a.Worktree, &a.Thread, &a.ThreadURL,
-		&a.State, &a.WakePaused, &a.ReadPos, &a.LastActiveAt)
+		&a.State, &a.WakePaused, &a.WakeError, &a.WakeErrorAt, &a.StatusNote, &a.ResumeAt, &a.ReadPos, &a.LastActiveAt)
 	a.Stale = olderThan(a.LastActiveAt, claimStaleAfter)
 	return a, err
 }
@@ -244,6 +308,17 @@ func (s *Store) LeaveTeam(ctx context.Context, name string) error {
 	})
 }
 
+// GetAgent returns the named live agent without updating its activity timestamp.
+func (s *Store) GetAgent(ctx context.Context, name string) (model.Agent, error) {
+	var out model.Agent
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		out, err = agentByNameTx(ctx, tx, name)
+		return err
+	})
+	return out, err
+}
+
 // TouchAgent records activity and returns the agent.
 func (s *Store) TouchAgent(ctx context.Context, name string) (model.Agent, error) {
 	return s.ReportAgent(ctx, model.TeamEvent{Agent: name})
@@ -258,18 +333,49 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 			return err
 		}
 		switch ev.State {
-		case "", model.AgentBusy, model.AgentIdle, model.AgentInterrupted:
+		case "", model.AgentBusy, model.AgentIdle, model.AgentInterrupted, model.AgentRateLimited:
 		default:
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid agent state %q", ev.State), "")
+		}
+		var resumeAtIn string
+		if raw := strings.TrimSpace(ev.ResumeAt); raw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid resume_at timestamp %q", ev.ResumeAt), "Use RFC3339 format.")
+			}
+			resumeAtIn = parsed.UTC().Format(time.RFC3339)
 		}
 		active := nowUTC()
 		if ev.Quiet {
 			active = a.LastActiveAt
 		}
+		wakeErr, wakeErrAt := a.WakeError, a.WakeErrorAt
+		if w := strings.TrimSpace(ev.WakeError); w != "" {
+			if r := []rune(w); len(r) > 300 {
+				w = string(r[:300])
+			}
+			wakeErr, wakeErrAt = w, nowUTC()
+		} else if ev.ClearWakeError || !ev.Quiet {
+			wakeErr, wakeErrAt = "", ""
+		}
+		nextState := a.State
+		if ev.State != "" {
+			nextState = ev.State
+		}
+		statusNote, resumeAt := a.StatusNote, a.ResumeAt
+		switch {
+		case ev.State == model.AgentRateLimited:
+			statusNote, resumeAt = cleanStatusNote(ev.StatusNote), resumeAtIn
+		case ev.StatusNote != "" || resumeAtIn != "":
+			statusNote, resumeAt = cleanStatusNote(ev.StatusNote), resumeAtIn
+		case ev.ClearStatusNote || (!ev.Quiet && nextState != model.AgentRateLimited):
+			statusNote, resumeAt = "", ""
+		}
 		// A read position only moves forward, and never past a message that exists.
 		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_active_at = ?, state = COALESCE(NULLIF(?, ''), state),
-			read_pos = MAX(read_pos, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM team_messages))) WHERE id = ?`,
-			active, ev.State, ev.ReadTo, a.ID); err != nil {
+			read_pos = MAX(read_pos, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM team_messages))),
+			wake_error = ?, wake_error_at = ?, status_note = ?, resume_at = ? WHERE id = ?`,
+			active, ev.State, ev.ReadTo, wakeErr, wakeErrAt, statusNote, resumeAt, a.ID); err != nil {
 			return err
 		}
 		if p := cleanFile(ev.Edited); p != "" {
@@ -309,16 +415,19 @@ func loadHoldingsTx(ctx context.Context, tx *Tx, agents []model.Agent) error {
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
+		var unread int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_messages m JOIN projects p ON p.id = m.project_id
+			WHERE p.owner_id = ? AND m.id > ? AND m.kind != 'log' AND COALESCE(m.from_agent_id, 0) != ?
+			  AND (m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_name = '' AND p.key = ?))`,
+			tx.userID, a.ReadPos, a.ID, a.ID, a.ProjectKey).Scan(&unread); err != nil {
+			return err
+		}
+		a.Unread = unread
 	}
 	return nil
 }
 
-func claimedTasksTx(ctx context.Context, tx *Tx, where string, arg any) ([]model.AgentTask, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT t.key, t.title, t.file_refs FROM task_claims c JOIN tasks t ON t.id = c.task_id
-		WHERE `+where+` ORDER BY c.claimed_at, t.id`, arg)
-	if err != nil {
-		return nil, err
-	}
+func scanAgentTasks(rows *sql.Rows) ([]model.AgentTask, error) {
 	defer rows.Close()
 	var out []model.AgentTask
 	for rows.Next() {
@@ -331,6 +440,32 @@ func claimedTasksTx(ctx context.Context, tx *Tx, where string, arg any) ([]model
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func claimedTasksTx(ctx context.Context, tx *Tx, where string, arg any) ([]model.AgentTask, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.key, t.title, t.file_refs FROM task_claims c JOIN tasks t ON t.id = c.task_id
+		WHERE `+where+` ORDER BY c.claimed_at, t.id`, arg)
+	if err != nil {
+		return nil, err
+	}
+	return scanAgentTasks(rows)
+}
+
+// unnamedInProgressLeavesTx returns every in_progress leaf in the project that is not held
+// by a live agent, including legacy or unblocked leaves without a task_claims row.
+func unnamedInProgressLeavesTx(ctx context.Context, tx *Tx, projectID int64) ([]model.AgentTask, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.key, t.title, t.file_refs
+		FROM tasks t
+		LEFT JOIN task_claims c ON c.task_id = t.id
+		WHERE t.project_id = ?
+		  AND t.status = 'in_progress'
+		  AND NOT EXISTS (SELECT 1 FROM tasks k WHERE k.parent_id = t.id AND k.status != 'cancelled')
+		  AND c.agent_id IS NULL
+		ORDER BY COALESCE(NULLIF(c.claimed_at, ''), t.updated_at), t.id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	return scanAgentTasks(rows)
 }
 
 // ListAgents returns every live agent of the user that was active in the last day or still
@@ -381,7 +516,7 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 		if out.Agents, err = listAgentsTx(ctx, tx, p.Key); err != nil {
 			return err
 		}
-		if out.Unnamed, err = claimedTasksTx(ctx, tx, `c.agent_id IS NULL AND t.project_id = ?`, p.ID); err != nil {
+		if out.Unnamed, err = unnamedInProgressLeavesTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
 		if out.WakePaused, out.GitFlow, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
@@ -397,6 +532,7 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 }
 
 func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, gitFlow bool, err error) {
+	gitFlow = true
 	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow FROM team_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
@@ -445,6 +581,9 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 		return err
 	}
 	held := err == nil
+	if !held && t.Status == model.StatusInProgress {
+		held, holder, claimedAt = true, "unnamed", t.UpdatedAt
+	}
 	mine := held && me != nil && holderID.Valid && holderID.Int64 == me.ID
 	if held && !mine {
 		if role == model.OwnerUser {
@@ -452,12 +591,13 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 		}
 		if takeOver, _ := ctx.Value(takeOverCtxKey{}).(bool); !takeOver {
 			lastActive := claimedAt
+			var state, statusNote, resumeAt string
 			if holderID.Valid {
-				if err := tx.QueryRowContext(ctx, `SELECT last_active_at FROM agents WHERE id = ?`, holderID.Int64).Scan(&lastActive); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT last_active_at, state, status_note, resume_at FROM agents WHERE id = ?`, holderID.Int64).Scan(&lastActive, &state, &statusNote, &resumeAt); err != nil {
 					return err
 				}
 			}
-			return heldError(t.Key, holder, holderID.Valid, lastActive, me != nil)
+			return heldError(t.Key, holder, holderID.Valid, lastActive, state, statusNote, resumeAt, me != nil)
 		}
 		if holderID.Valid {
 			by := "another agent"
@@ -494,12 +634,22 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 	return err
 }
 
-func heldError(key, holder string, named bool, lastActive string, callerNamed bool) error {
+func heldError(key, holder string, named bool, lastActive, state, statusNote, resumeAt string, callerNamed bool) error {
 	stale := olderThan(lastActive, claimStaleAfter)
 	var msg, hint string
 	switch {
 	case named:
 		msg = fmt.Sprintf("%s is already being worked on by agent %s, last active %s", key, holder, ago(lastActive))
+		if state == model.AgentRateLimited {
+			switch {
+			case resumeAt != "":
+				msg += fmt.Sprintf(" (rate limited until %s (%s))", resumeAt, FormatUntil(resumeAt))
+			case statusNote != "":
+				msg += fmt.Sprintf(" (rate limited: %s)", statusNote)
+			default:
+				msg += " (rate limited)"
+			}
+		}
 		hint = fmt.Sprintf(`Pick another task, or ask them: ptm_team {action: "send", to: %q, message: "..."}.`, holder)
 		if !callerNamed {
 			hint += fmt.Sprintf(" If you are %s, pass agent: %q.", holder, holder)
@@ -530,9 +680,11 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 		var holder string
 		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder)
 		if errors.Is(err, sql.ErrNoRows) {
-			return model.NewAppError(model.ErrCodeNotFound, t.Key+" is not claimed", "")
-		}
-		if err != nil {
+			if t.Status != model.StatusInProgress {
+				return model.NewAppError(model.ErrCodeNotFound, t.Key+" is not claimed", "")
+			}
+			err = nil
+		} else if err != nil {
 			return err
 		}
 		if holderID.Valid {
@@ -552,6 +704,79 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 		}
 		return err
 	})
+}
+
+// ReleaseTask hands an in_progress task back to todo for whoever started it: the agent that
+// holds it (named by the context, or an unnamed agent for an unnamed claim) or the user.
+// An agent cannot release a task another agent or the user holds. reason goes to the activity log.
+func (s *Store) ReleaseTask(ctx context.Context, project, ref, reason string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	var key string
+	err := s.withTx(ctx, func(tx *Tx) error {
+		t, err := resolveWritableTaskTx(ctx, tx, project, ref)
+		if err != nil {
+			return err
+		}
+		if err := guardUserOwned(t, actorRole, "released"); err != nil {
+			return err
+		}
+		if t.Status != model.StatusInProgress {
+			return model.NewAppError(model.ErrCodeValidation,
+				fmt.Sprintf("%s is not in progress (status: %s), so there is nothing to release", t.Key, t.Status), "")
+		}
+		var holderID sql.NullInt64
+		var holder string
+		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		held := err == nil
+		me := AgentFrom(ctx)
+		if held && actorRole != model.OwnerUser {
+			switch {
+			case holder == "user":
+				return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s was started by the user", t.Key), "Only the user can release it.")
+			case holderID.Valid && !strings.EqualFold(holder, me):
+				hint := fmt.Sprintf(`Only %s or the user can release it.`, holder)
+				if me == "" {
+					hint += fmt.Sprintf(" If you are %s, pass agent: %q.", holder, holder)
+				}
+				return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is held by agent %s", t.Key, holder), hint)
+			}
+		}
+		// The task_claims_release trigger drops the claim (and the holder's files with its last one).
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?`, nowUTC(), t.ID); err != nil {
+			return err
+		}
+		if t.ParentID != nil {
+			if _, _, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr); err != nil {
+				return err
+			}
+		}
+		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_released", map[string]any{
+			"key":    t.Key,
+			"holder": holder,
+			"reason": reason,
+		}); err != nil {
+			return err
+		}
+		if me != "" {
+			body := fmt.Sprintf("%s released %s: %s", me, t.Key, t.Title)
+			if r := strings.TrimSpace(reason); r != "" {
+				body += " (" + r + ")"
+			}
+			if _, err := addMessageTx(ctx, tx, message{projectID: t.ProjectID, kind: "log", role: "ptm", task: t.Key, body: body}); err != nil {
+				return err
+			}
+		}
+		key = t.Key
+		return nil
+	})
+	if err != nil {
+		return model.Task{}, err
+	}
+	detail, err := s.GetTask(ctx, project, key)
+	return detail.Task, err
 }
 
 // OverlapsWith lists live agents, other than the context's, whose files overlap refs.
@@ -826,6 +1051,32 @@ func unreadTx(ctx context.Context, tx *Tx, a model.Agent, after int64, limit int
 		AND (m.to_agent_id = ? OR (m.to_agent_id IS NULL AND m.to_name = '' AND p.key = ?))`, "", limit, max(after, a.ReadPos), a.ID, a.ID, a.ProjectKey)
 }
 
+// PingAgent sends the agent a message from ptm, so it can see how messages reach it.
+func (s *Store) PingAgent(ctx context.Context, name string) (model.TeamMessage, error) {
+	var out model.TeamMessage
+	err := s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		p, err := resolveWritableProjectTx(ctx, tx, a.ProjectKey)
+		if err != nil {
+			return err
+		}
+		body := "Ping: this is the test message you asked for with ptm_team ping. Nothing to do."
+		id, err := addMessageTx(ctx, tx, message{projectID: p.ID, kind: "event", role: "ptm", toID: a.ID, to: a.Name, body: body})
+		if err != nil {
+			return err
+		}
+		msgs, err := messagesTx(ctx, tx, `m.id = ?`, "", 1, id)
+		if err == nil {
+			out = msgs[0]
+		}
+		return err
+	})
+	return out, err
+}
+
 // UnreadMessages returns messages the agent has not read, after id after, oldest first.
 func (s *Store) UnreadMessages(ctx context.Context, name string, after int64, limit int) ([]model.TeamMessage, error) {
 	var out []model.TeamMessage
@@ -1094,7 +1345,7 @@ func (s *Store) AllowWake(ctx context.Context, name, fromRole string) (bool, err
 			return err
 		}
 		paused, _, err := teamSettingsTx(ctx, tx, pid)
-		if err != nil || paused || a.WakePaused || a.State == model.AgentInterrupted {
+		if err != nil || paused || a.WakePaused || a.State == model.AgentInterrupted || RateLimitBlocksWake(a, time.Now().UTC()) {
 			return err
 		}
 		if fromRole != "agent" {
@@ -1124,7 +1375,7 @@ func (s *Store) AllowWake(ctx context.Context, name, fromRole string) (bool, err
 	return allowed && err == nil, err
 }
 
-// ResumeWaking lifts the runaway guard from an agent and starts its count again.
+// ResumeWaking lifts the runaway guard (and any active rate_limited state) from an agent.
 func (s *Store) ResumeWaking(ctx context.Context, name string) error {
 	return s.withTx(ctx, func(tx *Tx) error {
 		a, err := agentByNameTx(ctx, tx, name)
@@ -1134,7 +1385,12 @@ func (s *Store) ResumeWaking(ctx context.Context, name string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM agent_wakes WHERE agent_id = ?`, a.ID); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE agents SET wake_paused = 0 WHERE id = ?`, a.ID)
+		state, statusNote, resumeAt := a.State, a.StatusNote, a.ResumeAt
+		if state == model.AgentRateLimited {
+			state, statusNote, resumeAt = model.AgentIdle, "", ""
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE agents SET wake_paused = 0, state = ?, status_note = ?, resume_at = ? WHERE id = ?`,
+			state, statusNote, resumeAt, a.ID)
 		return err
 	})
 }

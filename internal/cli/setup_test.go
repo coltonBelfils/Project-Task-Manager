@@ -265,7 +265,7 @@ func TestPrimeRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := mcp.NewServer(st, mcp.Options{})
+	srv := mcp.NewServer(st, mcp.Options{ClientAddr: "100.64.0.1", LinkInstall: "curl -fsSL https://example.com/link/install.sh | sh"})
 	var gotAuth string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
@@ -284,6 +284,10 @@ func TestPrimeRemote(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "PTM [REM]") || !strings.Contains(out.String(), "Remote task") {
 		t.Fatalf("unexpected remote prime output:\n%s", out.String())
+	}
+	// The ptm-link notice comes first.
+	if !strings.HasPrefix(out.String(), "Tell the user (install_link)") || !strings.Contains(out.String(), "example.com/link/install.sh") {
+		t.Fatalf("remote prime has no ptm-link notice first:\n%s", out.String())
 	}
 }
 

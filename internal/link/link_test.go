@@ -239,6 +239,17 @@ func TestMessagesReachBusyStoppingAndIdleAgents(t *testing.T) {
 		t.Fatalf("wake: %s", got)
 	}
 
+	// The answer to a question wakes the agent that asked it; what follows does not.
+	w.claude("one", "Stop", "")
+	w.send(b, a, "the answer", false)
+	w.until("the answer wakes it", func() bool { return strings.Contains(w.t3.got(), "the answer") })
+	w.claude("one", "Stop", "")
+	w.send(b, a, "an afterthought", false)
+	time.Sleep(3 * wakeTick)
+	if strings.Contains(w.t3.got(), "an afterthought") {
+		t.Fatal("a message after the answer woke it")
+	}
+
 	// A failed wake keeps the message for the next hook.
 	w.agy("two", "Stop", "")
 	w.t3.set("", errors.New("t3 is down"))

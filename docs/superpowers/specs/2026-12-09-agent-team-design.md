@@ -144,7 +144,8 @@ Claude and Antigravity together, in T3 on the Pi (PTM-195):
   decision or approve anything on the user's behalf. Messages the user types on the team page
   are labelled as the user's, and MCP callers cannot send as the user.
 
-**Waking.** A direct message marked `needs_reply`, or one from the user, wakes an idle agent.
+**Waking.** A direct message marked `needs_reply`, the answer to one, or a message from
+the user wakes an idle agent.
 Broadcasts and events wait, so one announcement does not start every agent. There is no limit
 on messages to busy agents. The guide tells agents to write when it changes what someone else
 should do, to skip greetings and thanks, and to talk as much as needed to settle a conflict.

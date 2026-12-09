@@ -669,6 +669,7 @@ type message struct {
 	to         string
 	task, body string
 	needsReply bool
+	answer     bool
 }
 
 func nullID(id int64) any {
@@ -684,8 +685,8 @@ func addMessageTx(ctx context.Context, tx *Tx, m message) (int64, error) {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO team_messages(project_id, kind, from_role, from_agent_id, from_name, to_agent_id, to_name,
-		task_key, body, needs_reply, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.projectID, m.kind, m.role, nullID(m.fromID), m.from, nullID(m.toID), m.to, m.task, m.body, m.needsReply, nowUTC())
+		task_key, body, needs_reply, answer, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.projectID, m.kind, m.role, nullID(m.fromID), m.from, nullID(m.toID), m.to, m.task, m.body, m.needsReply, m.answer, nowUTC())
 	if err != nil {
 		return 0, err
 	}
@@ -734,6 +735,14 @@ func (s *Store) SendTeamMessage(ctx context.Context, in SendInput) (model.TeamMe
 			if project == "" {
 				project = b.ProjectKey
 			}
+			// The first message back after a question is its answer, and wakes the one who asked.
+			if m.fromID != 0 {
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM team_messages q WHERE q.from_agent_id = ?1 AND q.to_agent_id = ?2
+					AND q.needs_reply = 1 AND NOT EXISTS (SELECT 1 FROM team_messages r WHERE r.from_agent_id = ?2 AND r.to_agent_id = ?1 AND r.id > q.id))`,
+					b.ID, m.fromID).Scan(&m.answer); err != nil {
+					return err
+				}
+			}
 		} else if in.NeedsReply {
 			return model.NewAppError(model.ErrCodeValidation, "needs_reply only applies to one agent", "Name the agent in to.")
 		}
@@ -763,7 +772,7 @@ func (s *Store) SendTeamMessage(ctx context.Context, in SendInput) (model.TeamMe
 }
 
 func messagesTx(ctx context.Context, tx *Tx, where, order string, limit int, args ...any) ([]model.TeamMessage, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT m.id, p.key, m.kind, m.from_role, m.from_name, m.to_name, m.task_key, m.body, m.needs_reply, m.created_at
+	rows, err := tx.QueryContext(ctx, `SELECT m.id, p.key, m.kind, m.from_role, m.from_name, m.to_name, m.task_key, m.body, m.needs_reply, m.answer, m.created_at
 		FROM team_messages m JOIN projects p ON p.id = m.project_id WHERE p.owner_id = ? AND `+where+` ORDER BY m.id `+order+` LIMIT ?`,
 		append(append([]any{tx.userID}, args...), limit)...)
 	if err != nil {
@@ -773,7 +782,7 @@ func messagesTx(ctx context.Context, tx *Tx, where, order string, limit int, arg
 	out := []model.TeamMessage{}
 	for rows.Next() {
 		var m model.TeamMessage
-		if err := rows.Scan(&m.ID, &m.ProjectKey, &m.Kind, &m.FromRole, &m.From, &m.To, &m.TaskKey, &m.Body, &m.NeedsReply, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ProjectKey, &m.Kind, &m.FromRole, &m.From, &m.To, &m.TaskKey, &m.Body, &m.NeedsReply, &m.Answer, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

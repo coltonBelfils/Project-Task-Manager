@@ -75,12 +75,13 @@ type TeamMessage struct {
 	TaskKey    string `json:"task,omitempty"`
 	Body       string `json:"body"`
 	NeedsReply bool   `json:"needs_reply,omitempty"`
+	Answer     bool   `json:"answer,omitempty"` // answers a message that needed a reply
 	CreatedAt  string `json:"created_at"`
 }
 
 // Wakes reports whether the message may wake an idle agent.
 func (m TeamMessage) Wakes() bool {
-	return m.To != "" && (m.NeedsReply || m.FromRole == "user")
+	return m.To != "" && (m.NeedsReply || m.Answer || m.FromRole == "user")
 }
 
 // Format renders the message for an agent. The body is indented so that its text can never

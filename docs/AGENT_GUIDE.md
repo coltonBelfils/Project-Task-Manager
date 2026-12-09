@@ -241,7 +241,7 @@ Several agents can work in one project at once. ptm tells you who they are, stop
 
 **Messages.**
 - `ptm_team {action: "send", to, message, task}`. Leave out `to` to tell everyone in the project.
-- `needs_reply: true` wakes an idle agent. Use it only when you need an answer or an action. Broadcasts never wake anyone.
+- `needs_reply: true` wakes an idle agent. Use it only when you need an answer or an action. The answer wakes you too, so you can end your turn while you wait. Broadcasts never wake anyone.
 - Messages to you arrive by themselves: after your current step if the machine runs `ptm-link`, and with the reply to any ptm call that passes `agent`. You do not need to check for them. `read` fetches them now. `wait` holds for one for up to 50 seconds, for when you cannot continue without an answer.
 - Write when it changes what another agent should do: you are about to touch their files, you changed something they rely on, you found a problem in their work. Skip greetings, thanks and progress reports. Settling a real conflict is worth as many messages as it takes.
 - When you receive or answer a message, quote it briefly in your next normal update so the user can follow. Don't stop working to do it.

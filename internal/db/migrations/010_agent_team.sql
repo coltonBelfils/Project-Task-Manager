@@ -62,6 +62,7 @@ CREATE TABLE team_messages (
   task_key      TEXT NOT NULL DEFAULT '',
   body          TEXT NOT NULL,
   needs_reply   INTEGER NOT NULL DEFAULT 0,
+  answer        INTEGER NOT NULL DEFAULT 0, -- answers the receiver's needs_reply message
   created_at    TEXT NOT NULL
 );
 CREATE INDEX idx_team_messages_project ON team_messages(project_id, id);

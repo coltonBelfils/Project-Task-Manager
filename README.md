@@ -21,6 +21,11 @@
 - **Archived projects are read-only**: `ptm project archive KEY` freezes a project. Writes to its tasks, dependencies, references, comments and notes fail with `PROJECT_ARCHIVED` (exit 5, HTTP 422), and a new dependency on one of its tasks is refused too. Reads, export and edits to the project's own metadata still work. `ptm project archive KEY --unarchive` makes it writable again.
 - **Project notes**: durable facts that are not tasks, such as conventions, gotchas and how to test or release (`ptm_note` / `ptm note add|list|show|edit|archive`). Pinned notes appear in every `ptm next`. Notes that share a tag or file with a task appear in that task's context.
 - **Agent feedback about ptm itself**: agents call `ptm_feedback {category, summary, tool, suggestion}` when ptm cost them extra calls, confused them, or lacked something. ptm also asks after repeated argument errors on one tool and once near the end of a session. Entries go to a separate SQLite file (`ptm-feedback.db` beside the main database, or `$PTM_FEEDBACK_DB`), never to your projects. Each entry carries the client name and the shape of its recent calls (tool, error code, timing, reply size; never arguments). Identical reports within 24 hours are merged, and limits apply (10 per session, 50 per user per day). Triage with `ptm feedback list|show|set-status|promote`, or in the Web UI's Agent Feedback view. `promote` turns entries into a task, and finishing that task closes them.
+- **Several agents at once**: agents in one project have names, real task claims, and messages (`ptm_team`).
+  - `ptm_start` refuses a task another agent holds and lists agents working in the same files.
+  - Messages arrive with ptm replies. With [`ptm-link`](#ptm-link-team-messages-on-your-machine) they also arrive between an agent's steps, and wake idle agents.
+  - The Web UI's Agent Team page shows who is doing what, every message, and whose turn it is to merge. You can write to agents there, pause waking, and release tasks.
+  - An optional per-project git workflow gives each agent its own worktree and branch, and one merge turn at a time.
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked. Decisions should be atomic, one question each: `ptm_ask`/`ptm_add` warn when one looks bundled, and a decision split into sub-decisions resolves itself once the user has answered every part.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
@@ -84,6 +89,26 @@ claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authoriz
 ```
 
 **Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-user` and `make aws-token` manage users and tokens, `make aws-backup` downloads a snapshot, and `make aws-restore` replaces the hosted database with a local one. See [deploy/aws/README.md](deploy/aws/README.md).
+
+### ptm-link: team messages on your machine
+
+`ptm-link` connects the AI agents on one machine to the ptm server. It is only a client, with no database, so it can run on machines that must not run ptm itself.
+
+```sh
+make install-link     # builds it and copies it to ~/.local/bin (for a Mac: copy bin/ptm-link-darwin-arm64)
+ptm-link install      # runs it in the background: systemd --user on Linux, launchd on macOS
+ptm-link status
+```
+
+It needs the server URL in `~/.config/ptm/prime-remote` (or `--server`) and, in `~/.config/ptm/token`, an API token of the user who owns the projects. Each repository also needs its hooks: ask an agent there to refresh the ptm setup with team message hooks.
+
+| Agent | Between steps | Waking when idle | Edit checks |
+|---|---|---|---|
+| Claude Code | yes | in T3 Code | yes |
+| Antigravity | yes | in T3 Code, or by resuming a closed `agy` conversation | yes |
+| Codex | yes (untested) | in T3 Code (untested) | yes (untested) |
+
+An edit is blocked when another agent has claimed the file, or has edited it in the same checkout. In separate worktrees the agent only gets a warning. Edits made by shell commands are not checked. If `ptm-link` or the server is down, agents carry on without it.
 
 ## CLI Quickstart & Web UI
 

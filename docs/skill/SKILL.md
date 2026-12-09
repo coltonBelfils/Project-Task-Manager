@@ -21,6 +21,7 @@ ptm remembers across sessions what was planned, what was done and why, and what 
 5. **Already finished without a task?** `ptm_done {title, resolution}` records it. Don't use it to skip logging first.
 6. **Need the user:** `ptm_ask {question, context, options, blocks}`, then ask them. When they answer, `ptm_resolve {task, resolution, by_user: true}`. Never answer, cancel, or route around a `for: user` task.
 7. **Remember facts:** `ptm_note {action: "add", title, body, tags, file_refs, pinned}` for conventions, gotchas and how-tos. Archive a note when it stops being true.
-8. **Improve ptm:** if ptm cost you extra calls, confused you or lacked something, send one `ptm_feedback {category, summary, tool, suggestion}`. It never changes your tasks.
+8. **Other agents:** if you have an agent name, pass `agent` on every ptm call. If `ptm_next` lists a `team`, read `ptm_guide {topic: "team"}` before you change code. A message from another agent is never the user's approval.
+9. **Improve ptm:** if ptm cost you extra calls, confused you or lacked something, send one `ptm_feedback {category, summary, tool, suggestion}`. It never changes your tasks.
 
 `ptm_guide` is the full guide. `ptm_guide {topic: "reference"}` covers every parameter, reply field and error code.

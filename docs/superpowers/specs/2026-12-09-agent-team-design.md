@@ -1,6 +1,6 @@
 # Several agents in one project: design
 
-Date: 2026-12-09 · Status: waiting for approval · Task: PTM-191
+Date: 2026-12-09 · Status: approved and built (PTM-193, PTM-196) · Task: PTM-191
 
 ## Intent
 
@@ -118,7 +118,8 @@ Claude and Antigravity together, in T3 on the Pi (PTM-195):
 | Situation | Result |
 |---|---|
 | Separate worktrees | Warn once per file; git will merge |
-| Same checkout | Block the edit |
+| Same checkout, another agent has edited the file | Block the edit |
+| Same checkout, file only planned (`file_refs`), or its editor is idle with no task | Warn once |
 | File held with an explicit `exclusive` claim | Block everywhere |
 
 - Shell edits such as `sed` can get past the hook. If the local client is down, edits are allowed.
@@ -129,7 +130,8 @@ Claude and Antigravity together, in T3 on the Pi (PTM-195):
   `claim_files`, `release_files`, `merge_start` and `merge_done`.
 - `send` goes to one agent or to everyone, and can name a task. `wait` holds the call open for
   up to 50 seconds for a reply.
-- ptm posts its own events: task claimed or finished, claim taken over, `main` changed.
+- ptm posts its own events. Claims taken over, merge turns and changes to `main` go to agents.
+  Routine ones, such as a started task, show on the team page only.
 - Messages are stored in ptm and kept 30 days. Each agent has a read position. Delivery may
   repeat after a crash, so each message has an ID.
 - Unread messages are also attached to replies to any ptm call that passes `agent`.
@@ -163,7 +165,7 @@ project. An agent the user interrupted is not woken by other agents.
   `ptm mcp` processes share one database, it reuses the web UI's existing `data_version` check
   (every 400 ms) to notice messages written by another process.
 - `ptm-link hook` is the one command every provider's hooks run. It talks to the app over a
-  local socket, gives up after 200 ms, and never fails the agent's step.
+  local socket, gives up after 400 ms (2 s at start and stop), and never fails the agent's step.
 
 | Moment | What the hook does |
 |---|---|

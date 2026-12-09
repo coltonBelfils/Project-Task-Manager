@@ -15,7 +15,115 @@ Do this when the user asks you to set up, install or refresh ptm in a repository
    - If `.mcp.json` or `.codex/config.toml` has a `ptm` server that runs the command `ptm`, it would use a different, local database. Remove that entry if the hosted connection is configured outside the repository; otherwise ask the user. Never write an API token into a repository file.
 <!-- remote:end -->
 
+If agents work together here, also add the hooks under "Team message hooks".
+
 Then tell the user which files you changed, and that open agent sessions need a restart to read them. Don't commit unless they ask.
+
+## Team message hooks
+
+These let `ptm-link`, a small program on the user's machine, hand agents messages while they work and check their edits against other agents' files. Add them if the user wants agents to work together here, or if `command -v ptm-link` finds it on this machine. Without `ptm-link` they do nothing. They replace none of the existing hooks: merge each event's entries into the file, and replace only older entries that run `ptm-link hook`. Git worktrees get these files only once they are committed, so tell the user that.
+
+`.claude/settings.json`:
+
+````json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook claude -p {{PROJECT}}; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook claude -p {{PROJECT}}; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook claude -p {{PROJECT}}; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook claude -p {{PROJECT}}; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook claude -p {{PROJECT}}; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+````
+
+`.agents/hooks.json` (Antigravity):
+
+````json
+{
+  "ptm-link": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "if command -v ptm-link >/dev/null; then ptm-link hook antigravity -p {{PROJECT}}; else echo '{}'; fi",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v ptm-link >/dev/null; then ptm-link hook antigravity -p {{PROJECT}}; else echo '{\"decision\":\"allow\"}'; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "if command -v ptm-link >/dev/null; then ptm-link hook antigravity -p {{PROJECT}}; else echo '{\"decision\":\"\"}'; fi",
+        "timeout": 5
+      }
+    ]
+  }
+}
+````
+
+`.codex/hooks.json` (Codex): the same as for Claude Code, with `hook codex` in the commands, the `PreToolUse` matcher `apply_patch|Edit|Write`, and one more event, `Interrupt`, like `Stop`.
 
 ## AGENTS.md section
 

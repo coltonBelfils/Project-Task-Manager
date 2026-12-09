@@ -1,0 +1,89 @@
+package link
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"ptm/internal/model"
+)
+
+// Client talks to the ptm server.
+type Client struct {
+	Server string // base URL, with or without /mcp
+	Token  string
+}
+
+func (c Client) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(c.Server), "/"), "/mcp")
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	var e struct {
+		Error *model.AppError `json:"error"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&e) == nil && e.Error != nil {
+		return nil, e.Error
+	}
+	return nil, fmt.Errorf("the ptm server answered %s", resp.Status)
+}
+
+func (c Client) call(ctx context.Context, path string, timeout time.Duration, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	resp, err := c.request(ctx, "POST", path, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(resp.Body).Decode(&struct {
+		Data any `json:"data"`
+	}{out})
+}
+
+// stream reads the team stream until it ends. A stream silent for 45 seconds is dead.
+func (c Client) stream(ctx context.Context, machine string, handle func(model.StreamLine)) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	dead := time.AfterFunc(45*time.Second, func() { cancel(errors.New("no data for 45 seconds")) })
+	defer dead.Stop()
+	resp, err := c.request(ctx, "GET", "/v1/team/stream?machine="+url.QueryEscape(machine), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	dec := json.NewDecoder(bufio.NewReader(resp.Body))
+	for {
+		var l model.StreamLine
+		if err := dec.Decode(&l); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
+		}
+		dead.Reset(45 * time.Second)
+		handle(l)
+	}
+}

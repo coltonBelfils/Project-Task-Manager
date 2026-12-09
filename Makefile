@@ -8,11 +8,23 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
+.PHONY: build build-link install-link build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
 	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
 
 build:
 	go build -o $(BINARY) ./cmd/ptm
+
+# ptm-link, the local messaging client, for this machine and for the Pi and Apple silicon Macs.
+build-link:
+	go build -o bin/ptm-link ./cmd/ptm-link
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/ptm-link-linux-arm64 ./cmd/ptm-link
+	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/ptm-link-darwin-arm64 ./cmd/ptm-link
+
+install-link: build-link
+	mkdir -p $(INSTALL_DIR)
+	rm -f $(INSTALL_DIR)/ptm-link
+	install -m 755 bin/ptm-link $(INSTALL_DIR)/ptm-link
+	@echo "Installed ptm-link to $(INSTALL_DIR)/ptm-link. Start it with: ptm-link install"
 
 # Lambda binary (linux/arm64, provided.al2023). deploy/aws/ptm-aws.sh builds this itself.
 build-lambda:

@@ -1,0 +1,714 @@
+package link
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"ptm/internal/model"
+)
+
+const (
+	quietAfter    = 2 * time.Minute  // then ask the connector what a busy agent is really doing
+	reportEvery   = time.Minute      // tell the server an agent is still active
+	recentEdit    = 15 * time.Second // until the server's snapshot surely includes an edit
+	wakeRetry     = 30 * time.Second
+	settling      = 15 * time.Second // a stopped agent may still look busy for a moment
+	wakeTick      = 500 * time.Millisecond
+	readPosBudget = 200 * time.Millisecond
+)
+
+// Daemon is the running ptm-link.
+type Daemon struct {
+	Client  Client
+	Machine string
+	T3      Connector
+	Agy     Connector
+	Logf    func(string, ...any)
+
+	mu       sync.Mutex
+	sessions map[string]*session
+	agents   []model.Agent // every agent of the user, from the server
+	edits    []localEdit
+	online   bool
+}
+
+// session is one agent on this machine.
+type session struct {
+	key, provider, project string
+	target                 Target
+	name                   string // "" until the server has registered it
+	root                   string
+	state                  string
+	intro                  bool // tell the agent its name at the next chance
+	inbox                  []model.TeamMessage
+	readTo                 int64
+	warned                 map[string]bool
+	warnings               []string
+	active, reported       time.Time
+	checked, retryJoin     time.Time
+	nextWake               time.Time
+	waking                 bool
+	joining                chan struct{} // closed when the running join ends
+}
+
+type localEdit struct {
+	agent string
+	file  FileRef
+	at    time.Time
+}
+
+func (s *session) connector(d *Daemon) Connector {
+	switch {
+	case s.target.Thread != "":
+		return d.T3
+	case s.provider == "antigravity":
+		return d.Agy
+	}
+	return nil
+}
+
+func sessionKey(r Request) string {
+	if r.Thread != "" {
+		return "t3:" + r.Thread
+	}
+	return r.Provider + ":" + r.Session
+}
+
+// Run serves hooks on socket and follows the server until ctx ends.
+func (d *Daemon) Run(ctx context.Context, socket string) error {
+	d.sessions = map[string]*session{}
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(filepath.Dir(socket), 0o700); err != nil {
+		return err
+	}
+	if c, err := net.DialTimeout("unix", socket, time.Second); err == nil {
+		_ = c.Close()
+		return errors.New("ptm-link is already running")
+	}
+	_ = os.Remove(socket)
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	go func() { <-ctx.Done(); _ = ln.Close() }()
+	go d.follow(ctx)
+	go d.tick(ctx)
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go d.serve(ctx, c)
+	}
+}
+
+func (d *Daemon) follow(ctx context.Context) {
+	wait := time.Second
+	for ctx.Err() == nil {
+		start := time.Now()
+		err := d.Client.stream(ctx, d.Machine, func(l model.StreamLine) { d.handleLine(ctx, l) })
+		d.mu.Lock()
+		d.online = false
+		d.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			wait = time.Second
+		}
+		d.Logf("stream ended: %v; reconnecting in %s", err, wait)
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, 30*time.Second)
+	}
+}
+
+func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.online {
+		d.online = true
+		d.Logf("connected to %s as machine %s", d.Client.Server, d.Machine)
+	}
+	switch l.Type {
+	case "agents":
+		d.agents = l.Agents
+		for _, a := range l.Agents {
+			if a.Machine != d.Machine || a.SessionKey == "" {
+				continue
+			}
+			s := d.sessions[a.SessionKey]
+			if s == nil { // ptm-link was restarted
+				s = &session{key: a.SessionKey, provider: a.Provider, project: a.ProjectKey, root: a.Worktree, name: a.Name, state: a.State,
+					target: Target{Thread: a.Thread, Dir: a.Worktree}, warned: map[string]bool{}, active: time.Now()}
+				if rest, ok := strings.CutPrefix(a.SessionKey, a.Provider+":"); ok {
+					s.target.Session = rest
+				}
+				d.sessions[a.SessionKey] = s
+			}
+			if s.name == "" {
+				s.name = a.Name // its join reply is still on the way
+			}
+			s.dropRead(a.ReadPos)
+			if a.State != s.state && time.Since(s.reported) > 10*time.Second { // a report was lost
+				s.reported = time.Now()
+				d.report(ctx, model.TeamEvent{Agent: s.name, State: s.state, Quiet: true})
+			}
+		}
+		// An agent the server no longer knows joins again at its next hook.
+		for k, s := range d.sessions {
+			if s.name != "" && time.Since(s.active) > time.Minute && !slices.ContainsFunc(l.Agents, func(a model.Agent) bool { return a.SessionKey == k }) {
+				delete(d.sessions, k)
+			}
+		}
+	case "message":
+		for _, s := range d.sessions {
+			if s.name == l.Agent && l.Message != nil && l.Message.ID > s.readTo &&
+				!slices.ContainsFunc(s.inbox, func(m model.TeamMessage) bool { return m.ID == l.Message.ID }) {
+				s.inbox = append(s.inbox, *l.Message)
+			}
+		}
+	}
+}
+
+func (s *session) dropRead(pos int64) {
+	s.readTo = max(s.readTo, pos)
+	s.inbox = slices.DeleteFunc(s.inbox, func(m model.TeamMessage) bool { return m.ID <= s.readTo })
+}
+
+func (d *Daemon) serve(ctx context.Context, c net.Conn) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	line, err := bufio.NewReader(c).ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var req Request
+	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	if req.Event == "status" {
+		_ = json.NewEncoder(c).Encode(Reply{Status: d.status()})
+		return
+	}
+	reply, undo := d.hook(ctx, req)
+	err = json.NewEncoder(c).Encode(reply)
+	if err == nil {
+		err = readAck(c)
+	}
+	if undo != nil {
+		undo(err == nil)
+	}
+}
+
+// hook handles one moment in an agent's work. The returned function, if any, must be told
+// whether the agent got the reply.
+func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
+	key := sessionKey(req)
+	d.mu.Lock()
+	s := d.sessions[key]
+	if s == nil {
+		s = &session{key: key, state: model.AgentBusy, warned: map[string]bool{}, intro: true}
+		d.sessions[key] = s
+	}
+	if s.root == "" || req.Event == evStart {
+		s.root = req.Root
+	}
+	s.provider, s.project, s.active = req.Provider, req.Project, time.Now()
+	s.target.Thread, s.target.T3Home, s.target.Session, s.target.Dir = req.Thread, req.T3Home, req.Session, s.root
+	if req.Event == evStart {
+		s.intro = true
+	}
+	joined := s.name != ""
+	if !joined && s.joining == nil && time.Now().After(s.retryJoin) {
+		s.joining = make(chan struct{})
+		go d.join(ctx, s, s.joining)
+	}
+	joining := s.joining
+	d.mu.Unlock()
+	if req.Event == evStart && !joined && joining != nil {
+		select {
+		case <-joining:
+		case <-time.After(1800 * time.Millisecond):
+		}
+	}
+
+	switch req.Event {
+	case evEdit:
+		return d.edit(ctx, s, req.Files), nil
+	case evStart:
+		if req.Provider == "antigravity" {
+			return Reply{}, nil // told before its first model call
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.introLocked(s)
+	case evAbort:
+		d.setState(ctx, s, model.AgentInterrupted)
+		return Reply{}, nil
+	}
+	if req.Subagent {
+		return Reply{}, nil // messages are for the agent itself, not its helpers
+	}
+	if req.Event == evStop {
+		if req.Provider == "antigravity" && req.Thread == "" {
+			pid := agentPID(req.PID, "agy")
+			d.mu.Lock()
+			s.target.PID = pid
+			d.mu.Unlock()
+		}
+		return d.stop(ctx, s)
+	}
+	d.setState(ctx, s, model.AgentBusy)
+	d.syncRead(ctx, s, readPosBudget)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	intro, undoIntro := d.introLocked(s)
+	msgs, undoMsgs := d.takeLocked(ctx, s)
+	parts := slices.DeleteFunc([]string{intro.Text, msgs}, func(p string) bool { return p == "" })
+	if len(parts) == 0 {
+		return Reply{}, nil
+	}
+	return Reply{Text: strings.Join(parts, "\n\n")}, func(ok bool) {
+		for _, f := range []func(bool){undoIntro, undoMsgs} {
+			if f != nil {
+				f(ok)
+			}
+		}
+	}
+}
+
+func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
+	d.mu.Lock()
+	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread}
+	conn, target := s.connector(d), s.target
+	d.mu.Unlock()
+	var a model.Agent
+	err := d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &a)
+	d.mu.Lock()
+	s.joining = nil
+	if err != nil {
+		s.retryJoin = time.Now().Add(time.Minute)
+		d.Logf("join %s as %s: %v", in.Project, s.key, err)
+	} else {
+		s.name, s.reported = a.Name, time.Now()
+		s.dropRead(a.ReadPos)
+		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
+	}
+	d.mu.Unlock()
+	close(done)
+	if err == nil && conn != nil && a.ThreadURL == "" {
+		if in.ThreadURL = conn.Open(ctx, target); in.ThreadURL != "" {
+			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &a)
+		}
+	}
+}
+
+// introLocked tells the agent its name and who else is here.
+func (d *Daemon) introLocked(s *session) (Reply, func(bool)) {
+	if s.name == "" || !s.intro {
+		return Reply{}, nil
+	}
+	s.intro = false
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are agent %q on the team of ptm project %s. Pass agent: %q on every ptm tool call.", s.name, s.project, s.name)
+	var others []string
+	for _, a := range d.agents {
+		if !strings.EqualFold(a.ProjectKey, s.project) || a.Name == s.name || a.Stale {
+			continue
+		}
+		what := a.State
+		for _, t := range a.Tasks {
+			what += ", " + t.Key
+		}
+		others = append(others, fmt.Sprintf("%s (%s)", a.Name, what))
+	}
+	if len(others) > 0 {
+		fmt.Fprintf(&b, " Also here: %s. Read ptm_guide {topic: \"team\"} before you change code.", strings.Join(others, ", "))
+	}
+	return Reply{Text: b.String()}, func(ok bool) {
+		if !ok {
+			d.mu.Lock()
+			s.intro = true
+			d.mu.Unlock()
+		}
+	}
+}
+
+// takeLocked empties the inbox into one text. Messages count as read once the agent has them.
+func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)) {
+	if len(s.inbox) == 0 && len(s.warnings) == 0 {
+		return "", nil
+	}
+	msgs, warnings := s.inbox, s.warnings
+	s.inbox, s.warnings = nil, nil
+	parts := slices.Clone(warnings)
+	if len(msgs) > 0 {
+		for _, m := range msgs {
+			parts = append(parts, m.Format())
+		}
+		parts = append(parts, "(Mention these messages briefly in your next normal update, so the user can follow. Keep working; don't stop to do it.)")
+	}
+	return strings.Join(parts, "\n"), func(ok bool) {
+		d.mu.Lock()
+		if !ok {
+			s.warnings = append(warnings, s.warnings...)
+			for _, m := range slices.Backward(msgs) {
+				if m.ID > s.readTo && !slices.ContainsFunc(s.inbox, func(n model.TeamMessage) bool { return n.ID == m.ID }) {
+					s.inbox = slices.Insert(s.inbox, 0, m)
+				}
+			}
+			d.mu.Unlock()
+			return
+		}
+		ev := model.TeamEvent{Agent: s.name}
+		if len(msgs) > 0 {
+			ev.ReadTo = msgs[len(msgs)-1].ID
+			s.readTo = max(s.readTo, ev.ReadTo)
+		}
+		d.mu.Unlock()
+		if ev.ReadTo > 0 {
+			d.report(ctx, ev)
+		}
+	}
+}
+
+func (d *Daemon) report(ctx context.Context, ev model.TeamEvent) {
+	go func() {
+		for try := range 3 {
+			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &model.Agent{})
+			var app *model.AppError
+			if err == nil || errors.As(err, &app) {
+				return
+			}
+			if try == 2 {
+				d.Logf("report %s: %v", ev.Agent, err)
+				return
+			}
+			time.Sleep(2 * time.Second)
+		}
+	}()
+}
+
+// setState records what the agent is doing, and tells the server when that changed or it has
+// not heard for a while.
+func (d *Daemon) setState(ctx context.Context, s *session, state string) {
+	d.mu.Lock()
+	tell := s.name != "" && (s.state != state || time.Since(s.reported) > reportEvery)
+	s.state = state
+	if tell {
+		s.reported = time.Now()
+	}
+	name := s.name
+	d.mu.Unlock()
+	if tell {
+		d.report(ctx, model.TeamEvent{Agent: name, State: state})
+	}
+}
+
+// syncRead drops messages the agent has already read in a ptm reply. It asks the server only
+// when there is something to deliver.
+func (d *Daemon) syncRead(ctx context.Context, s *session, budget time.Duration) {
+	d.mu.Lock()
+	name, n := s.name, len(s.inbox)
+	d.mu.Unlock()
+	if name == "" || n == 0 {
+		return
+	}
+	var a model.Agent
+	if d.Client.call(ctx, "/v1/team/event", budget, model.TeamEvent{Agent: name, Quiet: true}, &a) == nil {
+		d.mu.Lock()
+		s.dropRead(a.ReadPos)
+		d.mu.Unlock()
+	}
+}
+
+// wakeRole says on whose behalf the waiting messages would start or prolong a turn, or "".
+func wakeRole(msgs []model.TeamMessage, counts func(model.TeamMessage) bool) string {
+	role := ""
+	for _, m := range msgs {
+		if counts(m) && (role == "" || m.FromRole == "user" || role == "ptm") {
+			role = m.FromRole
+		}
+		if role == "user" {
+			break
+		}
+	}
+	return role
+}
+
+func (d *Daemon) allowWake(ctx context.Context, name, role string, budget time.Duration) bool {
+	var r model.WakeReply
+	err := d.Client.call(ctx, "/v1/team/wake", budget, model.WakeRequest{Agent: name, FromRole: role}, &r)
+	return err == nil && r.Allowed
+}
+
+// stop lets the agent end its turn unless someone wrote to it directly. These continuations
+// count as wakes, so two agents cannot keep each other running past the runaway guard.
+func (d *Daemon) stop(ctx context.Context, s *session) (Reply, func(bool)) {
+	d.syncRead(ctx, s, 700*time.Millisecond)
+	d.mu.Lock()
+	role, name := wakeRole(s.inbox, func(m model.TeamMessage) bool { return m.To != "" }), s.name
+	d.mu.Unlock()
+	if role != "" && d.allowWake(ctx, name, role, 700*time.Millisecond) {
+		d.mu.Lock()
+		text, undo := d.takeLocked(ctx, s)
+		d.mu.Unlock()
+		if text != "" {
+			return Reply{Text: text, Continue: true}, undo
+		}
+	}
+	d.setState(ctx, s, model.AgentIdle)
+	return Reply{}, nil
+}
+
+// edit records the files and checks them against what other agents hold.
+func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.name == "" {
+		return Reply{}
+	}
+	for _, f := range files {
+		deny, warn := d.checkLocked(s, f)
+		if deny != "" {
+			return Reply{Deny: deny}
+		}
+		s.warnings = append(s.warnings, warn...)
+	}
+	now := time.Now()
+	d.edits = slices.DeleteFunc(d.edits, func(e localEdit) bool { return now.Sub(e.at) > recentEdit })
+	s.reported = now
+	for _, f := range files {
+		d.edits = append(d.edits, localEdit{s.name, f, now})
+		ev := model.TeamEvent{Agent: s.name, State: model.AgentBusy, Edited: f.Path}
+		if f.Root == s.root {
+			d.report(ctx, ev)
+			continue
+		}
+		// The agent moved to another worktree.
+		s.root = f.Root
+		in := model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: f.Root}
+		go func() {
+			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &model.Agent{})
+			d.report(ctx, ev)
+		}()
+	}
+	s.state = model.AgentBusy
+	return Reply{}
+}
+
+// refPath reduces a file ref such as "a/b.go:10" or "a/b.go#Name" to its path.
+func refPath(ref string) string {
+	if i := strings.IndexAny(ref, ":# "); i > 0 {
+		ref = ref[:i]
+	}
+	return model.CleanPath(ref)
+}
+
+func (d *Daemon) checkLocked(s *session, f FileRef) (deny string, warn []string) {
+	ask := func(name string) string {
+		return fmt.Sprintf(`Work it out with them: ptm_team {action: "send", agent: %q, to: %q, needs_reply: true, message: "..."}.`, s.name, name)
+	}
+	for _, e := range d.edits {
+		if e.agent != s.name && e.file == f && time.Since(e.at) <= recentEdit {
+			return fmt.Sprintf("Agent %s is editing %s in this same checkout. %s", e.agent, f.Path, ask(e.agent)), nil
+		}
+	}
+	for _, a := range d.agents {
+		if a.Name == s.name || a.Stale || !strings.EqualFold(a.ProjectKey, s.project) {
+			continue
+		}
+		same := a.Machine == d.Machine && a.Worktree == f.Root
+		overlap, why := false, "is also working in"
+		for _, h := range a.Files {
+			if !model.PathsOverlap(h.Path, f.Path) {
+				continue
+			}
+			if h.Exclusive {
+				return fmt.Sprintf("Agent %s has claimed %s, so nobody else may edit it. %s", a.Name, h.Path, ask(a.Name)), nil
+			}
+			if same && (a.State == model.AgentBusy || len(a.Tasks) > 0) {
+				return fmt.Sprintf("Agent %s has edited %s in this same checkout. %s Or work in your own git worktree.", a.Name, h.Path, ask(a.Name)), nil
+			}
+			overlap, why = true, "has also edited"
+		}
+		for _, t := range a.Tasks {
+			for _, r := range t.FileRefs {
+				if p := refPath(r); p != "" && model.PathsOverlap(p, f.Path) {
+					overlap = true
+				}
+			}
+		}
+		if key := a.Name + "\x00" + f.Path; overlap && !s.warned[key] {
+			s.warned[key] = true
+			warn = append(warn, fmt.Sprintf("[ptm] Agent %s %s %s. If your changes could clash, agree who does what.", a.Name, why, f.Path))
+		}
+	}
+	return "", warn
+}
+
+// tick wakes idle agents that have a message, and checks on agents that went quiet.
+func (d *Daemon) tick(ctx context.Context) {
+	t := time.NewTicker(wakeTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.mu.Lock()
+		now := time.Now()
+		for _, s := range d.sessions {
+			if s.name == "" || s.waking || s.connector(d) == nil {
+				continue
+			}
+			switch {
+			case s.state == model.AgentBusy:
+				if now.Sub(s.active) > quietAfter && now.Sub(s.checked) > quietAfter {
+					s.checked, s.waking = now, true
+					go d.check(ctx, s)
+				}
+			case d.online && now.After(s.nextWake) && wakeRole(s.inbox, model.TeamMessage.Wakes) != "":
+				s.waking = true
+				go d.wake(ctx, s)
+			}
+		}
+		d.mu.Unlock()
+	}
+}
+
+// check asks what a quiet agent is really doing: an interrupt does not run the stop hook, and
+// a long command looks like silence.
+func (d *Daemon) check(ctx context.Context, s *session) {
+	d.mu.Lock()
+	conn, target, was := s.connector(d), s.target, s.active
+	d.mu.Unlock()
+	state, err := conn.State(ctx, target)
+	d.mu.Lock()
+	s.waking = false
+	stale := s.active != was // a hook ran meanwhile and knows better
+	d.mu.Unlock()
+	if err == nil && !stale {
+		d.setState(ctx, s, state)
+	}
+}
+
+var errSettling = errors.New("the turn is still ending")
+
+// wake starts a new turn for an idle agent with everything waiting for it.
+func (d *Daemon) wake(ctx context.Context, s *session) {
+	err := d.tryWake(ctx, s)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s.waking = false
+	s.nextWake = time.Now()
+	if err == errSettling {
+		s.nextWake = time.Now().Add(2 * time.Second)
+	} else if err != nil {
+		s.nextWake = time.Now().Add(wakeRetry)
+		d.Logf("cannot wake %s: %v", s.name, err)
+	}
+}
+
+func (d *Daemon) tryWake(ctx context.Context, s *session) error {
+	d.syncRead(ctx, s, 5*time.Second)
+	d.mu.Lock()
+	conn, target, name, was := s.connector(d), s.target, s.name, s.active
+	role := wakeRole(s.inbox, model.TeamMessage.Wakes)
+	d.mu.Unlock()
+	if role == "" {
+		return nil
+	}
+	state, err := conn.State(ctx, target)
+	if err != nil {
+		return err
+	}
+	if state == model.AgentBusy && time.Since(was) < settling {
+		return errSettling
+	}
+	if state != model.AgentIdle {
+		d.setState(ctx, s, state)
+		if state == model.AgentBusy || role != "user" {
+			return fmt.Errorf("it is %s", state)
+		}
+	}
+	if !d.allowWake(ctx, name, role, 10*time.Second) {
+		return errors.New("waking is paused, or the agent was interrupted")
+	}
+	d.mu.Lock()
+	if s.active != was {
+		d.mu.Unlock()
+		return nil // it started by itself, so its hooks deliver the messages
+	}
+	text, undo := d.takeLocked(ctx, s)
+	d.mu.Unlock()
+	if text == "" {
+		return nil
+	}
+	err = conn.Deliver(ctx, target, fmt.Sprintf("Sent by ptm-link to wake agent %s. The user did not write this, except where a message says it is from the user.\n\n%s", name, text))
+	undo(err == nil)
+	if err != nil {
+		return err
+	}
+	d.Logf("woke %s", name)
+	d.mu.Lock()
+	s.active = time.Now()
+	d.mu.Unlock()
+	d.setState(ctx, s, model.AgentBusy)
+	return nil
+}
+
+func (d *Daemon) status() any {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := []string{}
+	for k, s := range d.sessions {
+		out = append(out, fmt.Sprintf("%s %s %s %s (%d waiting)", s.project, s.name, s.state, k, len(s.inbox)))
+	}
+	slices.Sort(out)
+	return map[string]any{"connected": d.online, "server": d.Client.Server, "machine": d.Machine, "agents": out}
+}
+
+// agentPID finds the ancestor of pid whose program is named name, or 0.
+func agentPID(pid int, name string) int {
+	out, err := exec.Command("ps", "-axo", "pid=,ppid=,comm=").Output()
+	if err != nil {
+		return 0
+	}
+	parent, comm := map[int]int{}, map[int]string{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(l); len(f) >= 3 {
+			p, _ := strconv.Atoi(f[0])
+			parent[p], _ = strconv.Atoi(f[1])
+			comm[p] = filepath.Base(strings.Join(f[2:], " "))
+		}
+	}
+	for ; pid > 1; pid = parent[pid] {
+		if comm[pid] == name {
+			return pid
+		}
+	}
+	return 0
+}

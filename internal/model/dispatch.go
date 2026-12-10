@@ -168,7 +168,7 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 		SoftParallelRuns: 3,
 		MaxVerifyRetries: 2,
 		MaxEscalations:   1,
-		MaxFailovers:     2,
+		MaxFailovers:     5,
 		AutonomyPolicy:   json.RawMessage(`{}`),
 		ApproveFromBand:  DefaultApproveFromBand,
 		ConsultBand:      DefaultConsultBand,

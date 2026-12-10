@@ -424,7 +424,7 @@ Also reachable from any active state:
 3. **Preserve WIP before switching:** `ptm-link` runs `PTM-271` to create a safe checkpoint commit on `task_branch` (`wip(<KEY>): checkpoint before rate-limit failover`). Zero code changes are lost.
 4. **Reroute or pause:**
    - The orchestrator releases/transfers the claim and re-runs `Router.Select` excluding the cooled provider.
-   - If a healthy fallback provider is available (same band, same `task_branch`, same `worktree_path`) and `failovers < max_failovers` (default `2`), it creates a successor `dispatch_run` (`failover_from_run_id`) and launches a new worker thread on that **existing worktree/branch** with a compact handoff summary (`git diff --stat <parent_branch>..HEAD` + remaining steps).
+   - If a healthy fallback provider is available (same band, same `task_branch`, same `worktree_path`) and `failovers < max_failovers` (default `5`, `PTM-325`; free-to-free switches count too), it creates a successor `dispatch_run` (`failover_from_run_id`) and launches a new worker thread on that **existing worktree/branch** with a compact handoff summary (`git diff --stat <parent_branch>..HEAD` + remaining steps).
    - If *all* eligible providers are in cooldown, the run transitions to `paused_rate_limit` showing the earliest `resume_at` countdown in the Web UI; an automatic timer/ticker wakes and resumes once `now >= resume_at`.
    - If `failovers >= max_failovers`, pause and notify the user to prevent cross-provider thrashing.
 
@@ -572,7 +572,7 @@ Approved by the user on 2026-12-10 (PTM-300), with the clarifications to calls 3
 2. **Unified command channel shared with `PTM-272`:** Dispatch, verification (`PTM-250`), and programmatic git (`PTM-272`) share one SQLite-backed `link_commands` queue delivered over `/v1/team/stream`, bridging `ptm-web` and `ptm-mcp` with zero inter-process RPC.
 3. **`T3Runner.Cancel` honest boundary:** Because `t3@0.1.15` has no CLI `cancel`/`interrupt` command, `T3Runner.Cancel` uses `soft_hook_stop` (marking the run cancelled, rejecting merge, and denying further tool edits via `ptm-link` hooks) plus a direct UI thread link until `t3` adds native cancel or launchers move to `ptm`'s own runner. *PTM-300:* adding native cancel to T3 Code ourselves is acceptable if soft-stop proves insufficient; keep it behind the `Runner` adapter so `ptm` never depends on T3 beyond `internal/link/t3`.
 4. **No MCP prompt bloat:** Phase 1 adds no dispatch tools to MCP `tools/list`; dispatch operations go through the shared REST/SSE API, Web UI, and `ptm dispatch` CLI to protect `PTM-244` token budgets. *PTM-300:* the MCP interface is not frozen and may change as needed, as long as it does not become bloated.
-5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic escalation move (jump or lateral) per task, `2` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
+5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic escalation move (jump or lateral) per task, `5` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
 6. **Harness-driven completion:** Dispatched runs transition a task to `done` only after `PTM-250` verification and `PTM-273` merge into `parent_branch` succeed.
 
 ---

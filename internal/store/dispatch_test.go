@@ -36,7 +36,7 @@ func TestDispatchSettingsDefaultsAndPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !ds.Default || ds.Mode != model.DispatchManual || ds.MaxParallelRuns != 5 || ds.SoftParallelRuns != 3 ||
-		ds.MaxVerifyRetries != 2 || ds.MaxEscalations != 1 || ds.MaxFailovers != 2 || ds.PreferredAdapter != "t3" {
+		ds.MaxVerifyRetries != 2 || ds.MaxEscalations != 1 || ds.MaxFailovers != 5 || ds.PreferredAdapter != "t3" {
 		t.Fatalf("defaults = %+v", ds)
 	}
 

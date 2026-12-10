@@ -1,0 +1,166 @@
+package store
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"ptm/internal/model"
+)
+
+func onTeam(t *testing.T, s *Store, name string) bool {
+	t.Helper()
+	_, err := s.GetAgent(context.Background(), name)
+	return err == nil
+}
+
+func idle(t *testing.T, s *Store, name string) model.Agent {
+	t.Helper()
+	a, err := s.ReportAgent(context.Background(), model.TeamEvent{Agent: name, State: model.AgentIdle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestAgentWithoutWorkEndsWithItsTurn(t *testing.T) {
+	s, _ := setupProject(t)
+	join(t, s, "blue")
+	if a := idle(t, s, "blue"); !a.Dormant {
+		t.Fatalf("reply should say the agent went dormant: %+v", a)
+	}
+	if onTeam(t, s, "blue") {
+		t.Fatal("an idle agent with no work stays on the team")
+	}
+	// Its name is free again.
+	if a := join(t, s, "blue"); a.Name != "blue" {
+		t.Fatalf("name not freed: %+v", a)
+	}
+}
+
+func TestAgentHoldingWorkStaysWhenIdle(t *testing.T) {
+	s, ctx := setupProject(t)
+	cases := map[string]func(name string){
+		"task": func(name string) {
+			if err := start(s, name, add(t, s, ctx, CreateTaskInput{Title: "Work"}).Key); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"files": func(name string) {
+			if _, err := s.ClaimFiles(ctx, name, []string{"a.go"}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"merge turn": func(name string) {
+			if _, _, err := s.MergeStart(ctx, name, "main"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"question": func(name string) {
+			join(t, s, "asked-"+name)
+			if _, err := s.SendTeamMessage(ctx, SendInput{From: name, To: "asked-" + name, Body: "?", NeedsReply: true}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	i := 0
+	for what, hold := range cases {
+		name := []string{"red", "green", "amber", "violet"}[i]
+		i++
+		join(t, s, name)
+		hold(name)
+		if a := idle(t, s, name); a.Dormant || !onTeam(t, s, name) {
+			t.Fatalf("an agent holding a %s left at the end of its turn", what)
+		}
+	}
+
+	// Once the question is answered, the end of its next turn ends it.
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: "asked-violet", To: "violet", Body: "answer"}); err != nil {
+		t.Fatal(err)
+	}
+	if a := idle(t, s, "violet"); !a.Dormant {
+		t.Fatal("an answered question kept the agent")
+	}
+}
+
+func TestDormantSessionComesBackAsItself(t *testing.T) {
+	s, ctx := setupProject(t)
+	a, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle(t, s, a.Name)
+	b, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:one"})
+	if err != nil || b.Name != a.Name || b.ID != a.ID || b.State != model.AgentBusy {
+		t.Fatalf("rejoin by session: %+v err=%v (was %+v)", b, err, a)
+	}
+
+	// An MCP call that names it (busy report) brings it back too.
+	idle(t, s, a.Name)
+	c, err := s.ReportAgent(ctx, model.TeamEvent{Agent: a.Name, State: model.AgentBusy})
+	if err != nil || c.ID != a.ID {
+		t.Fatalf("revive by name: %+v err=%v", c, err)
+	}
+	// A quiet report does not.
+	idle(t, s, a.Name)
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: a.Name, Quiet: true}); err == nil {
+		t.Fatal("a quiet report revived a dormant agent")
+	}
+
+	// If another agent took its name meanwhile, it comes back under a fresh one.
+	join(t, s, a.Name)
+	d, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:one"})
+	if err != nil || d.Name == a.Name {
+		t.Fatalf("rejoin with name taken: %+v err=%v", d, err)
+	}
+}
+
+func TestNewAgentsAvoidJustReleasedNames(t *testing.T) {
+	s, ctx := setupProject(t)
+	first, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "k1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idle(t, s, first.Name)
+	next, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "k2"})
+	if err != nil || next.Name == first.Name {
+		t.Fatalf("new session took a name released moments ago: %+v err=%v", next, err)
+	}
+	if next.Name != agentNames[(int(projectID(t, s))*7+1)%len(agentNames)] {
+		t.Fatalf("expected the next base name, got %q", next.Name)
+	}
+}
+
+func projectID(t *testing.T, s *Store) int64 {
+	t.Helper()
+	var id int64
+	if err := s.db.QueryRow(`SELECT id FROM projects WHERE key = 'RV'`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestSweepEndsAgentsWithNothingToDo(t *testing.T) {
+	s, ctx := setupProject(t)
+	for _, n := range []string{"idle-old", "idle-new", "busy-old", "busy-new", "busy-held"} {
+		join(t, s, n)
+	}
+	if _, err := s.db.Exec(`UPDATE agents SET state = 'idle' WHERE name LIKE 'idle-%'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(s, "busy-held", add(t, s, ctx, CreateTaskInput{Title: "W"}).Key); err != nil {
+		t.Fatal(err)
+	}
+	age(t, s, "idle-old", 5*time.Minute)
+	age(t, s, "busy-old", 3*time.Hour)
+	age(t, s, "busy-held", 3*time.Hour)
+	if err := s.SweepIdleAgents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"idle-old": false, "idle-new": true, "busy-old": false, "busy-new": true, "busy-held": true}
+	for n, stays := range want {
+		if onTeam(t, s, n) != stays {
+			t.Errorf("%s on team = %v, want %v", n, !stays, stays)
+		}
+	}
+}

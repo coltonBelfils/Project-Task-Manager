@@ -326,6 +326,9 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		if err := st.SweepMergeTurns(ctx); err != nil {
 			return nil, err
 		}
+		if err := st.SweepIdleAgents(ctx); err != nil {
+			return nil, err
+		}
 	}
 	head, err := st.TeamHead(ctx)
 	if err != nil {

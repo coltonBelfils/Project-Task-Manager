@@ -347,6 +347,10 @@ func TestWakeGuard(t *testing.T) {
 		t.Fatal("project pause")
 	}
 	_ = s.SetTeamSettings(ctx, "RV", &no, nil, model.OwnerUser, "")
+	// It holds a task, so being interrupted does not end it.
+	if err := start(s, "blue", add(t, s, ctx, CreateTaskInput{Title: "Held"}).Key); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "blue", State: model.AgentInterrupted}); err != nil {
 		t.Fatal(err)
 	}

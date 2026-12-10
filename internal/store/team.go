@@ -22,6 +22,12 @@ const (
 	// agentHiddenAfter hides inactive agents that hold nothing; agentGoneAfter frees their name.
 	agentHiddenAfter = 24 * time.Hour
 	agentGoneAfter   = 7 * 24 * time.Hour
+	// idleGrace is how long an idle agent that holds no work may stay before the sweep ends it
+	// (its own idle report ends it at once); it covers a join racing its first claim.
+	idleGrace = 2 * time.Minute
+	// nameCooldown keeps a new agent from taking a name that a session left so recently that it
+	// may still be using it.
+	nameCooldown     = time.Hour
 	messageRetention = 30 * 24 * time.Hour
 	// maxWakesPerHour is the runaway guard on agents waking one agent.
 	maxWakesPerHour = 60
@@ -217,6 +223,9 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 		if name == "user" || name == "ptm" || name == "unnamed" || name == "all" || name == "everyone" {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("agent name %q is reserved", name), "")
 		}
+		if err := sweepIdleAgentsTx(ctx, tx); err != nil {
+			return err
+		}
 		live, err := liveAgentsTx(ctx, tx)
 		if err != nil {
 			return err
@@ -235,6 +244,12 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 				taken[a.Name] = true
 			}
 		}
+		if out.ID == 0 && in.SessionKey != "" {
+			// A session that finished its work comes back as the agent it was, if its name is free.
+			if out, err = reviveAgentTx(ctx, tx, `a.session_key = ?`, in.SessionKey); err != nil {
+				return err
+			}
+		}
 		modelIn := cleanModel(in.Model)
 		if out.ID != 0 {
 			_, err := tx.ExecContext(ctx, `UPDATE agents SET project_id = ?, last_active_at = ?,
@@ -251,6 +266,20 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 		}
 		if name != "" && taken[name] {
 			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("another agent is already named %q", name), "Leave name out to get a free one.")
+		}
+		if name == "" {
+			// Prefer a free name that no session gave up within the last hour.
+			recent, err := recentlyLeftNamesTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			for i := range agentNames {
+				n := agentNames[(int(p.ID)*7+i)%len(agentNames)]
+				if !taken[n] && !recent[n] {
+					name = n
+					break
+				}
+			}
 		}
 		for i := 0; name == ""; i++ {
 			// Start each project somewhere else in the list so names differ between projects.
@@ -360,6 +389,15 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 	var out model.Agent
 	err := s.withTx(ctx, func(tx *Tx) error {
 		a, err := agentByNameTx(ctx, tx, ev.Agent)
+		var app *model.AppError
+		if errors.As(err, &app) && app.Code == model.ErrCodeNotFound && ev.State == model.AgentBusy && !ev.Quiet {
+			// An agent that finished its work is working again: bring it back if its name is free.
+			if b, rerr := reviveAgentTx(ctx, tx, `LOWER(a.name) = LOWER(?)`, strings.TrimSpace(ev.Agent)); rerr != nil {
+				return rerr
+			} else if b.ID != 0 {
+				a, err = b, nil
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -436,9 +474,117 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 				mod = sum.Model
 			}
 		}
-		return applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now)
+		if err := applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now); err != nil {
+			return err
+		}
+		// An agent exists only while it has work: one whose turn ended holding nothing leaves.
+		if ev.State == model.AgentIdle || ev.State == model.AgentInterrupted {
+			held, err := agentHoldsWorkTx(ctx, tx, out)
+			if err != nil || held {
+				return err
+			}
+			if err := leaveTx(ctx, tx, out.ID); err != nil {
+				return err
+			}
+			out.Dormant = true
+		}
+		return nil
 	})
 	return out, err
+}
+
+// agentHoldsWorkTx reports whether an agent still has something to do or to wait for: a claimed
+// task, files it claimed for itself, a merge turn, an active dispatch run, or a question to a
+// live agent (needs_reply, within the last day) that has no answer yet.
+func agentHoldsWorkTx(ctx context.Context, tx *Tx, a model.Agent) (bool, error) {
+	var held bool
+	err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM task_claims WHERE agent_id = ?1)
+		OR EXISTS (SELECT 1 FROM agent_files WHERE agent_id = ?1 AND exclusive = 1)
+		OR EXISTS (SELECT 1 FROM merge_turns WHERE agent_id = ?1)
+		OR EXISTS (SELECT 1 FROM dispatch_runs WHERE owner_id = ?2 AND LOWER(agent_name) = LOWER(?3)
+			AND state NOT IN ('succeeded', 'failed', 'cancelled'))
+		OR EXISTS (SELECT 1 FROM team_messages q JOIN agents b ON b.id = q.to_agent_id AND b.left_at IS NULL
+			WHERE q.from_agent_id = ?1 AND q.needs_reply = 1 AND q.created_at > ?4
+			AND NOT EXISTS (SELECT 1 FROM team_messages r WHERE r.from_agent_id = q.to_agent_id AND r.to_agent_id = ?1 AND r.id > q.id))`,
+		a.ID, tx.userID, a.Name, time.Now().Add(-agentHiddenAfter).UTC().Format(time.RFC3339Nano)).Scan(&held)
+	return held, err
+}
+
+// reviveAgentTx brings back the most recent agent matching where that left within the last
+// week, if its name and session are free. It returns the zero Agent if there is none.
+func reviveAgentTx(ctx context.Context, tx *Tx, where string, arg any) (model.Agent, error) {
+	var id int64
+	var name, session string
+	err := tx.QueryRowContext(ctx, `SELECT a.id, a.name, a.session_key FROM agents a WHERE a.owner_id = ? AND `+where+`
+		AND a.left_at IS NOT NULL AND a.left_at > ? ORDER BY a.left_at DESC, a.id DESC LIMIT 1`,
+		tx.userID, arg, time.Now().Add(-agentGoneAfter).UTC().Format(time.RFC3339Nano)).Scan(&id, &name, &session)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Agent{}, nil
+	}
+	if err != nil {
+		return model.Agent{}, err
+	}
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE owner_id = ?1 AND left_at IS NULL
+		AND (LOWER(name) = LOWER(?2) OR (?3 != '' AND session_key = ?3)))`, tx.userID, name, session).Scan(&busy); err != nil || busy {
+		return model.Agent{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE agents SET left_at = NULL, state = ?, status_note = '', resume_at = '',
+		last_active_at = ? WHERE id = ?`, model.AgentBusy, nowUTC(), id); err != nil {
+		return model.Agent{}, err
+	}
+	return agentByNameTx(ctx, tx, name)
+}
+
+// recentlyLeftNamesTx returns the names that sessions gave up within nameCooldown.
+func recentlyLeftNamesTx(ctx context.Context, tx *Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT LOWER(name) FROM agents WHERE owner_id = ? AND left_at IS NOT NULL AND left_at > ?`,
+		tx.userID, time.Now().Add(-nameCooldown).UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out[n] = true
+	}
+	return out, rows.Err()
+}
+
+// sweepIdleAgentsTx ends agents that hold no work and are idle (past idleGrace) or have not
+// been heard from in claimStaleAfter, such as sessions without ptm-link hooks, which never
+// report the end of a turn. Rate-limited agents are kept until they are stale.
+func sweepIdleAgentsTx(ctx context.Context, tx *Tx) error {
+	live, err := liveAgentsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, a := range live {
+		idle := (a.State == model.AgentIdle || a.State == model.AgentInterrupted) && olderThan(a.LastActiveAt, idleGrace)
+		if !idle && !olderThan(a.LastActiveAt, claimStaleAfter) {
+			continue
+		}
+		held, err := agentHoldsWorkTx(ctx, tx, a)
+		if err != nil {
+			return err
+		}
+		if !held {
+			if err := leaveTx(ctx, tx, a.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// SweepIdleAgents ends the user's agents that have nothing left to do (see sweepIdleAgentsTx).
+func (s *Store) SweepIdleAgents(ctx context.Context) error {
+	return s.withTx(ctx, func(tx *Tx) error { return sweepIdleAgentsTx(ctx, tx) })
 }
 
 // loadHoldingsTx fills in the agents' tasks and files.

@@ -133,6 +133,15 @@ func TestTeamStream(t *testing.T) {
 		t.Fatalf("other user got %+v", l)
 	}
 
+	// pi holds a task, so the end of its turn leaves it idle on the team rather than ending it.
+	held, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Held"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartTask(store.WithAgent(ctx, pi.Name), "TM", held.Key, false, model.OwnerAgent, pi.Name); err != nil {
+		t.Fatal(err)
+	}
+
 	// Unread messages come again after a reconnect; read ones do not.
 	closePi()
 	send("two")

@@ -127,6 +127,41 @@ func ValidRunState(s string) bool {
 	return false
 }
 
+// Dispatch run roles: a worker does the task; a consult diagnoses a failure, read-only (PTM-318).
+const (
+	RoleWorker  = "worker"
+	RoleConsult = "consult"
+)
+
+// Dispatch run moves: how a run relates to its parent run (ParentRunID or FailoverFromRunID).
+// Escalation moves (jump, lateral) count against max_escalations; failover against
+// max_failovers. PTM-320 compares a run's band and model company with its parent's.
+const (
+	MoveNone        = ""             // a first attempt
+	MoveTriageRetry = "triage_retry" // same band after an environment or flaky failure
+	MoveConsult     = "consult"      // the diagnosis consult itself
+	MovePlanRetry   = "plan_retry"   // the original band again, with the consult's plan
+	MoveJump        = "jump"         // up to the band the consult recommended
+	MoveLateral     = "lateral"      // another company's model, same band or one away
+	MoveFailover    = "failover"     // rate limit: same band, another quota pool, same worktree
+	MoveResume      = "resume"       // relaunched in place after a pause or a lost handle
+)
+
+// ValidRunRole reports whether r is a dispatch run role ("" means worker).
+func ValidRunRole(r string) bool { return r == "" || r == RoleWorker || r == RoleConsult }
+
+// ValidRunMove reports whether m is a dispatch run move.
+func ValidRunMove(m string) bool {
+	switch m {
+	case MoveNone, MoveTriageRetry, MoveConsult, MovePlanRetry, MoveJump, MoveLateral, MoveFailover, MoveResume:
+		return true
+	}
+	return false
+}
+
+// IsEscalationMove reports whether a move counts against max_escalations.
+func IsEscalationMove(m string) bool { return m == MoveJump || m == MoveLateral }
+
 // Link command statuses.
 const (
 	CommandQueued     = "queued"
@@ -284,6 +319,8 @@ type DispatchRun struct {
 	ThreadID          string          `json:"thread_id,omitempty"`
 	ThreadURL         string          `json:"thread_url,omitempty"`
 	AgentName         string          `json:"agent_name,omitempty"`
+	Role              string          `json:"role"`
+	Move              string          `json:"move,omitempty"`
 	State             string          `json:"state"`
 	RiskLevel         string          `json:"risk_level"`
 	ApprovalTaskKey   string          `json:"approval_task_key,omitempty"`
@@ -314,6 +351,8 @@ type NewDispatchRun struct {
 	ParentBranch      string          `json:"parent_branch,omitempty"`
 	TaskBranch        string          `json:"task_branch,omitempty"`
 	AgentName         string          `json:"agent_name,omitempty"`
+	Role              string          `json:"role,omitempty"` // worker (default) or consult
+	Move              string          `json:"move,omitempty"`
 	RiskLevel         string          `json:"risk_level,omitempty"`
 	State             string          `json:"state,omitempty"` // queued (default) or awaiting_approval
 }

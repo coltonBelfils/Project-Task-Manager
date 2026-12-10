@@ -700,7 +700,7 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 
 const dispatchRunCols = `r.id, p.key, t.key, r.task_id, r.parent_run_id, r.failover_from_run_id, r.attempt_num, r.execution_mode,
 	r.machine, r.adapter, r.provider, r.model, r.band, r.effort, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
-	r.thread_id, r.thread_url, r.agent_name, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
+	r.thread_id, r.thread_url, r.agent_name, r.role, r.move, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
 	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at`
 
 const dispatchRunFrom = ` FROM dispatch_runs r JOIN projects p ON p.id = r.project_id JOIN tasks t ON t.id = r.task_id
@@ -712,7 +712,7 @@ func scanDispatchRun(row rowScanner) (model.DispatchRun, error) {
 	var opts string
 	err := row.Scan(&r.ID, &r.ProjectKey, &r.TaskKey, &r.TaskID, &parent, &failover, &r.AttemptNum, &r.ExecutionMode,
 		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.Band, &r.Effort, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
-		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
+		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.Role, &r.Move, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
 		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
 	if parent.Valid {
 		r.ParentRunID = &parent.Int64
@@ -775,6 +775,15 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		effort := strings.ToLower(strings.TrimSpace(in.Effort))
 		if !model.ValidEffort(effort) {
 			return validationErr("effort must be low, medium, high, xhigh, max or empty")
+		}
+		if in.Role == "" {
+			in.Role = model.RoleWorker
+		}
+		if !model.ValidRunRole(in.Role) {
+			return validationErr("role must be worker or consult")
+		}
+		if !model.ValidRunMove(in.Move) {
+			return validationErr("move must be empty, triage_retry, consult, plan_retry, jump, lateral, failover or resume")
 		}
 		if in.RiskLevel == "" {
 			in.RiskLevel = model.RiskR1
@@ -846,10 +855,10 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `INSERT INTO dispatch_runs(owner_id, project_id, task_id, parent_run_id, failover_from_run_id,
 			attempt_num, execution_mode, machine, adapter, provider, model, band, effort, options_json, parent_branch, task_branch,
-			agent_name, state, risk_level, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			agent_name, role, move, state, risk_level, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
 			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
-			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.State, in.RiskLevel, now, now)
+			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.State, in.RiskLevel, now, now)
 		if err != nil {
 			return err
 		}

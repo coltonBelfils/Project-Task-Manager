@@ -625,3 +625,40 @@ func TestDefaultLadderMatchesApprovedBands(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchRunRoleAndMove(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	first, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Role != model.RoleWorker || first.Move != model.MoveNone {
+		t.Fatalf("defaults: role=%q move=%q", first.Role, first.Move)
+	}
+	consult, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ParentRunID: &first.ID,
+		Role: model.RoleConsult, Move: model.MoveConsult, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetDispatchRun(ctx, consult.ID)
+	if err != nil || got.Role != model.RoleConsult || got.Move != model.MoveConsult || *got.ParentRunID != first.ID {
+		t.Fatalf("consult run: %+v %v", got, err)
+	}
+	for _, mv := range []string{model.MoveTriageRetry, model.MovePlanRetry, model.MoveJump, model.MoveLateral, model.MoveFailover, model.MoveResume} {
+		r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ParentRunID: &first.ID, Move: mv,
+			Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+		if err != nil || r.Move != mv {
+			t.Fatalf("move %s: %+v %v", mv, r, err)
+		}
+	}
+	for _, bad := range []model.NewDispatchRun{
+		{ProjectKey: "DSP", TaskKey: task.Key, Role: "boss"},
+		{ProjectKey: "DSP", TaskKey: task.Key, Move: "teleport"},
+	} {
+		if _, err := s.CreateDispatchRun(ctx, bad); appCode(err) != model.ErrCodeValidation {
+			t.Fatalf("%+v: want validation error, got %v", bad, err)
+		}
+	}
+}

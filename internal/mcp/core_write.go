@@ -631,7 +631,7 @@ func (s *Server) registerCoreWriteTools() {
 				if err != nil {
 					return writeOutcome{}, err
 				}
-				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs}, nil
+				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs, skippedHubs: res.SkippedHubFiles}, nil
 			})
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")

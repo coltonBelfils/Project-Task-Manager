@@ -74,8 +74,9 @@ type writeReply struct {
 	PossiblyStale []model.TaskRef `json:"possibly_stale,omitempty"`
 	// PossiblyStaleDirs lists open tasks whose directory-prefix file_refs overlap the completed task's.
 	PossiblyStaleDirs []model.TaskRef `json:"possibly_stale_dirs,omitempty"`
+	SkippedHubFiles   []string        `json:"possibly_stale_skipped_hubs,omitempty"`
 	Warnings          []string        `json:"warnings,omitempty"`
-	Task          *model.Task     `json:"task,omitempty"`
+	Task              *model.Task     `json:"task,omitempty"`
 }
 
 // writeOutcome is what a single-task write handler hands back to buildWriteReply.
@@ -84,6 +85,7 @@ type writeOutcome struct {
 	warnings          []string
 	possiblyStale     []model.TaskRef
 	possiblyStaleDirs []model.TaskRef
+	skippedHubs       []string
 }
 
 // runWrite executes fn with side-effect recording and builds the short (or verbose) reply.
@@ -100,6 +102,7 @@ func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context
 	}
 	reply.PossiblyStale = out.possiblyStale
 	reply.PossiblyStaleDirs = out.possiblyStaleDirs
+	reply.SkippedHubFiles = out.skippedHubs
 	reply.Warnings = append(reply.Warnings, placementWarnings(out.task, reply.WriteEffects)...)
 	if verbose {
 		t := out.task
@@ -143,6 +146,7 @@ type itemSummary struct {
 	MissingFileRefs   []string        `json:"missing_file_refs,omitempty"`
 	PossiblyStale     []model.TaskRef `json:"possibly_stale,omitempty"`
 	PossiblyStaleDirs []model.TaskRef `json:"possibly_stale_dirs,omitempty"`
+	SkippedHubFiles   []string        `json:"possibly_stale_skipped_hubs,omitempty"`
 }
 
 func summarizeTasks(tasks []model.Task, tmpByKey map[string]string) []itemSummary {

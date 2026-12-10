@@ -1569,12 +1569,13 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			}
 			res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
 		}
-		exact, dirs, err := possiblyStaleTx(ctx, tx, t)
+		exact, dirs, hubs, err := possiblyStaleTx(ctx, tx, t)
 		if err != nil {
 			return err
 		}
 		res.PossiblyStale = exact
 		res.PossiblyStaleDirs = dirs
+		res.SkippedHubFiles = hubs
 
 		targetKey = t.Key
 		return nil

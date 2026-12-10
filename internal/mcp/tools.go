@@ -1263,7 +1263,7 @@ func (s *Server) registerTaskMutationTools() {
 			if detail, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
 				t = detail.Task
 			}
-			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs}, nil
+			return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs, skippedHubs: res.SkippedHubFiles}, nil
 		})
 	})
 

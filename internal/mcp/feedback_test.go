@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -453,5 +454,34 @@ func TestDoneSkipsFileCheckForAgentOnAnotherMachine(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "ok", "agent": "red"}, &done)
 	if len(done.Warnings) != 0 {
 		t.Fatalf("agent's checkout is not on this host; expected no missing-file warning, got %+v", done.Warnings)
+	}
+}
+
+// TestPossiblyStaleSkipsHubFiles: feedback #18. Sharing only a file most tasks reference
+// (a spec) does not make a task possibly stale; sharing a specific file still does.
+func TestPossiblyStaleSkipsHubFiles(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	for i := 0; i < 10; i++ {
+		addTask(t, srv, map[string]any{"title": fmt.Sprintf("Spec row %d", i), "file_refs": []string{"SPECIFICATION.md"}})
+	}
+	done := addTask(t, srv, map[string]any{"title": "std/flag", "file_refs": []string{"SPECIFICATION.md", "std/flag/flag.ll"}})
+	sibling := addTask(t, srv, map[string]any{"title": "flag docs", "file_refs": []string{"SPECIFICATION.md:Flags", "std/flag/flag.ll"}})
+	var reply writeReply
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": done.Key, "resolution": "ok"}, &reply)
+	if len(reply.PossiblyStale) != 1 || reply.PossiblyStale[0].Key != sibling.Key {
+		t.Fatalf("only the task sharing std/flag/flag.ll should be listed, got %+v", reply.PossiblyStale)
+	}
+	if len(reply.SkippedHubFiles) != 1 || reply.SkippedHubFiles[0] != "SPECIFICATION.md" {
+		t.Fatalf("expected SPECIFICATION.md reported as a skipped hub, got %+v", reply.SkippedHubFiles)
+	}
+
+	// In a small project the same file is not a hub.
+	small, _ := feedbackServer(t)
+	a := addTask(t, small, map[string]any{"title": "a", "file_refs": []string{"SPECIFICATION.md"}})
+	b := addTask(t, small, map[string]any{"title": "b", "file_refs": []string{"SPECIFICATION.md"}})
+	var smallReply writeReply
+	mustToolJSON(t, small, "ptm_done", map[string]any{"project": "FB", "task": a.Key, "resolution": "ok"}, &smallReply)
+	if len(smallReply.PossiblyStale) != 1 || smallReply.PossiblyStale[0].Key != b.Key || len(smallReply.SkippedHubFiles) != 0 {
+		t.Fatalf("small project: expected %s listed and no hubs, got %+v / %+v", b.Key, smallReply.PossiblyStale, smallReply.SkippedHubFiles)
 	}
 }

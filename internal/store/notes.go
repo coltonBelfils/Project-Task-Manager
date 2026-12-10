@@ -374,22 +374,93 @@ func classifyRefsOverlap(a, b []string) (exact, dir bool) {
 	return false, dir
 }
 
+// Hub files: a file referenced by at least hubMinTasks tasks that are also at least
+// hubMinShare of the project's tasks with file refs (SPECIFICATION.md, PLAN.md, the agent
+// guide). Nearly every task touches one, so sharing it says little about whether another
+// task's plan is stale (feedback #18).
+const (
+	hubMinTasks = 10
+	hubMinShare = 0.08
+)
+
+// hubFilesTx returns the paths among refs that are hub files in the project.
+func hubFilesTx(ctx context.Context, tx *Tx, projectID int64, refs []string) (map[string]bool, error) {
+	want := map[string]int{}
+	for _, r := range refs {
+		if p := fileRefPath(r); p != "" && p != "." {
+			want[p] = 0
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT file_refs FROM tasks WHERE project_id = ? AND file_refs != '[]'`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	total := 0
+	for rows.Next() {
+		var refsJSON string
+		if err := rows.Scan(&refsJSON); err != nil {
+			return nil, err
+		}
+		var other []string
+		_ = json.Unmarshal([]byte(refsJSON), &other)
+		total++
+		seen := map[string]bool{}
+		for _, r := range other {
+			p := fileRefPath(r)
+			if _, ok := want[p]; ok && !seen[p] {
+				seen[p] = true
+				want[p]++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	hubs := map[string]bool{}
+	for p, n := range want {
+		if n >= hubMinTasks && float64(n) >= hubMinShare*float64(total) {
+			hubs[p] = true
+		}
+	}
+	return hubs, nil
+}
+
 // possiblyStaleTx lists open, not-yet-flagged tasks in t's project (other than t and its
 // ancestors and descendants) whose file_refs overlap t's. Exact-file matches (up to 10) are
 // separated from directory-prefix matches (up to 5) so broad directory refs cannot crowd out
-// exact file hits.
-func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []model.TaskRef, err error) {
+// exact file hits. Hub files (see hubFilesTx) do not count as overlap; they are returned so
+// the reply can say they were skipped.
+func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []model.TaskRef, skippedHubs []string, err error) {
 	if len(t.FileRefs) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
+	}
+	hubs, err := hubFilesTx(ctx, tx, t.ProjectID, t.FileRefs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	refs := make([]string, 0, len(t.FileRefs))
+	for _, r := range t.FileRefs {
+		if p := fileRefPath(r); hubs[p] {
+			skippedHubs = append(skippedHubs, p)
+			continue
+		}
+		refs = append(refs, r)
+	}
+	if len(refs) == 0 {
+		return nil, nil, skippedHubs, nil
 	}
 	skip := map[int64]bool{t.ID: true}
 	anc, err := ancestorIDsTx(ctx, tx, t.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	desc, err := getDescendantIDsTx(ctx, tx, t.ID, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, id := range append(anc, desc...) {
 		skip[id] = true
@@ -401,21 +472,21 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []m
 		  AND needs_update = 0 AND file_refs != '[]'
 		ORDER BY task_num`, t.ProjectID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var r model.TaskRef
 		var refsJSON string
 		if err := rows.Scan(&r.ID, &r.Key, &r.Title, &r.Status, &r.OwnerRole, &r.Kind, &r.Priority, &r.Difficulty, &refsJSON); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if skip[r.ID] {
 			continue
 		}
-		var refs []string
-		_ = json.Unmarshal([]byte(refsJSON), &refs)
-		isExact, isDir := classifyRefsOverlap(t.FileRefs, refs)
+		var other []string
+		_ = json.Unmarshal([]byte(refsJSON), &other)
+		isExact, isDir := classifyRefsOverlap(refs, other)
 		switch {
 		case isExact && len(exact) < 10:
 			exact = append(exact, r)
@@ -426,7 +497,7 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []m
 			break
 		}
 	}
-	return exact, dirs, rows.Err()
+	return exact, dirs, skippedHubs, rows.Err()
 }
 
 // LogCompletedTask records work that was done without a planned task: it creates the task

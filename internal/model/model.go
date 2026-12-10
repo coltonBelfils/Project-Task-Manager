@@ -643,6 +643,9 @@ type CompleteResult struct {
 	PossiblyStale []TaskRef `json:"possibly_stale,omitempty"`
 	// PossiblyStaleDirs lists open tasks whose directory-prefix file_refs overlap the completed task's.
 	PossiblyStaleDirs []TaskRef `json:"possibly_stale_dirs,omitempty"`
+	// SkippedHubFiles lists the completed task's files that most tasks reference (a spec, a
+	// plan); sharing only those does not put a task in PossiblyStale.
+	SkippedHubFiles []string `json:"possibly_stale_skipped_hubs,omitempty"`
 }
 
 // EffectRef is a minimal task pointer used in write side-effect reports.

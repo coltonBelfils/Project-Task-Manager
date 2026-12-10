@@ -97,3 +97,38 @@ type TelemetryDelta struct {
 	OutputTokens int64  `json:"output_tokens,omitempty"`
 	CachedTokens int64  `json:"cached_tokens,omitempty"`
 }
+
+// EfficiencyReport aggregates task attempt telemetry (ptm_audit include:["efficiency"]).
+// Rows group attempts by task difficulty and the provider/model that ran them.
+type EfficiencyReport struct {
+	EfficiencyStats
+	Rows []EfficiencyRow `json:"rows"`
+}
+
+// EfficiencyRow is one difficulty x provider/model group.
+type EfficiencyRow struct {
+	Difficulty Difficulty `json:"difficulty,omitempty"` // "" = unset
+	Provider   string     `json:"provider,omitempty"`
+	Model      string     `json:"model,omitempty"`
+	EfficiencyStats
+}
+
+// EfficiencyStats are the measures for a group of attempts.
+type EfficiencyStats struct {
+	Attempts  int `json:"attempts"`
+	Tasks     int `json:"tasks"`             // distinct tasks
+	Done      int `json:"done"`              // attempts that finished the task
+	Retries   int `json:"retries,omitempty"` // attempts beyond the first per task
+	Releases  int `json:"releases,omitempty"`
+	Escalated int `json:"escalated,omitempty"`
+	// Verified attempts ran verification at least once; first-pass ones passed on the first run.
+	Verified      int      `json:"verified,omitempty"`
+	FirstPass     int      `json:"first_pass,omitempty"`
+	FirstPassRate *float64 `json:"first_pass_rate,omitempty"` // FirstPass / Verified, 0..1
+	DoneRate      *float64 `json:"done_rate,omitempty"`       // Done / closed attempts, 0..1
+	DurationMs    int64    `json:"duration_ms,omitempty"`
+	InputTokens   int64    `json:"input_tokens,omitempty"`
+	OutputTokens  int64    `json:"output_tokens,omitempty"`
+	CachedTokens  int64    `json:"cached_tokens,omitempty"`
+	TokensPerDone int64    `json:"tokens_per_done,omitempty"` // (input+output) / Done
+}

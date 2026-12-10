@@ -103,3 +103,14 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, events)
 }
+
+// handleEfficiency returns the execution telemetry report for ?project=KEY, or for all projects.
+func (s *Server) handleEfficiency(w http.ResponseWriter, r *http.Request) {
+	projKey := r.URL.Query().Get("project")
+	rep, err := s.st(r).EfficiencyReport(r.Context(), projKey, projKey == "")
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}

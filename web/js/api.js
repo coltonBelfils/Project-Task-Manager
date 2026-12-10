@@ -91,6 +91,7 @@ export const api = {
   promoteFeedback: (ids, project, title) => request('POST', '/api/v1/feedback/promote', { ids, project, title }),
   getTeam: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/team`),
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
+  getEfficiency: (projKey = '') => request('GET', `/api/v1/efficiency${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
 };
 

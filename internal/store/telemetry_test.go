@@ -513,3 +513,113 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 		t.Fatalf("expected 0 attempts left in RV after MergeProject, got %+v err=%v", rvRemaining, err)
 	}
 }
+
+func TestRecordVerifyRun(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Verify me"})
+
+	// No attempt yet: one is recorded.
+	sum, err := s.RecordVerifyRun(ctx, "RV", tk.Key, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum == nil || sum.AttemptCount != 1 || sum.TotalVerifyAttempts != 1 || sum.VerifyPassed == nil || *sum.VerifyPassed {
+		t.Fatalf("first run: %+v", sum)
+	}
+
+	// Later runs add to the current attempt.
+	if _, err := s.StartTask(ctx, "RV", tk.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordVerifyRun(ctx, "RV", tk.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err = s.RecordVerifyRun(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := s.ListTaskAttempts(ctx, "RV", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := attempts[len(attempts)-1]
+	if cur.Outcome != model.AttemptInProgress || cur.VerifyAttempts != 2 || cur.VerifyPassed == nil || !*cur.VerifyPassed {
+		t.Fatalf("open attempt: %+v (all %+v)", cur, attempts)
+	}
+	if sum.TotalVerifyAttempts != 3 || !*sum.VerifyPassed {
+		t.Fatalf("summary: %+v", sum)
+	}
+
+	if _, err := s.RecordVerifyRun(ctx, "RV", "RV-999", true); err == nil {
+		t.Fatal("unknown task should fail")
+	}
+}
+
+func TestEfficiencyReport(t *testing.T) {
+	s, ctx := setupProject(t)
+	i64 := func(v int64) *int64 { return &v }
+	in := func(v int) *int { return &v }
+	b := func(v bool) *bool { return &v }
+
+	easy := add(t, s, ctx, CreateTaskInput{Title: "Easy one", Difficulty: model.DifficultyEasy})
+	hard := add(t, s, ctx, CreateTaskInput{Title: "Hard one", Difficulty: model.DifficultyHard})
+
+	// easy: a released attempt, then a done one that passed verification first time.
+	if _, err := s.StartTask(ctx, "RV", easy.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordTaskTelemetry(ctx, "RV", easy.Key, model.TelemetryInput{Provider: "claude", Model: "haiku", InputTokens: i64(10)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReleaseTask(ctx, "RV", easy.Key, "later", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTask(ctx, "RV", easy.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordTaskTelemetry(ctx, "RV", easy.Key, model.TelemetryInput{Provider: "claude", Model: "haiku",
+		InputTokens: i64(100), OutputTokens: i64(50), DurationMs: i64(1000), VerifyAttempts: in(1), VerifyPassed: b(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "RV", easy.Key, "done", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	// hard: done after two verify runs, escalated.
+	if _, err := s.StartTask(ctx, "RV", hard.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordTaskTelemetry(ctx, "RV", hard.Key, model.TelemetryInput{Provider: "claude", Model: "opus",
+		InputTokens: i64(1000), OutputTokens: i64(500), VerifyAttempts: in(2), VerifyPassed: b(true), Escalated: b(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(ctx, "RV", hard.Key, "done", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := s.EfficiencyReport(ctx, "RV", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Attempts != 3 || rep.Tasks != 2 || rep.Done != 2 || rep.Retries != 1 || rep.Releases != 1 || rep.Escalated != 1 ||
+		rep.Verified != 2 || rep.FirstPass != 1 || rep.FirstPassRate == nil || *rep.FirstPassRate != 0.5 ||
+		rep.DoneRate == nil || *rep.DoneRate != 0.667 || rep.InputTokens != 1110 || rep.TokensPerDone != (1110+550)/2 {
+		t.Fatalf("totals = %+v", rep.EfficiencyStats)
+	}
+	if len(rep.Rows) != 2 {
+		t.Fatalf("rows = %+v", rep.Rows)
+	}
+	e, h := rep.Rows[0], rep.Rows[1]
+	if e.Difficulty != model.DifficultyEasy || e.Model != "haiku" || e.Attempts != 2 || e.Tasks != 1 || e.Retries != 1 || *e.FirstPassRate != 1 || e.TokensPerDone != 160 {
+		t.Fatalf("easy row = %+v", e)
+	}
+	if h.Difficulty != model.DifficultyHard || h.Model != "opus" || *h.FirstPassRate != 0 || h.Escalated != 1 {
+		t.Fatalf("hard row = %+v", h)
+	}
+
+	all, err := s.EfficiencyReport(ctx, "", true)
+	if err != nil || all.Attempts != 3 {
+		t.Fatalf("all projects: %+v %v", all.EfficiencyStats, err)
+	}
+	if _, err := s.EfficiencyReport(ctx, "NOPE", false); err == nil {
+		t.Fatal("unknown project")
+	}
+}

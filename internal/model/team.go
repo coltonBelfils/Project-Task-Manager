@@ -202,3 +202,25 @@ type LinkBuild struct {
 	File   string `json:"file"`   // served at /link/<file>
 	SHA256 string `json:"sha256"` // hex
 }
+
+// VerifyRequest names the task ptm-link verifies (POST /v1/team/verify-spec).
+type VerifyRequest struct {
+	Task string `json:"task"` // full key, such as PTM-250
+}
+
+// VerifySpec is what ptm-link needs to verify a task without an LLM.
+type VerifySpec struct {
+	Key             string          `json:"key"`
+	Title           string          `json:"title"`
+	Status          Status          `json:"status"`
+	VerifyCmds      []string        `json:"verify_cmds,omitempty"`
+	FileRefs        []string        `json:"file_refs,omitempty"`
+	FileScopePolicy FileScopePolicy `json:"file_scope_policy,omitempty"`
+}
+
+// VerifyReport is a finished verification run (POST /v1/team/verify-report). It counts as one
+// verify attempt in the task's telemetry.
+type VerifyReport struct {
+	Task   string `json:"task"`
+	Passed bool   `json:"passed"`
+}

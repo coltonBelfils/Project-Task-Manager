@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -724,4 +725,189 @@ func (s *Store) ListProjectAttempts(ctx context.Context, projectKey string, allP
 		return err
 	})
 	return out, err
+}
+
+// RecordVerifyRun counts one harness verification run (ptm-link verify) on the task's current
+// attempt: the open one, else the latest. It adds 1 to verify_attempts and sets verify_passed.
+// With no attempt yet it records one, as RecordTaskTelemetry does.
+func (s *Store) RecordVerifyRun(ctx context.Context, projectKey, ref string, passed bool) (*model.TaskTelemetrySummary, error) {
+	updated := false
+	err := s.withTx(ctx, func(tx *Tx) error {
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_attempts
+			SET verify_attempts = verify_attempts + 1, verify_passed = ?, updated_at = ?
+			WHERE id = (
+				SELECT id FROM task_attempts WHERE task_id = ?
+				ORDER BY (ended_at IS NULL) DESC, attempt_num DESC LIMIT 1
+			)
+		`, boolToInt(passed), nowUTC(), t.ID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		updated = n > 0
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		one := 1
+		if _, err := s.RecordTaskTelemetry(ctx, projectKey, ref, model.TelemetryInput{VerifyAttempts: &one, VerifyPassed: &passed}); err != nil {
+			return nil, err
+		}
+	}
+	return s.GetTaskTelemetrySummary(ctx, projectKey, ref)
+}
+
+// effAcc accumulates one EfficiencyStats group.
+type effAcc struct {
+	s      model.EfficiencyStats
+	tasks  map[int64]bool
+	closed int
+}
+
+func (a *effAcc) add(taskID int64, outcome string, open bool, a2 attemptMeasures) {
+	if a.tasks == nil {
+		a.tasks = map[int64]bool{}
+	}
+	s := &a.s
+	s.Attempts++
+	a.tasks[taskID] = true
+	switch outcome {
+	case model.AttemptDone:
+		s.Done++
+	case model.AttemptReleased:
+		s.Releases++
+	}
+	if !open {
+		a.closed++
+	}
+	if a2.escalated {
+		s.Escalated++
+	}
+	if a2.verifyAttempts > 0 {
+		s.Verified++
+		if a2.verifyAttempts == 1 && a2.verifyPassed {
+			s.FirstPass++
+		}
+	}
+	s.DurationMs += a2.duration
+	s.InputTokens += a2.in
+	s.OutputTokens += a2.out
+	s.CachedTokens += a2.cached
+}
+
+func (a *effAcc) stats() model.EfficiencyStats {
+	s := a.s
+	s.Tasks = len(a.tasks)
+	s.Retries = s.Attempts - s.Tasks
+	rate := func(n, d int) *float64 {
+		if d == 0 {
+			return nil
+		}
+		r := float64(int(float64(n)/float64(d)*1000+0.5)) / 1000
+		return &r
+	}
+	s.FirstPassRate = rate(s.FirstPass, s.Verified)
+	s.DoneRate = rate(s.Done, a.closed)
+	if s.Done > 0 {
+		s.TokensPerDone = (s.InputTokens + s.OutputTokens) / int64(s.Done)
+	}
+	return s
+}
+
+type attemptMeasures struct {
+	duration, in, out, cached int64
+	verifyAttempts            int
+	verifyPassed, escalated   bool
+}
+
+// EfficiencyReport aggregates task attempt telemetry for a project (or all non-archived
+// projects) by task difficulty and provider/model: first-pass verification rate, retries,
+// releases, escalations, and token and duration totals.
+func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProjects bool) (model.EfficiencyReport, error) {
+	type key struct {
+		diff            model.Difficulty
+		provider, model string
+	}
+	total := &effAcc{}
+	groups := map[key]*effAcc{}
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where := "WHERE " + ownedBy
+		args := []any{tx.userID}
+		if !allProjects {
+			p, err := resolveProjectTx(ctx, tx, projectKey)
+			if err != nil {
+				return err
+			}
+			where += " AND ta.project_id = ?"
+			args = append(args, p.ID)
+		} else {
+			where += " AND p.archived = 0"
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT ta.task_id, ta.task_difficulty, ta.provider, ta.model, ta.outcome, ta.ended_at IS NULL,
+			       ta.duration_ms, ta.input_tokens, ta.output_tokens, ta.cached_tokens,
+			       ta.verify_attempts, COALESCE(ta.verify_passed, 0), ta.escalated
+			FROM task_attempts ta
+			JOIN projects p ON p.id = ta.project_id
+			`+where, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				taskID                 int64
+				diff, prov, mod, outc  string
+				open, passed, escalate int
+				m                      attemptMeasures
+			)
+			if err := rows.Scan(&taskID, &diff, &prov, &mod, &outc, &open, &m.duration, &m.in, &m.out, &m.cached,
+				&m.verifyAttempts, &passed, &escalate); err != nil {
+				return err
+			}
+			m.verifyPassed, m.escalated = passed != 0, escalate != 0
+			k := key{model.Difficulty(diff), prov, mod}
+			g := groups[k]
+			if g == nil {
+				g = &effAcc{}
+				groups[k] = g
+			}
+			g.add(taskID, outc, open != 0, m)
+			total.add(taskID, outc, open != 0, m)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return model.EfficiencyReport{}, err
+	}
+	rep := model.EfficiencyReport{EfficiencyStats: total.stats(), Rows: []model.EfficiencyRow{}}
+	for k, g := range groups {
+		rep.Rows = append(rep.Rows, model.EfficiencyRow{Difficulty: k.diff, Provider: k.provider, Model: k.model, EfficiencyStats: g.stats()})
+	}
+	rank := func(d model.Difficulty) int {
+		for i, v := range model.ValidDifficulties {
+			if v == d {
+				return i
+			}
+		}
+		return len(model.ValidDifficulties)
+	}
+	sort.Slice(rep.Rows, func(i, j int) bool {
+		a, b := rep.Rows[i], rep.Rows[j]
+		if rank(a.Difficulty) != rank(b.Difficulty) {
+			return rank(a.Difficulty) < rank(b.Difficulty)
+		}
+		if a.Attempts != b.Attempts {
+			return a.Attempts > b.Attempts
+		}
+		return a.Provider+"/"+a.Model < b.Provider+"/"+b.Model
+	})
+	return rep, nil
 }

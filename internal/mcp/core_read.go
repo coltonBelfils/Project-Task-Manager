@@ -309,15 +309,16 @@ func (s *Server) registerCoreReadTools() {
 	auditDef := Tool{
 		Name: "ptm_audit",
 		Description: "Check the plan's health. include:[\"lint\"] (default) reports oversized leaves, cancelled dependencies, stale or long-untouched ready tasks " +
-			"(STALE_READY), placement-only blocks and blocks due for review; include:[\"activity\"] returns the recent audit log.",
+			"(STALE_READY), placement-only blocks and blocks due for review; include:[\"activity\"] returns the recent audit log; " +
+			"include:[\"efficiency\"] reports execution telemetry by difficulty and model (first-pass verify rate, retries, escalations, tokens).",
 		InputSchema: objSchema(map[string]any{
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
 			"include": map[string]any{
 				"type":        "array",
-				"description": "Sections to return: lint (default) and/or activity.",
-				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity"}},
+				"description": "Sections to return: lint (default), activity, efficiency.",
+				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity", "efficiency"}},
 			},
 			"limit": intProp("Activity events to return (1-200, default 50).", intPtr(1), intPtr(200)),
 		}),
@@ -352,8 +353,21 @@ func (s *Server) registerCoreReadTools() {
 					return nil, err
 				}
 				out["activity"] = v
+			case "efficiency":
+				projKey := ""
+				all := rawBool(m, "all_projects")
+				if !all {
+					if projKey, err = s.resolveProjectRequired(ctx, rawString(m, "project"), rawString(m, "cwd")); err != nil {
+						return nil, err
+					}
+				}
+				v, err := s.store.EfficiencyReport(ctx, projKey, all)
+				if err != nil {
+					return nil, err
+				}
+				out["efficiency"] = v
 			default:
-				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown include %q", sec), "Use lint and/or activity.")
+				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown include %q", sec), "Use lint, activity and/or efficiency.")
 			}
 		}
 		return out, nil

@@ -50,6 +50,22 @@ func teamEvent(ctx context.Context, st *store.Store, in model.TeamEvent) (any, e
 	return st.ReportAgent(ctx, in)
 }
 
+// teamVerifySpec hands ptm-link a task's verify_cmds, file_refs and file_scope_policy.
+func teamVerifySpec(ctx context.Context, st *store.Store, in model.VerifyRequest) (any, error) {
+	d, err := st.GetTask(ctx, "", strings.TrimSpace(in.Task))
+	if err != nil {
+		return nil, err
+	}
+	t := d.Task
+	return model.VerifySpec{Key: t.Key, Title: t.Title, Status: t.Status, VerifyCmds: t.VerifyCmds,
+		FileRefs: t.FileRefs, FileScopePolicy: t.FileScopePolicy}, nil
+}
+
+// teamVerifyReport records a ptm-link verification run in the task's telemetry.
+func teamVerifyReport(ctx context.Context, st *store.Store, in model.VerifyReport) (any, error) {
+	return st.RecordVerifyRun(ctx, "", strings.TrimSpace(in.Task), in.Passed)
+}
+
 func teamWake(ctx context.Context, st *store.Store, in model.WakeRequest) (any, error) {
 	ok, err := st.AllowWake(ctx, in.Agent, in.FromRole)
 	return model.WakeReply{Allowed: ok}, err

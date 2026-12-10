@@ -243,6 +243,8 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /v1/team/join", a.guard(false, teamCall(a, teamJoin)))
 	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, teamEvent)))
 	mux.Handle("POST /v1/team/wake", a.guard(false, teamCall(a, teamWake)))
+	mux.Handle("POST /v1/team/verify-spec", a.guard(false, teamCall(a, teamVerifySpec)))
+	mux.Handle("POST /v1/team/verify-report", a.guard(false, teamCall(a, teamVerifyReport)))
 	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
 	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
 	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))

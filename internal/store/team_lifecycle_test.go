@@ -40,37 +40,37 @@ func TestAgentWithoutWorkEndsWithItsTurn(t *testing.T) {
 
 func TestAgentHoldingWorkStaysWhenIdle(t *testing.T) {
 	s, ctx := setupProject(t)
-	cases := map[string]func(name string){
-		"task": func(name string) {
+	cases := []struct {
+		name, what string
+		hold       func(name string)
+	}{
+		{"red", "task", func(name string) {
 			if err := start(s, name, add(t, s, ctx, CreateTaskInput{Title: "Work"}).Key); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"files": func(name string) {
+		}},
+		{"green", "files", func(name string) {
 			if _, err := s.ClaimFiles(ctx, name, []string{"a.go"}); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"merge turn": func(name string) {
+		}},
+		{"amber", "merge turn", func(name string) {
 			if _, _, err := s.MergeStart(ctx, name, "main"); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"question": func(name string) {
+		}},
+		{"violet", "question", func(name string) {
 			join(t, s, "asked-"+name)
 			if _, err := s.SendTeamMessage(ctx, SendInput{From: name, To: "asked-" + name, Body: "?", NeedsReply: true}); err != nil {
 				t.Fatal(err)
 			}
-		},
+		}},
 	}
-	i := 0
-	for what, hold := range cases {
-		name := []string{"red", "green", "amber", "violet"}[i]
-		i++
-		join(t, s, name)
-		hold(name)
-		if a := idle(t, s, name); a.Dormant || !onTeam(t, s, name) {
-			t.Fatalf("an agent holding a %s left at the end of its turn", what)
+	for _, c := range cases {
+		join(t, s, c.name)
+		c.hold(c.name)
+		if a := idle(t, s, c.name); a.Dormant || !onTeam(t, s, c.name) {
+			t.Fatalf("an agent holding a %s left at the end of its turn", c.what)
 		}
 	}
 

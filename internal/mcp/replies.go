@@ -388,8 +388,9 @@ type shapedContext struct {
 	Comments        []model.Comment          `json:"comments"`
 	StaleWhen       []model.InvalidationRule `json:"stale_when,omitempty"`
 	MakesStale      []model.InvalidationRule `json:"makes_stale,omitempty"`
-	Notes           []model.Note             `json:"notes,omitempty"`
-	NoteTitles      []string                 `json:"note_titles,omitempty"`
+	Notes           []model.Note                `json:"notes,omitempty"`
+	NoteTitles      []string                    `json:"note_titles,omitempty"`
+	Telemetry       *model.TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
 // shapeContext trims a dossier for the reply. Notes come in full when includeNotes, except
@@ -408,6 +409,7 @@ func shapeContext(d model.ContextDossier, includeNotes bool, seer noteSeer) shap
 		Comments:        d.Comments,
 		StaleWhen:       d.StaleWhen,
 		MakesStale:      d.MakesStale,
+		Telemetry:       d.Telemetry,
 	}
 	for _, n := range d.Notes {
 		if includeNotes && !seer.seen(n) {

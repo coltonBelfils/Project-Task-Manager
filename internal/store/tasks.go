@@ -885,6 +885,12 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 			return err
 		}
 		detail.Comments = comments
+
+		telemetry, err := loadTaskTelemetrySummaryTx(ctx, tx, t.ID)
+		if err != nil {
+			return err
+		}
+		detail.Telemetry = telemetry
 		return nil
 	})
 	return detail, err
@@ -1539,6 +1545,24 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		`, resText, now, now, t.ID); err != nil {
 			return err
 		}
+		for _, cid := range completedDescIDs {
+			if _, err := closeOpenAttemptsTx(ctx, tx, cid, model.AttemptDone, now); err != nil {
+				return err
+			}
+		}
+		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptDone, now)
+		if err != nil {
+			return err
+		}
+		if closed == 0 && t.OwnerRole != model.OwnerUser && t.IsLeaf {
+			ag, err := liveAgentFromCtxTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if _, err := insertClosedAttemptTx(ctx, tx, t, ag, model.AttemptDone, now, now, now); err != nil {
+				return err
+			}
+		}
 
 		completedIDs := append([]int64{t.ID}, completedDescIDs...)
 		direct := completedIDs
@@ -1710,6 +1734,11 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		`, reason, reviewAfter, string(waitKind), waitTarget, now, t.ID); err != nil {
 			return err
 		}
+		if t.Status == model.StatusInProgress {
+			if _, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptBlocked, now); err != nil {
+				return err
+			}
+		}
 		if t.ParentID != nil {
 			// Blocking the only in-progress child should drop the parent back to todo.
 			if _, _, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr); err != nil {
@@ -1791,10 +1820,22 @@ func restoreAfterUnblockTx(ctx context.Context, tx *Tx, taskID int64, actorRole,
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
+			now := nowUTC()
 			if _, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO task_claims(task_id, agent_id, holder, claimed_at)
 				VALUES (?, NULL, 'unnamed', ?)
-			`, taskID, nowUTC()); err != nil {
+			`, taskID, now); err != nil {
+				return err
+			}
+			t, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, taskID)
+			if err != nil {
+				return err
+			}
+			ag, err := liveAgentFromCtxTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if err := openAttemptTx(ctx, tx, t, ag, now); err != nil {
 				return err
 			}
 		}
@@ -1903,6 +1944,9 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 				    version = version + 1, updated_at = ?
 				WHERE id = ? AND status != 'done'
 			`, now, t.ID, resText, now, id); err != nil {
+				return err
+			}
+			if _, err := closeOpenAttemptsTx(ctx, tx, id, model.AttemptCancelled, now); err != nil {
 				return err
 			}
 		}

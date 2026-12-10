@@ -91,6 +91,7 @@ type teamMember struct {
 	Stale        bool     `json:"stale,omitempty"`
 	You          bool     `json:"you,omitempty"`
 	Provider     string   `json:"provider,omitempty"`
+	Model        string   `json:"model,omitempty"`
 	Unread       int      `json:"unread,omitempty"`
 	CanWake      bool     `json:"can_wake"`
 	WakeNote     string   `json:"wake_note,omitempty"`
@@ -152,6 +153,7 @@ func (s *Server) teamMembers(agents []model.Agent, self string, projectWakePause
 			Stale:        a.Stale,
 			You:          a.Name == self,
 			Provider:     a.Provider,
+			Model:        a.Model,
 			Unread:       a.Unread,
 			CanWake:      issue == "",
 			WakeNote:     issue,

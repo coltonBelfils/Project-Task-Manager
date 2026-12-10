@@ -1,0 +1,99 @@
+package model
+
+import "strings"
+
+// Task attempt outcome constants recorded in task_attempts.outcome.
+const (
+	AttemptInProgress = "in_progress"
+	AttemptDone       = "done"
+	AttemptReleased   = "released"
+	AttemptEscalated  = "escalated"
+	AttemptBlocked    = "blocked"
+	AttemptCancelled  = "cancelled"
+	AttemptTakenOver  = "taken_over"
+	AttemptRecorded   = "recorded"
+)
+
+// TaskAttempt records one execution attempt on a task.
+type TaskAttempt struct {
+	ID               int64      `json:"id"`
+	TaskID           int64      `json:"task_id"`
+	TaskKey          string     `json:"task_key,omitempty"`
+	ProjectID        int64      `json:"project_id"`
+	AttemptNum       int        `json:"attempt_num"`
+	AgentName        string     `json:"agent_name,omitempty"`
+	Provider         string     `json:"provider,omitempty"`
+	Model            string     `json:"model,omitempty"`
+	TaskDifficulty   Difficulty `json:"task_difficulty,omitempty"`
+	Outcome          string     `json:"outcome"`
+	StartedAt        string     `json:"started_at"`
+	EndedAt          string     `json:"ended_at,omitempty"`
+	DurationMs       int64      `json:"duration_ms,omitempty"`
+	InputTokens      int64      `json:"input_tokens,omitempty"`
+	OutputTokens     int64      `json:"output_tokens,omitempty"`
+	CachedTokens     int64      `json:"cached_tokens,omitempty"`
+	VerifyAttempts   int        `json:"verify_attempts,omitempty"`
+	VerifyPassed     *bool      `json:"verify_passed,omitempty"`
+	Escalated        bool       `json:"escalated,omitempty"`
+	EscalationReason string     `json:"escalation_reason,omitempty"`
+	CreatedAt        string     `json:"created_at"`
+	UpdatedAt        string     `json:"updated_at"`
+}
+
+// TelemetryInput holds optional execution telemetry supplied via ptm_done or ptm_update.
+type TelemetryInput struct {
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	DurationMs       *int64 `json:"duration_ms,omitempty"`
+	InputTokens      *int64 `json:"input_tokens,omitempty"`
+	OutputTokens     *int64 `json:"output_tokens,omitempty"`
+	CachedTokens     *int64 `json:"cached_tokens,omitempty"`
+	VerifyAttempts   *int   `json:"verify_attempts,omitempty"`
+	VerifyPassed     *bool  `json:"verify_passed,omitempty"`
+	Escalated        *bool  `json:"escalated,omitempty"`
+	EscalationReason string `json:"escalation_reason,omitempty"`
+}
+
+// Empty reports whether no telemetry fields were provided.
+func (t *TelemetryInput) Empty() bool {
+	if t == nil {
+		return true
+	}
+	return strings.TrimSpace(t.Provider) == "" &&
+		strings.TrimSpace(t.Model) == "" &&
+		t.DurationMs == nil &&
+		t.InputTokens == nil &&
+		t.OutputTokens == nil &&
+		t.CachedTokens == nil &&
+		t.VerifyAttempts == nil &&
+		t.VerifyPassed == nil &&
+		t.Escalated == nil &&
+		strings.TrimSpace(t.EscalationReason) == ""
+}
+
+// TaskTelemetrySummary aggregates execution attempts for TaskDetail and ContextDossier.
+type TaskTelemetrySummary struct {
+	AttemptCount        int    `json:"attempt_count"`
+	RetryCount          int    `json:"retry_count,omitempty"`
+	ReleaseCount        int    `json:"release_count,omitempty"`
+	EscalationCount     int    `json:"escalation_count,omitempty"`
+	TotalDurationMs     int64  `json:"total_duration_ms,omitempty"`
+	TotalInputTokens    int64  `json:"total_input_tokens,omitempty"`
+	TotalOutputTokens   int64  `json:"total_output_tokens,omitempty"`
+	TotalCachedTokens   int64  `json:"total_cached_tokens,omitempty"`
+	TotalVerifyAttempts int    `json:"total_verify_attempts,omitempty"`
+	VerifyPassed        *bool  `json:"verify_passed,omitempty"`
+	LatestProvider      string `json:"latest_provider,omitempty"`
+	LatestModel         string `json:"latest_model,omitempty"`
+	LatestOutcome       string `json:"latest_outcome,omitempty"`
+}
+
+// TelemetryDelta carries incremental hook-reported usage/model telemetry in TeamEvent.
+type TelemetryDelta struct {
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	InputTokens  int64  `json:"input_tokens,omitempty"`
+	OutputTokens int64  `json:"output_tokens,omitempty"`
+	CachedTokens int64  `json:"cached_tokens,omitempty"`
+}

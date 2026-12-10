@@ -52,6 +52,7 @@ type Agent struct {
 	ProjectKey   string      `json:"project_key"`
 	SessionKey   string      `json:"session_key,omitempty"`
 	Provider     string      `json:"provider,omitempty"`
+	Model        string      `json:"model,omitempty"`
 	Machine      string      `json:"machine,omitempty"`
 	Worktree     string      `json:"worktree,omitempty"`
 	Thread       string      `json:"thread,omitempty"`
@@ -150,6 +151,7 @@ type JoinRequest struct {
 	Name       string `json:"name,omitempty"`
 	SessionKey string `json:"session_key,omitempty"`
 	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
 	Machine    string `json:"machine,omitempty"`
 	Worktree   string `json:"worktree,omitempty"`
 	Thread     string `json:"thread,omitempty"`
@@ -161,16 +163,18 @@ type JoinRequest struct {
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
 // a file it edited, the messages it has now read, or a runtime wake failure.
 type TeamEvent struct {
-	Agent           string `json:"agent"`
-	State           string `json:"state,omitempty"`
-	Edited          string `json:"edited,omitempty"`
-	ReadTo          int64  `json:"read_to,omitempty"`
-	WakeError       string `json:"wake_error,omitempty"`
-	ClearWakeError  bool   `json:"clear_wake_error,omitempty"`
-	StatusNote      string `json:"status_note,omitempty"`
-	ResumeAt        string `json:"resume_at,omitempty"`
-	ClearStatusNote bool   `json:"clear_status_note,omitempty"`
-	Quiet           bool   `json:"quiet,omitempty"` // not activity by the agent itself
+	Agent           string          `json:"agent"`
+	State           string          `json:"state,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	Edited          string          `json:"edited,omitempty"`
+	ReadTo          int64           `json:"read_to,omitempty"`
+	WakeError       string          `json:"wake_error,omitempty"`
+	ClearWakeError  bool            `json:"clear_wake_error,omitempty"`
+	StatusNote      string          `json:"status_note,omitempty"`
+	ResumeAt        string          `json:"resume_at,omitempty"`
+	ClearStatusNote bool            `json:"clear_status_note,omitempty"`
+	Telemetry       *TelemetryDelta `json:"telemetry,omitempty"`
+	Quiet           bool            `json:"quiet,omitempty"` // not activity by the agent itself
 }
 
 // WakeRequest asks whether a message from FromRole (agent, user or ptm) may wake an agent.

@@ -340,9 +340,23 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		}
 		did = true
 	}
+	if it.Telemetry != nil {
+		tel := *it.Telemetry
+		if it.Action == "release" && tel.Escalated != nil && *tel.Escalated && strings.TrimSpace(tel.EscalationReason) == "" && strings.TrimSpace(it.Reason) != "" {
+			tel.EscalationReason = it.Reason
+		}
+		telProj := projKey
+		if strings.TrimSpace(it.ToProject) != "" {
+			telProj = ""
+		}
+		if _, err := s.store.RecordTaskTelemetry(ctx, telProj, key, tel); err != nil {
+			return "", nil, err
+		}
+		did = true
+	}
 	if !did {
 		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("nothing to change on %s", key),
-			"Pass fields to edit, parent, add_deps/remove_deps, refs/remove_refs, action, flag_stale, clear_stale, stale_when or comment.")
+			"Pass fields to edit, parent, add_deps/remove_deps, refs/remove_refs, action, flag_stale, clear_stale, stale_when, comment or telemetry.")
 	}
 	return key, warnings, nil
 }
@@ -600,22 +614,23 @@ func (s *Server) registerCoreWriteTools() {
 		case hasItems:
 			return s.forward(ctx, "ptm_batch_done", m, "items", "project", "cwd", "verbose")
 		case hasTask:
-			return s.forward(ctx, "ptm_done", m, "task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "project", "cwd", "verbose")
+			return s.forward(ctx, "ptm_done", m, "task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "telemetry", "project", "cwd", "verbose")
 		case hasTitle:
 			var in struct {
-				Title       string    `json:"title"`
-				Resolution  string    `json:"resolution"`
-				Parent      string    `json:"parent"`
-				Kind        string    `json:"kind"`
-				Tags        []string  `json:"tags"`
-				Description string    `json:"description"`
-				FileRefs    *[]string `json:"file_refs"`
-				Project     string    `json:"project"`
-				CWD         string    `json:"cwd"`
-				Verbose     bool      `json:"verbose"`
+				Title       string                `json:"title"`
+				Resolution  string                `json:"resolution"`
+				Parent      string                `json:"parent"`
+				Kind        string                `json:"kind"`
+				Tags        []string              `json:"tags"`
+				Description string                `json:"description"`
+				FileRefs    *[]string             `json:"file_refs"`
+				Telemetry   *model.TelemetryInput `json:"telemetry"`
+				Project     string                `json:"project"`
+				CWD         string                `json:"cwd"`
+				Verbose     bool                  `json:"verbose"`
 			}
 			if err := decodeArgs(raw, &in); err != nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "with title, only resolution, parent, kind, tags, description, file_refs, project, cwd and verbose apply", "")
+				return nil, model.NewAppError(model.ErrCodeValidation, "with title, only resolution, parent, kind, tags, description, file_refs, telemetry, project, cwd and verbose apply", "")
 			}
 			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {
@@ -627,11 +642,30 @@ func (s *Server) registerCoreWriteTools() {
 				create.FileRefs = *in.FileRefs
 			}
 			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-				res, err := s.store.LogCompletedTask(ctx, create, in.Resolution)
+				var res model.CompleteResult
+				err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+					var err error
+					res, err = s.store.LogCompletedTask(ctx, create, in.Resolution)
+					if err != nil {
+						return err
+					}
+					if in.Telemetry != nil {
+						if _, err := s.store.RecordTaskTelemetry(ctx, projKey, res.Task.Key, *in.Telemetry); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
 				if err != nil {
 					return writeOutcome{}, err
 				}
-				return writeOutcome{task: res.Task, warnings: missingRefsWarning(res.Task.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs, skippedHubs: res.SkippedHubFiles}, nil
+				t := res.Task
+				if in.Telemetry != nil {
+					if d, err := s.store.GetTask(ctx, projKey, t.Key); err == nil {
+						t = d.Task
+					}
+				}
+				return writeOutcome{task: t, warnings: missingRefsWarning(t.Key, res.MissingFileRefs), possiblyStale: res.PossiblyStale, possiblyStaleDirs: res.PossiblyStaleDirs, skippedHubs: res.SkippedHubFiles}, nil
 			})
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")

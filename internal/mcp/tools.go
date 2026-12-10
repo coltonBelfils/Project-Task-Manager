@@ -116,6 +116,21 @@ func intProp(desc string, minVal, maxVal *int) map[string]any {
 
 func intPtr(v int) *int { return &v }
 
+func telemetryProp() map[string]any {
+	return objSchema(map[string]any{
+		"provider":          strProp("Provider/harness name (e.g. claude, codex, antigravity)."),
+		"model":             strProp("Model identifier."),
+		"duration_ms":       intProp("Execution duration in milliseconds.", intPtr(0), nil),
+		"input_tokens":      intProp("Input tokens used.", intPtr(0), nil),
+		"output_tokens":     intProp("Output tokens generated.", intPtr(0), nil),
+		"cached_tokens":     intProp("Cached input tokens read.", intPtr(0), nil),
+		"verify_attempts":   intProp("Verification command runs attempted.", intPtr(0), nil),
+		"verify_passed":     boolProp("Whether verification passed."),
+		"escalated":         boolProp("Whether this attempt was escalated."),
+		"escalation_reason": strProp("Brief reason for escalation."),
+	})
+}
+
 func strArrayProp(desc string) map[string]any {
 	return map[string]any{
 		"type":        "array",
@@ -1077,6 +1092,7 @@ func (s *Server) registerTaskMutationTools() {
 			"clear_update":        boolProp("Atomically clear needs_update flag on this task."),
 			"expected_version":    intProp("Optimistic concurrency version check.", intPtr(1), nil),
 			"review_after":        strProp("Review date (YYYY-MM-DD) for a blocked task; empty string clears it."),
+			"telemetry":           telemetryProp(),
 			"verbose":             verboseProp(),
 		}, "task"),
 		Annotations: writeHints(true),
@@ -1096,7 +1112,27 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			t, err := s.store.UpdateTask(ctx, projKey, in.Task, upd)
+			if in.Telemetry == nil {
+				t, err := s.store.UpdateTask(ctx, projKey, in.Task, upd)
+				return writeOutcome{task: t}, err
+			}
+			var t model.Task
+			err := s.store.RunInTx(ctx, func(ctx context.Context) error {
+				if in.hasTaskFieldEdits() {
+					if _, err := s.store.UpdateTask(ctx, projKey, in.Task, upd); err != nil {
+						return err
+					}
+				}
+				if _, err := s.store.RecordTaskTelemetry(ctx, projKey, in.Task, *in.Telemetry); err != nil {
+					return err
+				}
+				d, err := s.store.GetTask(ctx, projKey, in.Task)
+				if err != nil {
+					return err
+				}
+				t = d.Task
+				return nil
+			})
 			return writeOutcome{task: t}, err
 		})
 	})
@@ -1249,6 +1285,7 @@ func (s *Server) registerTaskMutationTools() {
 			"complete_children": boolProp("Also mark all open descendant subtasks done."),
 			"ack_stale":         boolProp("Allow completing even if marked needs_update."),
 			"file_refs":         strArrayProp("Replace the task's file references before completing (e.g. where the code actually landed)."),
+			"telemetry":         telemetryProp(),
 			"project":           projectProp(),
 			"cwd":               cwdProp(),
 			"verbose":           verboseProp(),

@@ -164,6 +164,8 @@ Not guardrails but worth knowing: done refuses a task that is already done or ca
 
 **`ptm_team`** actions and parameters: `status` (default), `join` (`name`), `leave`, `send` (`message`, `to`, `task`, `needs_reply`), `read`, `wait` (`timeout_seconds`), `claim_files` (`files`), `release_files` (`files`; none means all), `merge_start` (`branch`), `merge_done` (`branch`, `task`, `commit`, `files`, or `gave_up`), `settings` (`git_flow`, `link_notice`), `ping`. All but `status`, `join`, `settings` and `ping` need `agent`, which every listed tool accepts.
 
+**Execution telemetry:** Task attempts are recorded automatically across lifecycle transitions (`ptm_start`, `action: "release"`, `take_over`, `block`, `cancel`, `ptm_done`) and enriched with harness-exposed model/token/duration deltas by `ptm-link` hooks when the agent holds a single claimed task. `ptm_done` and `ptm_update` also accept an optional `telemetry` object (`provider`, `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cached_tokens`, `verify_attempts`, `verify_passed`, `escalated`, `escalation_reason`; compact, privacy-safe metadata only). `ptm_show` (`brief` and `full`) returns the aggregated `telemetry` summary when attempts exist.
+
 **Resources:** `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, `ptm://task/{key}`.
 
 ## CLI

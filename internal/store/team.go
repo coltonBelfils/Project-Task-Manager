@@ -140,12 +140,12 @@ func cleanStatusNote(s string) string {
 	return s
 }
 
-const agentCols = `a.id, a.name, p.key, a.session_key, a.provider, a.machine, a.worktree, a.thread, a.thread_url,
+const agentCols = `a.id, a.name, p.key, a.session_key, a.provider, a.model, a.machine, a.worktree, a.thread, a.thread_url,
 	a.state, a.wake_paused, a.wake_error, a.wake_error_at, a.status_note, a.resume_at, a.read_pos, a.last_active_at`
 
 func scanAgent(r rowScanner) (model.Agent, error) {
 	var a model.Agent
-	err := r.Scan(&a.ID, &a.Name, &a.ProjectKey, &a.SessionKey, &a.Provider, &a.Machine, &a.Worktree, &a.Thread, &a.ThreadURL,
+	err := r.Scan(&a.ID, &a.Name, &a.ProjectKey, &a.SessionKey, &a.Provider, &a.Model, &a.Machine, &a.Worktree, &a.Thread, &a.ThreadURL,
 		&a.State, &a.WakePaused, &a.WakeError, &a.WakeErrorAt, &a.StatusNote, &a.ResumeAt, &a.ReadPos, &a.LastActiveAt)
 	a.Stale = olderThan(a.LastActiveAt, claimStaleAfter)
 	return a, err
@@ -216,12 +216,14 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 				taken[a.Name] = true
 			}
 		}
+		modelIn := cleanModel(in.Model)
 		if out.ID != 0 {
 			_, err := tx.ExecContext(ctx, `UPDATE agents SET project_id = ?, last_active_at = ?,
-				provider = COALESCE(NULLIF(?, ''), provider), machine = COALESCE(NULLIF(?, ''), machine),
+				provider = COALESCE(NULLIF(?, ''), provider), model = COALESCE(NULLIF(?, ''), model),
+				machine = COALESCE(NULLIF(?, ''), machine),
 				worktree = COALESCE(NULLIF(?, ''), worktree), thread = COALESCE(NULLIF(?, ''), thread),
 				thread_url = COALESCE(NULLIF(?, ''), thread_url) WHERE id = ?`,
-				p.ID, now, in.Provider, in.Machine, in.Worktree, in.Thread, in.ThreadURL, out.ID)
+				p.ID, now, in.Provider, modelIn, in.Machine, in.Worktree, in.Thread, in.ThreadURL, out.ID)
 			if err != nil {
 				return err
 			}
@@ -245,9 +247,9 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM team_messages`).Scan(&last); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO agents(owner_id, project_id, name, session_key, provider, machine, worktree,
-			thread, thread_url, read_pos, joined_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			tx.userID, p.ID, name, in.SessionKey, in.Provider, in.Machine, in.Worktree, in.Thread, in.ThreadURL, last, now, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agents(owner_id, project_id, name, session_key, provider, model, machine, worktree,
+			thread, thread_url, read_pos, joined_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			tx.userID, p.ID, name, in.SessionKey, in.Provider, modelIn, in.Machine, in.Worktree, in.Thread, in.ThreadURL, last, now, now); err != nil {
 			return err
 		}
 		out, err = agentByNameTx(ctx, tx, name)
@@ -326,6 +328,13 @@ func (s *Store) TouchAgent(ctx context.Context, name string) (model.Agent, error
 
 // ReportAgent applies what ptm-link (or an MCP call) knows about an agent.
 func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agent, error) {
+	if err := validateTelemetryDelta(ev.Telemetry); err != nil {
+		return model.Agent{}, err
+	}
+	modelIn := cleanModel(ev.Model)
+	if modelIn == "" && ev.Telemetry != nil {
+		modelIn = cleanModel(ev.Telemetry.Model)
+	}
 	var out model.Agent
 	err := s.withTx(ctx, func(tx *Tx) error {
 		a, err := agentByNameTx(ctx, tx, ev.Agent)
@@ -345,7 +354,8 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 			}
 			resumeAtIn = parsed.UTC().Format(time.RFC3339)
 		}
-		active := nowUTC()
+		now := nowUTC()
+		active := now
 		if ev.Quiet {
 			active = a.LastActiveAt
 		}
@@ -354,7 +364,7 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 			if r := []rune(w); len(r) > 300 {
 				w = string(r[:300])
 			}
-			wakeErr, wakeErrAt = w, nowUTC()
+			wakeErr, wakeErrAt = w, now
 		} else if ev.ClearWakeError || !ev.Quiet {
 			wakeErr, wakeErrAt = "", ""
 		}
@@ -373,19 +383,23 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		}
 		// A read position only moves forward, and never past a message that exists.
 		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_active_at = ?, state = COALESCE(NULLIF(?, ''), state),
+			model = COALESCE(NULLIF(?, ''), model),
 			read_pos = MAX(read_pos, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM team_messages))),
 			wake_error = ?, wake_error_at = ?, status_note = ?, resume_at = ? WHERE id = ?`,
-			active, ev.State, ev.ReadTo, wakeErr, wakeErrAt, statusNote, resumeAt, a.ID); err != nil {
+			active, ev.State, modelIn, ev.ReadTo, wakeErr, wakeErrAt, statusNote, resumeAt, a.ID); err != nil {
 			return err
 		}
 		if p := cleanFile(ev.Edited); p != "" {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO agent_files(agent_id, path, created_at) VALUES (?, ?, ?)
-				ON CONFLICT DO NOTHING`, a.ID, p, nowUTC()); err != nil {
+				ON CONFLICT DO NOTHING`, a.ID, p, now); err != nil {
 				return err
 			}
 		}
 		out, err = agentByNameTx(ctx, tx, a.Name)
-		return err
+		if err != nil {
+			return err
+		}
+		return applyAgentTelemetryDeltaTx(ctx, tx, out, modelIn, ev.Telemetry, now)
 	})
 	return out, err
 }
@@ -629,10 +643,14 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 			}
 		}
 		// Deleted rather than updated, so the old holder's files are released with its last claim.
+		if _, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptTakenOver, nowUTC()); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
 			return err
 		}
 	}
+	now := nowUTC()
 	var agentID any
 	holder = "unnamed"
 	if role == model.OwnerUser {
@@ -642,10 +660,21 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 		agentID, holder = me.ID, me.Name
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_claims(task_id, agent_id, holder, claimed_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(task_id) DO UPDATE SET claimed_at = excluded.claimed_at`, t.ID, agentID, holder, nowUTC()); err != nil {
+		ON CONFLICT(task_id) DO UPDATE SET claimed_at = excluded.claimed_at`, t.ID, agentID, holder, now); err != nil {
 		return err
 	}
-	if me == nil || mine {
+	if mine {
+		if _, err := ensureOpenAttemptTx(ctx, tx, t, me, claimedAt, now); err != nil {
+			return err
+		}
+		return nil
+	}
+	if !(role == model.OwnerUser && me == nil && t.OwnerRole == model.OwnerUser) {
+		if err := openAttemptTx(ctx, tx, t, me, now); err != nil {
+			return err
+		}
+	}
+	if me == nil {
 		return nil
 	}
 	_, err = addMessageTx(ctx, tx, message{projectID: t.ProjectID, kind: "log", role: "ptm", task: t.Key,
@@ -696,8 +725,8 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 			return err
 		}
 		var holderID sql.NullInt64
-		var holder string
-		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder)
+		var holder, claimedAt string
+		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder, &claimedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			if t.Status != model.StatusInProgress {
 				return model.NewAppError(model.ErrCodeNotFound, t.Key+" is not claimed", "")
@@ -712,8 +741,26 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, nowUTC(), t.ID); err != nil {
+		now := nowUTC()
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, now, t.ID); err != nil {
 			return err
+		}
+		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
+		if err != nil {
+			return err
+		}
+		if closed == 0 {
+			var holderAgent *model.Agent
+			if holderID.Valid {
+				if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
+					holderAgent = &a
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
 			return err
@@ -744,8 +791,8 @@ func (s *Store) ReleaseTask(ctx context.Context, project, ref, reason string, ac
 				fmt.Sprintf("%s is not in progress (status: %s), so there is nothing to release", t.Key, t.Status), "")
 		}
 		var holderID sql.NullInt64
-		var holder string
-		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder)
+		var holder, claimedAt string
+		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder, &claimedAt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -764,8 +811,26 @@ func (s *Store) ReleaseTask(ctx context.Context, project, ref, reason string, ac
 			}
 		}
 		// The task_claims_release trigger drops the claim (and the holder's files with its last one).
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?`, nowUTC(), t.ID); err != nil {
+		now := nowUTC()
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?`, now, t.ID); err != nil {
 			return err
+		}
+		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
+		if err != nil {
+			return err
+		}
+		if closed == 0 {
+			var holderAgent *model.Agent
+			if holderID.Valid {
+				if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
+					holderAgent = &a
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
+				return err
+			}
 		}
 		if t.ParentID != nil {
 			if _, _, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr); err != nil {

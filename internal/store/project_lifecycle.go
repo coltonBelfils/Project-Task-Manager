@@ -299,6 +299,9 @@ func rehomeTasksTx(ctx context.Context, tx *Tx, ids []int64, dest model.Project,
 		if _, err := tx.ExecContext(ctx, `UPDATE activity_log SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
 			return out, err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE task_attempts SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
+			return out, err
+		}
 		if err := logActivityTx(ctx, tx, dest.ID, &t.ID, roleStr, nameStr, "task_moved_project", map[string]any{"from": t.Key, "key": key}); err != nil {
 			return out, err
 		}

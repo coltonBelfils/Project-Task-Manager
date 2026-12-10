@@ -56,6 +56,7 @@ type Daemon struct {
 // session is one agent on this machine.
 type session struct {
 	key, provider, project string
+	model, reportedModel   string
 	target                 Target
 	name                   string // "" until the server has registered it
 	root                   string
@@ -72,6 +73,11 @@ type session struct {
 	lastWakeErr            string
 	statusNote             string
 	resumeAt               time.Time
+	seenIn, seenOut        int64
+	seenCached, seenDur    int64
+	pendingIn, pendingOut  int64
+	pendingCached          int64
+	pendingDur             int64
 	synced                 bool
 	waking                 bool
 	joining                chan struct{} // closed when the running join ends
@@ -174,7 +180,8 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			}
 			s := d.sessions[a.SessionKey]
 			if s == nil { // ptm-link was restarted
-				s = &session{key: a.SessionKey, provider: a.Provider, project: a.ProjectKey, root: a.Worktree, name: a.Name, state: a.State,
+				s = &session{key: a.SessionKey, provider: a.Provider, model: a.Model, reportedModel: a.Model,
+					project: a.ProjectKey, root: a.Worktree, name: a.Name, state: a.State,
 					statusNote: a.StatusNote, synced: true,
 					target: Target{Thread: a.Thread, Dir: a.Worktree}, warned: map[string]bool{}, active: time.Now()}
 				if a.ResumeAt != "" {
@@ -294,13 +301,22 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if req.Event == evStart {
 		s.intro = true
 	}
+	var modelChanged string
+	var telDelta *model.TelemetryDelta
+	if !req.Subagent && req.Telemetry != nil {
+		modelChanged, telDelta = ingestTelemetryLocked(s, req.Telemetry)
+	}
 	joined := s.name != ""
 	if !joined && s.joining == nil && time.Now().After(s.retryJoin) {
 		s.joining = make(chan struct{})
 		go d.join(ctx, s, s.joining)
 	}
+	name := s.name
 	joining := s.joining
 	d.mu.Unlock()
+	if req.Event != evFail && name != "" && (modelChanged != "" || telDelta != nil) {
+		d.report(ctx, model.TeamEvent{Agent: name, Model: modelChanged, Telemetry: telDelta, Quiet: true})
+	}
 	if req.Event == evStart && !joined && joining != nil {
 		select {
 		case <-joining:
@@ -351,8 +367,10 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 			d.report(ctx, model.TeamEvent{
 				Agent:      name,
 				State:      state,
+				Model:      modelChanged,
 				StatusNote: req.StatusNote,
 				ResumeAt:   req.ResumeAt,
+				Telemetry:  telDelta,
 			})
 		}
 		return Reply{}, nil
@@ -389,9 +407,57 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	}
 }
 
+func stepTelemetryDelta(val int64, seen *int64, cumulative bool) int64 {
+	if val < 0 {
+		val = 0
+	}
+	if !cumulative {
+		return val
+	}
+	if val >= *seen {
+		d := val - *seen
+		*seen = val
+		return d
+	}
+	// Cumulative counter dropped (session reset or compacted); start from the new value.
+	*seen = val
+	return val
+}
+
+func ingestTelemetryLocked(s *session, t *HookTelemetry) (modelChanged string, delta *model.TelemetryDelta) {
+	if t == nil {
+		return "", nil
+	}
+	if t.Model != "" {
+		s.model = t.Model
+	}
+	s.pendingIn += stepTelemetryDelta(t.InputTokens, &s.seenIn, t.Cumulative)
+	s.pendingOut += stepTelemetryDelta(t.OutputTokens, &s.seenOut, t.Cumulative)
+	s.pendingCached += stepTelemetryDelta(t.CachedTokens, &s.seenCached, t.Cumulative)
+	s.pendingDur += stepTelemetryDelta(t.DurationMs, &s.seenDur, t.Cumulative)
+
+	if s.name == "" {
+		return "", nil
+	}
+	if s.model != "" && s.model != s.reportedModel {
+		modelChanged = s.model
+		s.reportedModel = s.model
+	}
+	if s.pendingIn > 0 || s.pendingOut > 0 || s.pendingCached > 0 || s.pendingDur > 0 {
+		delta = &model.TelemetryDelta{
+			DurationMs:   s.pendingDur,
+			InputTokens:  s.pendingIn,
+			OutputTokens: s.pendingOut,
+			CachedTokens: s.pendingCached,
+		}
+		s.pendingIn, s.pendingOut, s.pendingCached, s.pendingDur = 0, 0, 0, 0
+	}
+	return modelChanged, delta
+}
+
 func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	d.mu.Lock()
-	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread}
+	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Model: s.model, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread}
 	if in.Project == "" {
 		in.Paths = slices.DeleteFunc([]string{s.root, s.repo}, func(p string) bool { return p == "" })
 	}
@@ -402,6 +468,7 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	d.mu.Lock()
 	s.joining = nil
 	var app *model.AppError
+	var flushEv *model.TeamEvent
 	switch {
 	case err != nil && in.Project == "" && errors.As(err, &app) && app.Code == model.ErrCodeNotFound:
 		s.retryJoin = time.Now().Add(noProjectRetry) // a repository that does not use ptm
@@ -411,17 +478,44 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	default:
 		s.project = a.ProjectKey
 		s.name, s.reported = a.Name, time.Now()
+		if a.Model != "" {
+			s.reportedModel = a.Model
+		} else if in.Model != "" {
+			s.reportedModel = in.Model
+		}
 		s.dropRead(a.ReadPos)
 		if s.state == model.AgentRateLimited {
 			ev := model.TeamEvent{Agent: a.Name, State: model.AgentRateLimited, StatusNote: s.statusNote}
 			if !s.resumeAt.IsZero() {
 				ev.ResumeAt = s.resumeAt.UTC().Format(time.RFC3339)
 			}
-			d.report(ctx, ev)
+			flushEv = &ev
+		}
+		if s.model != "" && s.model != s.reportedModel {
+			if flushEv == nil {
+				flushEv = &model.TeamEvent{Agent: a.Name, Quiet: true}
+			}
+			flushEv.Model = s.model
+			s.reportedModel = s.model
+		}
+		if s.pendingIn > 0 || s.pendingOut > 0 || s.pendingCached > 0 || s.pendingDur > 0 {
+			if flushEv == nil {
+				flushEv = &model.TeamEvent{Agent: a.Name, Quiet: true}
+			}
+			flushEv.Telemetry = &model.TelemetryDelta{
+				DurationMs:   s.pendingDur,
+				InputTokens:  s.pendingIn,
+				OutputTokens: s.pendingOut,
+				CachedTokens: s.pendingCached,
+			}
+			s.pendingIn, s.pendingOut, s.pendingCached, s.pendingDur = 0, 0, 0, 0
 		}
 		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
 	}
 	d.mu.Unlock()
+	if flushEv != nil {
+		d.report(ctx, *flushEv)
+	}
 	close(done)
 	if err == nil && conn != nil && a.ThreadURL == "" {
 		if in.ThreadURL = conn.Open(ctx, target); in.ThreadURL != "" {

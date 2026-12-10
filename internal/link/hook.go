@@ -41,11 +41,22 @@ type Request struct {
 	Root     string    `json:"root"`
 	Repo     string    `json:"repo,omitempty"` // the main checkout, when Root is a linked worktree
 	Subagent bool      `json:"subagent,omitempty"`
-	Files       []FileRef `json:"files,omitempty"`
-	PID         int       `json:"pid,omitempty"` // the hook's own process
-	StatusNote  string    `json:"status_note,omitempty"`
-	RateLimited bool      `json:"rate_limited,omitempty"`
-	ResumeAt    string    `json:"resume_at,omitempty"`
+	Files       []FileRef        `json:"files,omitempty"`
+	PID         int              `json:"pid,omitempty"` // the hook's own process
+	StatusNote  string           `json:"status_note,omitempty"`
+	RateLimited bool             `json:"rate_limited,omitempty"`
+	ResumeAt    string           `json:"resume_at,omitempty"`
+	Telemetry   *HookTelemetry   `json:"telemetry,omitempty"`
+}
+
+// HookTelemetry holds sanitized model and token/duration metrics extracted from a hook payload.
+type HookTelemetry struct {
+	Model        string `json:"model,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	InputTokens  int64  `json:"input_tokens,omitempty"`
+	OutputTokens int64  `json:"output_tokens,omitempty"`
+	CachedTokens int64  `json:"cached_tokens,omitempty"`
+	Cumulative   bool   `json:"cumulative,omitempty"`
 }
 
 // Reply is what the hook passes on to the agent.
@@ -136,7 +147,155 @@ func parseHookAt(provider, project string, raw []byte, now time.Time) (req Reque
 			return req, event, false
 		}
 	}
+	req.Telemetry = extractHookTelemetry(raw)
 	return req, event, req.Event != "" && req.Session != ""
+}
+
+var hookSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
+}
+
+func cleanHookModel(raw string) string {
+	s := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(raw)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	for _, pat := range hookSecretPatterns {
+		if pat.MatchString(s) {
+			return ""
+		}
+	}
+	if r := []rune(s); len(r) > 128 {
+		s = string(r[:128])
+	}
+	return s
+}
+
+func extractModelFromMap(m map[string]any) string {
+	for _, key := range []string{"model", "model_name", "modelName", "model_id", "modelId"} {
+		v, ok := m[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if c := cleanHookModel(x); c != "" {
+				return c
+			}
+		case map[string]any:
+			for _, sub := range []string{"id", "name"} {
+				if sv, ok := x[sub].(string); ok {
+					if c := cleanHookModel(sv); c != "" {
+						return c
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func jsonNonNegInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			if n < 0 {
+				return 0, true
+			}
+			return n, true
+		}
+		if f, err := x.Float64(); err == nil {
+			if f < 0 {
+				return 0, true
+			}
+			return int64(f), true
+		}
+	case float64:
+		if x < 0 {
+			return 0, true
+		}
+		return int64(x), true
+	case int64:
+		if x < 0 {
+			return 0, true
+		}
+		return x, true
+	}
+	return 0, false
+}
+
+func firstPositiveFromMaps(maps []map[string]any, keys ...string) int64 {
+	for _, m := range maps {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				if n, valid := jsonNonNegInt64(v); valid && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// extractHookTelemetry extracts privacy-safe model and token/duration metrics from a hook payload.
+func extractHookTelemetry(raw []byte) *HookTelemetry {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil || len(root) == 0 {
+		return nil
+	}
+	maps := []map[string]any{root}
+	for _, containerKey := range []string{"usage", "usageMetadata", "token_usage", "tokenUsage", "metrics", "telemetry"} {
+		if sub, ok := root[containerKey].(map[string]any); ok && len(sub) > 0 {
+			maps = append(maps, sub)
+			if nested, ok := sub["usage"].(map[string]any); ok && len(nested) > 0 {
+				maps = append(maps, nested)
+			}
+		}
+	}
+
+	var modelStr string
+	for _, m := range maps {
+		if modelStr = extractModelFromMap(m); modelStr != "" {
+			break
+		}
+	}
+
+	inTok := firstPositiveFromMaps(maps, "input_tokens", "inputTokens", "prompt_tokens", "promptTokens", "promptTokenCount")
+	outTok := firstPositiveFromMaps(maps, "output_tokens", "outputTokens", "completion_tokens", "completionTokens", "candidatesTokenCount")
+	cachedTok := firstPositiveFromMaps(maps, "cached_tokens", "cachedTokens", "cache_read_input_tokens", "cacheReadInputTokens", "cached_input_tokens", "cachedContentTokenCount")
+	durMs := firstPositiveFromMaps(maps, "duration_ms", "durationMs", "elapsed_ms", "elapsedMs")
+
+	cumulative := false
+	if inTok == 0 && outTok == 0 && cachedTok == 0 && durMs == 0 {
+		inTok = firstPositiveFromMaps(maps, "total_input_tokens", "totalInputTokens")
+		outTok = firstPositiveFromMaps(maps, "total_output_tokens", "totalOutputTokens")
+		cachedTok = firstPositiveFromMaps(maps, "total_cached_tokens", "totalCachedTokens")
+		durMs = firstPositiveFromMaps(maps, "total_duration_ms", "totalDurationMs")
+		if inTok > 0 || outTok > 0 || cachedTok > 0 || durMs > 0 {
+			cumulative = true
+		}
+	}
+
+	if modelStr == "" && inTok == 0 && outTok == 0 && cachedTok == 0 && durMs == 0 {
+		return nil
+	}
+	return &HookTelemetry{
+		Model:        modelStr,
+		DurationMs:   durMs,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		CachedTokens: cachedTok,
+		Cumulative:   cumulative,
+	}
 }
 
 // checkout finds the git checkout that holds dir, and the repository it belongs to. Linked

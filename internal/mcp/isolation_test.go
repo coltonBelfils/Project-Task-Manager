@@ -158,6 +158,7 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM team_messages WHERE project_id IN ` + vp + ` OR to_agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY id`,
 		`SELECT * FROM merge_turns WHERE project_id IN ` + vp + ` ORDER BY id`,
 		`SELECT * FROM team_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
+		`SELECT * FROM task_attempts WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 		`SELECT * FROM activity_log WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 	}
 	h := sha256.New()
@@ -230,9 +231,9 @@ var modeVariants = map[string][][]string{
 		{"split", "tasks", "chain"},
 	},
 	"ptm_done": {
-		{"task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs"},
+		{"task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "telemetry"},
 		{"items"},
-		{"title", "resolution", "parent", "kind", "tags", "description", "file_refs"},
+		{"title", "resolution", "parent", "kind", "tags", "description", "file_refs", "telemetry"},
 	},
 	"ptm_find": {
 		{"query", "match", "limit", "offset", "fields", "compact", "all_projects"},
@@ -286,6 +287,7 @@ var textProps = map[string]bool{
 	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
 	"summary": true, "details": true, "suggestion": true, "example": true,
 	"message": true, "branch": true, "commit": true,
+	"provider": true, "model": true, "escalation_reason": true,
 }
 
 // genValue builds a value for one schema property. i varies task references across calls.
@@ -334,6 +336,8 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 	switch typ {
 	case "boolean":
 		return tg.aggressive, true
+	case "object":
+		return genObject(t, tool, prop, tg, i), true
 	case "integer", "number":
 		switch name {
 		case "limit", "max_depth":

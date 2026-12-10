@@ -581,8 +581,9 @@ type TaskDetail struct {
 	Comments     []Comment   `json:"comments"`
 	// StaleWhen are rules that flag this task when another is done; MakesStale are the
 	// rules that completing this task triggers.
-	StaleWhen  []InvalidationRule `json:"stale_when,omitempty"`
-	MakesStale []InvalidationRule `json:"makes_stale,omitempty"`
+	StaleWhen  []InvalidationRule    `json:"stale_when,omitempty"`
+	MakesStale []InvalidationRule    `json:"makes_stale,omitempty"`
+	Telemetry  *TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
 // ContextDossier is the single-call rich context returned to AI agents via `ptm context`.
@@ -602,7 +603,8 @@ type ContextDossier struct {
 	StaleWhen  []InvalidationRule `json:"stale_when,omitempty"`
 	MakesStale []InvalidationRule `json:"makes_stale,omitempty"`
 	// Notes are project notes relevant to the task: pinned, or sharing a tag or file.
-	Notes []Note `json:"notes,omitempty"`
+	Notes     []Note                `json:"notes,omitempty"`
+	Telemetry *TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
 // NextReport summarizes what an AI agent should do right now.

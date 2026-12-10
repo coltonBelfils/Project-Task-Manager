@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 14 {
-		t.Fatalf("expected 14 migrations applied, got %d", count)
+	if count != 15 {
+		t.Fatalf("expected 15 migrations applied, got %d", count)
 	}
 }
 
@@ -771,5 +771,166 @@ func TestVerifyScopeColumnsFreshAndUpgrade(t *testing.T) {
 	}
 	if _, err := upgConn.Exec(`UPDATE tasks SET file_scope_policy = 'invalid' WHERE key = 'UPG-1'`); err == nil {
 		t.Fatal("expected CHECK constraint error for invalid file_scope_policy on upgraded DB")
+	}
+}
+
+func TestMigration015TaskTelemetry(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+
+	// 1. Fresh DB: agents.model default, task_attempts defaults/constraints/FKs.
+	freshConn, err := Open(filepath.Join(t.TempDir(), "fresh15.db"))
+	if err != nil {
+		t.Fatalf("Open fresh failed: %v", err)
+	}
+	defer freshConn.Close()
+
+	if _, err := freshConn.Exec(`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'TEL', 'tel', 'Telemetry', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshConn.Exec(`INSERT INTO agents(id, owner_id, project_id, name, joined_at, last_active_at) VALUES (1, 1, 1, 'heron', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	var agModel string
+	if err := freshConn.QueryRow(`SELECT model FROM agents WHERE id = 1`).Scan(&agModel); err != nil {
+		t.Fatal(err)
+	}
+	if agModel != "" {
+		t.Fatalf("expected default agents.model '', got %q", agModel)
+	}
+
+	if _, err := freshConn.Exec(`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'TEL-1', 'First task', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshConn.Exec(`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (2, 1, 2, 'TEL-2', 'Cascade task', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := freshConn.Exec(`
+		INSERT INTO task_attempts(id, task_id, project_id, attempt_num, agent_id, agent_name, started_at, created_at, updated_at)
+		VALUES (1, 1, 1, 1, 1, 'heron', ?, ?, ?)`, now, now, now); err != nil {
+		t.Fatalf("valid task_attempts insert failed: %v", err)
+	}
+	var outcome string
+	var dur, inTok, outTok, cachedTok, verifyAtt, escalated int64
+	var verifyPassed sql.NullInt64
+	var endedAt sql.NullString
+	if err := freshConn.QueryRow(`
+		SELECT outcome, ended_at, duration_ms, input_tokens, output_tokens, cached_tokens, verify_attempts, verify_passed, escalated
+		FROM task_attempts WHERE id = 1
+	`).Scan(&outcome, &endedAt, &dur, &inTok, &outTok, &cachedTok, &verifyAtt, &verifyPassed, &escalated); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != "in_progress" || endedAt.Valid || dur != 0 || inTok != 0 || outTok != 0 || cachedTok != 0 || verifyAtt != 0 || verifyPassed.Valid || escalated != 0 {
+		t.Fatalf("unexpected task_attempts defaults: outcome=%q ended=%v dur=%d in=%d out=%d cached=%d verifyAtt=%d verifyPassed=%v escalated=%d",
+			outcome, endedAt, dur, inTok, outTok, cachedTok, verifyAtt, verifyPassed, escalated)
+	}
+
+	// CHECK and UNIQUE constraints.
+	badInserts := []struct {
+		name string
+		sql  string
+	}{
+		{"invalid outcome", `INSERT INTO task_attempts(task_id, project_id, attempt_num, outcome, started_at, created_at, updated_at) VALUES (1, 1, 2, 'bogus', ?, ?, ?)`},
+		{"attempt_num zero", `INSERT INTO task_attempts(task_id, project_id, attempt_num, started_at, created_at, updated_at) VALUES (1, 1, 0, ?, ?, ?)`},
+		{"negative duration_ms", `INSERT INTO task_attempts(task_id, project_id, attempt_num, duration_ms, started_at, created_at, updated_at) VALUES (1, 1, 3, -1, ?, ?, ?)`},
+		{"negative input_tokens", `INSERT INTO task_attempts(task_id, project_id, attempt_num, input_tokens, started_at, created_at, updated_at) VALUES (1, 1, 4, -1, ?, ?, ?)`},
+		{"negative output_tokens", `INSERT INTO task_attempts(task_id, project_id, attempt_num, output_tokens, started_at, created_at, updated_at) VALUES (1, 1, 5, -1, ?, ?, ?)`},
+		{"negative cached_tokens", `INSERT INTO task_attempts(task_id, project_id, attempt_num, cached_tokens, started_at, created_at, updated_at) VALUES (1, 1, 6, -1, ?, ?, ?)`},
+		{"negative verify_attempts", `INSERT INTO task_attempts(task_id, project_id, attempt_num, verify_attempts, started_at, created_at, updated_at) VALUES (1, 1, 7, -1, ?, ?, ?)`},
+		{"verify_passed 2", `INSERT INTO task_attempts(task_id, project_id, attempt_num, verify_passed, started_at, created_at, updated_at) VALUES (1, 1, 8, 2, ?, ?, ?)`},
+		{"escalated 2", `INSERT INTO task_attempts(task_id, project_id, attempt_num, escalated, started_at, created_at, updated_at) VALUES (1, 1, 9, 2, ?, ?, ?)`},
+		{"duplicate attempt_num", `INSERT INTO task_attempts(task_id, project_id, attempt_num, started_at, created_at, updated_at) VALUES (1, 1, 1, ?, ?, ?)`},
+	}
+	for _, tc := range badInserts {
+		if _, err := freshConn.Exec(tc.sql, now, now, now); err == nil {
+			t.Fatalf("expected constraint failure for %s", tc.name)
+		}
+	}
+
+	// ON DELETE SET NULL on agents: attempt survives with agent_id NULL and agent_name preserved.
+	if _, err := freshConn.Exec(`DELETE FROM agents WHERE id = 1`); err != nil {
+		t.Fatalf("delete agent: %v", err)
+	}
+	var agID sql.NullInt64
+	var agName string
+	if err := freshConn.QueryRow(`SELECT agent_id, agent_name FROM task_attempts WHERE id = 1`).Scan(&agID, &agName); err != nil {
+		t.Fatalf("query attempt after agent delete: %v", err)
+	}
+	if agID.Valid || agName != "heron" {
+		t.Fatalf("expected agent_id NULL and agent_name 'heron', got id=%v name=%q", agID, agName)
+	}
+
+	// ON DELETE CASCADE on tasks: attempt is removed when its task is deleted.
+	if _, err := freshConn.Exec(`
+		INSERT INTO task_attempts(id, task_id, project_id, attempt_num, started_at, created_at, updated_at)
+		VALUES (2, 2, 1, 1, ?, ?, ?)`, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshConn.Exec(`DELETE FROM tasks WHERE id = 2`); err != nil {
+		t.Fatalf("delete task: %v", err)
+	}
+	var cnt int
+	if err := freshConn.QueryRow(`SELECT COUNT(*) FROM task_attempts WHERE task_id = 2`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("expected attempt cascade delete, count=%d err=%v", cnt, err)
+	}
+
+	// 2. Upgrade DB from v14 to v15 with existing project, task, and agent rows.
+	upgPath := filepath.Join(t.TempDir(), "upgrade15.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 14); err != nil {
+		t.Fatalf("migrateTo(14): %v", err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'UPG-1', 'Existing task', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO agents(id, owner_id, project_id, name, provider, joined_at, last_active_at) VALUES (1, 1, 1, 'cedar', 'claude', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgConn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 15): %v", err)
+	}
+	defer upgConn.Close()
+
+	fkRows, err := upgConn.Query(`PRAGMA foreign_key_check;`)
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", err)
+	}
+	if fkRows.Next() {
+		_ = fkRows.Close()
+		t.Fatal("expected zero foreign_key_check violations after v15 upgrade")
+	}
+	if err := fkRows.Err(); err != nil {
+		_ = fkRows.Close()
+		t.Fatal(err)
+	}
+	_ = fkRows.Close()
+
+	if err := upgConn.QueryRow(`SELECT model FROM agents WHERE id = 1`).Scan(&agModel); err != nil {
+		t.Fatal(err)
+	}
+	if agModel != "" {
+		t.Fatalf("expected upgraded agent model '', got %q", agModel)
+	}
+	if _, err := upgConn.Exec(`UPDATE agents SET model = 'claude-sonnet-4-6' WHERE id = 1`); err != nil {
+		t.Fatalf("update upgraded agent model: %v", err)
+	}
+	if _, err := upgConn.Exec(`
+		INSERT INTO task_attempts(task_id, project_id, attempt_num, agent_id, agent_name, provider, model, outcome, started_at, created_at, updated_at)
+		VALUES (1, 1, 1, 1, 'cedar', 'claude', 'claude-sonnet-4-6', 'done', ?, ?, ?)`, now, now, now); err != nil {
+		t.Fatalf("insert into task_attempts after upgrade: %v", err)
 	}
 }

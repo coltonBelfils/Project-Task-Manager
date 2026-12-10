@@ -536,6 +536,11 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 			return err
 		}
 		dossier.Notes = notes
+		telemetry, err := loadTaskTelemetrySummaryTx(ctx, tx, t.ID)
+		if err != nil {
+			return err
+		}
+		dossier.Telemetry = telemetry
 		return nil
 	})
 	return dossier, err

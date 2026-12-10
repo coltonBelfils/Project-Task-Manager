@@ -29,6 +29,15 @@ type updateArgs struct {
 	ClearUpdate        bool                   `json:"clear_update"`
 	ExpectedVersion    *int64                 `json:"expected_version"`
 	ReviewAfter        *string                `json:"review_after"`
+	Telemetry          *model.TelemetryInput  `json:"telemetry"`
+}
+
+func (a updateArgs) hasTaskFieldEdits() bool {
+	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
+		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil ||
+		a.VerifyCmds != nil || a.FileScopePolicy != nil || a.Tags != nil ||
+		len(a.Refs) > 0 || a.Resolution != nil || a.ClearUpdate || a.ExpectedVersion != nil ||
+		a.ReviewAfter != nil
 }
 
 func (s *Server) updateInput(in updateArgs) (store.UpdateTaskInput, error) {
@@ -104,17 +113,19 @@ func updateItemSchema() map[string]any {
 		"clear_update":        boolProp("Clear the needs_update flag."),
 		"expected_version":    intProp("Optimistic concurrency version check.", intPtr(1), nil),
 		"review_after":        strProp("Review date (YYYY-MM-DD) for a blocked task; empty string clears it."),
+		"telemetry":           telemetryProp(),
 	}, "task")
 }
 
 // completeArgs are the per-task fields for ptm_done and each ptm_batch_done item.
 type completeArgs struct {
-	Task             string    `json:"task"`
-	Resolution       string    `json:"resolution"`
-	ByUser           bool      `json:"by_user"`
-	CompleteChildren bool      `json:"complete_children"`
-	AckStale         bool      `json:"ack_stale"`
-	FileRefs         *[]string `json:"file_refs"`
+	Task             string                `json:"task"`
+	Resolution       string                `json:"resolution"`
+	ByUser           bool                  `json:"by_user"`
+	CompleteChildren bool                  `json:"complete_children"`
+	AckStale         bool                  `json:"ack_stale"`
+	FileRefs         *[]string             `json:"file_refs"`
+	Telemetry        *model.TelemetryInput `json:"telemetry"`
 }
 
 func doneItemSchema() map[string]any {
@@ -125,11 +136,12 @@ func doneItemSchema() map[string]any {
 		"complete_children": boolProp("Also mark all open descendant subtasks done."),
 		"ack_stale":         boolProp("Allow completing even if marked needs_update."),
 		"file_refs":         strArrayProp("Replace the task's file references before completing (e.g. where the code actually landed)."),
+		"telemetry":         telemetryProp(),
 	}, "task")
 }
 
 // completeOne applies optional file_refs and completes a task; it must run inside RunInTx when
-// file_refs is set so both steps commit together.
+// file_refs or telemetry is set so all steps commit together.
 func (s *Server) completeOne(ctx context.Context, projKey string, in completeArgs) (model.CompleteResult, error) {
 	if in.FileRefs != nil {
 		if _, err := s.store.UpdateTask(ctx, projKey, in.Task, store.UpdateTaskInput{
@@ -140,7 +152,16 @@ func (s *Server) completeOne(ctx context.Context, projKey string, in completeArg
 			return model.CompleteResult{}, err
 		}
 	}
-	return s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, in.CompleteChildren, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+	res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, in.CompleteChildren, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+	if err != nil {
+		return model.CompleteResult{}, err
+	}
+	if in.Telemetry != nil {
+		if _, err := s.store.RecordTaskTelemetry(ctx, projKey, res.Task.Key, *in.Telemetry); err != nil {
+			return model.CompleteResult{}, err
+		}
+	}
+	return res, nil
 }
 
 func missingRefsWarning(key string, missing []string) []string {
@@ -275,11 +296,26 @@ func (s *Server) registerBatchTools() {
 		var keys []string
 		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 			for i, item := range in.Items {
-				t, err := s.store.UpdateTask(ctx, projKey, item.Task, inputs[i])
-				if err != nil {
-					return itemError(i, item.Task, err)
+				var key string
+				if item.hasTaskFieldEdits() || item.Telemetry == nil {
+					t, err := s.store.UpdateTask(ctx, projKey, item.Task, inputs[i])
+					if err != nil {
+						return itemError(i, item.Task, err)
+					}
+					key = t.Key
+				} else {
+					_, k, err := s.store.ResolveTaskRef(ctx, projKey, item.Task)
+					if err != nil {
+						return itemError(i, item.Task, err)
+					}
+					key = k
 				}
-				keys = append(keys, t.Key)
+				if item.Telemetry != nil {
+					if _, err := s.store.RecordTaskTelemetry(ctx, projKey, key, *item.Telemetry); err != nil {
+						return itemError(i, item.Task, err)
+					}
+				}
+				keys = append(keys, key)
 			}
 			return nil
 		})

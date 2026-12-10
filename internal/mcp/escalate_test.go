@@ -79,7 +79,7 @@ func TestUpdateEscalateReleasesWithEvidenceAndHarderDifficulty(t *testing.T) {
 
 func TestUpdateEscalateKeepsTheClaimOfADispatchedRun(t *testing.T) {
 	srv, key, agent := escalationSetup(t)
-	if _, err := srv.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: key, AgentName: agent}); err != nil {
+	if _, err := srv.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: key, AgentName: agent, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}); err != nil {
 		t.Fatal(err)
 	}
 	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": key, "agent": agent, "action": "escalate", "reason": "stuck"}, nil)

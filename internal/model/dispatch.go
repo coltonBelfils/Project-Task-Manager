@@ -23,12 +23,20 @@ const (
 	BandMin    = 1
 	BandMax    = 9
 
-	// DefaultApproveFromBand: runs at this band or above need the user's approval (R3).
-	DefaultApproveFromBand = 7
 	// DefaultConsultBand is where a failed run's diagnosis consult goes (PTM-318).
 	DefaultConsultBand = 6
 	// DefaultRunBand is used when a run names no band.
 	DefaultRunBand = 4
+)
+
+// Expense ladder (PTM-319). A tier says what a candidate costs to run, independently of its
+// band: 0 is a free provider, 1 the cheapest paid use, 5 the most expensive. It decides which
+// runs the user approves first; a candidate with no tier is asked about.
+const (
+	ExpenseFree = 0
+	ExpenseMax  = 5
+	// DefaultApproveFromExpense: runs at this tier or above need the user's approval (R3).
+	DefaultApproveFromExpense = 5
 )
 
 // ValidBand reports whether b is a model band (1..9), or also the script band 0.
@@ -152,10 +160,11 @@ type DispatchSettings struct {
 	MaxFailovers     int             `json:"max_failovers"`
 	AutonomyPolicy   json.RawMessage `json:"autonomy_policy,omitempty"` // {"action_class": "R0".."R3"}
 	DailyBudgetUSD   float64         `json:"daily_budget_usd"`
-	ApproveFromBand  int             `json:"approve_from_band"` // runs at this band or above need approval; 10 = never
-	ConsultBand      int             `json:"consult_band"`      // band of the failure-diagnosis consult
-	UpdatedAt        string          `json:"updated_at,omitempty"`
-	Default          bool            `json:"default,omitempty"` // no row stored yet
+	// ApproveFromExpense: runs at this expense tier or above need approval; 6 = never.
+	ApproveFromExpense int    `json:"approve_from_expense"`
+	ConsultBand        int    `json:"consult_band"` // band of the failure-diagnosis consult
+	UpdatedAt          string `json:"updated_at,omitempty"`
+	Default            bool   `json:"default,omitempty"` // no row stored yet
 }
 
 // DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).
@@ -170,9 +179,10 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 		MaxEscalations:   1,
 		MaxFailovers:     5,
 		AutonomyPolicy:   json.RawMessage(`{}`),
-		ApproveFromBand:  DefaultApproveFromBand,
-		ConsultBand:      DefaultConsultBand,
-		Default:          true,
+
+		ApproveFromExpense: DefaultApproveFromExpense,
+		ConsultBand:        DefaultConsultBand,
+		Default:            true,
 	}
 }
 
@@ -188,8 +198,9 @@ type DispatchSettingsPatch struct {
 	MaxFailovers     *int             `json:"max_failovers,omitempty"`
 	AutonomyPolicy   *json.RawMessage `json:"autonomy_policy,omitempty"`
 	DailyBudgetUSD   *float64         `json:"daily_budget_usd,omitempty"`
-	ApproveFromBand  *int             `json:"approve_from_band,omitempty"`
-	ConsultBand      *int             `json:"consult_band,omitempty"`
+
+	ApproveFromExpense *int `json:"approve_from_expense,omitempty"`
+	ConsultBand        *int `json:"consult_band,omitempty"`
 }
 
 // ModelProfile places one provider/model/effort candidate on the capability ladder.
@@ -199,6 +210,7 @@ type ModelProfile struct {
 	ID            int64           `json:"id"`
 	ProjectKey    string          `json:"project_key,omitempty"` // "" = global default
 	Band          int             `json:"band"`
+	ExpenseTier   *int            `json:"expense_tier,omitempty"` // nil = unknown, which asks
 	Provider      string          `json:"provider"`
 	ModelSlug     string          `json:"model_slug"`
 	Effort        string          `json:"effort,omitempty"`

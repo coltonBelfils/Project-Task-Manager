@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -290,21 +291,35 @@ func TestSelectFileOverlap(t *testing.T) {
 
 func TestSelectApproval(t *testing.T) {
 	in := baseInput(readyTask(model.DifficultyExpert))
-	if p := Select(in); p.NeedsApproval {
-		t.Fatalf("band 6 should not need approval: %+v", p)
+	tier := func(n int) *int { return &n }
+	in.Profiles = []model.ModelProfile{
+		prof(1, 6, "claude", "claude-opus-5-5", "medium", 10, 20),
+		prof(2, 6, "antigravity", "gemini-4-neon", "xhigh", 11, 37),
+		prof(3, 6, "claude", "claude-sonnet-5-5", "xhigh", 12, 25),
 	}
-	in.MinBand = 7
-	if p := Select(in); !p.NeedsApproval || !p.Candidates[0].NeedsApproval {
-		t.Fatalf("band 7 needs approval by default: %+v", p)
+	in.Profiles[0].ExpenseTier, in.Profiles[1].ExpenseTier = tier(4), tier(5)
+	flags := func(p Plan) []bool {
+		var out []bool
+		for _, c := range p.Candidates {
+			out = append(out, c.NeedsApproval)
+		}
+		return out
 	}
-	in.Settings.ApproveFromBand = 10
-	if p := Select(in); p.NeedsApproval {
-		t.Fatalf("approve_from_band 10 = never: %+v", p)
+	// Each candidate is flagged by its own tier (no tier asks); the band does not matter.
+	if p := Select(in); p.NeedsApproval || !slices.Equal(flags(p), []bool{false, true, true}) {
+		t.Fatalf("default line: %v %+v", flags(p), p)
 	}
-	// A custom check (PTM-327's expense ladder) replaces the band rule.
-	in.MinBand = 0
+	in.Settings.ApproveFromExpense = 4
+	if p := Select(in); !p.NeedsApproval {
+		t.Fatalf("tier 4 line: %+v", p)
+	}
+	in.Settings.ApproveFromExpense = 6
+	if p := Select(in); !slices.Equal(flags(p), []bool{false, false, false}) {
+		t.Fatalf("6 = never: %v", flags(p))
+	}
+	// A custom check replaces the expense rule.
 	in.Approval = func(band int, c Candidate) bool { return c.Profile.CostWeight >= 20 }
-	if p := Select(in); !p.NeedsApproval || p.Band != 6 {
+	if p := Select(in); !p.NeedsApproval {
 		t.Fatalf("custom approval: %+v", p)
 	}
 }

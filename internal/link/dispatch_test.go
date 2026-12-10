@@ -144,7 +144,7 @@ func TestDispatchCommandsOverLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := w.st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "TM", TaskKey: tk.Key, Machine: "pi",
-		Adapter: "t3", Provider: "claude", Model: "claude-haiku-5-5", ParentBranch: "main", TaskBranch: "tm-1", AgentName: "cedar"})
+		Adapter: "t3", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", ParentBranch: "main", TaskBranch: "tm-1", AgentName: "cedar"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,8 @@ func TestLaunchedSessionAdoptsPreclaimedAgentAfterJoining(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, err := w.st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "TM", TaskKey: tk.Key, Machine: "pi",
-		Adapter: "t3", TaskBranch: "tm-1", ParentBranch: "main", AgentName: "dune"})
+		Adapter: "t3", TaskBranch: "tm-1", ParentBranch: "main", AgentName: "dune",
+		Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -359,7 +359,7 @@ func TestLinkCommandQueue(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	_, task := dispatchFixture(t, s)
-	run, _ := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key})
+	run, _ := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
 
 	c1, err := s.EnqueueLinkCommand(ctx, model.LinkCommand{Machine: "mac", Kind: "script.run", RunID: run.ID, TimeoutSec: 60,
 		Payload: json.RawMessage(`{"command":["make","test"]}`)})
@@ -420,7 +420,7 @@ func TestDispatchOwnerIsolation(t *testing.T) {
 	_, alice, bob := twoOwners(t)
 	ctx := context.Background()
 	_, task := dispatchFixture(t, alice)
-	run, err := alice.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key})
+	run, err := alice.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +471,7 @@ func TestDispatchOwnerIsolation(t *testing.T) {
 	}
 }
 
-func TestStrongBandRunsNeedApproval(t *testing.T) {
+func TestExpensiveRunsNeedApproval(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	_, task := dispatchFixture(t, s)
@@ -480,32 +480,120 @@ func TestStrongBandRunsNeedApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ds.ApproveFromBand != 7 || ds.ConsultBand != 6 {
+	if ds.ApproveFromExpense != 5 || ds.ConsultBand != 6 {
 		t.Fatalf("defaults = %+v", ds)
 	}
-	// Band 6 runs without approval; band 7 is forced to R3 and must wait for the user.
-	if r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(6)}); err != nil || r.RiskLevel != model.RiskR1 {
-		t.Fatalf("band 6: %+v %v", r, err)
+	run := func(provider, slug, effort, state string, band int) (model.DispatchRun, error) {
+		return s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(band),
+			Provider: provider, Model: slug, Effort: effort, State: state, RiskLevel: model.RiskR1})
 	}
-	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(7), RiskLevel: model.RiskR0}); appCode(err) != model.ErrCodeGuardrailUserTask {
-		t.Fatalf("band 7 queued: %v", err)
+	// Below E5 runs without approval, whatever its band. These are also the first runs, so
+	// the default profiles are seeded on demand.
+	for _, c := range []struct {
+		provider, slug, effort string
+		band                   int
+	}{
+		{"antigravity", "gemini-4-carbon", "low", 8},
+		{"antigravity", "gemini-4-carbon", "medium", 8},
+		{"antigravity", "gemini-4-neon", "high", 7},
+	} {
+		if r, err := run(c.provider, c.slug, c.effort, "", c.band); err != nil || r.RiskLevel != model.RiskR1 {
+			t.Fatalf("%s %s: %+v %v", c.slug, c.effort, r, err)
+		}
 	}
-	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(9), State: model.RunAwaitingApproval})
-	if err != nil || r.RiskLevel != model.RiskR3 || r.Band != 9 {
-		t.Fatalf("band 9 awaiting: %+v %v", r, err)
+	// E5 and anything without a known tier is forced to R3 and waits for the user.
+	for _, c := range []struct{ provider, slug, effort string }{
+		{"claude", "claude-opus-5-5", "high"},
+		{"claude", "claude-opus-5-5", "xhigh"},
+		{"antigravity", "gemini-4-neon", "xhigh"},
+		{"antigravity", "gemini-4-carbon", "high"},
+		{"claude", "claude-fable-5-2", "low"}, // no profile
+		{"claude", "claude-sonnet-5-5", ""},   // no profile at this effort
+		{"", "", ""},
+	} {
+		if _, err := run(c.provider, c.slug, c.effort, "", 4); appCode(err) != model.ErrCodeGuardrailUserTask {
+			t.Fatalf("%q %q queued: %v", c.slug, c.effort, err)
+		}
+		r, err := run(c.provider, c.slug, c.effort, model.RunAwaitingApproval, 4)
+		if err != nil || r.RiskLevel != model.RiskR3 {
+			t.Fatalf("%q %q awaiting: %+v %v", c.slug, c.effort, r, err)
+		}
+	}
+	// A script run uses no model, so it has no expense.
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript}); err != nil {
+		t.Fatalf("script: %v", err)
 	}
 
-	// The user can move the line; out-of-range values are refused.
-	if ds, err = s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ApproveFromBand: ptr(5), ConsultBand: ptr(4)}); err != nil ||
-		ds.ApproveFromBand != 5 || ds.ConsultBand != 4 {
+	// A custom profile with no tier asks; once it has one, it follows the line. A project
+	// profile overrides the global one for the same slot.
+	custom, err := s.SaveModelProfile(ctx, model.ModelProfile{Band: 2, Provider: "codex", ModelSlug: "gpt-6-luna", Enabled: true})
+	if err != nil || custom.ExpenseTier != nil {
+		t.Fatalf("custom: %+v %v", custom, err)
+	}
+	if _, err := run("codex", "gpt-6-luna", "", "", 2); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("untiered: %v", err)
+	}
+	custom.ExpenseTier = ptr(model.ExpenseFree)
+	if custom, err = s.SaveModelProfile(ctx, custom); err != nil || custom.ExpenseTier == nil || *custom.ExpenseTier != 0 {
+		t.Fatalf("free: %+v %v", custom, err)
+	}
+	if _, err := run("codex", "gpt-6-luna", "", "", 2); err != nil {
+		t.Fatalf("free tier: %v", err)
+	}
+	if _, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Band: 2, Provider: "codex", ModelSlug: "gpt-6-luna",
+		ExpenseTier: ptr(5), Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("codex", "gpt-6-luna", "", "", 2); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("project override: %v", err)
+	}
+	for _, bad := range []int{-1, 6} {
+		custom.ExpenseTier = ptr(bad)
+		if _, err := s.SaveModelProfile(ctx, custom); appCode(err) != model.ErrCodeValidation {
+			t.Fatalf("tier %d: %v", bad, err)
+		}
+	}
+
+	// The user can move the line, up to 6 = never; out-of-range values are refused.
+	if ds, err = s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ApproveFromExpense: ptr(3), ConsultBand: ptr(4)}); err != nil ||
+		ds.ApproveFromExpense != 3 || ds.ConsultBand != 4 {
 		t.Fatalf("patch: %+v %v", ds, err)
 	}
-	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(5)}); appCode(err) != model.ErrCodeGuardrailUserTask {
-		t.Fatalf("band 5 after lowering: %v", err)
+	if _, err := run("antigravity", "gemini-4-carbon", "low", "", 8); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("E3 after lowering: %v", err)
 	}
-	for _, bad := range []model.DispatchSettingsPatch{{ApproveFromBand: ptr(0)}, {ApproveFromBand: ptr(11)}, {ConsultBand: ptr(10)}} {
+	if _, err := s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ApproveFromExpense: ptr(6)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("claude", "claude-fable-5-2", "low", "", 9); err != nil {
+		t.Fatalf("never ask: %v", err)
+	}
+	for _, bad := range []model.DispatchSettingsPatch{{ApproveFromExpense: ptr(0)}, {ApproveFromExpense: ptr(7)}, {ConsultBand: ptr(10)}} {
 		if _, err := s.UpdateDispatchSettings(ctx, "DSP", bad); appCode(err) != model.ErrCodeValidation {
 			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+}
+
+func TestDefaultLadderExpenseTiers(t *testing.T) {
+	// Spec §5.4 "Expense ladder".
+	want := map[string]int{
+		"haiku/low": 1, "haiku/medium": 1, "haiku/high": 1, "haiku/xhigh": 1,
+		"hydrogen/low": 2, "hydrogen/medium": 2, "sonnet/low": 2, "neon/low": 2,
+		"hydrogen/high": 3, "sonnet/medium": 3, "sonnet/high": 3, "opus/low": 3, "neon/medium": 3, "carbon/low": 3,
+		"hydrogen/xhigh": 4, "sonnet/xhigh": 4, "opus/medium": 4, "neon/high": 4, "carbon/medium": 4,
+		"opus/high": 5, "opus/xhigh": 5, "neon/xhigh": 5, "carbon/high": 5,
+	}
+	for _, p := range DefaultModelProfiles {
+		name := ""
+		for _, n := range []string{"haiku", "sonnet", "opus", "hydrogen", "neon", "carbon"} {
+			if strings.Contains(p.ModelSlug, n) {
+				name = n
+			}
+		}
+		key := name + "/" + p.Effort
+		if p.ExpenseTier == nil || *p.ExpenseTier != want[key] {
+			t.Errorf("%s %s: tier %v, want %d", p.Provider, key, p.ExpenseTier, want[key])
 		}
 	}
 }

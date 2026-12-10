@@ -46,3 +46,37 @@ func TestAuditRecordsCallingAgent(t *testing.T) {
 		t.Errorf("calls without agent should keep the server name: %+v", got)
 	}
 }
+
+// TestTeamSettingsChangesAreAudited: feedback #16. Turning git_flow off and on leaves an
+// audit trail naming the agent; setting it to its current value logs nothing.
+func TestTeamSettingsChangesAreAudited(t *testing.T) {
+	st := newTestStore(t)
+	srv := NewServer(st, Options{ActorRole: model.OwnerAgent, ActorName: "local"})
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "AUD", "name": "Audit", "root_path": t.TempDir()}, nil)
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "AUD", "action": "join", "name": "amber"}, nil)
+	for _, v := range []bool{false, true, true} {
+		mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "AUD", "action": "settings", "git_flow": v, "agent": "amber"}, nil)
+	}
+	var out struct {
+		Activity []model.ActivityEvent `json:"activity"`
+	}
+	mustToolJSON(t, srv, "ptm_audit", map[string]any{"project": "AUD", "include": []string{"activity"}}, &out)
+	var changes []model.ActivityEvent
+	for _, ev := range out.Activity {
+		if ev.Action == "team_settings_changed" {
+			changes = append(changes, ev)
+		}
+	}
+	if len(changes) != 2 {
+		t.Fatalf("want 2 team_settings_changed events, got %d: %+v", len(changes), out.Activity)
+	}
+	for _, ev := range changes {
+		if ev.ActorName != "amber" {
+			t.Errorf("actor_name = %q, want amber", ev.ActorName)
+		}
+		gf, _ := ev.Payload.(map[string]any)["git_flow"].(map[string]any)
+		if gf == nil || gf["from"] == gf["to"] {
+			t.Errorf("payload should carry git_flow from/to: %+v", ev.Payload)
+		}
+	}
+}

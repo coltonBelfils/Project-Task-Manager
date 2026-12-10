@@ -50,7 +50,8 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		case "send":
 			_, err = st.SendTeamMessage(r.Context(), store.SendInput{Project: project, To: in.To, Body: in.Message})
 		case "settings":
-			err = st.SetTeamSettings(r.Context(), project, in.WakePaused, in.GitFlow)
+			role, name := actorFromRequest(r)
+			err = st.SetTeamSettings(r.Context(), project, in.WakePaused, in.GitFlow, role, name)
 		case "resume":
 			err = st.ResumeWaking(r.Context(), in.Agent)
 		case "remove":

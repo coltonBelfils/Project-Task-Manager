@@ -402,7 +402,7 @@ func (s *Server) registerTeamTool() {
 			if err != nil {
 				return nil, err
 			}
-			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow)
+			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, s.opts.ActorRole, s.opts.ActorName)
 		case "ping":
 			return s.ping(ctx)
 		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done":

@@ -540,8 +540,9 @@ func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, g
 	return
 }
 
-// SetTeamSettings changes a project's team settings; nil leaves one as it is.
-func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused, gitFlow *bool) error {
+// SetTeamSettings changes a project's team settings; nil leaves one as it is. Each value
+// that actually changes is logged as team_settings_changed with its old and new value.
+func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused, gitFlow *bool, actorRole model.OwnerRole, actorName string) error {
 	return s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveWritableProjectTx(ctx, tx, project)
 		if err != nil {
@@ -551,15 +552,24 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 		if err != nil {
 			return err
 		}
-		if wakePaused != nil {
+		changes := map[string]any{}
+		if wakePaused != nil && *wakePaused != w {
+			changes["wake_paused"] = map[string]bool{"from": w, "to": *wakePaused}
 			w = *wakePaused
 		}
-		if gitFlow != nil {
+		if gitFlow != nil && *gitFlow != g {
+			changes["git_flow"] = map[string]bool{"from": g, "to": *gitFlow}
 			g = *gitFlow
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow) VALUES (?, ?, ?)
-			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow`, p.ID, w, g)
-		return err
+		if _, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow) VALUES (?, ?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow`, p.ID, w, g); err != nil {
+			return err
+		}
+		if len(changes) == 0 {
+			return nil
+		}
+		role, name := normalizeActor(actorRole, actorName)
+		return logActivityTx(ctx, tx, p.ID, nil, role, name, "team_settings_changed", changes)
 	})
 }
 

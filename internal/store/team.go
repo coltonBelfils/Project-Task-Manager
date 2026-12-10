@@ -506,6 +506,13 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		if err := applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now); err != nil {
 			return err
 		}
+		if ev.Gone != "" {
+			if err := endGoneAgentTx(ctx, tx, out, ev.Gone); err != nil {
+				return err
+			}
+			out.Dormant = true
+			return nil
+		}
 		// An agent exists only while it has work: one whose turn ended holding nothing leaves.
 		if ev.State == model.AgentIdle || ev.State == model.AgentInterrupted {
 			held, err := agentHoldsWorkTx(ctx, tx, out)
@@ -959,35 +966,83 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 				return err
 			}
 		}
-		now := nowUTC()
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, now, t.ID); err != nil {
-			return err
-		}
-		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
-		if err != nil {
-			return err
-		}
-		if closed == 0 {
-			var holderAgent *model.Agent
-			if holderID.Valid {
-				if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
-					holderAgent = &a
-				} else if !errors.Is(err, sql.ErrNoRows) {
-					return err
-				}
-			}
-			if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
+		return releaseInProgressTx(ctx, tx, t, holderID, claimedAt)
+	})
+}
+
+// releaseInProgressTx puts an in_progress task back to todo, closes its attempt and drops its
+// claim.
+func releaseInProgressTx(ctx context.Context, tx *Tx, t model.Task, holderID sql.NullInt64, claimedAt string) error {
+	now := nowUTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, now, t.ID); err != nil {
+		return err
+	}
+	closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
+	if err != nil {
+		return err
+	}
+	if closed == 0 {
+		var holderAgent *model.Agent
+		if holderID.Valid {
+			if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
+				holderAgent = &a
+			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
+		if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
 			return err
 		}
-		if t.ParentID != nil {
-			_, _, err = syncAncestorsTx(ctx, tx, t.ParentID, string(model.OwnerUser), "")
-		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
 		return err
-	})
+	}
+	if t.ParentID != nil {
+		_, _, err = syncAncestorsTx(ctx, tx, t.ParentID, string(model.OwnerUser), "")
+	}
+	return err
+}
+
+// endGoneAgentTx ends an agent whose session no longer exists (its thread was archived or
+// deleted): its tasks go back to todo with a comment saying why, and it leaves the team.
+func endGoneAgentTx(ctx context.Context, tx *Tx, a model.Agent, reason string) error {
+	tasks, err := claimedTasksTx(ctx, tx, `c.agent_id = ?`, a.ID)
+	if err != nil {
+		return err
+	}
+	reason = cleanStatusNote(reason)
+	if reason == "" {
+		reason = "its session ended"
+	}
+	for _, at := range tasks {
+		t, err := resolveWritableTaskTx(ctx, tx, a.ProjectKey, at.Key)
+		if err != nil {
+			return err
+		}
+		var claimedAt string
+		if err := tx.QueryRowContext(ctx, `SELECT claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&claimedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if t.Status == model.StatusInProgress {
+			if err := releaseInProgressTx(ctx, tx, t, sql.NullInt64{Int64: a.ID, Valid: true}, claimedAt); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+			VALUES (?, 'agent', 'ptm', ?, ?)`, t.ID,
+			fmt.Sprintf("Released: agent %s ended (%s) while it held this task. Check its worktree and branch for unfinished work before starting again.", a.Name, reason),
+			nowUTC()); err != nil {
+			return err
+		}
+	}
+	if err := leaveTx(ctx, tx, a.ID); err != nil {
+		return err
+	}
+	pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+	if err != nil {
+		return err
+	}
+	return advanceMergeTurnsTx(ctx, tx, pid)
 }
 
 type claimHolder struct {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1488,5 +1489,37 @@ func TestUserMessageWakesADormantSession(t *testing.T) {
 	w.until("the user's message wakes it", func() bool { return strings.Contains(w.t3.got(), "come back") })
 	if b := w.name("one"); b != a {
 		t.Fatalf("woken as %q, want %q", b, a)
+	}
+}
+
+func TestArchivedThreadEndsItsAgent(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	w.hold(a)
+	w.t3.set(model.AgentIdle, nil)
+	w.claude("one", "Stop", "")
+	w.until("it is idle", func() bool {
+		ag, err := w.st.GetAgent(context.Background(), a)
+		return err == nil && ag.State == model.AgentIdle
+	})
+
+	// The thread was archived: the next attempt to reach it ends the agent and frees its task.
+	w.t3.set("", fmt.Errorf("the thread is archived: %w", ErrGone))
+	if _, err := w.st.SendTeamMessage(context.Background(), store.SendInput{Project: "TM", To: a, Body: "are you there?"}); err != nil {
+		t.Fatal(err)
+	}
+	w.until("it has left", func() bool {
+		_, err := w.st.GetAgent(context.Background(), a)
+		return err != nil
+	})
+	todo := model.StatusTodo
+	tasks, err := w.st.ListTasks(context.Background(), store.ListTasksFilter{ProjectKey: "TM", Status: &todo})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("task not back to todo: %+v err=%v", tasks, err)
+	}
+	d, err := w.st.GetTask(context.Background(), "TM", tasks[0].Key)
+	if err != nil || len(d.Comments) == 0 || !strings.Contains(d.Comments[len(d.Comments)-1].Body, "archived") {
+		t.Fatalf("no comment saying why: %+v err=%v", d.Comments, err)
 	}
 }

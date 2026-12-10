@@ -25,6 +25,7 @@ import (
 
 const (
 	quietAfter    = 2 * time.Minute  // then ask the connector what a busy agent is really doing
+	goneCheck     = 5 * time.Minute  // how often to ask whether an idle agent's thread still exists
 	reportEvery   = time.Minute      // tell the server an agent is still active
 	recentEdit    = 15 * time.Second // until the server's snapshot surely includes an edit
 	wakeRetry     = 30 * time.Second
@@ -980,6 +981,10 @@ func (d *Daemon) tick(ctx context.Context) {
 			case d.online && now.After(s.nextWake) && wakeRole(s.inbox, model.TeamMessage.Wakes) != "":
 				s.waking = true
 				go d.wake(ctx, s)
+			case now.Sub(s.checked) > goneCheck && now.Sub(s.active) > goneCheck:
+				// An idle agent still holds work; end it if its thread was archived or deleted.
+				s.checked, s.waking = now, true
+				go d.checkGone(ctx, s)
 			}
 		}
 		d.mu.Unlock()
@@ -997,8 +1002,43 @@ func (d *Daemon) check(ctx context.Context, s *session) {
 	s.waking = false
 	stale := s.active != was // a hook ran meanwhile and knows better
 	d.mu.Unlock()
-	if err == nil && !stale {
+	switch {
+	case errors.Is(err, ErrGone) && !stale:
+		d.gone(ctx, s, err)
+	case err == nil && !stale:
 		d.setState(ctx, s, state)
+	}
+}
+
+// checkGone asks only whether an idle agent's session still exists. It does not report the
+// state, so an idle agent's last activity stays as it was.
+func (d *Daemon) checkGone(ctx context.Context, s *session) {
+	d.mu.Lock()
+	conn, target, was := s.connector(d), s.target, s.active
+	d.mu.Unlock()
+	_, err := conn.State(ctx, target)
+	d.mu.Lock()
+	s.waking = false
+	stale := s.active != was
+	d.mu.Unlock()
+	if errors.Is(err, ErrGone) && !stale {
+		d.gone(ctx, s, err)
+	}
+}
+
+// gone ends an agent whose session no longer exists: the server puts its tasks back to todo
+// and takes it off the team.
+func (d *Daemon) gone(ctx context.Context, s *session, why error) {
+	d.mu.Lock()
+	name := s.name
+	if name != "" {
+		s.dormantLocked()
+		s.prevName = "" // nothing can reach it any more
+	}
+	d.mu.Unlock()
+	if name != "" {
+		d.Logf("%s ended: %v", name, why)
+		d.report(ctx, model.TeamEvent{Agent: name, Gone: why.Error(), Quiet: true})
 	}
 }
 
@@ -1020,6 +1060,10 @@ func (d *Daemon) wake(ctx context.Context, s *session) {
 	case errors.Is(err, errSettling):
 		s.nextWake = time.Now().Add(2 * time.Second)
 	case errors.Is(err, errAgentBusy):
+	case errors.Is(err, ErrGone):
+		d.mu.Unlock()
+		d.gone(ctx, s, err)
+		return
 	default:
 		s.nextWake = time.Now().Add(wakeRetry)
 		d.Logf("cannot wake %s: %v", s.name, err)

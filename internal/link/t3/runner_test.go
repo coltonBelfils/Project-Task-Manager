@@ -1,0 +1,272 @@
+package t3
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ptm/internal/link/runner"
+)
+
+// fakeT3 writes a t3 stand-in that records each call's argv and stdin in dir/calls and
+// answers from dir/<subcommand>.json (or fails with dir/<subcommand>.err on stderr).
+func fakeT3(t *testing.T) (bin, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	bin = filepath.Join(dir, "t3")
+	script := `#!/bin/sh
+d="` + dir + `"
+sub="$1"; [ "$1" = thread ] && sub="thread-$2"
+{ printf 'ARGS'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$d/calls"
+case " $* " in *" - "*) printf 'STDIN %s\n' "$(cat)" >> "$d/calls";; esac
+if [ -f "$d/$sub.err" ]; then cat "$d/$sub.err" >&2; exit 1; fi
+[ -f "$d/$sub.json" ] && cat "$d/$sub.json"
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, dir
+}
+
+func put(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func calls(t *testing.T, dir string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	return string(b)
+}
+
+func newRunner(t *testing.T) (*Runner, string) {
+	bin, dir := fakeT3(t)
+	return &Runner{Bin: bin, Cancels: runner.NewCancelRegistry(filepath.Join(t.TempDir(), "cancelled.json"))}, dir
+}
+
+const showRunning = `{"thread":{"threadId":"th-1","link":"https://t3.example/t/th-1","status":"running","activeRunId":"run-9",
+"latestRunId":"run-9","branch":"ptm-7","worktreePath":"/wt/ptm-7","pendingRequestCount":0,"archived":false},"messages":[],"error":null}`
+
+func TestLaunchPassesPromptOnStdinAndBindsHandle(t *testing.T) {
+	r, dir := newRunner(t)
+	put(t, dir, "thread-start.json", `{"threadId":"th-1","projectId":"p-1","runId":"run-9"}`)
+	put(t, dir, "thread-show.json", showRunning)
+
+	h, err := r.Launch(context.Background(), runner.LaunchSpec{
+		ProjectKey: "PTM", TaskKey: "PTM-7", Title: "Add  the\nthing", RepoPath: "/repo",
+		ParentBranch: "release/1", TaskBranch: "ptm-7", Provider: "claudeAgent", Model: "claude-haiku-5-5",
+		Options: map[string]string{"effort": "low", "a": "1"}, Prompt: "SECRET-PACKET do the task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := runner.Handle{Adapter: "t3", ExternalID: "th-1", ThreadURL: "https://t3.example/t/th-1", WorktreePath: "/wt/ptm-7",
+		Branch: "ptm-7", SessionKey: "t3:th-1", CancelMode: runner.CancelSoftHookStop}
+	if h != want {
+		t.Fatalf("handle = %+v\nwant %+v", h, want)
+	}
+	log := calls(t, dir)
+	startLine := strings.SplitN(log, "\n", 2)[0]
+	for _, frag := range []string{"[thread] [start] [/repo] [-]", "[--title] [PTM-7: Add the thing]", "[--json]",
+		"[--provider] [claudeAgent] [--model] [claude-haiku-5-5]", "[--option] [a=1] [--option] [effort=low]",
+		"[--worktree] [release/1] [--branch] [ptm-7]"} {
+		if !strings.Contains(startLine, frag) {
+			t.Errorf("start argv missing %q:\n%s", frag, startLine)
+		}
+	}
+	if strings.Contains(startLine, "SECRET-PACKET") {
+		t.Fatal("prompt leaked onto the command line")
+	}
+	if !strings.Contains(log, "STDIN SECRET-PACKET do the task") {
+		t.Fatalf("prompt not on stdin:\n%s", log)
+	}
+	if !strings.Contains(log, "[thread] [show] [--messages] [1] [--json] [th-1]") {
+		t.Fatalf("handle not hydrated with show:\n%s", log)
+	}
+}
+
+func TestLaunchIntoExistingWorktree(t *testing.T) {
+	r, dir := newRunner(t)
+	r.BaseDir = "/t3home"
+	put(t, dir, "thread-start.json", `{"threadId":"th-2","projectId":"p","runId":null}`)
+	put(t, dir, "thread-show.err", "boom")
+
+	h, err := r.Launch(context.Background(), runner.LaunchSpec{TaskKey: "PTM-8", RepoPath: "/repo", WorktreePath: "/wt/ptm-8",
+		ParentBranch: "main", TaskBranch: "ptm-8", Prompt: "continue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// show failed: the handle still carries what launch knew.
+	if h.ExternalID != "th-2" || h.WorktreePath != "/wt/ptm-8" || h.Branch != "ptm-8" || h.ThreadURL != "" {
+		t.Fatalf("handle = %+v", h)
+	}
+	start := strings.SplitN(calls(t, dir), "\n", 2)[0]
+	if !strings.Contains(start, "[start] [/wt/ptm-8] [-]") || strings.Contains(start, "--worktree") || strings.Contains(start, "--provider") ||
+		!strings.Contains(start, "[--base-dir] [/t3home]") {
+		t.Fatalf("argv = %s", start)
+	}
+}
+
+func TestLaunchValidationAndErrors(t *testing.T) {
+	r, dir := newRunner(t)
+	ctx := context.Background()
+	for name, spec := range map[string]runner.LaunchSpec{
+		"no path":         {Prompt: "x"},
+		"no prompt":       {RepoPath: "/r", Prompt: "  "},
+		"model only":      {RepoPath: "/r", Prompt: "x", Model: "m"},
+		"options no pair": {RepoPath: "/r", Prompt: "x", Options: map[string]string{"effort": "low"}},
+		"branch no base":  {RepoPath: "/r", Prompt: "x", TaskBranch: "b"},
+	} {
+		if _, err := r.Launch(ctx, spec); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+	if calls(t, dir) != "" {
+		t.Fatal("invalid specs reached t3")
+	}
+	put(t, dir, "thread-start.err", "Provider instance claudeAgent is not configured. token sk-abcdefghijklmnop")
+	_, err := r.Launch(ctx, runner.LaunchSpec{RepoPath: "/r", Prompt: "x"})
+	if err == nil || !strings.Contains(err.Error(), "not configured") || strings.Contains(err.Error(), "sk-abc") {
+		t.Fatalf("start error = %v", err)
+	}
+	os.Remove(filepath.Join(dir, "thread-start.err"))
+	put(t, dir, "thread-start.json", `{}`)
+	if _, err := r.Launch(ctx, runner.LaunchSpec{RepoPath: "/r", Prompt: "x"}); err == nil {
+		t.Fatal("missing thread id accepted")
+	}
+	if _, err := (&Runner{}).Launch(ctx, runner.LaunchSpec{RepoPath: "/r", Prompt: "x"}); err == nil {
+		t.Fatal("no binary accepted")
+	}
+}
+
+func TestInspectMapsThreadStates(t *testing.T) {
+	r, dir := newRunner(t)
+	h := runner.Handle{Adapter: "t3", ExternalID: "th-1", SessionKey: "t3:th-1"}
+	for _, c := range []struct {
+		show, state, errSub string
+	}{
+		{showRunning, runner.StateRunning, ""},
+		{`{"thread":{"status":"idle","activeRunId":null},"error":null}`, runner.StateIdle, ""},
+		{`{"thread":{"status":"completed","activeRunId":null},"error":null}`, runner.StateIdle, ""},
+		{`{"thread":{"status":"failed","activeRunId":null},"error":"tests failed"}`, runner.StateFailed, "tests failed"},
+		{`{"thread":{"status":"failed","activeRunId":null},"error":"API Error: 429 rate_limit_error"}`, runner.StateRateLimited, "429"},
+		{`{"thread":{"status":"interrupted","activeRunId":null},"error":null}`, runner.StateCancelled, ""},
+		{`{"thread":{"status":"cancelled","activeRunId":null},"error":null}`, runner.StateCancelled, ""},
+		{`{"thread":{"status":"idle","archived":true},"error":null}`, runner.StateMissing, ""},
+		{`{"thread":{"status":"running","activeRunId":"r","pendingRequestCount":2},"error":null}`, runner.StateIdle, "waiting for 2"},
+		{`{"thread":{"status":"starting","activeRunId":null},"error":null}`, runner.StateRunning, ""},
+	} {
+		put(t, dir, "thread-show.json", c.show)
+		st, err := r.Inspect(context.Background(), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State != c.state || !strings.Contains(st.Error, c.errSub) {
+			t.Errorf("%s: got %+v, want %s/%q", c.show, st, c.state, c.errSub)
+		}
+	}
+	put(t, dir, "thread-show.err", "Thread th-1 is no longer available.")
+	if st, err := r.Inspect(context.Background(), h); err != nil || st.State != runner.StateMissing {
+		t.Fatalf("gone thread: %+v %v", st, err)
+	}
+	put(t, dir, "thread-show.err", "connection refused")
+	if _, err := r.Inspect(context.Background(), h); err == nil {
+		t.Fatal("service error hidden")
+	}
+	if _, err := r.Inspect(context.Background(), runner.Handle{}); !errors.Is(err, runner.ErrUnknownHandle) {
+		t.Fatalf("empty handle: %v", err)
+	}
+}
+
+func TestDeliverAndSoftHookStopCancel(t *testing.T) {
+	r, dir := newRunner(t)
+	ctx := context.Background()
+	h := runner.Handle{Adapter: "t3", ExternalID: "th-1", SessionKey: "t3:th-1", CancelMode: runner.CancelSoftHookStop}
+
+	if err := r.Deliver(ctx, h, "verify failed:\nFAIL TestX"); err != nil {
+		t.Fatal(err)
+	}
+	if log := calls(t, dir); !strings.Contains(log, "[thread] [send] [th-1] [-]") || !strings.Contains(log, "STDIN verify failed:") {
+		t.Fatalf("deliver:\n%s", log)
+	}
+	if err := r.Deliver(ctx, h, " "); err == nil {
+		t.Fatal("empty deliver accepted")
+	}
+
+	if err := r.Cancel(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := r.Cancels.Cancelled("t3:th-1"); !ok {
+		t.Fatal("cancel not recorded for the hooks")
+	}
+	if !strings.Contains(calls(t, dir), "STDIN "+runner.CancelStopText) {
+		t.Fatal("thread not told to stop")
+	}
+	put(t, dir, "thread-show.json", showRunning)
+	if st, _ := r.Inspect(ctx, h); st.State != runner.StateCancelled || st.ActiveRunID != "run-9" {
+		t.Fatalf("cancelled run = %+v", st)
+	}
+	if err := r.Deliver(ctx, h, "more work"); err == nil {
+		t.Fatal("delivered to a cancelled run")
+	}
+
+	// The registry is written before the stop message, so a failed send still denies edits.
+	h2 := runner.Handle{Adapter: "t3", ExternalID: "th-2"}
+	put(t, dir, "thread-send.err", "service down")
+	if err := r.Cancel(ctx, h2); err == nil || !strings.Contains(err.Error(), "edits are denied") {
+		t.Fatalf("cancel with failed send: %v", err)
+	}
+	if ok, _ := r.Cancels.Cancelled("t3:th-2"); !ok {
+		t.Fatal("failed send left the session editable")
+	}
+
+	// Relaunching into a thread id clears its old cancel.
+	os.Remove(filepath.Join(dir, "thread-send.err"))
+	put(t, dir, "thread-start.json", `{"threadId":"th-2","runId":"r"}`)
+	if _, err := r.Launch(ctx, runner.LaunchSpec{RepoPath: "/r", Prompt: "again"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := r.Cancels.Cancelled("t3:th-2"); ok {
+		t.Fatal("relaunch kept the old cancel")
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	r, dir := newRunner(t)
+	put(t, dir, "status.json", `{"service":{"supported":true,"installed":true,"installedVersion":"0.1.15"},"connect":{},"lan":{}}`)
+	c := r.Capabilities(context.Background())
+	if !c.Available || c.Version != "0.1.15" || c.Adapter != runner.AdapterT3 || c.CancelMode != runner.CancelSoftHookStop || !c.LiveUI || !c.SupportsWorktree {
+		t.Fatalf("caps = %+v", c)
+	}
+	put(t, dir, "status.err", "no service")
+	if c := r.Capabilities(context.Background()); c.Available {
+		t.Fatal("broken t3 reported available")
+	}
+	if c := (&Runner{}).Capabilities(context.Background()); c.Available {
+		t.Fatal("missing t3 reported available")
+	}
+}
+
+func TestLaunchTitle(t *testing.T) {
+	long := strings.Repeat("x", 200)
+	for _, c := range []struct {
+		spec runner.LaunchSpec
+		want string
+	}{
+		{runner.LaunchSpec{TaskKey: "A-1", Title: "Do it"}, "A-1: Do it"},
+		{runner.LaunchSpec{TaskKey: "A-1"}, "A-1"},
+		{runner.LaunchSpec{}, "ptm dispatch"},
+	} {
+		if got := launchTitle(c.spec); got != c.want {
+			t.Errorf("launchTitle(%+v) = %q, want %q", c.spec, got, c.want)
+		}
+	}
+	if got := launchTitle(runner.LaunchSpec{Title: long}); len([]rune(got)) != 80 {
+		t.Errorf("long title = %d runes", len([]rune(got)))
+	}
+}

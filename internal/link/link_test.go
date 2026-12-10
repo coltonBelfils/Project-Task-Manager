@@ -17,6 +17,7 @@ import (
 
 	"ptm/internal/db"
 	linkgit "ptm/internal/link/git"
+	"ptm/internal/link/runner"
 	"ptm/internal/model"
 	"ptm/internal/remote"
 	"ptm/internal/store"
@@ -740,5 +741,61 @@ func TestDaemonGitLifecycle(t *testing.T) {
 	w.d.mu.Unlock()
 	if root != wt.MainRoot {
 		t.Fatalf("expected session root reset to %q, got %q", wt.MainRoot, root)
+	}
+}
+
+// A soft-stopped dispatch run (runner.CancelSoftHookStop): its T3 thread's edits are denied
+// and it is told to stop, with or without a running daemon; other sessions are untouched.
+func TestHooksDenyEditsOfCancelledDispatchRuns(t *testing.T) {
+	old := hookCancels
+	hookCancels = runner.NewCancelRegistry(filepath.Join(t.TempDir(), "cancelled.json"))
+	t.Cleanup(func() { hookCancels = old })
+	if err := hookCancels.Mark("t3:th-cancel", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hookCancels.Mark("claude:sess-x", "user"); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(t.TempDir(), "none.sock")
+	dir := t.TempDir()
+	run := func(provider, thread, in string) map[string]any {
+		t.Helper()
+		t.Setenv("T3CODE_THREAD_ID", thread)
+		var out strings.Builder
+		RunHook(provider, "TM", sock, strings.NewReader(strings.ReplaceAll(in, "DIR", dir)), &out)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(out.String()), &m); err != nil {
+			t.Fatalf("%s: %v", out.String(), err)
+		}
+		return m
+	}
+	claudeEdit := `{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"DIR","tool_name":"Edit","tool_input":{"file_path":"DIR/a.go"}}`
+	deny := func(m map[string]any) string {
+		h, _ := m["hookSpecificOutput"].(map[string]any)
+		if h == nil || h["permissionDecision"] != "deny" {
+			return ""
+		}
+		s, _ := h["permissionDecisionReason"].(string)
+		return s
+	}
+	if got := deny(run("claude", "th-cancel", claudeEdit)); got != runner.CancelStopText {
+		t.Fatalf("cancelled T3 thread edit not denied: %q", got)
+	}
+	if got := deny(run("claude", "", strings.Replace(claudeEdit, `"s1"`, `"sess-x"`, 1))); got == "" {
+		t.Fatal("cancelled provider session edit not denied")
+	}
+	if got := deny(run("claude", "th-live", claudeEdit)); got != "" {
+		t.Fatalf("live thread denied: %q", got)
+	}
+	agy := run("antigravity", "th-cancel", `{"hookEventName":"PreToolUse","conversationId":"c","toolCall":{"name":"edit_file","args":{"path":"DIR/a.go"}}}`)
+	if agy["decision"] != "deny" || agy["reason"] != runner.CancelStopText {
+		t.Fatalf("antigravity = %v", agy)
+	}
+	prompt := run("claude", "th-cancel", `{"hook_event_name":"UserPromptSubmit","session_id":"s1","cwd":"DIR"}`)
+	if h, _ := prompt["hookSpecificOutput"].(map[string]any); h == nil || h["additionalContext"] != runner.CancelStopText {
+		t.Fatalf("prompt = %v", prompt)
+	}
+	if stop := run("claude", "th-cancel", `{"hook_event_name":"Stop","session_id":"s1","cwd":"DIR"}`); len(stop) != 0 {
+		t.Fatalf("stop must let the turn end: %v", stop)
 	}
 }

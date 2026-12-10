@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"ptm/internal/link/runner"
 )
 
 // Moments in an agent's work that its hooks report, the same for every provider.
@@ -456,12 +458,52 @@ func hookTimeout(event string) time.Duration {
 func RunHook(provider, project, socket string, stdin io.Reader, stdout io.Writer) {
 	raw, _ := io.ReadAll(io.LimitReader(stdin, 32<<20))
 	req, event, ok := parseHook(provider, project, raw)
+	req.Thread, req.T3Home, req.PID = os.Getenv("T3CODE_THREAD_ID"), os.Getenv("T3CODE_HOME"), os.Getpid()
+	stopped := softStopped(req)
 	var reply Reply
-	if ok {
-		req.Thread, req.T3Home, req.PID = os.Getenv("T3CODE_THREAD_ID"), os.Getenv("T3CODE_HOME"), os.Getpid()
+	if ok && !(stopped && req.Event == evEdit) {
 		reply, _ = Ask(socket, req, hookTimeout(req.Event))
 	}
+	if stopped {
+		reply = softStopReply(req.Event, reply)
+	}
 	_ = json.NewEncoder(stdout).Encode(formatReply(provider, event, reply))
+}
+
+// hookCancels holds the sessions whose dispatch run was soft-stopped (runner.CancelSoftHookStop).
+// It is read straight from disk, so a cancelled session's edits are denied even when the
+// ptm-link daemon is not running.
+var hookCancels = runner.NewCancelRegistry("")
+
+// softStopped reports whether the hook's session belongs to a cancelled dispatch run.
+func softStopped(req Request) bool {
+	if req.Event == "" {
+		return false
+	}
+	var keys []string
+	if req.Thread != "" {
+		keys = append(keys, "t3:"+req.Thread)
+	}
+	if req.Session != "" && req.Provider != "" {
+		keys = append(keys, req.Provider+":"+req.Session)
+	}
+	for _, k := range keys {
+		if ok, _ := hookCancels.Cancelled(k); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// softStopReply denies edits, lets the turn end, and tells the agent to stop otherwise.
+func softStopReply(event string, r Reply) Reply {
+	switch event {
+	case evEdit:
+		return Reply{Deny: runner.CancelStopText}
+	case evStop:
+		return Reply{Status: r.Status}
+	}
+	return Reply{Text: runner.CancelStopText, Status: r.Status}
 }
 
 // Ask sends one request to the running ptm-link.

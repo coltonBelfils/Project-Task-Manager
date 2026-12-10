@@ -200,3 +200,24 @@ func TestOnlyTheUserReachesAFinishedAgent(t *testing.T) {
 		t.Fatal("still on the team after reading the message and ending its turn")
 	}
 }
+
+func TestTeamStatusListsFinishedSessions(t *testing.T) {
+	s, ctx := setupProject(t)
+	a, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:one", Thread: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	join(t, s, "hookless") // no session or thread: it cannot come back, so it is not listed
+	idle(t, s, a.Name)
+	idle(t, s, "hookless")
+	st, err := s.TeamStatus(ctx, "RV")
+	if err != nil || len(st.Finished) != 1 || st.Finished[0].Name != a.Name || len(st.Agents) != 0 {
+		t.Fatalf("finished: %+v agents: %+v err=%v", st.Finished, st.Agents, err)
+	}
+	if _, err := s.SendTeamMessage(ctx, SendInput{Project: "RV", To: a.Name, Body: "back"}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ = s.TeamStatus(ctx, "RV"); len(st.Finished) != 0 || len(st.Agents) != 1 {
+		t.Fatalf("after the user's message: finished %+v agents %+v", st.Finished, st.Agents)
+	}
+}

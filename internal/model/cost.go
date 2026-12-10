@@ -19,3 +19,48 @@ type ModelPrice struct {
 	Source     string  `json:"source,omitempty"` // "default" or "user"
 	UpdatedAt  string  `json:"updated_at,omitempty"`
 }
+
+// CostReport totals task attempts per provider, model and effort level (PTM-333): tokens by
+// class, cost split by basis, cost per finished task, and the model's current expense tier,
+// with the history of tier moves.
+type CostReport struct {
+	CostRowStats
+	Rows []CostRow `json:"rows"`
+	// TierChanges are the latest expense tier moves that apply here, newest first.
+	TierChanges []ExpenseTierChange `json:"tier_changes"`
+	// Note says how to read the dollar figures.
+	Note string `json:"note"`
+}
+
+// CostRow is one provider/model/effort group of attempts.
+type CostRow struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+	CostRowStats
+	// ExpenseTier is the matching model profile's current tier (nil: no profile or unknown);
+	// PendingTier is a move waiting for the user.
+	ExpenseTier *int `json:"expense_tier,omitempty"`
+	PendingTier *int `json:"pending_tier,omitempty"`
+}
+
+// CostRowStats are the measures of a group of attempts. ReportedUSD sums attempts priced from
+// provider charges; EstimatedUSD sums those with any part at list price, which on a
+// subscription is a quota-use proxy, not money paid. Unpriced attempts add to neither.
+type CostRowStats struct {
+	Attempts         int      `json:"attempts"`
+	Done             int      `json:"done"` // attempts that finished their task
+	InputTokens      int64    `json:"input_tokens"`
+	OutputTokens     int64    `json:"output_tokens"`
+	CachedTokens     int64    `json:"cached_tokens"` // cache reads
+	CacheWriteTokens int64    `json:"cache_write_tokens"`
+	ReportedUSD      *float64 `json:"reported_usd,omitempty"`
+	EstimatedUSD     *float64 `json:"estimated_usd,omitempty"`
+	Unpriced         int      `json:"unpriced,omitempty"` // attempts with tokens but no price
+	// CostPerDone is (reported + estimated) / Done: what each finished task took, failed
+	// attempts included. A lower bound when Unpriced > 0.
+	CostPerDone *float64 `json:"cost_per_done,omitempty"`
+}
+
+// CostReportNote explains the dollar figures in a CostReport.
+const CostReportNote = "reported_usd is what paid APIs charged. estimated_usd is tokens at list price: on a subscription it shows how heavily a model draws on quota, not money spent. Unpriced attempts have no cost, so cost_per_done is then a lower bound."

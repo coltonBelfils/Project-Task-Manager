@@ -146,8 +146,11 @@ type TeamStatus struct {
 	Agents     []Agent     `json:"agents"`
 	Unnamed    []AgentTask `json:"claimed_without_agent,omitempty"`
 	Merge      []MergeTurn `json:"merge_turns"`
-	WakePaused bool        `json:"wake_paused"`
-	GitFlow    bool        `json:"git_flow"`
+	// Finished lists sessions that finished their work and left the team in the last day,
+	// newest first. Only the user can message them (the team page), which brings them back.
+	Finished   []Agent `json:"finished,omitempty"`
+	WakePaused bool    `json:"wake_paused"`
+	GitFlow    bool    `json:"git_flow"`
 }
 
 // Overlap names an agent whose files overlap a task's.
@@ -188,12 +191,15 @@ type BindSessionRequest struct {
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
 // a file it edited, the messages it has now read, or a runtime wake failure.
 type TeamEvent struct {
-	Agent           string          `json:"agent"`
-	State           string          `json:"state,omitempty"`
-	Model           string          `json:"model,omitempty"`
-	Edited          string          `json:"edited,omitempty"`
-	ReadTo          int64           `json:"read_to,omitempty"`
-	WakeError       string          `json:"wake_error,omitempty"`
+	Agent     string `json:"agent"`
+	State     string `json:"state,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Edited    string `json:"edited,omitempty"`
+	ReadTo    int64  `json:"read_to,omitempty"`
+	WakeError string `json:"wake_error,omitempty"`
+	// Gone says the agent's session no longer exists (its thread was archived or deleted), and
+	// why: its tasks go back to todo with a comment, and it leaves the team.
+	Gone            string          `json:"gone,omitempty"`
 	ClearWakeError  bool            `json:"clear_wake_error,omitempty"`
 	StatusNote      string          `json:"status_note,omitempty"`
 	ResumeAt        string          `json:"resume_at,omitempty"`

@@ -52,6 +52,21 @@ function agentCard(a, act, cb) {
   ]);
 }
 
+// A session that finished its work and left the team. A message from the user brings it back.
+function finishedCard(a, cb) {
+  const url = /^https:\/\//.test(a.thread_url || '') ? a.thread_url : '';
+  return el('div', { class: 'card team-agent' }, [
+    el('div', { class: 'team-head' }, [
+      el('span', { class: 'team-dot stale' }),
+      el('strong', { text: a.name }),
+      el('span', { class: 'muted', text: ['finished', a.provider, a.machine].filter(Boolean).join(' · ') }),
+      url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null,
+      button('Message', () => { view.to = a.name; cb.refresh().then(() => document.querySelector('[data-draft^="team:"]')?.focus()); }),
+    ]),
+    el('div', { class: 'muted', text: `Finished ${relTime(a.last_active_at)}` }),
+  ]);
+}
+
 const taskRow = (t, act, cb) => el('div', { class: 'team-head' }, [
   button(t.key, () => cb.selectTask(t.key), 'chip'),
   el('span', { text: t.title }),
@@ -101,6 +116,12 @@ export async function renderTeamView(container, state, cb) {
       ...status.claimed_without_agent.map((t) => taskRow(t, act, cb)),
     ]));
   }
+  const finished = status.finished || [];
+  if (finished.length) {
+    agents.append(el('h3', { text: 'Finished sessions' }),
+      el('p', { class: 'muted', text: 'They finished their work and left the team. Agents cannot reach them; a message from you brings one back.' }),
+      ...finished.map((a) => finishedCard(a, cb)));
+  }
   agents.append(el('h3', { text: 'Merge turn' }));
   for (const t of status.merge_turns) {
     agents.append(el('div', { class: 'team-head team-turn' }, [
@@ -125,9 +146,9 @@ export async function renderTeamView(container, state, cb) {
   if (!messages.length) log.append(el('p', { class: 'muted', text: 'No messages yet.' }));
   if (view.scroll) requestAnimationFrame(() => requestAnimationFrame(() => { log.scrollTop = view.scroll; }));
 
-  if (!status.agents.some((a) => a.name === view.to)) view.to = '';
+  if (![...status.agents, ...finished].some((a) => a.name === view.to)) view.to = '';
   const to = el('select', { 'aria-label': 'Send to', onChange: (e) => { view.to = e.target.value; } });
-  for (const [value, label] of [['', 'Everyone'], ...status.agents.map((a) => [a.name, a.name])]) {
+  for (const [value, label] of [['', 'Everyone'], ...status.agents.map((a) => [a.name, a.name]), ...finished.map((a) => [a.name, `${a.name} (finished)`])]) {
     const o = el('option', { value, text: label });
     o.selected = value === view.to;
     to.append(o);
@@ -155,7 +176,7 @@ export async function renderTeamView(container, state, cb) {
     agents,
     el('section', { class: 'team-chat' }, [
       el('h3', { text: 'Messages' }), log, form,
-      el('p', { class: 'muted', text: 'A message to one agent wakes it if it is idle. A message to everyone does not.' }),
+      el('p', { class: 'muted', text: 'A message to one agent wakes it if it is idle, or brings back a finished session. A message to everyone does not.' }),
     ]),
   ]));
 }

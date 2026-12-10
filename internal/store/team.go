@@ -306,6 +306,35 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 	return out, err
 }
 
+// finishedAgentsTx returns the project's sessions that left the team within agentHiddenAfter
+// and could come back (they have a session or thread), newest first, one per name, leaving out
+// names someone on the team holds now.
+func finishedAgentsTx(ctx context.Context, tx *Tx, projectID int64) ([]model.Agent, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+		WHERE a.owner_id = ? AND a.project_id = ? AND a.left_at IS NOT NULL AND a.left_at > ?
+		AND (a.session_key != '' OR a.thread != '')
+		AND NOT EXISTS (SELECT 1 FROM agents b WHERE b.owner_id = a.owner_id AND b.left_at IS NULL AND LOWER(b.name) = LOWER(a.name))
+		ORDER BY a.left_at DESC, a.id DESC`, tx.userID, projectID, time.Now().Add(-agentHiddenAfter).UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Agent
+	seen := map[string]bool{}
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		if k := strings.ToLower(a.Name); !seen[k] && len(out) < 30 {
+			seen[k] = true
+			a.Stale = false
+			out = append(out, a)
+		}
+	}
+	return out, rows.Err()
+}
+
 func liveAgentsTx(ctx context.Context, tx *Tx) ([]model.Agent, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
 		WHERE a.owner_id = ? AND a.left_at IS NULL ORDER BY a.id`, tx.userID)
@@ -476,6 +505,13 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		}
 		if err := applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now); err != nil {
 			return err
+		}
+		if ev.Gone != "" {
+			if err := endGoneAgentTx(ctx, tx, out, ev.Gone); err != nil {
+				return err
+			}
+			out.Dormant = true
+			return nil
 		}
 		// An agent exists only while it has work: one whose turn ended holding nothing leaves.
 		if ev.State == model.AgentIdle || ev.State == model.AgentInterrupted {
@@ -719,6 +755,9 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 		if out.Unnamed, err = unnamedInProgressLeavesTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
+		if out.Finished, err = finishedAgentsTx(ctx, tx, p.ID); err != nil {
+			return err
+		}
 		if out.WakePaused, out.GitFlow, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
@@ -927,35 +966,83 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 				return err
 			}
 		}
-		now := nowUTC()
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, now, t.ID); err != nil {
-			return err
-		}
-		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
-		if err != nil {
-			return err
-		}
-		if closed == 0 {
-			var holderAgent *model.Agent
-			if holderID.Valid {
-				if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
-					holderAgent = &a
-				} else if !errors.Is(err, sql.ErrNoRows) {
-					return err
-				}
-			}
-			if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
+		return releaseInProgressTx(ctx, tx, t, holderID, claimedAt)
+	})
+}
+
+// releaseInProgressTx puts an in_progress task back to todo, closes its attempt and drops its
+// claim.
+func releaseInProgressTx(ctx context.Context, tx *Tx, t model.Task, holderID sql.NullInt64, claimedAt string) error {
+	now := nowUTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ? AND status = 'in_progress'`, now, t.ID); err != nil {
+		return err
+	}
+	closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptReleased, now)
+	if err != nil {
+		return err
+	}
+	if closed == 0 {
+		var holderAgent *model.Agent
+		if holderID.Valid {
+			if a, err := agentByIDTx(ctx, tx, holderID.Int64); err == nil {
+				holderAgent = &a
+			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
+		if _, err := insertClosedAttemptTx(ctx, tx, t, holderAgent, model.AttemptReleased, nonEmptyOr(claimedAt, t.UpdatedAt), now, now); err != nil {
 			return err
 		}
-		if t.ParentID != nil {
-			_, _, err = syncAncestorsTx(ctx, tx, t.ParentID, string(model.OwnerUser), "")
-		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_claims WHERE task_id = ?`, t.ID); err != nil {
 		return err
-	})
+	}
+	if t.ParentID != nil {
+		_, _, err = syncAncestorsTx(ctx, tx, t.ParentID, string(model.OwnerUser), "")
+	}
+	return err
+}
+
+// endGoneAgentTx ends an agent whose session no longer exists (its thread was archived or
+// deleted): its tasks go back to todo with a comment saying why, and it leaves the team.
+func endGoneAgentTx(ctx context.Context, tx *Tx, a model.Agent, reason string) error {
+	tasks, err := claimedTasksTx(ctx, tx, `c.agent_id = ?`, a.ID)
+	if err != nil {
+		return err
+	}
+	reason = cleanStatusNote(reason)
+	if reason == "" {
+		reason = "its session ended"
+	}
+	for _, at := range tasks {
+		t, err := resolveWritableTaskTx(ctx, tx, a.ProjectKey, at.Key)
+		if err != nil {
+			return err
+		}
+		var claimedAt string
+		if err := tx.QueryRowContext(ctx, `SELECT claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&claimedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if t.Status == model.StatusInProgress {
+			if err := releaseInProgressTx(ctx, tx, t, sql.NullInt64{Int64: a.ID, Valid: true}, claimedAt); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+			VALUES (?, 'agent', 'ptm', ?, ?)`, t.ID,
+			fmt.Sprintf("Released: agent %s ended (%s) while it held this task. Check its worktree and branch for unfinished work before starting again.", a.Name, reason),
+			nowUTC()); err != nil {
+			return err
+		}
+	}
+	if err := leaveTx(ctx, tx, a.ID); err != nil {
+		return err
+	}
+	pid, err := projectIDTx(ctx, tx, a.ProjectKey)
+	if err != nil {
+		return err
+	}
+	return advanceMergeTurnsTx(ctx, tx, pid)
 }
 
 type claimHolder struct {

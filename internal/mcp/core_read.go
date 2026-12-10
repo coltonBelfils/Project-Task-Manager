@@ -346,15 +346,15 @@ func (s *Server) registerCoreReadTools() {
 	// ptm_audit: lint and activity.
 	auditDef := Tool{
 		Name:        "ptm_audit",
-		Description: "Check the plan's health. include: lint (default; oversized, stale or wrongly blocked tasks), activity (audit log), efficiency (verify rate, retries, escalations, tokens by difficulty and model).",
+		Description: "Check the plan's health. include: lint (default; oversized, stale or wrongly blocked tasks), activity (audit log), efficiency (verify rate, retries, escalations, tokens by difficulty and model), cost (tokens and cost per model and effort, expense tiers).",
 		InputSchema: objSchema(map[string]any{
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
 			"all_projects": allProjectsProp(),
 			"include": map[string]any{
 				"type":        "array",
-				"description": "Sections to return: lint (default), activity, efficiency.",
-				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity", "efficiency"}},
+				"description": "Sections to return: lint (default), activity, efficiency, cost.",
+				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity", "efficiency", "cost"}},
 			},
 			"limit": intProp("Activity events to return (1-200, default 50).", intPtr(1), intPtr(200)),
 		}),
@@ -389,7 +389,7 @@ func (s *Server) registerCoreReadTools() {
 					return nil, err
 				}
 				out["activity"] = v
-			case "efficiency":
+			case "efficiency", "cost":
 				projKey := ""
 				all := rawBool(m, "all_projects")
 				if !all {
@@ -397,13 +397,18 @@ func (s *Server) registerCoreReadTools() {
 						return nil, err
 					}
 				}
-				v, err := s.store.EfficiencyReport(ctx, projKey, all)
+				var v any
+				if sec == "cost" {
+					v, err = s.store.CostReport(ctx, projKey, all)
+				} else {
+					v, err = s.store.EfficiencyReport(ctx, projKey, all)
+				}
 				if err != nil {
 					return nil, err
 				}
-				out["efficiency"] = v
+				out[sec] = v
 			default:
-				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown include %q", sec), "Use lint, activity and/or efficiency.")
+				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown include %q", sec), "Use lint, activity, efficiency and/or cost.")
 			}
 		}
 		return out, nil

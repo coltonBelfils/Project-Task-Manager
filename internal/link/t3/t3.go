@@ -63,10 +63,12 @@ func (c Connector) show(ctx context.Context, t link.Target) (thread, error) {
 func (c Connector) State(ctx context.Context, t link.Target) (string, error) {
 	th, err := c.show(ctx, t)
 	switch {
+	case err != nil && strings.Contains(err.Error(), "no longer available"):
+		return "", fmt.Errorf("the thread was deleted: %w", link.ErrGone)
 	case err != nil:
 		return "", err
 	case th.Archived:
-		return "", errors.New("the thread is archived")
+		return "", fmt.Errorf("the thread is archived: %w", link.ErrGone)
 	case th.ActiveRunID != nil && *th.ActiveRunID != "":
 		return model.AgentBusy, nil
 	case strings.Contains(th.Status, "interrupt") || strings.Contains(th.Status, "cancel"):

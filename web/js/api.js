@@ -92,6 +92,7 @@ export const api = {
   getTeam: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/team`),
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
   getEfficiency: (projKey = '') => request('GET', `/api/v1/efficiency${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  getCostReport: (projKey = '') => request('GET', `/api/v1/cost${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
 };
 

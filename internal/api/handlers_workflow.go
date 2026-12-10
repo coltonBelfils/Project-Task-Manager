@@ -114,3 +114,15 @@ func (s *Server) handleEfficiency(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, rep)
 }
+
+// handleCostReport returns tokens and cost per provider/model/effort, with expense tiers and
+// their history, for ?project=KEY or for all projects (PTM-333).
+func (s *Server) handleCostReport(w http.ResponseWriter, r *http.Request) {
+	projKey := r.URL.Query().Get("project")
+	rep, err := s.st(r).CostReport(r.Context(), projKey, projKey == "")
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}

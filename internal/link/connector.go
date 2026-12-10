@@ -3,7 +3,10 @@
 // connector that can wake them. It has no database and is not a ptm server.
 package link
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Target identifies an agent's conversation to a connector.
 type Target struct {
@@ -17,6 +20,10 @@ type Target struct {
 // Connector reaches an agent from outside: it knows whether it is running and can start a
 // new turn with a message. It wakes sessions that already exist; runner.Runner
 // (internal/link/runner) launches new ones for active dispatch, and an adapter may satisfy both.
+// ErrGone, wrapped in a connector's error, means the agent's session no longer exists, such as
+// an archived or deleted thread. ptm-link then ends the agent.
+var ErrGone = errors.New("the session no longer exists")
+
 type Connector interface {
 	// State returns model.AgentBusy, AgentIdle or AgentInterrupted. An error means the agent
 	// cannot be reached now.

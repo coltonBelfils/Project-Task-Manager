@@ -3,10 +3,11 @@ import { el, relTime } from './utils.js';
 
 export async function renderDashboard(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading dashboard...' }));
-  const [projects, activity, efficiency] = await Promise.all([
+  const [projects, activity, efficiency, cost] = await Promise.all([
     api.listProjects(),
     api.getActivity('', 20),
     api.getEfficiency('').catch(() => null),
+    api.getCostReport('').catch(() => null),
   ]);
   state.projects = projects;
 
@@ -49,6 +50,9 @@ export async function renderDashboard(container, state, cb) {
 
   frag.append(el('h3', { text: 'Execution Efficiency' }));
   frag.append(renderEfficiency(efficiency));
+
+  frag.append(el('h3', { text: 'Cost by Model & Effort' }));
+  frag.append(renderCost(cost));
 
   frag.append(el('h3', { text: 'Recent Activity' }));
   if (!activity.length) {
@@ -122,5 +126,61 @@ function renderEfficiency(rep) {
     ]))),
   ]);
   card.append(el('div', { class: 'eff-scroll' }, [table]));
+  return card;
+}
+
+const usd = (v) => (v == null ? '–' : `$${v.toFixed(2)}`);
+const tier = (t) => (t == null ? '–' : `E${t}`);
+
+// renderCost shows tokens and cost per provider/model/effort with expense tiers and their
+// history (the same report as ptm_audit include:["cost"] and GET /api/v1/cost).
+function renderCost(rep) {
+  if (!rep || !rep.attempts) {
+    return el('p', { class: 'muted', text: 'No task attempts recorded yet, so there is no cost to show.' });
+  }
+  const card = el('div', { class: 'card' });
+  card.append(el('div', { class: 'stat-row' }, [
+    el('span', { class: 'badge badge-neutral', text: `Charged: ${usd(rep.reported_usd)}` }),
+    el('span', { class: 'badge badge-neutral', text: `List-price estimate: ${usd(rep.estimated_usd)}` }),
+    el('span', { class: 'badge badge-done', text: `Per finished task: ${usd(rep.cost_per_done)}` }),
+    rep.unpriced ? el('span', { class: 'badge badge-stale', text: `Unpriced attempts: ${rep.unpriced}` }) : null,
+  ]));
+  card.append(el('p', { class: 'muted', text: rep.note }));
+  const head = ['Provider / model', 'Effort', 'Attempts', 'Done', 'Input', 'Output', 'Cache read', 'Cache write',
+    'Charged', 'Estimate', 'Per done', 'Unpriced', 'Tier'];
+  const table = el('table', { class: 'eff-table' }, [
+    el('thead', {}, [el('tr', {}, head.map((h) => el('th', { text: h })))]),
+    el('tbody', {}, rep.rows.map((r) => el('tr', {}, [
+      el('td', { class: 'mono', text: [r.provider, r.model].filter(Boolean).join(' / ') || 'unknown' }),
+      el('td', { text: r.effort || '–' }),
+      el('td', { text: String(r.attempts) }),
+      el('td', { text: num(r.done) }),
+      el('td', { text: num(r.input_tokens) }),
+      el('td', { text: num(r.output_tokens) }),
+      el('td', { text: num(r.cached_tokens) }),
+      el('td', { text: num(r.cache_write_tokens) }),
+      el('td', { text: usd(r.reported_usd) }),
+      el('td', { text: usd(r.estimated_usd) }),
+      el('td', { text: usd(r.cost_per_done) }),
+      el('td', { text: num(r.unpriced) }),
+      el('td', { text: r.pending_tier == null ? tier(r.expense_tier) : `${tier(r.expense_tier)} → E${r.pending_tier} (pending)` }),
+    ]))),
+  ]);
+  card.append(el('div', { class: 'eff-scroll' }, [table]));
+  if (rep.tier_changes && rep.tier_changes.length) {
+    card.append(el('h4', { text: 'Expense tier history' }));
+    const hist = el('table', { class: 'eff-table' }, [
+      el('thead', {}, [el('tr', {}, ['When', 'Model', 'Effort', 'Move', 'Status', 'Scope'].map((h) => el('th', { text: h })))]),
+      el('tbody', {}, rep.tier_changes.map((c) => el('tr', {}, [
+        el('td', { text: relTime(c.created_at) }),
+        el('td', { class: 'mono', text: `${c.provider} / ${c.model_slug}` }),
+        el('td', { text: c.effort || '–' }),
+        el('td', { text: `${tier(c.from_tier)} → E${c.to_tier}` }),
+        el('td', { text: c.status }),
+        el('td', { text: c.project_key || 'global' }),
+      ]))),
+    ]);
+    card.append(el('div', { class: 'eff-scroll' }, [hist]));
+  }
   return card;
 }

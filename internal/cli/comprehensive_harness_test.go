@@ -363,6 +363,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"delete",
 		"dep",
 		"activity", // activity_test.go
+		"cost",     // cost_test.go
 		"dep add",
 		"dep rm",
 		"dep tree",

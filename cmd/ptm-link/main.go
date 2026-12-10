@@ -31,7 +31,8 @@ const usage = `ptm-link carries ptm team messages to the AI agents on this machi
   ptm-link setup --server URL             set everything up: token, background service, agent hooks
   ptm-link install                        run it in the background from now on (systemd or launchd)
   ptm-link uninstall                      stop it and remove its agent hooks
-  ptm-link status                         is it connected, and which agents does it know
+  ptm-link status [--json]                is it connected, which agents does it know, and is
+                                          ptm's MCP set up in each agent harness here
   ptm-link run                            run it in this terminal
   ptm-link hook claude|codex|antigravity [-p KEY]   called by the agents' hooks
   ptm-link verify TASK [--dir D] [--base REF]      run the task's verify_cmds here and check the
@@ -88,6 +89,21 @@ func find(name string) string {
 	return ""
 }
 
+// scanHarnesses checks each agent harness's ptm MCP entry against the configured server, with
+// the current directory as the project for Claude Code's project scopes.
+func scanHarnesses() []link.HarnessStatus {
+	home, _ := os.UserHomeDir()
+	dir, _ := os.Getwd()
+	return link.ScanHarnesses(link.HarnessScan{Home: home, Dir: dir,
+		Server: strings.TrimRight(setting("PTM_LINK_SERVER", "prime-remote"), "/"),
+		LookPath: func(name string) (string, error) {
+			if p := find(name); p != "" {
+				return p, nil
+			}
+			return "", exec.ErrNotFound
+		}})
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
 		fmt.Print(usage)
@@ -107,12 +123,25 @@ func run(args []string) error {
 		link.RunHook(args[1], *project, socketPath(), os.Stdin, os.Stdout)
 		return nil
 	case "status":
+		asJSON := fs.Bool("json", false, "print one JSON object: the link's status and the harness scan")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		harnesses := scanHarnesses()
 		r, err := link.Ask(socketPath(), link.Request{Event: "status"}, 2*time.Second)
+		if *asJSON {
+			b, _ := json.MarshalIndent(map[string]any{"link": r.Status, "harnesses": harnesses}, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			if r.Status != nil {
+				b, _ := json.MarshalIndent(r.Status, "", "  ")
+				fmt.Println(string(b))
+			}
+			fmt.Print("ptm MCP in agent harnesses:\n" + link.FormatHarnesses(harnesses))
+		}
 		if r.Status == nil {
 			return fmt.Errorf("not running (%v); start it with: ptm-link install", err)
 		}
-		b, _ := json.MarshalIndent(r.Status, "", "  ")
-		fmt.Println(string(b))
 		return nil
 	case "setup":
 		server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")

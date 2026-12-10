@@ -39,6 +39,16 @@ When the user gives you work, put it in ptm before you do anything else on it, e
 
 `ptm_done {title, resolution, file_refs}` creates a task that is already done. Use it only to record work that was already finished without a task, never as a way to skip logging first.
 
+### Scale the ceremony to the task
+
+Never skip logging first; the rest grows with size and risk. ptm's principles: overhead proportional to the task, fewest tokens, leaves a small model can execute, verification not taken on trust.
+
+- **Trivial** (one obvious change): one `ptm_add` with `title`, one-line `acceptance_criteria` and `file_refs`; `ptm_start {brief: true}`; fix; `ptm_done` with a one- or two-sentence resolution. No subtasks.
+- **Normal:** atomic leaves as above; `verify_cmds` when a command proves the change.
+- **Large or risky** (several areas, migrations, deletions, parallel agents): a parent with leaves, `depends_on`, `difficulty`, `verify_cmds`, and `ptm_ask` on high-impact choices before you build.
+
+Tests are not ceremony: a code change ships with its test at every size.
+
 ### When you need the user
 
 Use `ptm_ask {question, context, options, blocks}`. It creates a `for: user` decision and makes the tasks in `blocks` wait for it. Then ask the user in the conversation. When they answer, record it with `ptm_resolve {task, resolution, by_user: true}`, using their words. Ask one question the user can answer in a sentence: several independent choices are several `ptm_ask` calls.
@@ -52,10 +62,10 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 
 ### The 16 tools
 
-Each tool's description and parameters are in your tool list; `topic: "reference"` has the rest.
+Details are in your tool list and `topic: "reference"`.
 
 - Read: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`
-- Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. It refuses with `CONFLICT` if open tasks depend on the task unless `force: true`; `removed_subtasks` lists what went with it)
+- Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. Open dependents need `force: true`; reply lists `removed_subtasks`)
 - User: `ptm_ask`, `ptm_resolve`
 - Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `team`, `feedback`, `setup`, `all`)
 - Others: `ptm_team` (agents working alongside you), `ptm_feedback` (tell the ptm maintainers what got in your way)

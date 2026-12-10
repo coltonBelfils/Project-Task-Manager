@@ -24,7 +24,7 @@ const serverInstructions = `ptm is your memory and planning partner across sessi
 Every session:
 1. ptm_next first. Follow its pinned notes and raise blocking_user decisions early.
 2. Log every task the user gives you before you start it, even a quick one: ptm_find, then ptm_add atomic leaf tasks with acceptance_criteria and file_refs, not a placeholder.
-3. ptm_start {task}, read its context, work, then ptm_done {task, resolution, file_refs}.
+3. ptm_start {task}, read its context, work, then ptm_done {task, resolution, file_refs}. Check any possibly_stale tasks it lists.
 
 Need the user? ptm_ask, then ptm_resolve {by_user: true} with their answer. Never answer, cancel or route around a for:user task.
 Pass your agent name as agent on every call if you have one. If ptm_next lists a team, read ptm_guide {topic: "team"} before you change code.

@@ -127,3 +127,15 @@ func TestGuideTopicsResolve(t *testing.T) {
 		}
 	}
 }
+
+// Facts an agent cannot work out from the tool list, so trimming must not drop them.
+func TestTeachingTextKeepsReplyFollowUps(t *testing.T) {
+	if !strings.Contains(serverInstructions, "possibly_stale") {
+		t.Error("serverInstructions does not tell agents to check possibly_stale")
+	}
+	for _, want := range []string{"removed_subtasks", "force: true"} {
+		if !strings.Contains(docs.GuideCore(), want) {
+			t.Errorf("guide core lacks %q", want)
+		}
+	}
+}

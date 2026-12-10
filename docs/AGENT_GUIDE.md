@@ -55,7 +55,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 Each tool's description and parameters are in your tool list; `topic: "reference"` has the rest.
 
 - Read: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`
-- Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work)
+- Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. It refuses with `CONFLICT` if open tasks depend on the task unless `force: true`; `removed_subtasks` lists what went with it)
 - User: `ptm_ask`, `ptm_resolve`
 - Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `team`, `feedback`, `setup`, `all`)
 - Others: `ptm_team` (agents working alongside you), `ptm_feedback` (tell the ptm maintainers what got in your way)

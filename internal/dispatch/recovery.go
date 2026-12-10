@@ -118,3 +118,11 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// handoff tells a failover or resumed run where the work stands.
+func (o *Orchestrator) handoff(ctx context.Context, run, prev model.DispatchRun) string {
+	return "## Continue earlier work\nRun " + itoa(prev.ID) + " (" + prev.Provider + "/" + prev.Model +
+		") stopped before finishing (" + orDefault(prev.StatusNote, "interrupted") + "). Its work is committed on branch " +
+		run.TaskBranch + " in this worktree. Review what is there (git log and git diff against " + run.ParentBranch +
+		") and finish the task."
+}

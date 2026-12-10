@@ -2,26 +2,458 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 
 	"ptm/internal/model"
 )
 
-// fail handles a run that cannot finish as it is. (Escalation lands in PTM-365.)
-func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failure) (model.DispatchRun, error) {
-	if f.Trigger != TriggerLaunch && run.Role != model.RoleConsult {
-		if t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey); err == nil {
-			_ = o.checkpoint(ctx, run, t, "WIP before stopping")
+// Capability escalation (PTM-318 and its 2026-12-10 amendment, spec §5.6). When a worker run
+// fails, the work so far is checkpointed on the same branch and worktree, and then:
+//  1. triage without a model: an environment or flaky failure retries on the same band once;
+//     an unclear spec or a task that is too large goes to the user;
+//  2. consult: one bounded, read-only run at consult_band, preferring another model company,
+//     returns a diagnosis, a plan, a recommended band, and whether to move laterally;
+//  3. retry once on the original band with that plan (another company's model if the failure
+//     looked model-specific);
+//  4. if that fails, one move (max_escalations): jump to the recommended band, or go lateral to
+//     another company's model in the same band or one away;
+//  5. still failing: ask the user.
+// Each step is a new run whose parent_run_id is the run it follows, and whose move says which
+// step it is.
+
+// Advice is a consult's answer, the JSON object at the end of its report.
+type Advice struct {
+	Diagnosis     string `json:"diagnosis"`
+	Plan          string `json:"plan"`
+	Band          int    `json:"band"`
+	Lateral       bool   `json:"lateral"`
+	ModelSpecific bool   `json:"model_specific"`
+}
+
+// ParseAdvice finds the last JSON object in a consult's report that looks like Advice.
+func ParseAdvice(report string) (Advice, bool) {
+	for i := strings.LastIndexByte(report, '{'); i >= 0; i = strings.LastIndexByte(report[:i], '{') {
+		for j := strings.LastIndexByte(report, '}'); j > i; j = strings.LastIndexByte(report[:j], '}') {
+			var raw map[string]json.RawMessage
+			if json.Unmarshal([]byte(report[i:j+1]), &raw) != nil {
+				continue
+			}
+			_, hasPlan := raw["plan"]
+			_, hasBand := raw["band"]
+			_, hasDiag := raw["diagnosis"]
+			if !hasPlan && !hasBand && !hasDiag {
+				break
+			}
+			var a Advice
+			if json.Unmarshal([]byte(report[i:j+1]), &a) == nil {
+				return a, true
+			}
+			break
+		}
+		if i == 0 {
+			break
 		}
 	}
-	return o.giveUp(ctx, run, f, "")
+	return Advice{}, false
+}
+
+// Triage verdicts.
+const (
+	TriageFlaky      = "flaky"      // environment or flaky: retry on the same band
+	TriageUnclear    = "unclear"    // the spec is unclear: ask the user
+	TriageTooLarge   = "too_large"  // the task should be split: ask the user
+	TriageCapability = "capability" // the model could not do it: consult
+)
+
+var (
+	flakySigns = []string{"connection refused", "connection reset", "econnreset", "network is unreachable", "no space left on device",
+		"could not resolve host", "temporary failure in name resolution", "i/o timeout", "tls handshake timeout",
+		"context deadline exceeded", "signal: killed", "text file busy", "resource temporarily unavailable"}
+	unclearSigns  = []string{"unclear", "ambiguous", "underspecified", "under-specified", "not specified", "need clarification", "needs clarification", "conflicting requirements", "which option"}
+	tooLargeSigns = []string{"too large", "too big", "should be split", "split this", "split the task", "multiple tasks", "several tasks"}
+)
+
+func containsAny(s string, signs []string) bool {
+	for _, k := range signs {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// Triage classifies a failure without a model.
+func Triage(f Failure) string {
+	text := strings.ToLower(f.Reason + "\n" + f.Evidence)
+	if f.Trigger == TriggerWorker {
+		reason := strings.ToLower(f.Reason)
+		switch {
+		case containsAny(reason, tooLargeSigns):
+			return TriageTooLarge
+		case containsAny(reason, unclearSigns):
+			return TriageUnclear
+		}
+	}
+	if f.Trigger != TriggerScope && containsAny(text, flakySigns) {
+		return TriageFlaky
+	}
+	return TriageCapability
+}
+
+// fail handles a run that cannot finish as it is.
+func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failure) (model.DispatchRun, error) {
+	if run.Role == model.RoleConsult {
+		return o.consultFailed(ctx, run, f)
+	}
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return run, err
+	}
+	if f.Trigger != TriggerLaunch {
+		_ = o.checkpoint(ctx, run, t, "WIP before escalating")
+	}
+	switch f.Trigger {
+	case TriggerLaunch, TriggerMerge, TriggerLost: // infrastructure, not the model's capability
+		return o.giveUp(ctx, run, f, o.history(ctx, t))
+	}
+	summary := fmt.Sprintf("Failed (%s): %s", f.Trigger, f.Reason)
+	if f.Evidence != "" {
+		summary += "\n\nEvidence:\n" + f.Evidence
+	}
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunEscalating), Summary: &summary,
+		StatusNote: ptr(f.Trigger + ": " + f.Reason)})
+	if err != nil {
+		return run, err
+	}
+	settings, err := o.Store.Settings(ctx, run.ProjectKey)
+	if err != nil {
+		return run, err
+	}
+	switch run.Move {
+	case model.MovePlanRetry, model.MoveJump, model.MoveLateral:
+		return o.move(ctx, run, t, f, settings)
+	}
+	switch Triage(f) {
+	case TriageFlaky:
+		if run.Move != model.MoveTriageRetry {
+			return o.retry(ctx, run, t, model.MoveTriageRetry, false, "")
+		}
+	case TriageUnclear:
+		f.Reason = "the worker found the task unclear: " + f.Reason
+		return o.giveUp(ctx, run, f, o.history(ctx, t))
+	case TriageTooLarge:
+		f.Reason = "the worker found the task too large and suggests splitting it: " + f.Reason
+		return o.giveUp(ctx, run, f, o.history(ctx, t))
+	}
+	return o.consult(ctx, run, t, settings, f)
+}
+
+// finishFailed ends a failed worker run that escalation continues past.
+func (o *Orchestrator) finishFailed(ctx context.Context, run model.DispatchRun, note string) {
+	_, _ = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed), StatusNote: &note})
+}
+
+// retry starts the failed run's successor on its band and machine: the same model unless
+// avoidCompany is set, in which case another company's model when one is available.
+func (o *Orchestrator) retry(ctx context.Context, failed model.DispatchRun, t model.Task, move string, avoidCompany bool, holder string) (model.DispatchRun, error) {
+	profiles, err := o.Store.Profiles(ctx, t.ProjectKey)
+	if err != nil {
+		return failed, err
+	}
+	var plan Plan
+	if avoidCompany {
+		plan, err = o.route(ctx, t, routeOpts{band: failed.Band, machine: failed.Machine, exclude: CompanyExclusions(profiles, ModelCompany(failed.Model))})
+		if err != nil {
+			return failed, err
+		}
+	}
+	if !avoidCompany || plan.Deferred {
+		if plan, err = o.route(ctx, t, routeOpts{band: failed.Band, machine: failed.Machine}); err != nil {
+			return failed, err
+		}
+	}
+	if plan.Deferred {
+		return o.giveUp(ctx, failed, Failure{Trigger: TriggerVerify, Reason: "no candidate to retry on: " + plan.DeferReason}, o.history(ctx, t))
+	}
+	c := plan.Candidates[0]
+	if !avoidCompany {
+		for _, cand := range plan.Candidates {
+			if cand.Profile.Provider == failed.Provider && cand.Profile.ModelSlug == failed.Model && cand.Profile.Effort == failed.Effort {
+				c = cand
+				break
+			}
+		}
+	}
+	return o.successor(ctx, failed, t, plan, c, move, holder)
+}
+
+// successor ends failed and starts the next worker run on the same branch and worktree.
+func (o *Orchestrator) successor(ctx context.Context, failed model.DispatchRun, t model.Task, plan Plan, c Candidate, move, holder string) (model.DispatchRun, error) {
+	if holder == "" {
+		holder = o.holder(ctx, t, failed)
+	}
+	o.finishFailed(ctx, failed, "followed by a "+move+" run")
+	next, err := o.start(ctx, t, plan, c, startOpts{prev: &failed, role: model.RoleWorker, move: move, releaseAgent: holder})
+	if err != nil {
+		return o.giveUp(ctx, failed, Failure{Trigger: TriggerLaunch, Reason: "could not start the " + move + " run: " + err.Error()}, o.history(ctx, t))
+	}
+	return next, nil
+}
+
+// holder is the dispatch agent holding the task: the failed run's, or the current claimant.
+func (o *Orchestrator) holder(ctx context.Context, t model.Task, run model.DispatchRun) string {
+	if cur, err := o.Store.Task(ctx, t.ProjectKey, t.Key); err == nil && cur.Status == model.StatusInProgress && cur.ClaimedBy != "" {
+		return cur.ClaimedBy
+	}
+	return run.AgentName
+}
+
+// consult starts the read-only diagnosis run at consult_band, preferring another company.
+func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t model.Task, settings model.DispatchSettings, f Failure) (model.DispatchRun, error) {
+	band := settings.ConsultBand
+	if !model.ValidBand(band, false) {
+		band = model.DefaultConsultBand
+	}
+	profiles, err := o.Store.Profiles(ctx, t.ProjectKey)
+	if err != nil {
+		return failed, err
+	}
+	plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine, exclude: CompanyExclusions(profiles, ModelCompany(failed.Model))})
+	if err != nil {
+		return failed, err
+	}
+	if plan.Deferred {
+		if plan, err = o.route(ctx, t, routeOpts{band: band, machine: failed.Machine}); err != nil {
+			return failed, err
+		}
+	}
+	if plan.Deferred { // no consult possible: make the move without its advice
+		return o.move(ctx, failed, t, f, settings)
+	}
+	consult, err := o.start(ctx, t, plan, plan.Candidates[0], startOpts{prev: &failed, role: model.RoleConsult, move: model.MoveConsult})
+	if err != nil {
+		return o.move(ctx, failed, t, f, settings)
+	}
+	_, _ = o.Store.UpdateRun(ctx, failed.ID, model.DispatchRunPatch{StatusNote: ptr(fmt.Sprintf("%s; consulting in run %d", f.Trigger, consult.ID))})
+	return consult, nil
+}
+
+// consultFinished takes a consult's advice and retries the failed run's band with its plan.
+func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep Report) (model.DispatchRun, error) {
+	advice, ok := ParseAdvice(rep.Summary)
+	if !ok {
+		advice = Advice{Diagnosis: "the consult gave no structured advice", Plan: strings.TrimSpace(rep.Summary)}
+	}
+	raw, _ := json.Marshal(advice)
+	consult, err := o.Store.UpdateRun(ctx, consult.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: ptr(string(raw)),
+		StatusNote: ptr(fmt.Sprintf("advice: band %d, lateral %v, model-specific %v", advice.Band, advice.Lateral, advice.ModelSpecific))})
+	if err != nil {
+		return consult, err
+	}
+	if consult.ParentRunID == nil {
+		return consult, nil
+	}
+	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
+	if err != nil {
+		return consult, err
+	}
+	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
+	if err != nil {
+		return consult, err
+	}
+	return o.retry(ctx, failed, t, model.MovePlanRetry, advice.ModelSpecific, "")
+}
+
+// consultFailed continues escalation without the consult's advice.
+func (o *Orchestrator) consultFailed(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
+	o.finishFailed(ctx, consult, "consult failed: "+f.Reason)
+	if consult.ParentRunID == nil {
+		return consult, nil
+	}
+	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
+	if err != nil {
+		return consult, err
+	}
+	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
+	if err != nil {
+		return consult, err
+	}
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return consult, err
+	}
+	return o.move(ctx, failed, t, f, settings)
+}
+
+// move makes the one escalation move: lateral if the consult said so, else a jump to the
+// recommended band. With no moves left, the user decides.
+func (o *Orchestrator) move(ctx context.Context, failed model.DispatchRun, t model.Task, f Failure, settings model.DispatchSettings) (model.DispatchRun, error) {
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return failed, err
+	}
+	moves := 0
+	for _, r := range runs {
+		if model.IsEscalationMove(r.Move) {
+			moves++
+		}
+	}
+	if moves >= settings.MaxEscalations {
+		f.Reason = fmt.Sprintf("%s (escalation moves used: %d of %d)", f.Reason, moves, settings.MaxEscalations)
+		return o.giveUp(ctx, failed, f, o.history(ctx, t))
+	}
+	advice, _ := latestAdvice(runs)
+	if advice.Lateral || failed.Band >= model.BandMax {
+		if run, ok, err := o.lateral(ctx, failed, t); ok || err != nil {
+			return run, err
+		}
+	}
+	band := advice.Band
+	if band <= failed.Band {
+		band = failed.Band + 1
+	}
+	if band > model.BandMax {
+		band = model.BandMax
+	}
+	if band > failed.Band {
+		plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine})
+		if err != nil {
+			return failed, err
+		}
+		if !plan.Deferred {
+			return o.successor(ctx, failed, t, plan, plan.Candidates[0], model.MoveJump, "")
+		}
+	}
+	if !advice.Lateral {
+		if run, ok, err := o.lateral(ctx, failed, t); ok || err != nil {
+			return run, err
+		}
+	}
+	f.Reason += "; no candidate left to move to"
+	return o.giveUp(ctx, failed, f, o.history(ctx, t))
+}
+
+// lateral moves to another company's model in the same band or one away, else to the best
+// remaining candidate in the band other than the failed one.
+func (o *Orchestrator) lateral(ctx context.Context, failed model.DispatchRun, t model.Task) (model.DispatchRun, bool, error) {
+	profiles, err := o.Store.Profiles(ctx, t.ProjectKey)
+	if err != nil {
+		return failed, false, err
+	}
+	other := CompanyExclusions(profiles, ModelCompany(failed.Model))
+	for _, b := range LateralBands(failed.Band) {
+		plan, err := o.route(ctx, t, routeOpts{band: b, machine: failed.Machine, exclude: other})
+		if err != nil {
+			return failed, false, err
+		}
+		if !plan.Deferred {
+			run, err := o.successor(ctx, failed, t, plan, plan.Candidates[0], model.MoveLateral, "")
+			return run, true, err
+		}
+	}
+	plan, err := o.route(ctx, t, routeOpts{band: failed.Band, machine: failed.Machine,
+		exclude: []Exclusion{{Provider: failed.Provider, Model: failed.Model, Effort: failed.Effort}}})
+	if err != nil {
+		return failed, false, err
+	}
+	if plan.Deferred {
+		return failed, false, nil
+	}
+	run, err := o.successor(ctx, failed, t, plan, plan.Candidates[0], model.MoveLateral, "")
+	return run, true, err
+}
+
+// latestAdvice is the newest consult advice among a task's runs (newest first).
+func latestAdvice(runs []model.DispatchRun) (Advice, bool) {
+	for _, r := range runs {
+		if r.Role == model.RoleConsult && r.State == model.RunSucceeded {
+			var a Advice
+			if json.Unmarshal([]byte(r.Summary), &a) == nil {
+				return a, true
+			}
+		}
+	}
+	return Advice{}, false
+}
+
+// history lists what was tried on a task, oldest first.
+func (o *Orchestrator) history(ctx context.Context, t model.Task) string {
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for i := len(runs) - 1; i >= 0; i-- {
+		r := runs[i]
+		what := orDefault(r.Move, "first attempt")
+		if r.Role == model.RoleConsult {
+			what = "consult"
+		}
+		fmt.Fprintf(&b, "- run %d, %s: %s/%s %s, band %d → %s", r.ID, what, orDefault(r.Provider, "script"), orDefault(r.Model, "-"), r.Effort, r.Band, r.State)
+		if r.StatusNote != "" {
+			b.WriteString(" (" + r.StatusNote + ")")
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // brief is what a run must know about the runs before it, appended to the worker packet.
 func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model.Task) (string, error) {
-	return "", nil
-}
-
-// consultFinished takes a consult's advice.
-func (o *Orchestrator) consultFinished(ctx context.Context, run model.DispatchRun, rep Report) (model.DispatchRun, error) {
-	return run, nil
+	if run.Move == model.MoveNone {
+		return "", nil
+	}
+	var prev model.DispatchRun
+	for _, id := range []*int64{run.ParentRunID, run.FailoverFromRunID} {
+		if id != nil {
+			p, err := o.Store.Run(ctx, *id)
+			if err != nil {
+				return "", err
+			}
+			prev = p
+			break
+		}
+	}
+	failure := strings.TrimSpace(prev.Summary)
+	if len(failure) > 3000 {
+		failure = failure[:3000] + "\n…[truncated]"
+	}
+	var b strings.Builder
+	switch run.Move {
+	case model.MoveConsult:
+		fmt.Fprintf(&b, "## You are a read-only consult\nAn attempt at %s by %s/%s (%s effort, band %d) failed. Diagnose why and plan the fix. "+
+			"Read the code in this worktree, but do not edit files, commit or run anything that changes state.\n\n%s\n\n"+
+			"Finish with ptm_finish (outcome done). End your report with one JSON object, and nothing after it:\n"+
+			"{\"diagnosis\": \"...\", \"plan\": \"numbered steps for the next attempt\", \"band\": <1-9: the capability band you would retry the task at>, "+
+			"\"lateral\": <true if another company's model at a similar band should try instead>, "+
+			"\"model_specific\": <true if the failure looks specific to that model: the same wrong approach repeated, a loop, a refusal>}\n",
+			t.Key, prev.Provider, prev.Model, orDefault(prev.Effort, "default"), prev.Band, failure)
+	case model.MoveTriageRetry:
+		fmt.Fprintf(&b, "## Retry\nThe previous attempt (run %d) failed in a way that looked environmental or flaky. Its work is committed on this branch; check it and finish the task.\n\n%s\n", prev.ID, failure)
+	case model.MovePlanRetry, model.MoveJump, model.MoveLateral:
+		w := prev // the last failed worker run; a plan retry follows the consult
+		if prev.Role == model.RoleConsult && prev.ParentRunID != nil {
+			if p, err := o.Store.Run(ctx, *prev.ParentRunID); err == nil {
+				w = p
+			}
+		}
+		last := strings.TrimSpace(w.Summary)
+		if len(last) > 3000 {
+			last = last[:3000] + "\n…[truncated]"
+		}
+		fmt.Fprintf(&b, "## Earlier attempts failed\nYou continue on the same branch; the earlier work is committed here. Check it, keep what is right, and finish the task.\n\nLast failure (run %d, %s/%s band %d):\n%s\n",
+			w.ID, w.Provider, w.Model, w.Band, last)
+		runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+		if err != nil {
+			return "", err
+		}
+		if a, ok := latestAdvice(runs); ok {
+			fmt.Fprintf(&b, "\nA consult's diagnosis: %s\n\nPlan:\n%s\n", a.Diagnosis, a.Plan)
+		}
+	case model.MoveFailover, model.MoveResume:
+		return o.handoff(ctx, run, prev), nil
+	}
+	return strings.TrimSpace(b.String()), nil
 }

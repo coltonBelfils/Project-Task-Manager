@@ -242,6 +242,9 @@ type startOpts struct {
 	failover     bool
 	parentBranch string
 	script       []string
+	// releaseAgent is the previous worker agent that holds the task; it hands the task over
+	// before the new run claims it (or waits for approval).
+	releaseAgent string
 }
 
 // start creates a run for candidate c and launches it, or parks it awaiting the user's approval.
@@ -310,6 +313,11 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	if len(so.script) > 0 {
 		opts, _ := json.Marshal(map[string]any{"command": so.script})
 		in.Options = opts
+	}
+	if so.releaseAgent != "" && so.releaseAgent != agent && so.role != model.RoleConsult {
+		if err := o.Store.Release(ctx, t.ProjectKey, t.Key, so.releaseAgent, "handed to the next dispatch run"); err != nil {
+			return model.DispatchRun{}, err
+		}
 	}
 	if gated {
 		in.State = model.RunAwaitingApproval
@@ -586,7 +594,7 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}
-	if run.Role == model.RoleConsult {
+	if run.Role == model.RoleConsult && rep.Outcome != OutcomeEscalate {
 		return o.consultFinished(ctx, run, rep)
 	}
 	if rep.Outcome == OutcomeEscalate {
@@ -888,8 +896,10 @@ func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Fail
 	if err != nil {
 		return run, err
 	}
-	if run.Role != model.RoleConsult {
-		_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, run.AgentName, "dispatch stopped: "+f.Trigger)
+	if t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey); err == nil {
+		if holder := o.holder(ctx, t, run); holder != "" {
+			_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch stopped: "+f.Trigger)
+		}
 	}
 	ctxText := fmt.Sprintf("Automated work on %s stopped. Run %d (%s/%s %s, band %d on %s) ended with %s.\n\nReason: %s",
 		run.TaskKey, run.ID, run.Provider, run.Model, run.Effort, run.Band, run.Machine, f.Trigger, f.Reason)

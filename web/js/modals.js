@@ -24,6 +24,7 @@ export function initModals(state, cb) {
         key: fd.get('key'),
         root_path: fd.get('root_path'),
         description: fd.get('description'),
+        allow_training_free_tiers: fd.get('allow_training_free_tiers') === 'on',
       });
       e.target.reset();
       document.getElementById('dialog-project').close();

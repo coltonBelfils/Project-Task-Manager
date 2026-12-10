@@ -164,7 +164,7 @@ type DispatchSettings struct {
 	ApproveFromExpense int `json:"approve_from_expense"`
 	ConsultBand        int `json:"consult_band"` // band of the failure-diagnosis consult
 	// AllowTrainingFreeTiers lets profiles tagged trains_on_data run this project's tasks.
-	// Off by default, so a private repository's code never reaches a provider that trains on it.
+	// On by default (user, PTM-351); turn it off for private code.
 	AllowTrainingFreeTiers bool   `json:"allow_training_free_tiers"`
 	UpdatedAt              string `json:"updated_at,omitempty"`
 	Default                bool   `json:"default,omitempty"` // no row stored yet
@@ -185,7 +185,9 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 
 		ApproveFromExpense: DefaultApproveFromExpense,
 		ConsultBand:        DefaultConsultBand,
-		Default:            true,
+
+		AllowTrainingFreeTiers: true,
+		Default:                true,
 	}
 }
 

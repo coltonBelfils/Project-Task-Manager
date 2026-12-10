@@ -331,6 +331,7 @@ func TestSelectSkipsTrainingProfilesUnlessOptedIn(t *testing.T) {
 		prof(2, 2, "claude", "claude-haiku-5-5", "high", 10, 0.75),
 	}
 	in.Profiles[0].TrainsOnData = true
+	in.Settings.AllowTrainingFreeTiers = false
 	if p := Select(in); p.Deferred || !slices.Equal(profileIDs(p), []int64{2}) {
 		t.Fatalf("training profile not skipped: %v %+v", profileIDs(p), p)
 	}

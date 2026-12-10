@@ -170,12 +170,23 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			}
 			ds.DailyBudgetUSD = *patch.DailyBudgetUSD
 		}
-		policy, err := jsonObject("autonomy_policy", ds.AutonomyPolicy)
-		if err != nil {
+		if err := saveDispatchSettingsTx(ctx, tx, p, ds); err != nil {
 			return err
 		}
-		now := nowUTC()
-		_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
+		out, err = getDispatchSettingsTx(ctx, tx, p)
+		return err
+	})
+	return out, err
+}
+
+// saveDispatchSettingsTx upserts a project's settings row.
+func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds model.DispatchSettings) error {
+	policy, err := jsonObject("autonomy_policy", ds.AutonomyPolicy)
+	if err != nil {
+		return err
+	}
+	now := nowUTC()
+	_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
 			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
@@ -185,15 +196,9 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
 			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band,
 			allow_training_free_tiers=excluded.allow_training_free_tiers, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
-			p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-			ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), now)
-		if err != nil {
-			return err
-		}
-		out, err = getDispatchSettingsTx(ctx, tx, p)
-		return err
-	})
-	return out, err
+		p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
+		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), now)
+	return err
 }
 
 // validateAutonomyPolicy checks the shape of autonomy_policy_json: action class -> R0..R3.

@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 21 {
-		t.Fatalf("expected 21 migrations applied, got %d", count)
+	if count != 22 {
+		t.Fatalf("expected 22 migrations applied, got %d", count)
 	}
 }
 
@@ -1255,5 +1255,45 @@ func TestMigration018ModelUsage(t *testing.T) {
 	}
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM model_usage`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("usage after project delete: %d %v", n, err)
+	}
+}
+
+// TestMigration022AllowTraining upgrades a v21 database: every project's settings row is
+// switched to allow models that train on data (PTM-351).
+func TestMigration022AllowTraining(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	upgPath := filepath.Join(t.TempDir(), "upgrade22.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 21); err != nil {
+		t.Fatalf("migrateTo(21): %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_settings(project_id, owner_id, updated_at) VALUES (1, 1, '` + now + `')`,
+	} {
+		if _, err := rawConn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var allow int
+	if err := rawConn.QueryRow(`SELECT allow_training_free_tiers FROM dispatch_settings`).Scan(&allow); err != nil || allow != 0 {
+		t.Fatalf("before: %d %v", allow, err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 22): %v", err)
+	}
+	defer conn.Close()
+	if err := conn.QueryRow(`SELECT allow_training_free_tiers FROM dispatch_settings`).Scan(&allow); err != nil || allow != 1 {
+		t.Fatalf("after: %d %v", allow, err)
 	}
 }

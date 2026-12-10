@@ -12,13 +12,16 @@ import (
 
 // CreateProjectInput defines inputs for creating a new project.
 type CreateProjectInput struct {
-	Key         string          `json:"key"`
-	Name        string          `json:"name"`
-	Slug        string          `json:"slug,omitempty"`
-	Description string          `json:"description,omitempty"`
-	RootPath    string          `json:"root_path,omitempty"`
-	ActorRole   model.OwnerRole `json:"-"`
-	ActorName   string          `json:"-"`
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	Slug        string `json:"slug,omitempty"`
+	Description string `json:"description,omitempty"`
+	RootPath    string `json:"root_path,omitempty"`
+	// AllowTrainingFreeTiers sets dispatch_settings.allow_training_free_tiers; nil keeps the
+	// default (allowed). false stores a settings row with it off.
+	AllowTrainingFreeTiers *bool           `json:"allow_training_free_tiers,omitempty"`
+	ActorRole              model.OwnerRole `json:"-"`
+	ActorName              string          `json:"-"`
 }
 
 // UpdateProjectInput defines optional updates for a project.
@@ -86,6 +89,13 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 			Archived:    false,
 			CreatedAt:   now,
 			UpdatedAt:   now,
+		}
+		if in.AllowTrainingFreeTiers != nil && !*in.AllowTrainingFreeTiers {
+			ds := model.DefaultDispatchSettings(key)
+			ds.AllowTrainingFreeTiers = false
+			if err := saveDispatchSettingsTx(ctx, tx, out, ds); err != nil {
+				return err
+			}
 		}
 		actorRole, actorName := "system", ""
 		if in.ActorRole != "" || strings.TrimSpace(in.ActorName) != "" {

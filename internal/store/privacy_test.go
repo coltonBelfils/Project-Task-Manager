@@ -14,8 +14,11 @@ func TestTrainingProfilesNeedProjectOptIn(t *testing.T) {
 	_, task := dispatchFixture(t, s)
 
 	ds, err := s.GetDispatchSettings(ctx, "DSP")
-	if err != nil || ds.AllowTrainingFreeTiers {
-		t.Fatalf("default must not allow training: %+v %v", ds, err)
+	if err != nil || !ds.AllowTrainingFreeTiers {
+		t.Fatalf("default allows training (PTM-351): %+v %v", ds, err)
+	}
+	if ds, err = s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{AllowTrainingFreeTiers: ptr(false)}); err != nil || ds.AllowTrainingFreeTiers {
+		t.Fatalf("opt out: %+v %v", ds, err)
 	}
 	p, err := s.SaveModelProfile(ctx, model.ModelProfile{Band: 2, Provider: "gemini", ModelSlug: "gemini-3.5-flash-lite",
 		ExpenseTier: ptr(model.ExpenseFree), TrainsOnData: true, Enabled: true})
@@ -102,6 +105,31 @@ func TestCleanStatusNoteRedactsProviderKeys(t *testing.T) {
 	} {
 		if got := cleanStatusNote("failed with " + secret + " oops"); got != "failed with [redacted] oops" {
 			t.Fatalf("%s: %q", secret, got)
+		}
+	}
+}
+
+func TestCreateProjectTrainingChoice(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		key   string
+		allow *bool
+		want  bool
+	}{
+		{"DEF", nil, true},
+		{"YES", ptr(true), true},
+		{"NO", ptr(false), false},
+	} {
+		if _, err := s.CreateProject(ctx, CreateProjectInput{Key: c.key, Name: c.key, AllowTrainingFreeTiers: c.allow}); err != nil {
+			t.Fatal(err)
+		}
+		ds, err := s.GetDispatchSettings(ctx, c.key)
+		if err != nil || ds.AllowTrainingFreeTiers != c.want {
+			t.Fatalf("%s: %+v %v", c.key, ds, err)
+		}
+		if c.want == false && (ds.Default || ds.ApproveFromExpense != model.DefaultApproveFromExpense) {
+			t.Fatalf("%s: other settings must stay default: %+v", c.key, ds)
 		}
 	}
 }

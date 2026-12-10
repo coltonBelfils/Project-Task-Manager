@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 15 {
-		t.Fatalf("expected 15 migrations applied, got %d", count)
+	if count != 16 {
+		t.Fatalf("expected 16 migrations applied, got %d", count)
 	}
 }
 
@@ -932,5 +932,95 @@ func TestMigration015TaskTelemetry(t *testing.T) {
 		INSERT INTO task_attempts(task_id, project_id, attempt_num, agent_id, agent_name, provider, model, outcome, started_at, created_at, updated_at)
 		VALUES (1, 1, 1, 1, 'cedar', 'claude', 'claude-sonnet-4-6', 'done', ?, ?, ?)`, now, now, now); err != nil {
 		t.Fatalf("insert into task_attempts after upgrade: %v", err)
+	}
+}
+
+func TestMigration016Dispatch(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	upgPath := filepath.Join(t.TempDir(), "upgrade16.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 15); err != nil {
+		t.Fatalf("migrateTo(15): %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', '` + now + `', '` + now + `')`,
+		`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'UPG-1', 'Existing', '` + now + `', '` + now + `')`,
+	} {
+		if _, err := rawConn.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 16): %v", err)
+	}
+	defer conn.Close()
+	var fk int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fk); err != nil || fk != 0 {
+		t.Fatalf("foreign_key_check after v16: %d %v", fk, err)
+	}
+
+	ok := []string{
+		`INSERT INTO dispatch_settings(project_id, owner_id, updated_at) VALUES (1, 1, '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, tier, provider, model_slug, created_at, updated_at) VALUES (1, 'fast', 'claude', 'm', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, project_id, tier, provider, model_slug, created_at, updated_at) VALUES (1, 1, 'fast', 'claude', 'm', '` + now + `', '` + now + `')`,
+		`INSERT INTO provider_health(owner_id, provider, updated_at) VALUES (1, 'claude', '` + now + `')`,
+		`INSERT INTO machine_capabilities(owner_id, machine, updated_at) VALUES (1, 'mac', '` + now + `')`,
+		`INSERT INTO dispatch_runs(id, owner_id, project_id, task_id, created_at, updated_at) VALUES (1, 1, 1, 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO link_commands(id, owner_id, machine, run_id, kind, created_at) VALUES ('cmd_1', 1, 'mac', 1, 'script.run', '` + now + `')`,
+	}
+	for _, q := range ok {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var mode, state, risk, status string
+	if err := conn.QueryRow(`SELECT mode FROM dispatch_settings WHERE project_id = 1`).Scan(&mode); err != nil || mode != "manual" {
+		t.Fatalf("default mode %q %v", mode, err)
+	}
+	if err := conn.QueryRow(`SELECT state, risk_level FROM dispatch_runs WHERE id = 1`).Scan(&state, &risk); err != nil || state != "queued" || risk != "R1" {
+		t.Fatalf("run defaults %q %q %v", state, risk, err)
+	}
+	if err := conn.QueryRow(`SELECT status FROM link_commands WHERE id = 'cmd_1'`).Scan(&status); err != nil || status != "queued" {
+		t.Fatalf("command default %q %v", status, err)
+	}
+
+	bad := []string{
+		`INSERT INTO dispatch_settings(project_id, owner_id, mode, updated_at) VALUES (1, 1, 'yolo', '` + now + `')`,
+		// Global profile slot is unique even though project_id is NULL.
+		`INSERT INTO model_profiles(owner_id, tier, provider, model_slug, created_at, updated_at) VALUES (1, 'fast', 'claude', 'm', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, tier, provider, model_slug, created_at, updated_at) VALUES (1, 'zero', 'x', 'y', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, state, created_at, updated_at) VALUES (1, 1, 1, 'bogus', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, risk_level, created_at, updated_at) VALUES (1, 1, 1, 'R4', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, created_at, updated_at) VALUES (1, 1, 999, '` + now + `', '` + now + `')`,
+		`INSERT INTO link_commands(id, owner_id, machine, kind, status, created_at) VALUES ('cmd_2', 1, 'mac', 'x', 'lost', '` + now + `')`,
+		`INSERT INTO provider_health(owner_id, provider, state, updated_at) VALUES (1, 'codex', 'sad', '` + now + `')`,
+	}
+	for _, q := range bad {
+		if _, err := conn.Exec(q); err == nil {
+			t.Fatalf("accepted: %s", q)
+		}
+	}
+
+	// Deleting the task cascades its runs; the command keeps its row with run_id cleared.
+	if _, err := conn.Exec(`DELETE FROM tasks WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	var runs int
+	var runID sql.NullInt64
+	conn.QueryRow(`SELECT COUNT(*) FROM dispatch_runs`).Scan(&runs)
+	conn.QueryRow(`SELECT run_id FROM link_commands WHERE id = 'cmd_1'`).Scan(&runID)
+	if runs != 0 || runID.Valid {
+		t.Fatalf("cascade: runs=%d run_id=%v", runs, runID)
 	}
 }

@@ -477,6 +477,20 @@ Also reachable from any active state:
   - If `missing` / crashed, preserve any WIP commits in the local worktree and retry or escalate once.
 - **Prolonged offline (`10m` default):** Transition the run to `orphaned` and alert the user. Fail over automatically to another online machine **only** if no unpushed local commits exist on the offline machine; otherwise wait for recovery so local WIP is never silently forked.
 
+#### As built (`PTM-297`, 2026-12-10)
+
+The orchestrator is `internal/dispatch` (`orchestrator.go`, `escalation.go`, `recovery.go`), and `store.Orchestration` is its store. It is event driven: `Dispatch`, `WorkerFinished`, `RateLimited`, `Reconnected` and `Tick`. Wiring those events into the Pi is `PTM-370`.
+
+- **Run roles and moves (migration 024).**
+  - `dispatch_runs.role` is `worker` or `consult`.
+  - `move` is one of `''`, `triage_retry`, `consult`, `plan_retry`, `jump`, `lateral`, `failover`, `resume`.
+  - Escalation moves (`jump`, `lateral`) count against `max_escalations`; `failover` counts against `max_failovers`. `resume` (the same model after a cooldown, or relaunching a lost thread) counts against neither.
+  - A failover or resume run continues the escalation step of the run it took over.
+- **Worktree.** The orchestrator runs `git.branch` before `runner.launch` for every adapter, then passes `worktree_path`. Later runs reuse that worktree on the same machine. Checkpoints commit exactly the paths `git.status` reports; the engine never runs a blind `git add -A`.
+- **Consult.** A consult is read-only and does not claim the task. Its report ends with a JSON object: `{"diagnosis", "plan", "band", "lateral", "model_specific"}`. A consult that fails or escalates leads straight to the move, without advice.
+- **Max failovers.** Reaching `max_failovers` fails the run behind a `for:user` ask instead of pausing it. Pausing (`paused_rate_limit`) is only for "every candidate is cooling", and `Tick` resumes it.
+- **Orphans.** An orphaned run is never moved to another machine; `Reconnected` brings it back. A lost thread is relaunched in place once, then the user is asked.
+
 ### 5.7 Configurable Risk-Gradient Autonomy (`PTM-264` + Amendment)
 
 Autonomy is implemented as a discrete configurable policy engine (`internal/dispatch/policy.go`) classifying every dispatched action into `R0`–`R3`. Over time, per-project `autonomy_policy_json` allows moving individual action classes up or down the gradient without code changes, **except** for a hard-coded safety floor that prompt injections or agent messages can never override.

@@ -246,7 +246,7 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 		}
 		if out.ID == 0 && in.SessionKey != "" {
 			// A session that finished its work comes back as the agent it was, if its name is free.
-			if out, err = reviveAgentTx(ctx, tx, `a.session_key = ?`, in.SessionKey); err != nil {
+			if out, err = reviveAgentTx(ctx, tx, model.AgentBusy, `a.session_key = ?`, in.SessionKey); err != nil {
 				return err
 			}
 		}
@@ -392,7 +392,7 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		var app *model.AppError
 		if errors.As(err, &app) && app.Code == model.ErrCodeNotFound && ev.State == model.AgentBusy && !ev.Quiet {
 			// An agent that finished its work is working again: bring it back if its name is free.
-			if b, rerr := reviveAgentTx(ctx, tx, `LOWER(a.name) = LOWER(?)`, strings.TrimSpace(ev.Agent)); rerr != nil {
+			if b, rerr := reviveAgentTx(ctx, tx, model.AgentBusy, `LOWER(a.name) = LOWER(?)`, strings.TrimSpace(ev.Agent)); rerr != nil {
 				return rerr
 			} else if b.ID != 0 {
 				a, err = b, nil
@@ -494,8 +494,9 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 }
 
 // agentHoldsWorkTx reports whether an agent still has something to do or to wait for: a claimed
-// task, files it claimed for itself, a merge turn, an active dispatch run, or a question to a
-// live agent (needs_reply, within the last day) that has no answer yet.
+// task, files it claimed for itself, a merge turn, an active dispatch run, a question to a live
+// agent (needs_reply, within the last day) that has no answer yet, or an unread message from
+// the user (within the last day).
 func agentHoldsWorkTx(ctx context.Context, tx *Tx, a model.Agent) (bool, error) {
 	var held bool
 	err := tx.QueryRowContext(ctx, `SELECT
@@ -506,14 +507,16 @@ func agentHoldsWorkTx(ctx context.Context, tx *Tx, a model.Agent) (bool, error) 
 			AND state NOT IN ('succeeded', 'failed', 'cancelled'))
 		OR EXISTS (SELECT 1 FROM team_messages q JOIN agents b ON b.id = q.to_agent_id AND b.left_at IS NULL
 			WHERE q.from_agent_id = ?1 AND q.needs_reply = 1 AND q.created_at > ?4
-			AND NOT EXISTS (SELECT 1 FROM team_messages r WHERE r.from_agent_id = q.to_agent_id AND r.to_agent_id = ?1 AND r.id > q.id))`,
-		a.ID, tx.userID, a.Name, time.Now().Add(-agentHiddenAfter).UTC().Format(time.RFC3339Nano)).Scan(&held)
+			AND NOT EXISTS (SELECT 1 FROM team_messages r WHERE r.from_agent_id = q.to_agent_id AND r.to_agent_id = ?1 AND r.id > q.id))
+		OR EXISTS (SELECT 1 FROM team_messages m WHERE m.to_agent_id = ?1 AND m.from_role = 'user' AND m.id > ?5 AND m.created_at > ?4)`,
+		a.ID, tx.userID, a.Name, time.Now().Add(-agentHiddenAfter).UTC().Format(time.RFC3339Nano), a.ReadPos).Scan(&held)
 	return held, err
 }
 
 // reviveAgentTx brings back the most recent agent matching where that left within the last
-// week, if its name and session are free. It returns the zero Agent if there is none.
-func reviveAgentTx(ctx context.Context, tx *Tx, where string, arg any) (model.Agent, error) {
+// week, if its name and session are free, in the given state. It returns the zero Agent if
+// there is none.
+func reviveAgentTx(ctx context.Context, tx *Tx, state, where string, arg any) (model.Agent, error) {
 	var id int64
 	var name, session string
 	err := tx.QueryRowContext(ctx, `SELECT a.id, a.name, a.session_key FROM agents a WHERE a.owner_id = ? AND `+where+`
@@ -531,7 +534,7 @@ func reviveAgentTx(ctx context.Context, tx *Tx, where string, arg any) (model.Ag
 		return model.Agent{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE agents SET left_at = NULL, state = ?, status_note = '', resume_at = '',
-		last_active_at = ? WHERE id = ?`, model.AgentBusy, nowUTC(), id); err != nil {
+		last_active_at = ? WHERE id = ?`, state, nowUTC(), id); err != nil {
 		return model.Agent{}, err
 	}
 	return agentByNameTx(ctx, tx, name)
@@ -1226,6 +1229,33 @@ type SendInput struct {
 	NeedsReply bool
 }
 
+// dormantRecipientTx handles a message to a name that is not on the team. An agent that
+// finished its work (went dormant) can be reached by the user only: it comes back, idle, so
+// ptm-link wakes it with the message. Agents are told it finished instead of "no such agent".
+func dormantRecipientTx(ctx context.Context, tx *Tx, to string, fromUser bool, b model.Agent, err error) (model.Agent, error) {
+	var app *model.AppError
+	if err == nil || !errors.As(err, &app) || app.Code != model.ErrCodeNotFound {
+		return b, err
+	}
+	if fromUser {
+		r, rerr := reviveAgentTx(ctx, tx, model.AgentIdle, `LOWER(a.name) = LOWER(?)`, to)
+		if rerr != nil || r.ID != 0 {
+			return r, rerr
+		}
+		return b, err
+	}
+	var left bool
+	if qerr := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?)
+		AND left_at IS NOT NULL AND left_at > ?)`, tx.userID, to, time.Now().Add(-agentGoneAfter).UTC().Format(time.RFC3339Nano)).Scan(&left); qerr != nil {
+		return b, qerr
+	}
+	if left {
+		return b, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("agent %q finished its work and left the team", to),
+			"Agents cannot reach a finished session; only the user can. Read its tasks' resolutions for what it did, or ask the user.")
+	}
+	return b, err
+}
+
 // SendTeamMessage posts a chat message.
 func (s *Store) SendTeamMessage(ctx context.Context, in SendInput) (model.TeamMessage, error) {
 	var out model.TeamMessage
@@ -1248,7 +1278,7 @@ func (s *Store) SendTeamMessage(ctx context.Context, in SendInput) (model.TeamMe
 		}
 		if to := strings.TrimSpace(in.To); to != "" && !strings.EqualFold(to, "everyone") && !strings.EqualFold(to, "all") {
 			b, err := agentByNameTx(ctx, tx, to)
-			if err != nil {
+			if b, err = dormantRecipientTx(ctx, tx, to, in.From == "", b, err); err != nil {
 				return err
 			}
 			if b.ID == m.fromID {

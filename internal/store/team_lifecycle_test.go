@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,37 +41,37 @@ func TestAgentWithoutWorkEndsWithItsTurn(t *testing.T) {
 
 func TestAgentHoldingWorkStaysWhenIdle(t *testing.T) {
 	s, ctx := setupProject(t)
-	cases := map[string]func(name string){
-		"task": func(name string) {
+	cases := []struct {
+		name, what string
+		hold       func(name string)
+	}{
+		{"red", "task", func(name string) {
 			if err := start(s, name, add(t, s, ctx, CreateTaskInput{Title: "Work"}).Key); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"files": func(name string) {
+		}},
+		{"green", "files", func(name string) {
 			if _, err := s.ClaimFiles(ctx, name, []string{"a.go"}); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"merge turn": func(name string) {
+		}},
+		{"amber", "merge turn", func(name string) {
 			if _, _, err := s.MergeStart(ctx, name, "main"); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"question": func(name string) {
+		}},
+		{"violet", "question", func(name string) {
 			join(t, s, "asked-"+name)
 			if _, err := s.SendTeamMessage(ctx, SendInput{From: name, To: "asked-" + name, Body: "?", NeedsReply: true}); err != nil {
 				t.Fatal(err)
 			}
-		},
+		}},
 	}
-	i := 0
-	for what, hold := range cases {
-		name := []string{"red", "green", "amber", "violet"}[i]
-		i++
-		join(t, s, name)
-		hold(name)
-		if a := idle(t, s, name); a.Dormant || !onTeam(t, s, name) {
-			t.Fatalf("an agent holding a %s left at the end of its turn", what)
+	for _, c := range cases {
+		join(t, s, c.name)
+		c.hold(c.name)
+		if a := idle(t, s, c.name); a.Dormant || !onTeam(t, s, c.name) {
+			t.Fatalf("an agent holding a %s left at the end of its turn", c.what)
 		}
 	}
 
@@ -162,5 +163,40 @@ func TestSweepEndsAgentsWithNothingToDo(t *testing.T) {
 		if onTeam(t, s, n) != stays {
 			t.Errorf("%s on team = %v, want %v", n, !stays, stays)
 		}
+	}
+}
+
+func TestOnlyTheUserReachesAFinishedAgent(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "blue")
+	join(t, s, "green")
+	idle(t, s, "blue")
+
+	_, err := s.SendTeamMessage(ctx, SendInput{From: "green", To: "blue", Body: "still there?", NeedsReply: true})
+	if err == nil || !strings.Contains(err.Error(), "finished its work") {
+		t.Fatalf("agent to finished agent: %v", err)
+	}
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: "green", To: "nobody", Body: "hi"}); err == nil || strings.Contains(err.Error(), "finished") {
+		t.Fatalf("agent to unknown name: %v", err)
+	}
+
+	// The user's message brings it back, idle, to be woken; the unread message is its work.
+	m, err := s.SendTeamMessage(ctx, SendInput{Project: "RV", To: "blue", Body: "one more thing"})
+	if err != nil || m.To != "blue" {
+		t.Fatalf("user to finished agent: %+v err=%v", m, err)
+	}
+	a, err := s.GetAgent(ctx, "blue")
+	if err != nil || a.State != model.AgentIdle {
+		t.Fatalf("after the user's message: %+v err=%v", a, err)
+	}
+	age(t, s, "blue", 5*time.Minute)
+	if err := s.SweepIdleAgents(ctx); err != nil || !onTeam(t, s, "blue") {
+		t.Fatalf("swept before reading the user's message: %v", err)
+	}
+	if _, err := s.TakeUnread(ctx, "blue", 10); err != nil {
+		t.Fatal(err)
+	}
+	if a := idle(t, s, "blue"); !a.Dormant {
+		t.Fatal("still on the team after reading the message and ending its turn")
 	}
 }

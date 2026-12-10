@@ -1,0 +1,359 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"ptm/internal/dispatch"
+	"ptm/internal/mcp"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// The server drives the dispatch orchestrator (PTM-370). dispatch.Orchestrator keeps its state
+// in dispatch_runs and is told what happened; this App, which serves both /mcp and the
+// ptm-link team stream (so RunLinkCommand, worker ptm_finish calls and ptm-link hooks all land
+// in one process), tells it:
+//
+//   - a dispatched worker's ptm_finish            → WorkerFinished
+//   - a dispatched session's turn ending without   → WorkerFinished (done): ptm verifies the
+//     ptm_finish (ptm-link's Stop hook, idle)        worktree independently, so the verify
+//     commands and file scope decide, not the
+//     worker's say-so
+//   - a dispatched session hitting a rate limit   → RateLimited
+//   - a ptm-link stream connecting                → Reconnected
+//   - a ticker (Config.DispatchTick)              → Tick (approvals, merge turns, paused runs,
+//     offline and orphaned machines)
+//
+// Events run in the background, one at a time per run, so the hook or tool call that reported
+// them returns at once; Tick and Reconnected run one at a time per user. ptm serve (the web UI)
+// is another process and does none of this: what it writes (an approval resolved, say) reaches
+// the orchestrator through the database on the next tick.
+
+// DefaultDispatchTick is how often the server advances runs that wait on time or the user.
+const DefaultDispatchTick = 15 * time.Second
+
+// dispatcher is the App's orchestration state.
+type dispatcher struct {
+	once    sync.Once
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	started time.Time
+
+	mu       sync.Mutex
+	runLocks map[int64]*runLock
+	sweeping map[int64]bool // users whose Tick or Reconnected is running
+	// finishedTurn marks runs whose worker called ptm_finish in its current turn, so the idle
+	// that ends that turn is not taken as a second report.
+	finishedTurn map[int64]bool
+	// gone is when each machine's last ptm-link stream closed.
+	gone map[linkMachine]time.Time
+}
+
+type runLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (a *App) disp() *dispatcher {
+	d := &a.dispatch
+	d.once.Do(func() {
+		d.ctx, d.cancel = context.WithCancel(context.Background())
+		d.started = time.Now().UTC()
+		d.runLocks = map[int64]*runLock{}
+		d.sweeping = map[int64]bool{}
+		d.finishedTurn = map[int64]bool{}
+		d.gone = map[linkMachine]time.Time{}
+	})
+	return d
+}
+
+// stopDispatch stops the background work and waits for it; Close calls it before it closes
+// the database.
+func (a *App) stopDispatch() {
+	d := a.disp()
+	d.cancel()
+	d.wg.Wait()
+}
+
+// orchestrator builds the orchestrator for one user. It holds no state of its own.
+func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
+	a.mu.RLock()
+	conn := a.conn
+	a.mu.RUnlock()
+	if conn == nil {
+		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
+	}
+	st := store.ForUser(conn, user)
+	st.SetWaitChecker(store.DateOnlyWaitChecker{})
+	return &dispatch.Orchestrator{
+		Store: store.Orchestration{S: st},
+		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+			return a.RunLinkCommand(ctx, user, machine, cmd)
+		}),
+		Packet: func(ctx context.Context, project, task string) (string, error) {
+			d, err := st.GetContext(ctx, project, task)
+			if err != nil {
+				return "", err
+			}
+			return mcp.WorkerPacket(d), nil
+		},
+		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
+		ReconnectGrace: a.cfg.ReconnectGrace,
+		OrphanAfter:    a.cfg.OrphanAfter,
+	}, nil
+}
+
+// Dispatch routes and starts one task for user: the entry point for the dispatch API (PTM-298).
+func (a *App) Dispatch(ctx context.Context, user int64, req dispatch.Request) (model.DispatchRun, error) {
+	o, err := a.orchestrator(user)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	return o.Dispatch(ctx, req)
+}
+
+// machineOnline reports whether a ptm-link stream of user's is open from machine, and if not,
+// since when it has been gone (the server's start if it has not connected since).
+func (a *App) machineOnline(user int64, machine string) (bool, time.Time) {
+	if a.machineLinked(user, machine) {
+		return true, time.Time{}
+	}
+	d := a.disp()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if t, ok := d.gone[linkMachine{user, strings.TrimSpace(machine)}]; ok {
+		return false, t
+	}
+	return false, d.started
+}
+
+// linkChanged records a machine's first stream opening or its last one closing.
+func (a *App) linkChanged(user int64, machine string, connected bool) {
+	d := a.disp()
+	mk := linkMachine{user, strings.TrimSpace(machine)}
+	d.mu.Lock()
+	if connected {
+		delete(d.gone, mk)
+	} else {
+		d.gone[mk] = time.Now().UTC()
+	}
+	d.mu.Unlock()
+	if connected {
+		a.sweep(user, true, "reconnect "+mk.machine, func(ctx context.Context, o *dispatch.Orchestrator) error {
+			return o.Reconnected(ctx, mk.machine)
+		})
+	}
+}
+
+// background runs f with the user's orchestrator, logging what fails.
+func (a *App) background(user int64, what string, f func(context.Context, *dispatch.Orchestrator) error, before, after func()) {
+	d := a.disp()
+	if d.ctx.Err() != nil {
+		return
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		if before != nil {
+			before()
+		}
+		if after != nil {
+			defer after()
+		}
+		if d.ctx.Err() != nil {
+			return
+		}
+		o, err := a.orchestrator(user)
+		if err == nil {
+			err = f(d.ctx, o)
+		}
+		if err != nil && d.ctx.Err() == nil {
+			a.logf("dispatch %s: %v", what, err)
+		}
+	}()
+}
+
+// runEvent handles one event for a run in the background, after any earlier event for it.
+func (a *App) runEvent(user, runID int64, what string, f func(context.Context, *dispatch.Orchestrator) error) {
+	d := a.disp()
+	d.mu.Lock()
+	l := d.runLocks[runID]
+	if l == nil {
+		l = &runLock{}
+		d.runLocks[runID] = l
+	}
+	l.refs++
+	d.mu.Unlock()
+	a.background(user, what, f, l.mu.Lock, func() {
+		l.mu.Unlock()
+		d.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(d.runLocks, runID)
+		}
+		d.mu.Unlock()
+	})
+}
+
+// sweep runs Tick or Reconnected for user in the background, one at a time; a tick that finds
+// one running is skipped (wait false), a reconnect waits its turn.
+func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, *dispatch.Orchestrator) error) {
+	d := a.disp()
+	acquire := func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.sweeping[user] {
+			return false
+		}
+		d.sweeping[user] = true
+		return true
+	}
+	held := false
+	release := func() {
+		if !held {
+			return
+		}
+		d.mu.Lock()
+		delete(d.sweeping, user)
+		d.mu.Unlock()
+	}
+	if !wait {
+		if held = acquire(); !held {
+			return
+		}
+		a.background(user, what, f, nil, release)
+		return
+	}
+	a.background(user, what, f, func() {
+		for !held {
+			if held = acquire(); held {
+				return
+			}
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}, release)
+}
+
+// workerFinished is mcp.Options.WorkerFinished: a dispatched worker called ptm_finish.
+func (a *App) workerFinished(user, runID int64, rep dispatch.Report) {
+	d := a.disp()
+	d.mu.Lock()
+	d.finishedTurn[runID] = true
+	d.mu.Unlock()
+	a.runEvent(user, runID, "worker finished", func(ctx context.Context, o *dispatch.Orchestrator) error {
+		_, err := o.WorkerFinished(ctx, runID, rep)
+		return err
+	})
+}
+
+// agentEvent passes on what ptm-link reported about a dispatched session's agent: a rate limit
+// fails the run over, and a turn that ended without ptm_finish counts as the worker finishing.
+func (a *App) agentEvent(ctx context.Context, user int64, st *store.Store, ev model.TeamEvent) {
+	if ev.State != model.AgentRateLimited && ev.State != model.AgentIdle {
+		return
+	}
+	disp, err := st.AgentDispatch(ctx, ev.Agent)
+	if err != nil || disp == nil {
+		return
+	}
+	runID := disp.RunID
+	if ev.State == model.AgentRateLimited {
+		note := orDefault(ev.StatusNote, "rate limited")
+		a.runEvent(user, runID, "rate limited", func(ctx context.Context, o *dispatch.Orchestrator) error {
+			_, err := o.RateLimited(ctx, runID, note, ev.ResumeAt)
+			return err
+		})
+		return
+	}
+	d := a.disp()
+	a.runEvent(user, runID, "turn ended", func(ctx context.Context, o *dispatch.Orchestrator) error {
+		d.mu.Lock()
+		finished := d.finishedTurn[runID]
+		delete(d.finishedTurn, runID)
+		d.mu.Unlock()
+		if finished {
+			return nil // ptm_finish already reported this turn
+		}
+		run, err := o.Store.Run(ctx, runID)
+		if err != nil || run.State != model.RunRunning || run.ThreadID == "" {
+			return err // only a launched worker's own turn counts
+		}
+		_, err = o.WorkerFinished(ctx, runID, dispatch.Report{Outcome: dispatch.OutcomeDone,
+			Summary: "The worker's turn ended without ptm_finish; ptm verified the worktree."})
+		return err
+	})
+}
+
+// RunDispatch advances every user's waiting runs each Config.DispatchTick until ctx ends.
+func (a *App) RunDispatch(ctx context.Context) {
+	every := a.cfg.DispatchTick
+	if every <= 0 {
+		every = DefaultDispatchTick
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	stop := a.disp().ctx.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-t.C:
+			a.tickOnce(ctx)
+		}
+	}
+}
+
+// tickOnce starts Tick for each user with an active dispatch run.
+func (a *App) tickOnce(ctx context.Context) {
+	users, err := a.dispatchUsers(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			a.logf("dispatch tick: %v", err)
+		}
+		return
+	}
+	for _, u := range users {
+		a.sweep(u, false, "tick", func(ctx context.Context, o *dispatch.Orchestrator) error { return o.Tick(ctx) })
+	}
+}
+
+// dispatchUsers lists the users that have a dispatch run that is not finished.
+func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.conn == nil {
+		return nil, nil
+	}
+	rows, err := a.conn.QueryContext(ctx, `SELECT DISTINCT owner_id FROM dispatch_runs
+		WHERE state NOT IN (?, ?, ?)`, model.RunSucceeded, model.RunFailed, model.RunCancelled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+func orDefault(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
+}

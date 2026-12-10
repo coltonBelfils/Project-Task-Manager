@@ -1,0 +1,247 @@
+package remote
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ptm/internal/db"
+	"ptm/internal/dispatch"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// linkPlayer plays ptm-link and its runners on one machine over the real team stream: it reads
+// the commands the server pushes and posts their results to /v1/link/command-result.
+type linkPlayer struct {
+	app *App
+	tok string
+
+	mu      sync.Mutex
+	kinds   []string
+	inspect map[string]string // thread id -> runner.inspect state (default running)
+}
+
+func (p *linkPlayer) seen() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strings.Join(p.kinds, ",")
+}
+
+// serve answers the commands on lines until the stream ends.
+func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
+	h := p.app.Handler()
+	for l := range lines {
+		if l.Type != "command" || l.Command == nil {
+			continue
+		}
+		c := *l.Command
+		p.mu.Lock()
+		p.kinds = append(p.kinds, c.Kind)
+		var result any
+		ok := true
+		switch c.Kind {
+		case model.LinkCmdGitBranch:
+			var in model.GitBranchPayload
+			_ = json.Unmarshal(c.Payload, &in)
+			result = map[string]any{"worktree_path": "/wt/" + in.Branch, "branch": in.Branch, "parent_branch": in.ParentBranch}
+		case model.LinkCmdGitStatus:
+			result = map[string]any{"untracked": []string{"a.go"}}
+		case model.LinkCmdGitCommit:
+			result = map[string]any{"commit_sha": "abc"}
+		case model.LinkCmdVerifyRun:
+			result = map[string]any{"status": "passed", "passed": true}
+		case model.LinkCmdGitMerge, model.LinkCmdGitResume:
+			result = map[string]any{"status": "merged", "short_sha": "f00d"}
+		case model.LinkCmdRunnerLaunch:
+			var in model.RunnerLaunchPayload
+			_ = json.Unmarshal(c.Payload, &in)
+			id := fmt.Sprintf("th-%d", in.RunID)
+			result = model.RunnerHandle{Adapter: in.Adapter, ExternalID: id, SessionKey: "t3:" + id, WorktreePath: in.WorktreePath, Branch: in.TaskBranch}
+		case model.LinkCmdRunnerInspect:
+			var in model.RunnerInspectPayload
+			_ = json.Unmarshal(c.Payload, &in)
+			result = map[string]any{"state": orDefault(p.inspect[in.Handle.ExternalID], "running")}
+		case model.LinkCmdRunnerCancel:
+			result = model.RunnerCancelResult{Cancelled: true}
+		case model.LinkCmdRunnerDeliver:
+			result = model.RunnerDeliverResult{Delivered: true}
+		default:
+			ok = false
+		}
+		p.mu.Unlock()
+		raw, _ := json.Marshal(result)
+		body, _ := json.Marshal(model.LinkCommandResult{CommandID: c.ID, OK: ok, Result: raw, Error: map[bool]string{false: "unsupported"}[ok]})
+		req := httptest.NewRequest("POST", "/v1/link/command-result", strings.NewReader(string(body)))
+		for k, v := range auth(p.tok) {
+			req.Header.Set(k, v)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+}
+
+func TestServerDrivesDispatchRuns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	app := newApp(t, path, func(c *Config) {
+		c.JournalMode = db.JournalWAL
+		c.DispatchTick = 50 * time.Millisecond
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = Serve(ctx, ln, app.Handler()) }()
+	go app.RunDispatch(ctx)
+	base := "http://" + ln.Addr().String()
+	h := app.Handler()
+
+	var me model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop",
+			"providers":[{"provider":"claude"},{"provider":"antigravity"}]}]`),
+		Repos: json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	newTask := func(title string) model.Task {
+		t.Helper()
+		tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, Difficulty: model.DifficultyMedium,
+			AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{strings.ToLower(strings.ReplaceAll(title, " ", "_")) + ".go"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	run := func(id int64) model.DispatchRun {
+		t.Helper()
+		r, err := st.GetDispatchRun(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	latest := func(key string) model.DispatchRun {
+		t.Helper()
+		rs, err := st.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: "DSP", TaskKey: key})
+		if err != nil || len(rs) == 0 {
+			t.Fatalf("runs of %s: %v %v", key, rs, err)
+		}
+		return rs[0]
+	}
+	eventually := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if cond() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+
+	link := &linkPlayer{app: app, tok: tokA, inspect: map[string]string{}}
+	connect := func() context.CancelFunc {
+		lines, closeStream := openStream(t, base, tokA, "mac")
+		go link.serve(lines)
+		eventually("ptm-link to connect", func() bool { return app.machineLinked(me.ID, "mac") })
+		return closeStream
+	}
+	closeStream := connect()
+	dispatchTask := func(key string) model.DispatchRun {
+		t.Helper()
+		r, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: key})
+		if err != nil {
+			t.Fatalf("dispatch %s: %v", key, err)
+		}
+		return r
+	}
+
+	// 1. The worker's ptm_finish is verified, merged and completes the task.
+	tk := newTask("Finish through the worker profile")
+	r := dispatchTask(tk.Key)
+	if r.State != model.RunRunning || r.ThreadID == "" {
+		t.Fatalf("launched run: %+v", r)
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_finish","arguments":{"outcome":"done","report":"Implemented it in a.go."}}}`
+	rec := do(t, h, "POST", "/mcp?worker="+tk.Key+"&agent="+r.AgentName, strings.NewReader(body), auth(tokA))
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+		t.Fatalf("ptm_finish: %d %s", rec.Code, rec.Body)
+	}
+	eventually("the run to succeed", func() bool { return run(r.ID).State == model.RunSucceeded })
+	d, err := st.GetTask(ctx, "DSP", tk.Key)
+	if err != nil || d.Status != model.StatusDone || !strings.Contains(d.Resolution, "Implemented it in a.go.") || !strings.Contains(d.Resolution, "merged f00d into main") {
+		t.Fatalf("task after ptm_finish: %s %q %v", d.Status, d.Resolution, err)
+	}
+	if k := link.seen(); !strings.Contains(k, "verify.run,git.merge") {
+		t.Fatalf("commands: %s", k)
+	}
+
+	// 2. A turn that ends without ptm_finish counts as done: ptm verifies the worktree.
+	tk2 := newTask("Ends its turn quietly")
+	r2 := dispatchTask(tk2.Key)
+	api(t, h, tokA, "POST", "/v1/team/event", `{"agent":"`+r2.AgentName+`","state":"idle"}`, 200, nil)
+	eventually("the quiet run to succeed", func() bool { return run(r2.ID).State == model.RunSucceeded })
+
+	// 3. A rate-limit hook on the dispatched session fails over to another quota pool.
+	tk3 := newTask("Hits a quota")
+	r3 := dispatchTask(tk3.Key)
+	resume := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	api(t, h, tokA, "POST", "/v1/team/event", `{"agent":"`+r3.AgentName+`","state":"rate_limited","status_note":"429 rate limit","resume_at":"`+resume+`"}`, 200, nil)
+	eventually("the failover run", func() bool {
+		n := latest(tk3.Key)
+		return n.ID != r3.ID && n.State == model.RunRunning
+	})
+	next := latest(tk3.Key)
+	if next.Move != model.MoveFailover || next.FailoverFromRunID == nil || *next.FailoverFromRunID != r3.ID ||
+		model.QuotaPool(next.Provider, next.Model) == model.QuotaPool(r3.Provider, r3.Model) || run(r3.ID).State != model.RunFailed {
+		t.Fatalf("failover: %+v from %+v", next, run(r3.ID))
+	}
+
+	// 4. A reconnecting ptm-link reconciles its runs: a worker lost while it was away is relaunched in place.
+	link.mu.Lock()
+	link.inspect[next.ThreadID] = "missing"
+	link.mu.Unlock()
+	closeStream()
+	eventually("ptm-link to disconnect", func() bool { return !app.machineLinked(me.ID, "mac") })
+	closeStream = connect()
+	defer closeStream()
+	eventually("the relaunched run", func() bool {
+		n := latest(tk3.Key)
+		return n.ID != next.ID && n.State == model.RunRunning
+	})
+	if n := latest(tk3.Key); n.Move != model.MoveResume || n.FailoverFromRunID == nil || *n.FailoverFromRunID != next.ID || n.Model != next.Model {
+		t.Fatalf("relaunch after reconnect: %+v", n)
+	}
+
+	// 5. The ticker launches a run once the user approves it.
+	if _, err := st.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ApproveFromExpense: ptrInt(3)}); err != nil {
+		t.Fatal(err)
+	}
+	tk5 := newTask("Costly")
+	r5 := dispatchTask(tk5.Key)
+	if r5.State != model.RunAwaitingApproval || r5.ApprovalTaskKey == "" {
+		t.Fatalf("gated run: %+v", r5)
+	}
+	time.Sleep(150 * time.Millisecond) // a few ticks: nothing launches without the user
+	if got := run(r5.ID); got.State != model.RunAwaitingApproval {
+		t.Fatalf("launched without approval: %+v", got)
+	}
+	if _, err := st.CompleteTask(ctx, "DSP", r5.ApprovalTaskKey, "approved", true, false, false, model.OwnerUser, "user"); err != nil {
+		t.Fatal(err)
+	}
+	eventually("the approved run to launch", func() bool { return run(r5.ID).State == model.RunRunning })
+}
+
+func ptrInt(v int) *int { return &v }

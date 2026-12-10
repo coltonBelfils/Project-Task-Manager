@@ -325,6 +325,23 @@ func relevantNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRef
 	return out, nil
 }
 
+// NoteOverlapsTask reports whether a note shares a tag or a file path with a task, the
+// task-specific half of RelevantNotes (pinned notes match there regardless).
+func NoteOverlapsTask(n model.Note, tags, fileRefs []string) bool {
+	if refsOverlap(n.FileRefs, fileRefs) {
+		return true
+	}
+	for _, t := range tags {
+		t = strings.ToLower(strings.TrimSpace(t))
+		for _, nt := range n.Tags {
+			if nt == t {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // fileRefPath reduces a file ref ("internal/a.go:Foo", "./web/js/#L3") to a clean path, or ""
 // when it is not a path (a bare symbol, URL or glob).
 func fileRefPath(ref string) string {

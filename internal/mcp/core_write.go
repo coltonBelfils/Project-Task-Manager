@@ -522,6 +522,7 @@ func (s *Server) registerCoreWriteTools() {
 	// ptm_start: claim a task and get everything needed to work on it.
 	startProps := s.legacyProps("ptm_start")
 	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
+	startProps["compact"] = boolProp("Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.")
 	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
 	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
@@ -574,10 +575,14 @@ func (s *Server) registerCoreWriteTools() {
 		if _, ok := m["include_notes"]; ok {
 			includeNotes = rawBool(m, "include_notes")
 		}
-		if d, ok := dossier.(model.ContextDossier); ok {
-			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
-		} else {
+		d, ok := dossier.(model.ContextDossier)
+		switch {
+		case !ok:
 			out["context"] = dossier
+		case rawBool(m, "compact"):
+			out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
+		default:
+			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
 		}
 		return out, nil
 	})

@@ -174,12 +174,13 @@ func (s *Server) registerCoreReadTools() {
 		Name: "ptm_show",
 		Description: "Show one task. detail:\"brief\" (default) gives the task, children, dependencies, dependents, references and comments. " +
 			"detail:\"full\" adds everything needed to work on it: ancestors, inherited dependencies with the resolutions of finished prerequisites, " +
-			"relevant project notes, and why it is blocked (when it is). deps:\"up\"|\"down\" adds the dependency tree.",
+			"relevant project notes, and why it is blocked (when it is). detail:\"compact\" is the same context token-budgeted (trimmed resolutions and comments, only file/tag-matching notes in full). " +
+			"deps:\"up\"|\"down\" adds the dependency tree.",
 		InputSchema: objSchema(map[string]any{
 			"task":          strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
-			"detail":        strProp("brief (default) or full.", "brief", "full"),
+			"detail":        strProp("brief (default), full, or compact (full context, token-budgeted).", "brief", "full", "compact"),
 			"deps":          strProp("Optional dependency tree: up (prerequisites) or down (dependents).", "up", "down"),
-			"include_notes": boolProp("On detail:\"full\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles."),
+			"include_notes": boolProp("On detail:\"full\" or \"compact\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles."),
 			"project":       projectProp(),
 			"cwd":           cwdProp(),
 		}, "task"),
@@ -196,14 +197,18 @@ func (s *Server) registerCoreReadTools() {
 			includeNotes = rawBool(m, "include_notes")
 		}
 		var out map[string]any
-		if detail == "full" {
+		if detail == "full" || detail == "compact" {
 			dossier, err := s.forward(ctx, "ptm_context", m, "task", "project", "cwd")
 			if err != nil {
 				return nil, err
 			}
 			out = map[string]any{"context": dossier}
 			if d, ok := dossier.(model.ContextDossier); ok {
-				out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
+				if detail == "compact" {
+					out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
+				} else {
+					out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
+				}
 				switch d.Task.EffectiveState {
 				case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
 				default:
@@ -224,7 +229,7 @@ func (s *Server) registerCoreReadTools() {
 			}
 			out = map[string]any{"task": task}
 		} else {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid detail %q", detail), "Use brief or full.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid detail %q", detail), "Use brief, full or compact.")
 		}
 		if _, ok := m["deps"]; ok {
 			tree, err := s.forward(ctx, "ptm_dep_tree", m, "task", "project", "cwd", "deps>direction")

@@ -15,7 +15,8 @@ type Target struct {
 }
 
 // Connector reaches an agent from outside: it knows whether it is running and can start a
-// new turn with a message.
+// new turn with a message. It wakes sessions that already exist; runner.Runner
+// (internal/link/runner) launches new ones for active dispatch, and an adapter may satisfy both.
 type Connector interface {
 	// State returns model.AgentBusy, AgentIdle or AgentInterrupted. An error means the agent
 	// cannot be reached now.

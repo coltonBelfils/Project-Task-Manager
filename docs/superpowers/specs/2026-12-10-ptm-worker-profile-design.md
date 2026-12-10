@@ -54,7 +54,12 @@ and output, kept to 4 KiB and redacted.
 | `done` | Comment with the report; task stays claimed and in progress for the harness to verify and complete | Completes the task as `ptm_done` does |
 | `escalate` | Comment with reason and evidence, escalation telemetry; claim kept for the orchestrator | Same record, then releases the task to `todo` |
 
-A second call, or a call on a task the agent no longer holds, is refused.
+A call on a task the agent no longer holds is refused. A dispatched run accepts further reports,
+since the harness sends verify failures back to the same worker to fix.
+
+## Later
+- A real security boundary for workers (PTM-335).
+- A summary of all project notes in about 2 KB for the packet (PTM-336).
 
 ## Tests and docs
 Tests with temp databases: tool list and refusals, packet content, all four finish cases,

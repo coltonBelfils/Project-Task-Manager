@@ -466,6 +466,7 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 	s.inbox, s.warnings = nil, nil
 	parts := slices.Clone(warnings)
 	if len(msgs) > 0 {
+		parts = append(parts, "[Delivered by ptm-link after your last step.]")
 		for _, m := range msgs {
 			parts = append(parts, m.Format())
 		}

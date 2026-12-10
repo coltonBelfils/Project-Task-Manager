@@ -71,7 +71,7 @@ func (s *Server) attachMessages(ctx context.Context, result *CallToolResult) {
 	if err != nil || len(msgs) == 0 {
 		return
 	}
-	result.Content = append(result.Content, ContentBlock{Type: "text", Text: formatMessages(msgs)})
+	result.Content = append(result.Content, ContentBlock{Type: "text", Text: "[Delivered with this ptm reply.]\n" + formatMessages(msgs)})
 }
 
 func formatMessages(msgs []model.TeamMessage) string {
@@ -635,10 +635,10 @@ func (s *Server) ping(ctx context.Context) (any, error) {
 	}
 	out["test_message"] = m.ID
 	if connected && a.SessionKey != "" {
-		out["note"] = fmt.Sprintf("Message %d is not in this reply. Make your next step something other than a ptm call (a shell command, say): "+
-			"if the message arrives with that step, delivery works. If it comes only with a later ptm reply, it does not: tell the user.", m.ID)
+		out["note"] = fmt.Sprintf("Message %d is not in this reply, and ptm replies leave it out for the next minute. "+
+			"If it arrives by itself after your next step, marked as delivered by ptm-link, push delivery works. If it comes only with a ptm reply after that, it does not: tell the user.", m.ID)
 	} else {
-		out["note"] = fmt.Sprintf("Message %d is not in this reply. It will come with your next ptm reply; without ptm-link and its hooks it cannot reach you sooner.", m.ID)
+		out["note"] = fmt.Sprintf("Message %d is not in this reply. It will come with a ptm reply after about a minute; without ptm-link and its hooks it cannot reach you sooner.", m.ID)
 	}
 	return out, nil
 }

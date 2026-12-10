@@ -1082,7 +1082,7 @@ func (s *Store) PingAgent(ctx context.Context, name string) (model.TeamMessage, 
 		if err != nil {
 			return err
 		}
-		body := "Ping: this is the test message you asked for with ptm_team ping. Nothing to do."
+		body := PingBody
 		id, err := addMessageTx(ctx, tx, message{projectID: p.ID, kind: "event", role: "ptm", toID: a.ID, to: a.Name, body: body})
 		if err != nil {
 			return err
@@ -1110,11 +1110,39 @@ func (s *Store) UnreadMessages(ctx context.Context, name string, after int64, li
 	return out, err
 }
 
-// TakeUnread returns the agent's unread messages and marks them read.
+// PingBody is the text of ptm_team ping's test message.
+const PingBody = "Ping: this is the test message you asked for with ptm_team ping. Nothing to do."
+
+// PingHold is how long a ping's test message stays out of ptm replies, so that only ptm-link's
+// push delivery can bring it in that time (feedback #19: a parallel ptm call picked it up and
+// the ping proved nothing).
+const PingHold = 60 * time.Second
+
+// IsFreshPing reports whether m is a ping test message younger than PingHold.
+func IsFreshPing(m model.TeamMessage, now time.Time) bool {
+	if m.FromRole != "ptm" || m.Body != PingBody {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, m.CreatedAt)
+	return err == nil && now.Sub(at) < PingHold
+}
+
+// TakeUnread returns the agent's unread messages and marks them read. It stops before a fresh
+// ping test message (IsFreshPing), which stays unread for push delivery.
 func (s *Store) TakeUnread(ctx context.Context, name string, limit int) ([]model.TeamMessage, error) {
 	out, err := s.UnreadMessages(ctx, name, 0, limit)
 	if err != nil || len(out) == 0 {
 		return out, err
+	}
+	now := time.Now()
+	for i, m := range out {
+		if IsFreshPing(m, now) {
+			out = out[:i]
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	_, err = s.ReportAgent(ctx, model.TeamEvent{Agent: name, ReadTo: out[len(out)-1].ID})
 	return out, err

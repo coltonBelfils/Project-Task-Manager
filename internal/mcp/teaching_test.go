@@ -115,4 +115,13 @@ func TestGuideTopicsResolve(t *testing.T) {
 	if _, ok := docs.SelectGuideTopic("bogus"); ok {
 		t.Error("bogus topic resolved")
 	}
+	teamTopic, ok := docs.SelectGuideTopic("team")
+	if !ok {
+		t.Fatal("team topic does not resolve")
+	}
+	for _, want := range []string{"git_branch", "git_commit", "git_merge", "git_resume", "merge_start"} {
+		if !strings.Contains(teamTopic, want) {
+			t.Errorf("team topic lacks %q", want)
+		}
+	}
 }

@@ -26,7 +26,7 @@
   - An agent that started a task it should not finish now hands it back with `ptm_update {task, action: "release", reason}` (`ptm release <id> --agent NAME`): it returns to `todo`, unclaimed.
   - Messages arrive with ptm replies. With [`ptm-link`](#ptm-link-team-messages-on-your-machine) they also arrive between an agent's steps, wake idle agents, and surface provider token/rate-limit interruptions (`rate_limited` with best-effort `resume_at`) so peers know why an agent stopped and wakes pause until reset.
   - The Web UI's Agent Team page shows who is doing what, every message, and whose turn it is to merge. You can write to agents there, pause waking, and release tasks.
-  - A per-project git workflow (on by default, with an opt-out toggle) gives each agent its own worktree and branch, and one merge turn at a time.
+  - A per-project git workflow (on by default, with an opt-out toggle) gives each agent its own worktree and branch, and one merge turn at a time; with `ptm-link`, `ptm_team` runs `git_branch`, `git_commit`, `git_merge`, and `git_resume` programmatically against the task's recorded parent branch.
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked. If the user later changes their answer, the same call appends a dated amendment (the original stays) and flags every open task that depends on the decision `needs_update`. Decisions should be atomic, one question each: `ptm_ask`/`ptm_add` warn when one looks bundled, and a decision split into sub-decisions resolves itself once the user has answered every part.
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
@@ -131,6 +131,15 @@ An edit is blocked when another agent has claimed the file, or has edited it in 
 - It records the run as one verify attempt (`verify_attempts`, `verify_passed`) in the task's telemetry (`--no-report` skips this) and exits with status 1 when a check fails.
 
 `--cmd`, `--ref` and `--policy` replace the task's values; with them and no task key it checks without the server.
+
+#### Programmatic git lifecycle
+
+When `ptm-link` is connected, `ptm_team` exposes four compact actions (`git_branch`, `git_commit`, `git_merge`, `git_resume`) that run git choreography deterministically on the agent's machine and always merge back into the task's recorded parent branch:
+
+- `git_branch`: creates or adopts a task worktree/branch and records its starting parent branch (`main` or any feature/release branch).
+- `git_commit`: runs secret-checked, scoped checkpoint commits (explicit `files` or session-edited files, defaulting the message to `<KEY>: <title>`).
+- `git_merge`: acquires the serialized `merge_start` turn, fetches and merges the parent branch, halts on conflict with a redacted conflict packet + landed task resolutions, runs `verify_cmds` and `file_scope_policy` checks on the merged result, non-force pushes with retry if the remote moved, fast-forwards the local parent branch, reports `merge_done`, and removes the worktree/branch.
+- `git_resume`: checks that conflict markers are resolved, commits the merge resolution, and completes the verify/push/cleanup pipeline (or aborts with `gave_up: true`).
 
 ## CLI Quickstart & Web UI
 

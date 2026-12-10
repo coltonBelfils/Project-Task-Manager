@@ -286,7 +286,7 @@ var textProps = map[string]bool{
 	"acceptance_criteria": true, "note": true, "tmp_id": true, "query": true, "tag": true, "slug": true,
 	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
 	"summary": true, "details": true, "suggestion": true, "example": true,
-	"message": true, "branch": true, "commit": true,
+	"message": true, "branch": true, "parent_branch": true, "worktree": true, "commit": true,
 	"provider": true, "model": true, "escalation_reason": true,
 }
 
@@ -481,7 +481,7 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 		}
 
 		// Every team action as the victim's agent, and aimed at it from the attacker's own.
-		for _, action := range []string{"status", "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "settings"} {
+		for _, action := range []string{"status", "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings"} {
 			args := map[string]any{"action": action, "agent": victimAgent, "project": "VIC", "message": "x", "files": []string{"a"},
 				"gave_up": true, "git_flow": true, "timeout_seconds": 1}
 			reply := call(t, s, "tools/call", map[string]any{"name": "ptm_team", "arguments": args})

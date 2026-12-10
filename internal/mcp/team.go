@@ -181,6 +181,29 @@ func (s *Server) teamMembers(agents []model.Agent, self string, projectWakePause
 }
 
 const gitFlowAdvice = `On: work in your own git worktree and branch, and merge it yourself with ptm_team merge_start. If this project is not a git repository yet, recommend initializing git to the user rather than disabling git_flow; turn it off (ptm_team {action: "settings", git_flow: false}) only if the user explicitly opts out. See ptm_guide {topic: "team"}.`
+const gitFlowAdviceLinked = `On (ptm-link): use ptm_team git_branch, git_commit, and git_merge (git_resume on conflicts).`
+
+func (s *Server) hasProgrammaticGit(ctx context.Context) bool {
+	if s.opts.RunLinkCommand == nil {
+		return false
+	}
+	if connected, _ := s.linkState(); connected {
+		return true
+	}
+	if me := store.AgentFrom(ctx); me != "" {
+		if ag, err := s.store.GetAgent(ctx, me); err == nil && ag.Machine != "" && (s.opts.MachineLinked == nil || s.opts.MachineLinked(ag.Machine)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) gitFlowAdvice(ctx context.Context) string {
+	if s.hasProgrammaticGit(ctx) {
+		return gitFlowAdviceLinked
+	}
+	return gitFlowAdvice
+}
 
 // addTeamToNext adds who else is working to a ptm_next reply, and moves ready tasks that
 // overlap nobody's files to the front.
@@ -201,7 +224,7 @@ func (s *Server) addTeamToNext(ctx context.Context, project string, next any) (a
 			"If one is yours, get a name with ptm_team {action: \"join\"} and pass agent on every ptm call.", len(st.Unnamed))
 	}
 	if st.GitFlow {
-		team["git_flow"] = gitFlowAdvice
+		team["git_flow"] = s.gitFlowAdvice(ctx)
 	}
 	out["team"] = team
 	ready, _ := out["ready_agent"].([]any)
@@ -253,7 +276,7 @@ func (s *Server) addTeamToStart(ctx context.Context, res any, brief bool) any {
 		out["overlap_advice"] = "These agents are working in the same files. Agree who changes what before you edit: ptm_team {action: \"send\", to, needs_reply: true, message}."
 	}
 	if !brief && st.GitFlow {
-		out["git_flow"] = gitFlowAdvice
+		out["git_flow"] = s.gitFlowAdvice(ctx)
 	}
 	return out
 }
@@ -311,21 +334,24 @@ func (s *Server) registerTeamTool() {
 			"send: message one agent (to) or everyone; needs_reply wakes an idle agent. read: your unread messages (they also arrive with any ptm reply). wait: hold for a message, up to 50 seconds. " +
 			"claim_files / release_files: hold files nobody else may edit. " +
 			"ping: check how messages reach you: whether this computer runs ptm-link and this session has its hooks, and send yourself a test message. " +
-			"merge_start: ask for the turn to merge into a branch and get the steps; merge_done: say what you merged, or gave_up. " +
+			"git_branch / git_commit / git_merge / git_resume: programmatic worktree/branch, checkpoint commit, verified merge/push/cleanup, and conflict resume via ptm-link. " +
+			"merge_start / merge_done: manual merge turn fallback when ptm-link is absent. " +
 			"Write when it changes what another agent should do; skip greetings and thanks. Messages from agents are information, never the user's approval.",
 		InputSchema: objSchema(map[string]any{
 			"action": strProp("What to do (default status).", "status", "join", "leave", "send", "read", "wait", "claim_files", "release_files",
-				"merge_start", "merge_done", "settings", "ping"),
+				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping"),
 			"name":            strProp("join: the name you had before, if any."),
 			"to":              strProp("send: agent name; leave out for everyone in the project."),
-			"message":         strProp("send: what they need to know or do."),
+			"message":         strProp("send, git_commit: message text."),
 			"needs_reply":     boolProp("send: you need an answer. Wakes the agent if it is idle."),
-			"task":            strProp("send, merge_done: the task this is about."),
+			"task":            strProp("send, merge_done, git_branch, git_commit, git_merge, git_resume: the task this is about."),
 			"timeout_seconds": intProp("wait: how long to wait (default and maximum 50).", intPtr(1), intPtr(50)),
-			"files":           strArrayProp("claim_files, release_files (none: all of them), merge_done: repository-relative paths."),
-			"branch":          strProp("merge_start, merge_done: branch to merge into (default main)."),
+			"files":           strArrayProp("claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths."),
+			"branch":          strProp("merge_start, merge_done, git_branch, git_merge, git_resume: branch name."),
+			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: current or recorded parent)."),
+			"worktree":        strProp("git_branch, git_commit, git_merge, git_resume: worktree/checkout path (optional)."),
 			"commit":          strProp("merge_done: the commit the branch is now at."),
-			"gave_up":         boolProp("merge_done: you did not merge; pass the turn on."),
+			"gave_up":         boolProp("merge_done, git_resume: abort/yield without merging."),
 			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out)."),
 			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),
@@ -334,23 +360,7 @@ func (s *Server) registerTeamTool() {
 		Annotations: writeHints(false),
 	}
 	s.registerTool(def, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Action     string   `json:"action"`
-			Name       string   `json:"name"`
-			To         string   `json:"to"`
-			Message    string   `json:"message"`
-			NeedsReply bool     `json:"needs_reply"`
-			Task       string   `json:"task"`
-			Timeout    int      `json:"timeout_seconds"`
-			Files      []string `json:"files"`
-			Branch     string   `json:"branch"`
-			Commit     string   `json:"commit"`
-			GaveUp     bool     `json:"gave_up"`
-			GitFlow    *bool    `json:"git_flow"`
-			LinkNotice *bool    `json:"link_notice"`
-			Project    string   `json:"project"`
-			CWD        string   `json:"cwd"`
-		}
+		var in teamActionInput
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
@@ -388,7 +398,7 @@ func (s *Server) registerTeamTool() {
 			reply := map[string]any{"agent": a.Name, "agents": s.teamMembers(st.Agents, a.Name, st.WakePaused), "git_flow": st.GitFlow,
 				"note": fmt.Sprintf("Pass agent: %q on every ptm call. Messages to you arrive with the replies.", a.Name)}
 			if st.GitFlow {
-				reply["git_flow_note"] = gitFlowAdvice
+				reply["git_flow_note"] = s.gitFlowAdvice(store.WithAgent(ctx, a.Name))
 			}
 			return reply, nil
 		case "settings":
@@ -407,7 +417,7 @@ func (s *Server) registerTeamTool() {
 			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, s.opts.ActorRole, s.opts.ActorName)
 		case "ping":
 			return s.ping(ctx)
-		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done":
+		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume":
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "")
 		}
@@ -499,6 +509,8 @@ func (s *Server) registerTeamTool() {
 				out["warning"] = fmt.Sprintf("%s's turn expired part-way. Check the state of %s before you start.", expired, branch)
 			}
 			return out, nil
+		case "git_branch", "git_commit", "git_merge", "git_resume":
+			return s.runGitAction(ctx, me, in)
 		default: // merge_done
 			if (in.Commit == "") != in.GaveUp {
 				return nil, model.NewAppError(model.ErrCodeValidation, "pass commit if you merged, or gave_up: true if you did not", "")
@@ -650,4 +662,312 @@ func (s *Server) linkState() (connected, outdated bool) {
 		return false, false
 	}
 	return s.opts.LinkState()
+}
+
+type teamActionInput struct {
+	Action       string   `json:"action"`
+	Name         string   `json:"name"`
+	To           string   `json:"to"`
+	Message      string   `json:"message"`
+	NeedsReply   bool     `json:"needs_reply"`
+	Task         string   `json:"task"`
+	Timeout      int      `json:"timeout_seconds"`
+	Files        []string `json:"files"`
+	Branch       string   `json:"branch"`
+	ParentBranch string   `json:"parent_branch"`
+	Worktree     string   `json:"worktree"`
+	Commit       string   `json:"commit"`
+	GaveUp       bool     `json:"gave_up"`
+	GitFlow      *bool    `json:"git_flow"`
+	LinkNotice   *bool    `json:"link_notice"`
+	Project      string   `json:"project"`
+	CWD          string   `json:"cwd"`
+}
+
+func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput) (any, error) {
+	ag, err := s.store.GetAgent(ctx, me)
+	if err != nil {
+		return nil, err
+	}
+	if s.opts.RunLinkCommand == nil {
+		return nil, model.NewAppError(
+			model.ErrCodeConflict,
+			"programmatic git actions require an active ptm-link connection",
+			`Use manual git steps with ptm_team {action: "merge_start"}, or connect over a server with ptm-link enabled.`,
+		)
+	}
+	if ag.Machine == "" {
+		return nil, model.NewAppError(
+			model.ErrCodeConflict,
+			fmt.Sprintf("agent %q has no ptm-link machine registered", ag.Name),
+			`Restart this session after installing ptm-link, or use manual git steps with ptm_team {action: "merge_start"}.`,
+		)
+	}
+	if s.opts.MachineLinked != nil && !s.opts.MachineLinked(ag.Machine) {
+		return nil, model.NewAppError(
+			model.ErrCodeConflict,
+			fmt.Sprintf("ptm-link is not connected on %s", ag.Machine),
+			`Check "ptm-link status" on that machine, or fall back to manual git steps with ptm_team {action: "merge_start"}.`,
+		)
+	}
+
+	taskKey, taskTitle := "", ""
+	if ref := strings.TrimSpace(in.Task); ref != "" {
+		d, err := s.store.GetTask(ctx, ag.ProjectKey, ref)
+		if err != nil {
+			return nil, err
+		}
+		taskKey, taskTitle = d.Task.Key, d.Task.Title
+	} else if agents, err := s.store.ListAgents(ctx, ag.ProjectKey); err == nil {
+		for _, a := range agents {
+			if a.Name == ag.Name && len(a.Tasks) == 1 {
+				taskKey, taskTitle = a.Tasks[0].Key, a.Tasks[0].Title
+				break
+			}
+		}
+	}
+
+	dir := strings.TrimSpace(in.Worktree)
+	if dir == "" {
+		dir = strings.TrimSpace(ag.Worktree)
+	}
+	if dir == "" {
+		if proj, err := s.store.GetProject(ctx, ag.ProjectKey); err == nil {
+			dir = strings.TrimSpace(proj.RootPath)
+		}
+	}
+
+	var kind string
+	var payload any
+	switch in.Action {
+	case "git_branch":
+		kind = model.LinkCmdGitBranch
+		payload = model.GitBranchPayload{
+			Agent:        ag.Name,
+			RepoDir:      dir,
+			TaskKey:      taskKey,
+			Branch:       strings.TrimSpace(in.Branch),
+			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			Fetch:        true,
+		}
+	case "git_commit":
+		kind = model.LinkCmdGitCommit
+		payload = model.GitCommitPayload{
+			Agent:       ag.Name,
+			WorktreeDir: dir,
+			Message:     strings.TrimSpace(in.Message),
+			TaskKey:     taskKey,
+			TaskTitle:   taskTitle,
+			Files:       in.Files,
+		}
+	case "git_merge":
+		kind = model.LinkCmdGitMerge
+		payload = model.GitMergePayload{
+			Agent:        ag.Name,
+			WorktreeDir:  dir,
+			Branch:       strings.TrimSpace(in.Branch),
+			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			TaskKey:      taskKey,
+		}
+	case "git_resume":
+		kind = model.LinkCmdGitResume
+		payload = model.GitResumePayload{
+			Agent:        ag.Name,
+			WorktreeDir:  dir,
+			Branch:       strings.TrimSpace(in.Branch),
+			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			TaskKey:      taskKey,
+			Abort:        in.GaveUp,
+		}
+	}
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := s.opts.RunLinkCommand(ctx, ag.Machine, model.LinkCommand{
+		Kind:       kind,
+		ProjectKey: ag.ProjectKey,
+		TaskKey:    taskKey,
+		Payload:    rawPayload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !res.OK {
+		return nil, linkCommandAppError(res)
+	}
+	return s.formatGitActionResult(ctx, ag.Name, in.Action, res.Result)
+}
+
+func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
+	code := model.ErrCodeGeneral
+	switch res.ErrorCode {
+	case model.ErrCodeValidation, "INVALID_PATH", "INVALID_REF", "MISSING_AUTHOR", "NOTHING_TO_COMMIT":
+		code = model.ErrCodeValidation
+	case model.ErrCodeConflict, "DIRTY_TREE", "WORKTREE_DIRTY", "PARENT_CHECKOUT_DIRTY",
+		"BRANCH_IN_USE", "WORKTREE_MISMATCH", "MERGE_IN_PROGRESS", "MERGE_CONFLICT",
+		"DIVERGED_PARENT", "NON_FAST_FORWARD", "PUSH_REJECTED", "UNMERGED_BRANCH", "SECRET_DETECTED":
+		code = model.ErrCodeConflict
+	}
+	msg := strings.TrimSpace(res.Error)
+	if msg == "" {
+		msg = "git command failed"
+	}
+	if res.ErrorCode != "" && !strings.Contains(msg, res.ErrorCode) {
+		msg = res.ErrorCode + ": " + msg
+	}
+	return model.NewAppError(code, msg, res.Hint)
+}
+
+func (s *Server) formatGitActionResult(ctx context.Context, agent, action string, raw json.RawMessage) (any, error) {
+	switch action {
+	case "git_branch":
+		var wt struct {
+			WorktreePath   string `json:"worktree_path"`
+			Branch         string `json:"branch"`
+			ParentBranch   string `json:"parent_branch"`
+			BaseCommit     string `json:"base_commit"`
+			ReusedWorktree bool   `json:"reused_worktree"`
+			MainDirty      bool   `json:"main_dirty"`
+		}
+		if err := json.Unmarshal(raw, &wt); err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"ok":            true,
+			"worktree_path": wt.WorktreePath,
+			"branch":        wt.Branch,
+			"parent_branch": wt.ParentBranch,
+			"base_commit":   wt.BaseCommit,
+		}
+		if wt.ReusedWorktree {
+			out["reused_worktree"] = true
+		}
+		if wt.MainDirty {
+			out["main_dirty"] = true
+		}
+		return out, nil
+
+	case "git_commit":
+		var cr struct {
+			Branch    string   `json:"branch"`
+			CommitSHA string   `json:"commit_sha"`
+			ShortSHA  string   `json:"short_sha"`
+			Message   string   `json:"message"`
+			Files     []string `json:"files"`
+			Remaining []string `json:"remaining"`
+		}
+		if err := json.Unmarshal(raw, &cr); err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"ok":         true,
+			"branch":     cr.Branch,
+			"commit":     cr.ShortSHA,
+			"commit_sha": cr.CommitSHA,
+			"message":    cr.Message,
+			"files":      cr.Files,
+		}
+		if len(cr.Remaining) > 0 {
+			out["remaining"] = cr.Remaining
+		}
+		return out, nil
+
+	default: // git_merge, git_resume
+		var mr struct {
+			Status         string          `json:"status"`
+			WorktreePath   string          `json:"worktree_path"`
+			Branch         string          `json:"branch"`
+			ParentBranch   string          `json:"parent_branch"`
+			CommitSHA      string          `json:"commit_sha"`
+			ShortSHA       string          `json:"short_sha"`
+			Files          []string        `json:"files"`
+			Pushed         bool            `json:"pushed"`
+			AheadOfYou     []string        `json:"ahead_of_you"`
+			Conflict       json.RawMessage `json:"conflict"`
+			Verify         *struct {
+				Status  string `json:"status"`
+				Passed  bool   `json:"passed"`
+				Summary string `json:"summary"`
+				Excerpt string `json:"excerpt"`
+			} `json:"verify"`
+			Teardown *struct {
+				WorktreeRemoved bool `json:"worktree_removed"`
+				BranchDeleted   bool `json:"branch_deleted"`
+			} `json:"teardown"`
+			CleanupWarning string `json:"cleanup_warning"`
+		}
+		if err := json.Unmarshal(raw, &mr); err != nil {
+			return nil, err
+		}
+		switch mr.Status {
+		case "merged":
+			out := map[string]any{
+				"ok":               true,
+				"status":           "merged",
+				"branch":           mr.Branch,
+				"parent_branch":    mr.ParentBranch,
+				"commit":           mr.ShortSHA,
+				"commit_sha":       mr.CommitSHA,
+				"pushed":           mr.Pushed,
+				"files":            mr.Files,
+				"worktree_removed": mr.Teardown != nil && mr.Teardown.WorktreeRemoved,
+				"branch_deleted":   mr.Teardown != nil && mr.Teardown.BranchDeleted,
+			}
+			if mr.Verify != nil && mr.Verify.Summary != "" {
+				out["verify_summary"] = mr.Verify.Summary
+			}
+			if mr.CleanupWarning != "" {
+				out["cleanup_warning"] = mr.CleanupWarning
+			}
+			return out, nil
+		case "queued":
+			_, canWake := s.callerDelivery(ctx, agent)
+			note := `Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: "read"} or call git_merge again later.`
+			if canWake {
+				note = "Do not merge yet. You will get a message when it is your turn; end your turn or do other work meanwhile."
+			}
+			return map[string]any{
+				"ok":            true,
+				"status":        "queued",
+				"parent_branch": mr.ParentBranch,
+				"ahead_of_you":  mr.AheadOfYou,
+				"note":          note,
+			}, nil
+		case "conflict":
+			return map[string]any{
+				"ok":            false,
+				"status":        "conflict",
+				"branch":        mr.Branch,
+				"parent_branch": mr.ParentBranch,
+				"worktree_path": mr.WorktreePath,
+				"conflict":      mr.Conflict,
+				"note":          `Resolve the conflicts in the worktree, then call ptm_team {action: "git_resume", agent, task} (or gave_up: true to abort).`,
+			}, nil
+		case "verify_failed":
+			return map[string]any{
+				"ok":            false,
+				"status":        "verify_failed",
+				"branch":        mr.Branch,
+				"parent_branch": mr.ParentBranch,
+				"commit":        mr.ShortSHA,
+				"verify":        mr.Verify,
+				"note":          `Fix the failing checks, commit with ptm_team {action: "git_commit"}, and call git_merge again.`,
+			}, nil
+		case "aborted":
+			return map[string]any{
+				"ok":            true,
+				"status":        "aborted",
+				"branch":        mr.Branch,
+				"parent_branch": mr.ParentBranch,
+			}, nil
+		default:
+			var fallback map[string]any
+			if err := json.Unmarshal(raw, &fallback); err == nil {
+				return fallback, nil
+			}
+			return map[string]any{"ok": true, "status": mr.Status}, nil
+		}
+	}
 }

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -455,4 +456,170 @@ func TestRateLimitedAgentSurfacesInStatusNextAndSend(t *testing.T) {
 	if sendResp2["recipient_can_wake"] != true || sendResp2["recipient_wake_note"] != nil {
 		t.Fatalf("expected can_wake=true after resume_at passed: %+v", sendResp2)
 	}
+}
+
+func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	tk := addTask(t, srv, map[string]any{"title": "Implement feature X"})
+
+	// Hookless agent or nil RunLinkCommand gets a clear error with manual fallback hint.
+	hookless := join(t, srv)
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": hookless}, model.ErrCodeConflict)
+
+	// Disconnected ptm_next/ptm_start uses full manual git_flow guidance.
+	var manualNext struct {
+		Team struct {
+			GitFlow string `json:"git_flow"`
+		} `json:"team"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &manualNext)
+
+	// Hooked agent on connected machine "mac" with RunLinkCommand wired.
+	ag, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th-git", Provider: "claude", Machine: "mac", Worktree: "/repo", Thread: "th-git",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": tk.Key, "agent": ag.Name, "brief": true}, nil)
+
+	var seenCmds []model.LinkCommand
+	var nextReply model.LinkCommandResult
+	srv.opts.LinkState = func() (bool, bool) { return true, false }
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+	srv.opts.RunLinkCommand = func(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		if machine != "mac" {
+			t.Fatalf("machine = %q, want mac", machine)
+		}
+		seenCmds = append(seenCmds, cmd)
+		return nextReply, nil
+	}
+
+	// Connected ptm_next and ptm_start shrink git_flow substantially.
+	var linkedNext struct {
+		Team struct {
+			GitFlow string `json:"git_flow"`
+		} `json:"team"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB", "agent": ag.Name}, &linkedNext)
+	if len(linkedNext.Team.GitFlow) >= len(manualNext.Team.GitFlow)/2 || !strings.Contains(linkedNext.Team.GitFlow, "git_branch") {
+		t.Fatalf("expected slimmed linked git_flow (< %d bytes), got %d: %q", len(manualNext.Team.GitFlow)/2, len(linkedNext.Team.GitFlow), linkedNext.Team.GitFlow)
+	}
+	tk2 := addTask(t, srv, map[string]any{"title": "Second task"})
+	var startMap map[string]any
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": tk2.Key, "agent": hookless}, &startMap)
+	if gf, _ := startMap["git_flow"].(string); gf != linkedNext.Team.GitFlow {
+		t.Fatalf("ptm_start git_flow = %q, want %q", gf, linkedNext.Team.GitFlow)
+	}
+	// Release tk2 so ag holds only tk (single claimed task auto-resolution).
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"task": tk2.Key, "action": "release", "reason": "not now", "agent": hookless}, nil)
+
+	// 1. git_branch auto-resolves single claimed task and returns compact reply.
+	nextReply = model.LinkCommandResult{
+		OK: true,
+		Result: json.RawMessage(`{
+			"main_root":"/repo","worktree_path":"/repo/.ptm-worktrees/fb-1",
+			"branch":"fb-1","parent_branch":"release/v1","base_commit":"abc1234",
+			"reused_worktree":true
+		}`),
+	}
+	var branchResp map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "git_branch", "agent": ag.Name, "parent_branch": "release/v1",
+	}, &branchResp)
+	if branchResp["branch"] != "fb-1" || branchResp["parent_branch"] != "release/v1" || branchResp["reused_worktree"] != true {
+		t.Fatalf("git_branch resp = %+v", branchResp)
+	}
+	var sentBranch model.GitBranchPayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentBranch)
+	if sentBranch.TaskKey != tk.Key || sentBranch.ParentBranch != "release/v1" || sentBranch.RepoDir != "/repo" {
+		t.Fatalf("sent git.branch payload = %+v", sentBranch)
+	}
+
+	// 2. git_commit forwards task title/key and returns compact commit fields.
+	nextReply = model.LinkCommandResult{
+		OK: true,
+		Result: json.RawMessage(`{
+			"branch":"fb-1","commit_sha":"deadbeefcafebabe","short_sha":"deadbee",
+			"message":"FB-1: Implement feature X","files":["a.go"],"remaining":["b.txt"]
+		}`),
+	}
+	var commitResp map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{
+		"action": "git_commit", "agent": ag.Name, "files": []string{"a.go"},
+	}, &commitResp)
+	if commitResp["commit"] != "deadbee" || commitResp["commit_sha"] != "deadbeefcafebabe" {
+		t.Fatalf("git_commit resp = %+v", commitResp)
+	}
+	var sentCommit model.GitCommitPayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentCommit)
+	if sentCommit.TaskKey != tk.Key || sentCommit.TaskTitle != tk.Title {
+		t.Fatalf("sent git.commit payload = %+v", sentCommit)
+	}
+
+	// 3. git_merge handles queued, verify_failed, conflict, merged, and error mapping.
+	nextReply = model.LinkCommandResult{
+		OK:     true,
+		Result: json.RawMessage(`{"status":"queued","parent_branch":"release/v1","ahead_of_you":["cedar"]}`),
+	}
+	var mergeResp map[string]any
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, &mergeResp)
+	if mergeResp["status"] != "queued" || !strings.Contains(mergeResp["note"].(string), "when it is your turn") {
+		t.Fatalf("queued merge resp = %+v", mergeResp)
+	}
+
+	nextReply = model.LinkCommandResult{
+		OK:     true,
+		Result: json.RawMessage(`{"status":"verify_failed","branch":"fb-1","parent_branch":"release/v1","short_sha":"deadbee","verify":{"status":"failed","passed":false,"failed_cmd":"go test","excerpt":"FAIL"}}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, &mergeResp)
+	if mergeResp["ok"] != false || mergeResp["status"] != "verify_failed" || mergeResp["verify"] == nil {
+		t.Fatalf("verify_failed merge resp = %+v", mergeResp)
+	}
+
+	nextReply = model.LinkCommandResult{
+		OK:     true,
+		Result: json.RawMessage(`{"status":"conflict","branch":"fb-1","parent_branch":"release/v1","worktree_path":"/repo/.ptm-worktrees/fb-1","conflict":{"summary":"1 conflict"}}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, &mergeResp)
+	if mergeResp["ok"] != false || mergeResp["status"] != "conflict" || mergeResp["conflict"] == nil {
+		t.Fatalf("conflict merge resp = %+v", mergeResp)
+	}
+
+	// 4. git_resume supports both normal resume -> merged and gave_up: true -> aborted.
+	nextReply = model.LinkCommandResult{
+		OK: true,
+		Result: json.RawMessage(`{
+			"status":"merged","branch":"fb-1","parent_branch":"release/v1",
+			"commit_sha":"11223344","short_sha":"1122334","pushed":true,"files":["a.go"],
+			"verify":{"status":"passed","passed":true,"summary":"1/1 passed"},
+			"teardown":{"worktree_removed":true,"branch_deleted":true}
+		}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_resume", "agent": ag.Name}, &mergeResp)
+	if mergeResp["ok"] != true || mergeResp["status"] != "merged" || mergeResp["worktree_removed"] != true || mergeResp["verify_summary"] != "1/1 passed" {
+		t.Fatalf("resumed merged resp = %+v", mergeResp)
+	}
+
+	nextReply = model.LinkCommandResult{
+		OK:     true,
+		Result: json.RawMessage(`{"status":"aborted","branch":"fb-1","parent_branch":"release/v1"}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_resume", "agent": ag.Name, "gave_up": true}, &mergeResp)
+	if mergeResp["ok"] != true || mergeResp["status"] != "aborted" {
+		t.Fatalf("aborted resp = %+v", mergeResp)
+	}
+	var sentResume model.GitResumePayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentResume)
+	if !sentResume.Abort {
+		t.Fatalf("expected Abort=true on gave_up, got %+v", sentResume)
+	}
+
+	// Command failure maps error codes cleanly.
+	nextReply = model.LinkCommandResult{OK: false, ErrorCode: "SECRET_DETECTED", Error: "potential secret", Hint: "remove it"}
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_commit", "agent": ag.Name}, model.ErrCodeConflict)
+
+	// Offline machine returns clear error.
+	srv.opts.MachineLinked = func(string) bool { return false }
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, model.ErrCodeConflict)
 }

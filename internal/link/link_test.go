@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -1271,5 +1272,146 @@ func TestRemoteLinkCommandGitLifecycle(t *testing.T) {
 	}
 	if sr := <-slowDone; !sr.OK {
 		t.Fatalf("slow command failed: %+v", sr)
+	}
+}
+
+func TestMCPRemoteProgrammaticGitE2E(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=MCP E2E",
+			"GIT_AUTHOR_EMAIL=mcpe2e@example.com",
+			"GIT_COMMITTER_NAME=MCP E2E",
+			"GIT_COMMITTER_EMAIL=mcpe2e@example.com",
+		)
+		var out, stderr bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("git %s: %v\nstderr: %s", strings.Join(args, " "), err, stderr.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	w := newWorld(t)
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t.TempDir(), "init", "--bare", bareDir)
+	runGit(w.repo, "init", "-b", "main")
+	runGit(w.repo, "config", "user.name", "MCP E2E")
+	runGit(w.repo, "config", "user.email", "mcpe2e@example.com")
+	if err := os.WriteFile(filepath.Join(w.repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(w.repo, "add", "README.md")
+	runGit(w.repo, "commit", "-m", "init")
+	runGit(w.repo, "remote", "add", "origin", bareDir)
+	runGit(w.repo, "push", "-u", "origin", "main")
+	runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	runGit(w.repo, "fetch", "origin")
+
+	ctx := context.Background()
+	tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{
+		ProjectKey:      "TM",
+		Title:           "MCP programmatic git",
+		FileRefs:        []string{"e2e.txt"},
+		VerifyCmds:      []string{"test -f e2e.txt"},
+		FileScopePolicy: model.FileScopeStrict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	if _, err := w.st.StartTask(ctx, "TM", tk.Key, false, model.OwnerAgent, a); err != nil {
+		t.Fatal(err)
+	}
+
+	mcpURL := strings.TrimSuffix(w.d.Client.Server, "/")
+	callMCP := func(tool string, args any) map[string]any {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tool, "arguments": args},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, mcpURL, bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+w.d.Client.Token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var rpc struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rpc); err != nil {
+			t.Fatal(err)
+		}
+		if rpc.Result.IsError || len(rpc.Result.Content) == 0 {
+			t.Fatalf("%s error: %+v", tool, rpc.Result)
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &out); err != nil {
+			t.Fatalf("%s decode %q: %v", tool, rpc.Result.Content[0].Text, err)
+		}
+		return out
+	}
+
+	// ptm_next advertises slimmed programmatic git_flow advice while ptm-link is connected.
+	nextRes := callMCP("ptm_next", map[string]any{"project": "TM", "agent": a})
+	teamMap, _ := nextRes["team"].(map[string]any)
+	if gf, _ := teamMap["git_flow"].(string); !strings.Contains(gf, "git_branch") || !strings.Contains(gf, "git_merge") {
+		t.Fatalf("expected slim programmatic git_flow in ptm_next, got %q", gf)
+	}
+
+	// 1. git_branch over POST /mcp.
+	br := callMCP("ptm_team", map[string]any{"action": "git_branch", "agent": a, "task": tk.Key})
+	wtPath, _ := br["worktree_path"].(string)
+	if br["ok"] != true || wtPath == "" || br["parent_branch"] != "main" {
+		t.Fatalf("git_branch over MCP = %+v", br)
+	}
+
+	// 2. Edit file and git_commit over POST /mcp.
+	if err := os.WriteFile(filepath.Join(wtPath, "e2e.txt"), []byte("from mcp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cm := callMCP("ptm_team", map[string]any{
+		"action": "git_commit", "agent": a, "task": tk.Key, "files": []string{"e2e.txt"},
+	})
+	if cm["ok"] != true || cm["commit_sha"] == "" {
+		t.Fatalf("git_commit over MCP = %+v", cm)
+	}
+
+	// 3. git_merge over POST /mcp verifies, pushes non-force, fast-forwards main, and cleans up.
+	mg := callMCP("ptm_team", map[string]any{"action": "git_merge", "agent": a, "task": tk.Key})
+	if mg["ok"] != true || mg["status"] != "merged" || mg["pushed"] != true || mg["worktree_removed"] != true {
+		t.Fatalf("git_merge over MCP = %+v", mg)
+	}
+	if got := runGit(bareDir, "rev-parse", "refs/heads/main"); got != mg["commit_sha"] {
+		t.Fatalf("remote main = %s, want %v", got, mg["commit_sha"])
+	}
+	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree %s removed, stat err=%v", wtPath, err)
 	}
 }

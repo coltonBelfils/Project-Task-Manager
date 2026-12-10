@@ -353,6 +353,18 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	addr := opts.ClientAddr
 	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }
 	opts.MachineLinked = func(machine string) bool { return a.machineLinked(user.ID, machine) }
+	rc := http.NewResponseController(w)
+	opts.RunLinkCommand = func(callCtx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		timeoutSec := cmd.TimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = defaultLinkCommandTimeoutSec(cmd.Kind)
+		}
+		if timeoutSec > maxLinkCmdTimeoutSec {
+			timeoutSec = maxLinkCmdTimeoutSec
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec+30) * time.Second))
+		return a.RunLinkCommand(callCtx, user.ID, machine, cmd)
+	}
 	opts.LinkInstall = a.installCommand(r)
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})

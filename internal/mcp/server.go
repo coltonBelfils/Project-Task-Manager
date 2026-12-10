@@ -63,6 +63,9 @@ type Options struct {
 	LinkState func() (connected, outdated bool)
 	// MachineLinked reports whether ptm-link holds an open stream from the named machine. nil: unknown.
 	MachineLinked func(machine string) bool
+	// RunLinkCommand sends a command to the named connected ptm-link machine and waits for
+	// its result. nil: programmatic ptm-link commands are unavailable.
+	RunLinkCommand func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error)
 	// LinkInstall is the command that installs ptm-link from this server. When set, ptm_next
 	// tells agents on a computer that has never run ptm-link how to get it (see addLinkNotice).
 	LinkInstall string

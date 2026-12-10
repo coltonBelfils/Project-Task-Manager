@@ -59,7 +59,12 @@ func BandCandidates(profiles []model.ModelProfile, band int, available func(pool
 	return out
 }
 
-// NeedsApproval reports whether a run at band needs the user's approval under settings.
-func NeedsApproval(settings model.DispatchSettings, band int) bool {
-	return band >= settings.ApproveFromBand
+// NeedsApproval reports whether a run of a model at this expense tier needs the user's
+// approval under settings. An unknown (nil) tier asks, unless the line is set to never.
+func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
+	line := settings.ApproveFromExpense
+	if line == 0 {
+		line = model.DefaultApproveFromExpense
+	}
+	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
 }

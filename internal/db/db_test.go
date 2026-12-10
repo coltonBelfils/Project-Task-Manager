@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 19 {
-		t.Fatalf("expected 19 migrations applied, got %d", count)
+	if count != 20 {
+		t.Fatalf("expected 20 migrations applied, got %d", count)
 	}
 }
 
@@ -1086,7 +1086,7 @@ func TestMigration017ModelLadder(t *testing.T) {
 		}
 	}
 	var approve, consult int
-	if err := conn.QueryRow(`SELECT approve_from_band, consult_band FROM dispatch_settings WHERE project_id = 1`).Scan(&approve, &consult); err != nil || approve != 7 || consult != 6 {
+	if err := conn.QueryRow(`SELECT approve_from_expense, consult_band FROM dispatch_settings WHERE project_id = 1`).Scan(&approve, &consult); err != nil || approve != 5 || consult != 6 {
 		t.Fatalf("settings %d %d %v", approve, consult, err)
 	}
 
@@ -1104,13 +1104,73 @@ func TestMigration017ModelLadder(t *testing.T) {
 		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, created_at, updated_at) VALUES (1, 10, 'x', 'y', '` + now + `', '` + now + `')`,
 		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 1, 'x', 'y', 'turbo', '` + now + `', '` + now + `')`,
 		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, band, created_at, updated_at) VALUES (1, 1, 1, 10, '` + now + `', '` + now + `')`,
-		`UPDATE dispatch_settings SET approve_from_band = 0`,
+		`UPDATE dispatch_settings SET approve_from_expense = 0`,
 		`UPDATE dispatch_settings SET consult_band = 10`,
 	}
 	for _, q := range bad {
 		if _, err := conn.Exec(q); err == nil {
 			t.Fatalf("expected constraint failure: %s", q)
 		}
+	}
+}
+
+// TestMigration020ExpenseTier upgrades a v19 database: seeded profiles get the tier of their
+// model and effort, the user's own stay unknown (PTM-334).
+func TestMigration020ExpenseTier(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	upgPath := filepath.Join(t.TempDir(), "upgrade20.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 19); err != nil {
+		t.Fatalf("migrateTo(19): %v", err)
+	}
+	// The spec's expense ladder, by the tier each seeded model/effort lands in.
+	tiers := map[int]string{
+		1: "claude-haiku-5-5/low claude-haiku-5-5/medium claude-haiku-5-5/high claude-haiku-5-5/xhigh",
+		2: "gemini-4-hydrogen/low gemini-4-hydrogen/medium claude-sonnet-5-5/low gemini-4-neon/low",
+		3: "gemini-4-hydrogen/high claude-sonnet-5-5/medium claude-sonnet-5-5/high claude-opus-5-5/low gemini-4-neon/medium gemini-4-carbon/low",
+		4: "gemini-4-hydrogen/xhigh claude-sonnet-5-5/xhigh claude-opus-5-5/medium gemini-4-neon/high gemini-4-carbon/medium",
+		5: "claude-opus-5-5/high claude-opus-5-5/xhigh gemini-4-neon/xhigh gemini-4-carbon/high",
+	}
+	insert := `INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, source, created_at, updated_at) VALUES (1, 4, ?, ?, ?, ?, ?, ?)`
+	for _, list := range tiers {
+		for _, slot := range strings.Fields(list) {
+			slug, effort, _ := strings.Cut(slot, "/")
+			if _, err := rawConn.Exec(insert, "claude", slug, effort, "default", now, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := rawConn.Exec(insert, "mine", "claude-opus-5-5", "high", "user", now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 20): %v", err)
+	}
+	defer conn.Close()
+	for want, list := range tiers {
+		for _, slot := range strings.Fields(list) {
+			slug, effort, _ := strings.Cut(slot, "/")
+			var got sql.NullInt64
+			if err := conn.QueryRow(`SELECT expense_tier FROM model_profiles WHERE source = 'default' AND model_slug = ? AND effort = ?`,
+				slug, effort).Scan(&got); err != nil || got.Int64 != int64(want) {
+				t.Errorf("%s: tier %v %v, want %d", slot, got, err, want)
+			}
+		}
+	}
+	var mine sql.NullInt64
+	if err := conn.QueryRow(`SELECT expense_tier FROM model_profiles WHERE source = 'user'`).Scan(&mine); err != nil || mine.Valid {
+		t.Fatalf("user profile tier %v %v", mine, err)
 	}
 }
 

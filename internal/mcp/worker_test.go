@@ -127,7 +127,7 @@ func TestWorkerFinish(t *testing.T) {
 		w := workerFor(t, full, task.Key, "cedar")
 		rawTool(t, w, "ptm_task", map[string]any{})
 		if dispatched {
-			if _, err := full.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: task.Key, AgentName: "cedar"}); err != nil {
+			if _, err := full.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: task.Key, AgentName: "cedar", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -49,7 +49,7 @@ type RouteInput struct {
 	// Exclude drops candidates, for failover and lateral moves (PTM-318).
 	Exclude []Exclusion
 	// Approval reports whether a candidate needs the user's approval. nil uses
-	// NeedsApproval(Settings, band); PTM-327 swaps in an expense-based check.
+	// NeedsApproval(Settings, the profile's expense tier).
 	Approval func(band int, c Candidate) bool
 }
 
@@ -216,11 +216,9 @@ func (in RouteInput) finish(plan *Plan) Plan {
 	}
 	approve := in.Approval
 	if approve == nil {
-		s := in.Settings
-		if s.ApproveFromBand == 0 {
-			s.ApproveFromBand = model.DefaultApproveFromBand
+		approve = func(band int, c Candidate) bool {
+			return band > model.BandScript && NeedsApproval(in.Settings, c.Profile.ExpenseTier)
 		}
-		approve = func(band int, _ Candidate) bool { return band > model.BandScript && NeedsApproval(s, band) }
 	}
 	for i := range plan.Candidates {
 		plan.Candidates[i].NeedsApproval = approve(plan.Band, plan.Candidates[i])

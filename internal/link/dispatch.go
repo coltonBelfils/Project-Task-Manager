@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
+	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
@@ -80,6 +81,33 @@ func (d *Daemon) initRunnersLocked() {
 	if d.runners[runner.AdapterScript] == nil {
 		d.runners[runner.AdapterScript] = runner.NewScriptRunner()
 	}
+	if d.runners[runner.AdapterOpenAICompat] == nil {
+		d.runners[runner.AdapterOpenAICompat] = newOpenAICompatRunner()
+	}
+}
+
+// newOpenAICompatRunner calls the free and near-free OpenAI-compatible providers in
+// providerkeys.Presets with keys from this machine's environment or providers.env, read at
+// each launch so a key added later needs no restart. The model's run_command gets the same
+// risk guard as script.run, without the R3 approval escape: a model never runs a
+// destructive or deploy command.
+func newOpenAICompatRunner() *runner.OpenAICompatRunner {
+	providers := map[string]runner.OpenAIProvider{}
+	for name, p := range providerkeys.Presets {
+		op := runner.OpenAIProvider{Provider: p.Provider, BaseURL: p.BaseURL, KeyEnv: p.KeyEnv}
+		if name == "openrouter" {
+			// OpenRouter attributes requests by app title; no referer, so nothing names the user.
+			op.Headers = map[string]string{"X-Title": "ptm"}
+		}
+		providers[name] = op
+	}
+	r := runner.NewOpenAICompatRunner(providers)
+	r.LookupKey = func(env string) (string, bool) {
+		keys, _ := providerkeys.Load() // an unreadable or unsafe file still leaves the environment
+		return keys.Get(env)
+	}
+	r.CommandGuard = func(argv []string) error { return guardRisk(argv, "", false) }
+	return r
 }
 
 func (d *Daemon) allRunners() []runner.Runner {

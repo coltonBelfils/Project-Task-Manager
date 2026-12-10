@@ -127,7 +127,8 @@ func RateLimitBlocksWake(a model.Agent, now time.Time) bool {
 	return now.Before(t)
 }
 
-// statusSecretPatterns match credentials. Kept in step with runner.secretPatterns and
+// statusSecretPatterns match credentials (API keys, GitHub, Slack and AWS key ids, bearer
+// tokens). Kept in step with runner.secretPatterns and
 // link.hookSecretPatterns. sk- also covers OpenRouter's sk-or- keys.
 var statusSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
@@ -136,6 +137,9 @@ var statusSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
 	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
 	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{22,}`),
+	regexp.MustCompile(`xox[abeprs]-[0-9A-Za-z-]{10,}`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 }
 

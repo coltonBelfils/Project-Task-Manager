@@ -45,7 +45,8 @@ func TestTokenBudget(t *testing.T) {
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1150)
 	check("SKILL.md", len(docs.SkillMD), 1050)
-	check("ptm_guide core", len(docs.GuideCore()), 5600)
+	// PTM-247 raised core 5600→6150 for "Scale the ceremony to the task" (proportional ceremony + principles).
+	check("ptm_guide core", len(docs.GuideCore()), 6150)
 	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
 	if rpcErr != nil {
 		t.Fatal(rpcErr)

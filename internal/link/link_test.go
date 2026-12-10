@@ -178,6 +178,20 @@ func (w *world) send(from, to, body string, reply bool) {
 	}
 }
 
+// hold gives the agent a task, so the end of its turn leaves it on the team (idle) rather
+// than ending it.
+func (w *world) hold(agent string) {
+	w.t.Helper()
+	ctx := context.Background()
+	tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Held by " + agent})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.st.StartTask(store.WithAgent(ctx, agent), "TM", tk.Key, false, model.OwnerAgent, agent); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
 func (w *world) waiting() string {
 	w.d.mu.Lock()
 	defer w.d.mu.Unlock()
@@ -202,6 +216,9 @@ func TestMessagesReachBusyStoppingAndIdleAgents(t *testing.T) {
 	if got := w.agy("two", "PreInvocation", ""); !strings.Contains(got, "injectSteps") || !strings.Contains(got, b) {
 		t.Fatalf("antigravity intro: %s", got)
 	}
+
+	w.hold(a)
+	w.hold(b)
 
 	// Busy: at the end of the current step, once, and never inside a subagent.
 	w.send(b, a, "while busy", false)
@@ -470,6 +487,8 @@ func TestWakeErrorReportedAndCleared(t *testing.T) {
 	w.claude("one", "SessionStart", "")
 	w.agy("two", "PreInvocation", "")
 	a, b := w.name("one"), w.name("two")
+	w.hold(a)
+	w.hold(b)
 
 	w.t3.set(model.AgentIdle, nil)
 	w.agy("two", "Stop", "")
@@ -1416,5 +1435,36 @@ func TestMCPRemoteProgrammaticGitE2E(t *testing.T) {
 	}
 	if _, err := os.Stat(wtPath); !os.IsNotExist(err) {
 		t.Fatalf("expected worktree %s removed, stat err=%v", wtPath, err)
+	}
+}
+
+func TestSessionWithoutWorkGoesDormantAndRejoins(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+
+	// Its turn ends with nothing held: it leaves the team, and ptm-link forgets the name.
+	w.claude("one", "Stop", "")
+	w.until("it has left", func() bool {
+		_, err := w.st.GetAgent(context.Background(), a)
+		return err != nil
+	})
+	w.until("ptm-link forgot its name", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:one"]
+		return s != nil && s.name == ""
+	})
+
+	// The next prompt brings it back as the same agent, without telling it its name again.
+	got := w.claude("one", "UserPromptSubmit", "")
+	if b := w.name("one"); b != a {
+		t.Fatalf("came back as %q, want %q", b, a)
+	}
+	if strings.Contains(got, "You are agent") {
+		t.Fatalf("re-introduced under the same name: %s", got)
+	}
+	if ag, err := w.st.GetAgent(context.Background(), a); err != nil || ag.State != model.AgentBusy {
+		t.Fatalf("after rejoin: %+v err=%v", ag, err)
 	}
 }

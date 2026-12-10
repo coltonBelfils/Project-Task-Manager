@@ -78,7 +78,8 @@ type session struct {
 	key, provider, project string
 	model, reportedModel   string
 	target                 Target
-	name                   string // "" until the server has registered it
+	name                   string // "" until the server has registered it, and after it went dormant
+	prevName               string // the name it had before it went dormant
 	root                   string
 	repo                   string // the main checkout of root's repository
 	state                  string
@@ -262,9 +263,18 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				d.report(ctx, ev)
 			}
 		}
-		// An agent the server no longer knows joins again at its next hook.
+		// An agent the server no longer knows (it finished its work, or left) joins again at its
+		// next hook. An idle one went dormant at the end of its turn; a busy one may only be
+		// waiting for its join to show up, so it gets a minute.
 		for k, s := range d.sessions {
-			if s.name != "" && time.Since(s.active) > time.Minute && !slices.ContainsFunc(l.Agents, func(a model.Agent) bool { return a.SessionKey == k }) {
+			if slices.ContainsFunc(l.Agents, func(a model.Agent) bool { return a.SessionKey == k }) {
+				continue
+			}
+			idle := s.state != model.AgentBusy && time.Since(s.reported) > 10*time.Second
+			switch {
+			case s.name != "" && s.joining == nil && (idle || time.Since(s.active) > time.Minute):
+				s.dormantLocked()
+			case s.name == "" && s.joining == nil && time.Since(s.active) > 24*time.Hour:
 				delete(d.sessions, k)
 			}
 		}
@@ -284,6 +294,15 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			d.dispatchCommandLocked(ctx, *l.Command)
 		}
 	}
+}
+
+// dormantLocked forgets the session's agent after the server ended it: its next hook joins
+// again, as the same agent if its name is still free.
+func (s *session) dormantLocked() {
+	if s.name != "" {
+		s.prevName = s.name
+	}
+	s.name, s.inbox, s.synced = "", nil, true
 }
 
 func (s *session) dropRead(pos int64) {
@@ -359,7 +378,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if req.Event != evFail && name != "" && (modelChanged != "" || telDelta != nil) {
 		d.report(ctx, model.TeamEvent{Agent: name, Model: modelChanged, Telemetry: telDelta, Quiet: true})
 	}
-	if req.Event == evStart && !joined && joining != nil {
+	if (req.Event == evStart || req.Event == evPrompt) && !joined && joining != nil {
 		select {
 		case <-joining:
 		case <-time.After(1800 * time.Millisecond):
@@ -545,7 +564,10 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 		d.Logf("join %s as %s: %v", in.Project, s.key, err)
 	default:
 		s.project = a.ProjectKey
-		s.name, s.reported = a.Name, time.Now()
+		if s.prevName != "" && s.prevName != a.Name {
+			s.intro = true // it came back under another name
+		}
+		s.name, s.prevName, s.reported = a.Name, "", time.Now()
 		s.dispatch = a.Dispatch
 		if a.Model != "" {
 			s.reportedModel = a.Model
@@ -710,12 +732,17 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 func (d *Daemon) report(ctx context.Context, ev model.TeamEvent) {
 	go func() {
 		for try := range 3 {
-			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &model.Agent{})
+			var a model.Agent
+			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &a)
 			if err == nil {
-				if ev.State != "" {
+				if ev.State != "" || a.Dormant {
 					d.mu.Lock()
 					for _, s := range d.sessions {
-						if s.name == ev.Agent && s.state == ev.State {
+						switch {
+						case s.name != ev.Agent:
+						case a.Dormant && s.state == ev.State:
+							s.dormantLocked() // its turn ended with no work left: it left the team
+						case s.state == ev.State:
 							s.synced = true
 						}
 					}

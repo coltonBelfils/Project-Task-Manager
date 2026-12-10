@@ -79,6 +79,9 @@ type Agent struct {
 	Tasks        []AgentTask    `json:"tasks,omitempty"`
 	Files        []AgentFile    `json:"files,omitempty"`
 	Dispatch     *AgentDispatch `json:"dispatch,omitempty"`
+	// Dormant is set on the reply to a report that ended the agent: its turn ended and it held
+	// no work, so it left the team. Its session joins again at its next prompt.
+	Dormant bool `json:"dormant,omitempty"`
 }
 
 // TeamMessage is one chat message or ptm event.

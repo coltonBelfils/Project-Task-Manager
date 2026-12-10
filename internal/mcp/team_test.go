@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func join(t *testing.T, srv *Server) string {
@@ -325,6 +326,14 @@ func TestTeamStatusAndSendWakeDiagnostics(t *testing.T) {
 		Project: "FB", SessionKey: "t3:th2", Provider: "claude", Machine: "mac", Thread: "th2",
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	// It holds a task, so the end of its turn leaves it idle on the team rather than ending it.
+	held, err := srv.store.CreateTask(context.Background(), store.CreateTaskInput{ProjectKey: "FB", Title: "Held"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.StartTask(store.WithAgent(context.Background(), wakeable.Name), "FB", held.Key, false, model.OwnerAgent, wakeable.Name); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srv.store.ReportAgent(context.Background(), model.TeamEvent{Agent: wakeable.Name, State: model.AgentIdle}); err != nil {

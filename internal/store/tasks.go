@@ -1563,6 +1563,8 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 				return err
 			}
 		}
+		// Expense tiers follow observed cost once there is new evidence (PTM-332).
+		maybeRecalibrateExpenseTiersTx(ctx, tx)
 
 		completedIDs := append([]int64{t.ID}, completedDescIDs...)
 		direct := completedIDs

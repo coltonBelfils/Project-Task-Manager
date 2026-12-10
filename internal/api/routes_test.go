@@ -83,6 +83,9 @@ func TestEveryRoute(t *testing.T) {
 		{"PUT /api/v1/model-prices", "", `{"model":"m","input":1}`, 200},
 		{"GET /api/v1/model-prices", "", "", 200},
 		{"DELETE /api/v1/model-prices", "/api/v1/model-prices?model=m", "", 200},
+		{"POST /api/v1/expense-tier-changes/recalibrate", "", "", 200},
+		{"GET /api/v1/expense-tier-changes", "/api/v1/expense-tier-changes?status=pending", "", 200},
+		{"POST /api/v1/expense-tier-changes/{id}/decision", "/api/v1/expense-tier-changes/999/decision", `{"approve":true}`, 404},
 
 		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/RT/team", "", 200},
 		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/NONE/team", "", 404},

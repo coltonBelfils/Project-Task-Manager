@@ -247,7 +247,7 @@ func (s *Store) MergeProject(ctx context.Context, srcKey, destKey string, actorR
 		}
 		n, _ := res.RowsAffected()
 		out.NotesMoved = int(n)
-		return nil
+		return mergeTasklessUsageTx(ctx, tx, src.ID, dest.ID)
 	})
 	if err != nil {
 		return model.RekeyResult{}, err
@@ -299,8 +299,11 @@ func rehomeTasksTx(ctx context.Context, tx *Tx, ids []int64, dest model.Project,
 		if _, err := tx.ExecContext(ctx, `UPDATE activity_log SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
 			return out, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE task_attempts SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
-			return out, err
+		// Telemetry, usage and dispatch runs follow their task (PTM-340).
+		for _, table := range []string{"task_attempts", "model_usage", "dispatch_runs"} {
+			if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
+				return out, err
+			}
 		}
 		if err := logActivityTx(ctx, tx, dest.ID, &t.ID, roleStr, nameStr, "task_moved_project", map[string]any{"from": t.Key, "key": key}); err != nil {
 			return out, err
@@ -396,4 +399,25 @@ func rewriteKeyMentionsTx(ctx context.Context, tx *Tx, keys map[string]string) (
 		}
 	}
 	return total, nil
+}
+
+// mergeTasklessUsageTx moves model_usage rows that belong to no task from src to dest. A row
+// whose slot (agent, day, provider, model, effort) dest already has is added into that row, so
+// each slot stays a single row and recordUsageTx never adds a delta to two rows.
+func mergeTasklessUsageTx(ctx context.Context, tx *Tx, srcID, destID int64) error {
+	const match = `d.project_id = ? AND d.task_id IS NULL AND d.agent_name = s.agent_name AND d.day = s.day
+		AND d.provider = s.provider AND d.model = s.model AND d.effort = s.effort`
+	if _, err := tx.ExecContext(ctx, `UPDATE model_usage AS d SET
+			input_tokens = d.input_tokens + s.input_tokens, output_tokens = d.output_tokens + s.output_tokens,
+			cached_tokens = d.cached_tokens + s.cached_tokens, cache_write_tokens = d.cache_write_tokens + s.cache_write_tokens,
+			requests = d.requests + s.requests, updated_at = MAX(d.updated_at, s.updated_at)
+		FROM model_usage AS s WHERE s.project_id = ? AND s.task_id IS NULL AND `+match, srcID, destID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM model_usage AS s WHERE s.project_id = ? AND s.task_id IS NULL
+		AND EXISTS (SELECT 1 FROM model_usage AS d WHERE `+match+`)`, srcID, destID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE model_usage SET project_id = ? WHERE project_id = ? AND task_id IS NULL`, destID, srcID)
+	return err
 }

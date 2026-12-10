@@ -32,6 +32,8 @@ type TaskAttempt struct {
 	InputTokens      int64      `json:"input_tokens,omitempty"`
 	OutputTokens     int64      `json:"output_tokens,omitempty"`
 	CachedTokens     int64      `json:"cached_tokens,omitempty"`
+	CacheWriteTokens int64      `json:"cache_write_tokens,omitempty"`
+	Effort           string     `json:"effort,omitempty"`
 	VerifyAttempts   int        `json:"verify_attempts,omitempty"`
 	VerifyPassed     *bool      `json:"verify_passed,omitempty"`
 	Escalated        bool       `json:"escalated,omitempty"`
@@ -81,6 +83,7 @@ type TaskTelemetrySummary struct {
 	TotalInputTokens    int64  `json:"total_input_tokens,omitempty"`
 	TotalOutputTokens   int64  `json:"total_output_tokens,omitempty"`
 	TotalCachedTokens   int64  `json:"total_cached_tokens,omitempty"`
+	TotalCacheWrite     int64  `json:"total_cache_write_tokens,omitempty"`
 	TotalVerifyAttempts int    `json:"total_verify_attempts,omitempty"`
 	VerifyPassed        *bool  `json:"verify_passed,omitempty"`
 	LatestProvider      string `json:"latest_provider,omitempty"`
@@ -90,12 +93,27 @@ type TaskTelemetrySummary struct {
 
 // TelemetryDelta carries incremental hook-reported usage/model telemetry in TeamEvent.
 type TelemetryDelta struct {
-	Provider     string `json:"provider,omitempty"`
-	Model        string `json:"model,omitempty"`
-	DurationMs   int64  `json:"duration_ms,omitempty"`
-	InputTokens  int64  `json:"input_tokens,omitempty"`
-	OutputTokens int64  `json:"output_tokens,omitempty"`
-	CachedTokens int64  `json:"cached_tokens,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	DurationMs       int64  `json:"duration_ms,omitempty"`
+	InputTokens      int64  `json:"input_tokens,omitempty"`
+	OutputTokens     int64  `json:"output_tokens,omitempty"`
+	CachedTokens     int64  `json:"cached_tokens,omitempty"`
+	Effort           string `json:"effort,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+}
+
+// UsageDelta is token usage of one model at one effort level. CachedTokens are cache reads;
+// InputTokens excludes them and CacheWriteTokens.
+type UsageDelta struct {
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	Effort           string `json:"effort,omitempty"`
+	InputTokens      int64  `json:"input_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+	CachedTokens     int64  `json:"cached_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	Requests         int64  `json:"requests"`
 }
 
 // EfficiencyReport aggregates task attempt telemetry (ptm_audit include:["efficiency"]).
@@ -103,6 +121,8 @@ type TelemetryDelta struct {
 type EfficiencyReport struct {
 	EfficiencyStats
 	Rows []EfficiencyRow `json:"rows"`
+	// Usage totals tokens per provider, model and effort, claimed task or not.
+	Usage []UsageDelta `json:"usage,omitempty"`
 }
 
 // EfficiencyRow is one difficulty x provider/model group.

@@ -16,7 +16,7 @@ const taskAttemptSelectCols = `
 	ta.id, ta.task_id, COALESCE(t.key, ''), ta.project_id, ta.attempt_num,
 	ta.agent_name, ta.provider, ta.model, ta.task_difficulty, ta.outcome,
 	ta.started_at, COALESCE(ta.ended_at, ''), ta.duration_ms,
-	ta.input_tokens, ta.output_tokens, ta.cached_tokens,
+	ta.input_tokens, ta.output_tokens, ta.cached_tokens, ta.cache_write_tokens, ta.effort,
 	ta.verify_attempts, ta.verify_passed, ta.escalated, ta.escalation_reason,
 	ta.created_at, ta.updated_at
 `
@@ -128,7 +128,7 @@ func scanTaskAttempt(sc rowScanner) (model.TaskAttempt, error) {
 		&a.ID, &a.TaskID, &a.TaskKey, &a.ProjectID, &a.AttemptNum,
 		&a.AgentName, &a.Provider, &a.Model, &diffStr, &a.Outcome,
 		&a.StartedAt, &a.EndedAt, &a.DurationMs,
-		&a.InputTokens, &a.OutputTokens, &a.CachedTokens,
+		&a.InputTokens, &a.OutputTokens, &a.CachedTokens, &a.CacheWriteTokens, &a.Effort,
 		&a.VerifyAttempts, &verifyPassed, &escalated, &a.EscalationReason,
 		&a.CreatedAt, &a.UpdatedAt,
 	)
@@ -355,7 +355,7 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 			return err
 		}
 	}
-	if delta == nil || (delta.DurationMs == 0 && delta.InputTokens == 0 && delta.OutputTokens == 0 && delta.CachedTokens == 0) {
+	if delta == nil || (delta.DurationMs == 0 && delta.InputTokens == 0 && delta.OutputTokens == 0 && delta.CachedTokens == 0 && delta.CacheWriteTokens == 0) {
 		return nil
 	}
 
@@ -401,9 +401,12 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 		    input_tokens = input_tokens + ?,
 		    output_tokens = output_tokens + ?,
 		    cached_tokens = cached_tokens + ?,
+		    cache_write_tokens = cache_write_tokens + ?,
+		    effort = CASE WHEN ? != '' THEN ? ELSE effort END,
 		    updated_at = ?
 		WHERE id = ?
-	`, prov, prov, cleanMod, cleanMod, delta.DurationMs, delta.InputTokens, delta.OutputTokens, delta.CachedTokens, now, attemptID)
+	`, prov, prov, cleanMod, cleanMod, delta.DurationMs, delta.InputTokens, delta.OutputTokens, delta.CachedTokens,
+		delta.CacheWriteTokens, delta.Effort, delta.Effort, now, attemptID)
 	return err
 }
 
@@ -436,6 +439,7 @@ func loadTaskTelemetrySummaryTx(ctx context.Context, tx *Tx, taskID int64) (*mod
 		sum.TotalInputTokens += a.InputTokens
 		sum.TotalOutputTokens += a.OutputTokens
 		sum.TotalCachedTokens += a.CachedTokens
+		sum.TotalCacheWrite += a.CacheWriteTokens
 		sum.TotalVerifyAttempts += a.VerifyAttempts
 		if a.VerifyPassed != nil {
 			v := *a.VerifyPassed
@@ -836,6 +840,7 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 		provider, model string
 	}
 	total := &effAcc{}
+	var usage []model.UsageDelta
 	groups := map[key]*effAcc{}
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		where := "WHERE " + ownedBy
@@ -849,6 +854,14 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 			args = append(args, p.ID)
 		} else {
 			where += " AND p.archived = 0"
+		}
+		var projectID int64
+		if !allProjects {
+			projectID = args[len(args)-1].(int64)
+		}
+		var err error
+		if usage, err = modelUsageTx(ctx, tx, projectID); err != nil {
+			return err
 		}
 		rows, err := tx.QueryContext(ctx, `
 			SELECT ta.task_id, ta.task_difficulty, ta.provider, ta.model, ta.outcome, ta.ended_at IS NULL,
@@ -887,7 +900,7 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 	if err != nil {
 		return model.EfficiencyReport{}, err
 	}
-	rep := model.EfficiencyReport{EfficiencyStats: total.stats(), Rows: []model.EfficiencyRow{}}
+	rep := model.EfficiencyReport{EfficiencyStats: total.stats(), Rows: []model.EfficiencyRow{}, Usage: usage}
 	for k, g := range groups {
 		rep.Rows = append(rep.Rows, model.EfficiencyRow{Difficulty: k.diff, Provider: k.provider, Model: k.model, EfficiencyStats: g.stats()})
 	}

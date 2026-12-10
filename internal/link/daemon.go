@@ -68,6 +68,9 @@ type Daemon struct {
 	runners     map[string]runner.Runner
 	projects    []model.LinkProject // the user's project roots, from the last capabilities reply
 	capsKick    chan struct{}
+	// UsageState keeps how far token usage has been counted, across restarts.
+	UsageState string
+	usage      usageTracker
 }
 
 // session is one agent on this machine.
@@ -95,6 +98,7 @@ type session struct {
 	pendingIn, pendingOut  int64
 	pendingCached          int64
 	pendingDur             int64
+	pendingUsage           []model.UsageDelta // counted before the server knew the agent
 	synced                 bool
 	waking                 bool
 	joining                chan struct{}        // closed when the running join ends
@@ -128,6 +132,7 @@ func sessionKey(r Request) string {
 // Run serves hooks on socket and follows the server until ctx ends.
 func (d *Daemon) Run(ctx context.Context, socket string) error {
 	d.sessions = map[string]*session{}
+	d.usage.path = d.UsageState
 	d.capsKick = make(chan struct{}, 1)
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		return err
@@ -340,6 +345,9 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if !req.Subagent && req.Telemetry != nil {
 		modelChanged, telDelta = ingestTelemetryLocked(s, req.Telemetry)
 	}
+	d.mu.Unlock()
+	d.reportUsage(ctx, s, req)
+	d.mu.Lock()
 	joined := s.name != ""
 	if !joined && s.joining == nil && time.Now().After(s.retryJoin) {
 		s.joining = make(chan struct{})
@@ -438,6 +446,32 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 				f(ok)
 			}
 		}
+	}
+}
+
+// usageLag is how long after a turn ends its last message can take to reach the record.
+const usageLag = 3 * time.Second
+
+// reportUsage sends what the session's model calls used since the last hook.
+func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
+	read := func() {
+		usage := d.usage.collect(req.Provider, req.Transcript, req.Session)
+		if len(usage) == 0 {
+			return
+		}
+		d.mu.Lock()
+		name := s.name
+		if name == "" {
+			s.pendingUsage = append(s.pendingUsage, usage...)
+		}
+		d.mu.Unlock()
+		if name != "" {
+			d.report(ctx, model.TeamEvent{Agent: name, Usage: usage, Quiet: true})
+		}
+	}
+	read()
+	if req.Event == evStop || req.Event == evFail {
+		time.AfterFunc(usageLag, read)
 	}
 }
 
@@ -544,6 +578,12 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 				CachedTokens: s.pendingCached,
 			}
 			s.pendingIn, s.pendingOut, s.pendingCached, s.pendingDur = 0, 0, 0, 0
+		}
+		if len(s.pendingUsage) > 0 {
+			if flushEv == nil {
+				flushEv = &model.TeamEvent{Agent: a.Name, Quiet: true}
+			}
+			flushEv.Usage, s.pendingUsage = s.pendingUsage, nil
 		}
 		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
 	}

@@ -1,0 +1,700 @@
+package git
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// DefaultBranchName derives a git branch name from a task key (e.g. "PTM-271" -> "ptm-271").
+func DefaultBranchName(taskKey string) string {
+	s := strings.ToLower(strings.TrimSpace(taskKey))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if valid {
+			if r == '-' {
+				if prevDash {
+					continue
+				}
+				prevDash = true
+			} else {
+				prevDash = false
+			}
+			b.WriteRune(r)
+			continue
+		}
+		if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.ReplaceAll(b.String(), "..", "-")
+	out = strings.Trim(out, ".-")
+	out = strings.TrimSuffix(out, ".lock")
+	out = strings.Trim(out, ".-")
+	return out
+}
+
+// PrepareWorktreeOptions configures Engine.PrepareWorktree.
+type PrepareWorktreeOptions struct {
+	RepoDir         string
+	TaskKey         string
+	Branch          string
+	ParentBranch    string
+	Remote          string
+	Fetch           bool
+	StartPoint      string
+	WorktreeDir     string
+	WorktreeBaseDir string
+	BindExisting    bool
+}
+
+// WorktreeResult describes the prepared or bound task worktree and recorded parent branch.
+type WorktreeResult struct {
+	MainRoot        string `json:"main_root"`
+	WorktreePath    string `json:"worktree_path"`
+	Branch          string `json:"branch"`
+	ParentBranch    string `json:"parent_branch"`
+	Remote          string `json:"remote,omitempty"`
+	BaseCommit      string `json:"base_commit"`
+	HeadCommit      string `json:"head_commit"`
+	ManagedWorktree bool   `json:"managed_worktree"`
+	ReusedBranch    bool   `json:"reused_branch,omitempty"`
+	ReusedWorktree  bool   `json:"reused_worktree,omitempty"`
+	Fetched         bool   `json:"fetched,omitempty"`
+	MainDirty       bool   `json:"main_dirty,omitempty"`
+}
+
+// PrepareWorktree creates or reuses a ptm-managed worktree and branch from the
+// current (parent) branch, or binds a pre-existing linked worktree (e.g. from T3),
+// recording the parent branch for later merge and cleanup.
+func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOptions) (*WorktreeResult, error) {
+	info, err := e.InspectRepo(ctx, opts.RepoDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Unborn {
+		return nil, newError(ErrUnbornRepo, "repository has no commits yet", "create an initial commit before creating a task worktree")
+	}
+
+	remote := strings.TrimSpace(opts.Remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.HasPrefix(remote, "-") {
+		return nil, newError(ErrInvalidRef, fmt.Sprintf("invalid remote name %q", remote), "")
+	}
+
+	fetched := false
+	if opts.Fetch {
+		fr, err := e.Fetch(ctx, info.MainRoot, FetchOptions{Remote: remote, AllowMissingRemote: true})
+		if err != nil {
+			return nil, err
+		}
+		fetched = !fr.Skipped
+	}
+
+	info, err = e.pruneStaleWorktrees(ctx, opts.RepoDir, info)
+	if err != nil {
+		return nil, err
+	}
+
+	mainDirty, err := e.IsDirty(ctx, info.MainRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	if opts.BindExisting {
+		return e.bindExistingWorktree(ctx, info, opts, remote, fetched, mainDirty)
+	}
+	return e.createOrReuseWorktree(ctx, info, opts, remote, fetched, mainDirty)
+}
+
+func (e *Engine) pruneStaleWorktrees(ctx context.Context, repoDir string, info *RepoInfo) (*RepoInfo, error) {
+	needPrune := false
+	for _, wt := range info.Worktrees {
+		if wt.Bare {
+			continue
+		}
+		if wt.Prunable || !pathExists(wt.Path) {
+			needPrune = true
+			break
+		}
+	}
+	if !needPrune {
+		return info, nil
+	}
+	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "prune"); err != nil {
+		return nil, &Error{
+			Code:    ErrGitCommand,
+			Message: "failed to prune stale git worktrees",
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	return e.InspectRepo(ctx, repoDir)
+}
+
+func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts PrepareWorktreeOptions, remote string, fetched, mainDirty bool) (*WorktreeResult, error) {
+	targetDir := info.CheckoutRoot
+	if strings.TrimSpace(opts.WorktreeDir) != "" {
+		targetDir = canonicalPath(opts.WorktreeDir)
+	}
+	if targetDir == info.MainRoot {
+		return nil, newError(ErrWorktreeMismatch, fmt.Sprintf("%s is the main checkout, not a linked worktree", targetDir), "pass a linked worktree path or set BindExisting=false")
+	}
+
+	var wt *WorktreeInfo
+	for i := range info.Worktrees {
+		if info.Worktrees[i].Path == targetDir {
+			wt = &info.Worktrees[i]
+			break
+		}
+	}
+	if wt == nil {
+		return nil, newError(ErrWorktreeMismatch, fmt.Sprintf("%s is not a registered linked worktree of %s", targetDir, info.MainRoot), "")
+	}
+
+	reqBranch := strings.TrimSpace(opts.Branch)
+	branch := wt.Branch
+	reusedBranch := branch != ""
+
+	if reqBranch == "" && (wt.Detached || branch == "") {
+		if strings.TrimSpace(opts.TaskKey) != "" {
+			reqBranch = DefaultBranchName(opts.TaskKey)
+		}
+		if reqBranch == "" {
+			return nil, newError(ErrDetachedHead, fmt.Sprintf("worktree %s is on a detached HEAD", targetDir), "pass Branch or TaskKey to name a branch")
+		}
+	}
+
+	if reqBranch != "" && reqBranch != wt.Branch {
+		if err := e.validateBranch(ctx, info.MainRoot, reqBranch); err != nil {
+			return nil, err
+		}
+		wtStatus, err := e.Status(ctx, targetDir)
+		if err != nil {
+			return nil, err
+		}
+		if wtStatus.Dirty {
+			return nil, newError(ErrDirtyTree, fmt.Sprintf("cannot switch branch in dirty worktree %s", targetDir), "commit or clean changes before switching branch")
+		}
+		for _, other := range info.Worktrees {
+			if other.Path != targetDir && other.Branch == reqBranch {
+				return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out at %s", reqBranch, other.Path), "")
+			}
+		}
+		exists := e.refExists(ctx, info.MainRoot, "refs/heads/"+reqBranch)
+		var args []string
+		if exists {
+			args = []string{"checkout", reqBranch}
+			reusedBranch = true
+		} else {
+			args = []string{"checkout", "-b", reqBranch}
+			reusedBranch = false
+		}
+		if _, stderr, err := e.run(ctx, targetDir, 0, nil, args...); err != nil {
+			return nil, &Error{
+				Code:    ErrGitCommand,
+				Message: fmt.Sprintf("failed to switch worktree to branch %q", reqBranch),
+				Stderr:  stderr,
+				Err:     err,
+			}
+		}
+		branch = reqBranch
+	}
+
+	rec, err := loadBranchRecord(info.GitCommonDir, branch)
+	if err != nil {
+		return nil, err
+	}
+	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
+	if err != nil {
+		return nil, err
+	}
+
+	managed := false
+	createdAt := ""
+	baseCommit := ""
+	if rec != nil {
+		managed = rec.ManagedWorktree
+		createdAt = rec.CreatedAt
+		baseCommit = rec.BaseCommit
+	}
+
+	headCommit, err := e.revParseCommit(ctx, targetDir, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if baseCommit == "" {
+		baseCommit = e.inferBaseCommit(ctx, targetDir, parentBranch, remote, headCommit)
+	}
+
+	taskKey := strings.TrimSpace(opts.TaskKey)
+	if taskKey == "" && rec != nil {
+		taskKey = rec.TaskKey
+	}
+
+	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
+		TaskKey:         taskKey,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		WorktreePath:    targetDir,
+		ManagedWorktree: managed,
+		CreatedAt:       createdAt,
+	}); err != nil {
+		return nil, err
+	}
+
+	return &WorktreeResult{
+		MainRoot:        info.MainRoot,
+		WorktreePath:    targetDir,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		HeadCommit:      headCommit,
+		ManagedWorktree: managed,
+		ReusedBranch:    reusedBranch,
+		ReusedWorktree:  true,
+		Fetched:         fetched,
+		MainDirty:       mainDirty,
+	}, nil
+}
+
+func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts PrepareWorktreeOptions, remote string, fetched, mainDirty bool) (*WorktreeResult, error) {
+	branch := strings.TrimSpace(opts.Branch)
+	if branch == "" {
+		branch = DefaultBranchName(opts.TaskKey)
+	}
+	if branch == "" {
+		return nil, newError(ErrValidation, "branch or task_key is required", "")
+	}
+	if err := e.validateBranch(ctx, info.MainRoot, branch); err != nil {
+		return nil, err
+	}
+
+	baseDir := e.worktreeBaseDir(info.MainRoot, opts.WorktreeBaseDir)
+	reqWt := ""
+	if strings.TrimSpace(opts.WorktreeDir) != "" {
+		reqWt = canonicalPath(opts.WorktreeDir)
+	}
+
+	// Check if the branch is already checked out in any worktree.
+	for _, wt := range info.Worktrees {
+		if wt.Branch != branch {
+			continue
+		}
+		if wt.Path == info.MainRoot {
+			return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is currently checked out in main checkout %s", branch, info.MainRoot), "use a task branch or switch the main checkout first")
+		}
+		if reqWt != "" && reqWt != wt.Path {
+			return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out in worktree %s", branch, wt.Path), "")
+		}
+		return e.reuseLinkedWorktree(ctx, info, wt, opts, branch, remote, baseDir, fetched, mainDirty)
+	}
+
+	if reqWt != "" {
+		if err := ensureWorktreeTargetAvailable(info, reqWt); err != nil {
+			return nil, err
+		}
+	}
+
+	// Check if the local branch already exists without a worktree.
+	if e.refExists(ctx, info.MainRoot, "refs/heads/"+branch) {
+		rec, err := loadBranchRecord(info.GitCommonDir, branch)
+		if err != nil {
+			return nil, err
+		}
+		parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
+		if err != nil {
+			return nil, err
+		}
+
+		wtPath := reqWt
+		if wtPath == "" {
+			wtPath = defaultWorktreePath(info, baseDir, branch)
+		}
+		if err := ensureWorktreeTargetAvailable(info, wtPath); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+			return nil, err
+		}
+		if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "add", "--", wtPath, branch); err != nil {
+			return nil, &Error{
+				Code:    ErrGitCommand,
+				Message: fmt.Sprintf("failed to attach worktree %s for existing branch %q", wtPath, branch),
+				Stderr:  stderr,
+				Err:     err,
+			}
+		}
+
+		headCommit, err := e.revParseCommit(ctx, wtPath, "HEAD")
+		if err != nil {
+			return nil, err
+		}
+		createdAt, baseCommit, taskKey := "", "", strings.TrimSpace(opts.TaskKey)
+		if rec != nil {
+			createdAt = rec.CreatedAt
+			baseCommit = rec.BaseCommit
+			if taskKey == "" {
+				taskKey = rec.TaskKey
+			}
+		}
+		if baseCommit == "" {
+			baseCommit = e.inferBaseCommit(ctx, wtPath, parentBranch, remote, headCommit)
+		}
+		if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
+			TaskKey:         taskKey,
+			Branch:          branch,
+			ParentBranch:    parentBranch,
+			Remote:          remote,
+			BaseCommit:      baseCommit,
+			WorktreePath:    wtPath,
+			ManagedWorktree: true,
+			CreatedAt:       createdAt,
+		}); err != nil {
+			return nil, err
+		}
+		return &WorktreeResult{
+			MainRoot:        info.MainRoot,
+			WorktreePath:    wtPath,
+			Branch:          branch,
+			ParentBranch:    parentBranch,
+			Remote:          remote,
+			BaseCommit:      baseCommit,
+			HeadCommit:      headCommit,
+			ManagedWorktree: true,
+			ReusedBranch:    true,
+			ReusedWorktree:  false,
+			Fetched:         fetched,
+			MainDirty:       mainDirty,
+		}, nil
+	}
+
+	// Create a brand new task branch from the parent branch.
+	parentBranch := strings.TrimSpace(opts.ParentBranch)
+	if parentBranch == "" {
+		if info.Detached || info.Branch == "" {
+			return nil, newError(ErrDetachedHead, "cannot determine parent branch from detached HEAD", "pass ParentBranch explicitly")
+		}
+		parentBranch = info.Branch
+	}
+	if parentBranch == branch {
+		return nil, newError(ErrInvalidRef, fmt.Sprintf("task branch %q cannot equal parent branch", branch), "")
+	}
+	if err := e.validateBranch(ctx, info.MainRoot, parentBranch); err != nil {
+		return nil, err
+	}
+
+	startRef, err := e.resolveStartPoint(ctx, info.MainRoot, parentBranch, remote, opts.StartPoint)
+	if err != nil {
+		return nil, err
+	}
+	baseCommit, err := e.revParseCommit(ctx, info.MainRoot, startRef)
+	if err != nil {
+		return nil, err
+	}
+
+	wtPath := reqWt
+	if wtPath == "" {
+		wtPath = defaultWorktreePath(info, baseDir, branch)
+	}
+	if err := ensureWorktreeTargetAvailable(info, wtPath); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		return nil, err
+	}
+	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "add", "-b", branch, "--", wtPath, baseCommit); err != nil {
+		return nil, &Error{
+			Code:    ErrGitCommand,
+			Message: fmt.Sprintf("failed to create worktree %s on branch %q", wtPath, branch),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+
+	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
+		TaskKey:         strings.TrimSpace(opts.TaskKey),
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		WorktreePath:    wtPath,
+		ManagedWorktree: true,
+	}); err != nil {
+		return nil, err
+	}
+
+	return &WorktreeResult{
+		MainRoot:        info.MainRoot,
+		WorktreePath:    wtPath,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		HeadCommit:      baseCommit,
+		ManagedWorktree: true,
+		ReusedBranch:    false,
+		ReusedWorktree:  false,
+		Fetched:         fetched,
+		MainDirty:       mainDirty,
+	}, nil
+}
+
+func (e *Engine) reuseLinkedWorktree(ctx context.Context, info *RepoInfo, wt WorktreeInfo, opts PrepareWorktreeOptions, branch, remote, baseDir string, fetched, mainDirty bool) (*WorktreeResult, error) {
+	rec, err := loadBranchRecord(info.GitCommonDir, branch)
+	if err != nil {
+		return nil, err
+	}
+	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
+	if err != nil {
+		return nil, err
+	}
+
+	managed := isUnderDir(wt.Path, baseDir)
+	createdAt, baseCommit, taskKey := "", "", strings.TrimSpace(opts.TaskKey)
+	if rec != nil {
+		managed = rec.ManagedWorktree
+		createdAt = rec.CreatedAt
+		baseCommit = rec.BaseCommit
+		if taskKey == "" {
+			taskKey = rec.TaskKey
+		}
+	}
+
+	headCommit, err := e.revParseCommit(ctx, wt.Path, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if baseCommit == "" {
+		baseCommit = e.inferBaseCommit(ctx, wt.Path, parentBranch, remote, headCommit)
+	}
+
+	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
+		TaskKey:         taskKey,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		WorktreePath:    wt.Path,
+		ManagedWorktree: managed,
+		CreatedAt:       createdAt,
+	}); err != nil {
+		return nil, err
+	}
+
+	return &WorktreeResult{
+		MainRoot:        info.MainRoot,
+		WorktreePath:    wt.Path,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		BaseCommit:      baseCommit,
+		HeadCommit:      headCommit,
+		ManagedWorktree: managed,
+		ReusedBranch:    true,
+		ReusedWorktree:  true,
+		Fetched:         fetched,
+		MainDirty:       mainDirty,
+	}, nil
+}
+
+func (e *Engine) validateBranch(ctx context.Context, dir, branch string) error {
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return newError(ErrInvalidRef, fmt.Sprintf("invalid branch name %q", branch), "")
+	}
+	if _, stderr, err := e.run(ctx, dir, 0, nil, "check-ref-format", "--branch", branch); err != nil {
+		return &Error{
+			Code:    ErrInvalidRef,
+			Message: fmt.Sprintf("invalid branch name %q", branch),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	return nil
+}
+
+func (e *Engine) refExists(ctx context.Context, dir, fullRef string) bool {
+	_, _, err := e.run(ctx, dir, 0, nil, "show-ref", "--verify", "--quiet", fullRef)
+	return err == nil
+}
+
+func (e *Engine) revParseCommit(ctx context.Context, dir, ref string) (string, error) {
+	if strings.HasPrefix(ref, "-") {
+		return "", newError(ErrInvalidRef, fmt.Sprintf("invalid ref %q", ref), "")
+	}
+	out, stderr, err := e.run(ctx, dir, 0, nil, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", &Error{
+			Code:    ErrInvalidRef,
+			Message: fmt.Sprintf("ref %q does not resolve to a commit", ref),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (e *Engine) resolveStartPoint(ctx context.Context, dir, parentBranch, remote, explicit string) (string, error) {
+	if sp := strings.TrimSpace(explicit); sp != "" {
+		if strings.HasPrefix(sp, "-") {
+			return "", newError(ErrInvalidRef, fmt.Sprintf("invalid start point %q", sp), "")
+		}
+		return sp, nil
+	}
+	localRef := "refs/heads/" + parentBranch
+	remoteRef := "refs/remotes/" + remote + "/" + parentBranch
+	hasLocal := e.refExists(ctx, dir, localRef)
+	hasRemote := e.refExists(ctx, dir, remoteRef)
+
+	switch {
+	case hasLocal && hasRemote:
+		localSHA, errL := e.revParseCommit(ctx, dir, localRef)
+		remoteSHA, errR := e.revParseCommit(ctx, dir, remoteRef)
+		if errL == nil && errR == nil && localSHA != remoteSHA {
+			if _, _, err := e.run(ctx, dir, 0, nil, "merge-base", "--is-ancestor", localRef, remoteRef); err == nil {
+				return remoteRef, nil
+			}
+		}
+		return localRef, nil
+	case hasLocal:
+		return localRef, nil
+	case hasRemote:
+		return remoteRef, nil
+	default:
+		return "", newError(ErrInvalidRef, fmt.Sprintf("parent branch %q not found locally or on remote %q", parentBranch, remote), "")
+	}
+}
+
+func (e *Engine) resolveExistingParentBranch(ctx context.Context, info *RepoInfo, rec *BranchRecord, explicitParent, branch, remote string) (string, error) {
+	reqParent := strings.TrimSpace(explicitParent)
+	if reqParent != "" {
+		if reqParent == branch {
+			return "", newError(ErrInvalidRef, fmt.Sprintf("parent branch %q cannot equal task branch", reqParent), "")
+		}
+		if err := e.validateBranch(ctx, info.MainRoot, reqParent); err != nil {
+			return "", err
+		}
+		if rec != nil && rec.ParentBranch != "" && reqParent == rec.ParentBranch {
+			return rec.ParentBranch, nil
+		}
+		if !e.refExists(ctx, info.MainRoot, "refs/heads/"+reqParent) && !e.refExists(ctx, info.MainRoot, "refs/remotes/"+remote+"/"+reqParent) {
+			return "", newError(ErrInvalidRef, fmt.Sprintf("parent branch %q not found locally or on remote %q", reqParent, remote), "")
+		}
+		return reqParent, nil
+	}
+	if rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
+		return rec.ParentBranch, nil
+	}
+	if !info.Detached && info.Branch != "" && info.Branch != branch {
+		return info.Branch, nil
+	}
+	if mb := mainWorktreeBranch(info); mb != "" && mb != branch {
+		return mb, nil
+	}
+	if rh := e.remoteHeadBranch(ctx, info.MainRoot, remote); rh != "" && rh != branch {
+		return rh, nil
+	}
+	return "", newError(ErrDetachedHead, fmt.Sprintf("cannot determine parent branch for %q", branch), "pass ParentBranch explicitly")
+}
+
+func (e *Engine) remoteHeadBranch(ctx context.Context, dir, remote string) string {
+	out, _, err := e.run(ctx, dir, 0, nil, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+remote+"/HEAD")
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(out)
+	return strings.TrimPrefix(s, remote+"/")
+}
+
+func mainWorktreeBranch(info *RepoInfo) string {
+	for _, wt := range info.Worktrees {
+		if wt.Path == info.MainRoot && !wt.Detached {
+			return wt.Branch
+		}
+	}
+	return ""
+}
+
+func (e *Engine) inferBaseCommit(ctx context.Context, dir, parentBranch, remote, fallback string) string {
+	for _, ref := range []string{"refs/heads/" + parentBranch, "refs/remotes/" + remote + "/" + parentBranch} {
+		if e.refExists(ctx, dir, ref) {
+			if out, _, err := e.run(ctx, dir, 0, nil, "merge-base", ref, "HEAD"); err == nil {
+				if sha := strings.TrimSpace(out); sha != "" {
+					return sha
+				}
+			}
+		}
+	}
+	return fallback
+}
+
+func (e *Engine) worktreeBaseDir(mainRoot, optBase string) string {
+	if strings.TrimSpace(optBase) != "" {
+		return canonicalPath(optBase)
+	}
+	if e != nil && strings.TrimSpace(e.WorktreeBaseDir) != "" {
+		return canonicalPath(e.WorktreeBaseDir)
+	}
+	return filepath.Join(filepath.Dir(mainRoot), ".ptm-worktrees", filepath.Base(mainRoot))
+}
+
+func defaultWorktreePath(info *RepoInfo, baseDir, branch string) string {
+	cand := filepath.Join(baseDir, sanitizePrefix(branch))
+	if ensureWorktreeTargetAvailable(info, cand) == nil {
+		return cand
+	}
+	sum := sha256.Sum256([]byte(branch))
+	return filepath.Join(baseDir, sanitizePrefix(branch)+"-"+hex.EncodeToString(sum[:3]))
+}
+
+func ensureWorktreeTargetAvailable(info *RepoInfo, wtPath string) error {
+	for _, wt := range info.Worktrees {
+		if wt.Path == wtPath {
+			return newError(ErrWorktreeMismatch, fmt.Sprintf("worktree path %s is already in use (branch %q)", wtPath, wt.Branch), "")
+		}
+	}
+	st, err := os.Stat(wtPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return newError(ErrWorktreeMismatch, fmt.Sprintf("worktree target %s exists and is not a directory", wtPath), "")
+	}
+	entries, err := os.ReadDir(wtPath)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return newError(ErrWorktreeMismatch, fmt.Sprintf("worktree directory %s already exists and is non-empty", wtPath), "")
+	}
+	return nil
+}
+
+func isUnderDir(path, base string) bool {
+	cPath := canonicalPath(path)
+	cBase := canonicalPath(base)
+	if cPath == "" || cBase == "" {
+		return false
+	}
+	rel, err := filepath.Rel(cBase, cPath)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}

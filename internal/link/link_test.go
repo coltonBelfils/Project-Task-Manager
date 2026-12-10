@@ -1,11 +1,13 @@
 package link
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"ptm/internal/db"
+	linkgit "ptm/internal/link/git"
 	"ptm/internal/model"
 	"ptm/internal/remote"
 	"ptm/internal/store"
@@ -597,5 +600,145 @@ func TestOnlyFreshBroadcasts(t *testing.T) {
 		if onlyFreshBroadcasts(inbox, now) {
 			t.Errorf("%s: should be delivered", name)
 		}
+	}
+}
+
+func TestDaemonGitLifecycle(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=Daemon Test",
+			"GIT_AUTHOR_EMAIL=daemon@example.com",
+			"GIT_COMMITTER_NAME=Daemon Test",
+			"GIT_COMMITTER_EMAIL=daemon@example.com",
+		)
+		var out, stderr bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("git %s: %v\nstderr: %s", strings.Join(args, " "), err, stderr.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	w := newWorld(t)
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	run(t.TempDir(), "init", "--bare", bareDir)
+	run(w.repo, "init", "-b", "main")
+	run(w.repo, "config", "user.name", "Daemon Test")
+	run(w.repo, "config", "user.email", "daemon@example.com")
+	if err := os.WriteFile(filepath.Join(w.repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(w.repo, "add", "README.md")
+	run(w.repo, "commit", "-m", "init")
+	run(w.repo, "remote", "add", "origin", bareDir)
+	run(w.repo, "push", "-u", "origin", "main")
+	run(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	run(w.repo, "fetch", "origin")
+
+	ctx := context.Background()
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+
+	wt, err := w.d.GitPrepareWorktree(ctx, a, linkgit.PrepareWorktreeOptions{
+		TaskKey: "PTM-271",
+		Fetch:   true,
+	})
+	if err != nil {
+		t.Fatalf("GitPrepareWorktree: %v", err)
+	}
+	if wt.Branch != "ptm-271" || wt.ParentBranch != "main" {
+		t.Fatalf("unexpected worktree result: %+v", wt)
+	}
+	ag, err := w.st.GetAgent(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.Worktree != wt.WorktreePath {
+		t.Fatalf("server agent worktree = %q, want %q", ag.Worktree, wt.WorktreePath)
+	}
+
+	// Write two tracked agent files and one unrelated stray file in the worktree.
+	for _, rel := range []string{"src/a.go", "src/b.go", "stray.txt"} {
+		full := filepath.Join(wt.WorktreePath, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("content of "+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Record edits via PreToolUse hooks running inside the worktree.
+	t.Setenv("T3CODE_THREAD_ID", "one")
+	for _, rel := range []string{"src/a.go", "src/b.go"} {
+		var out strings.Builder
+		input := `{"hook_event_name":"PreToolUse","session_id":"one","cwd":"` + wt.WorktreePath + `","tool_name":"Edit","tool_input":{"file_path":"` + filepath.Join(wt.WorktreePath, rel) + `"}}`
+		RunHook("claude", "TM", w.socket, strings.NewReader(input), &out)
+		if out.String() != "{}\n" {
+			t.Fatalf("PreToolUse %s: %s", rel, out.String())
+		}
+	}
+
+	st, err := w.d.GitStatus(ctx, a, "")
+	if err != nil || !st.Dirty {
+		t.Fatalf("GitStatus: st=%+v err=%v", st, err)
+	}
+
+	// Commit with empty Files/AgentFiles so Daemon uses SessionEditedFiles.
+	commitRes, err := w.d.GitCommit(ctx, a, linkgit.CommitOptions{
+		TaskKey:   "PTM-271",
+		TaskTitle: "daemon checkpoint",
+	})
+	if err != nil {
+		t.Fatalf("GitCommit: %v", err)
+	}
+	if commitRes.Message != "PTM-271: daemon checkpoint" {
+		t.Fatalf("unexpected commit message: %q", commitRes.Message)
+	}
+	if !slices.Equal(commitRes.Files, []string{"src/a.go", "src/b.go"}) {
+		t.Fatalf("committed files = %v, want [src/a.go src/b.go]", commitRes.Files)
+	}
+	if !slices.Equal(commitRes.Remaining, []string{"stray.txt"}) {
+		t.Fatalf("remaining = %v, want [stray.txt]", commitRes.Remaining)
+	}
+	if rem := w.d.SessionEditedFiles(a, wt.WorktreePath); len(rem) != 0 {
+		t.Fatalf("expected SessionEditedFiles cleared after commit, got %v", rem)
+	}
+
+	// Remove stray file, fast-forward main, and tear down through Daemon.
+	if err := os.Remove(filepath.Join(wt.WorktreePath, "stray.txt")); err != nil {
+		t.Fatal(err)
+	}
+	run(w.repo, "merge", "--ff-only", "ptm-271")
+
+	td, err := w.d.GitTeardown(ctx, a, linkgit.TeardownOptions{Branch: "ptm-271"})
+	if err != nil {
+		t.Fatalf("GitTeardown: %v", err)
+	}
+	if !td.WorktreeRemoved || !td.BranchDeleted || !td.RecordRemoved {
+		t.Fatalf("unexpected teardown result: %+v", td)
+	}
+	w.d.mu.Lock()
+	s := w.d.sessions["t3:one"]
+	var root string
+	if s != nil {
+		root = s.root
+	}
+	w.d.mu.Unlock()
+	if root != wt.MainRoot {
+		t.Fatalf("expected session root reset to %q, got %q", wt.MainRoot, root)
 	}
 }

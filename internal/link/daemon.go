@@ -11,11 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	linkgit "ptm/internal/link/git"
 	"ptm/internal/model"
 )
 
@@ -41,6 +43,8 @@ type Daemon struct {
 	Logf    func(string, ...any)
 	// Update replaces ptm-link with the build the server offers. nil: never.
 	Update *Updater
+	// Git runs local repository, worktree, and checkpoint commit operations.
+	Git *linkgit.Engine
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -71,6 +75,7 @@ type session struct {
 	synced                 bool
 	waking                 bool
 	joining                chan struct{} // closed when the running join ends
+	edited                 map[string]map[string]struct{}
 }
 
 type localEdit struct {
@@ -648,6 +653,21 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 	s.reported = now
 	for _, f := range files {
 		d.edits = append(d.edits, localEdit{s.name, f, now})
+		if f.Path != "" {
+			root := canonicalRoot(f.Root)
+			if root == "" {
+				root = canonicalRoot(s.root)
+			}
+			if root != "" {
+				if s.edited == nil {
+					s.edited = map[string]map[string]struct{}{}
+				}
+				if s.edited[root] == nil {
+					s.edited[root] = map[string]struct{}{}
+				}
+				s.edited[root][f.Path] = struct{}{}
+			}
+		}
 		ev := model.TeamEvent{Agent: s.name, State: model.AgentBusy, Edited: f.Path}
 		if f.Root == s.root {
 			d.report(ctx, ev)
@@ -910,4 +930,232 @@ func outdatedAgentsFile(root string) string {
 		}
 	}
 	return ""
+}
+
+func (d *Daemon) gitEngine() *linkgit.Engine {
+	if d != nil && d.Git != nil {
+		return d.Git
+	}
+	return linkgit.New()
+}
+
+func canonicalRoot(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+func (d *Daemon) sessionByAgentLocked(agent string) *session {
+	if agent == "" {
+		return nil
+	}
+	for _, s := range d.sessions {
+		if s.name == agent {
+			return s
+		}
+	}
+	return nil
+}
+
+// SessionEditedFiles returns the repo-relative paths edited by agent in worktree
+// during this session, falling back to non-exclusive files synced from the server.
+func (d *Daemon) SessionEditedFiles(agent, worktree string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.sessionByAgentLocked(agent)
+	key := canonicalRoot(worktree)
+	if key == "" && s != nil {
+		key = canonicalRoot(s.root)
+	}
+	if s != nil && key != "" && len(s.edited[key]) > 0 {
+		out := make([]string, 0, len(s.edited[key]))
+		for p := range s.edited[key] {
+			out = append(out, p)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if agent == "" {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	for _, a := range d.agents {
+		if a.Name != agent {
+			continue
+		}
+		if key != "" && a.Worktree != "" && canonicalRoot(a.Worktree) != key {
+			continue
+		}
+		for _, f := range a.Files {
+			// Skip exclusive holds so directory claims cannot broaden commit scope.
+			if f.Exclusive || f.Path == "" {
+				continue
+			}
+			seen[f.Path] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ClearEditedFiles clears recorded session edits for agent in worktree.
+// An empty paths slice clears all recorded edits for that worktree.
+func (d *Daemon) ClearEditedFiles(agent, worktree string, paths []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.sessionByAgentLocked(agent)
+	if s == nil || s.edited == nil {
+		return
+	}
+	key := canonicalRoot(worktree)
+	if key == "" {
+		key = canonicalRoot(s.root)
+	}
+	if key == "" {
+		return
+	}
+	if len(paths) == 0 {
+		delete(s.edited, key)
+		return
+	}
+	m := s.edited[key]
+	if m == nil {
+		return
+	}
+	for _, p := range paths {
+		delete(m, p)
+		if cleaned := model.CleanPath(p); cleaned != "" {
+			delete(m, cleaned)
+		}
+	}
+	if len(m) == 0 {
+		delete(s.edited, key)
+	}
+}
+
+// GitPrepareWorktree prepares or binds a task worktree for agent and updates its tracked checkout.
+func (d *Daemon) GitPrepareWorktree(ctx context.Context, agent string, opts linkgit.PrepareWorktreeOptions) (*linkgit.WorktreeResult, error) {
+	d.mu.Lock()
+	s := d.sessionByAgentLocked(agent)
+	if opts.RepoDir == "" && s != nil {
+		if s.root != "" {
+			opts.RepoDir = s.root
+		} else {
+			opts.RepoDir = s.repo
+		}
+	}
+	d.mu.Unlock()
+
+	res, err := d.gitEngine().PrepareWorktree(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	var joinReq *model.JoinRequest
+	d.mu.Lock()
+	if s := d.sessionByAgentLocked(agent); s != nil {
+		s.root = res.WorktreePath
+		s.repo = res.MainRoot
+		s.target.Dir = res.WorktreePath
+		if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {
+			joinReq = &model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: res.WorktreePath}
+		}
+	}
+	d.mu.Unlock()
+	if joinReq != nil {
+		_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, *joinReq, &model.Agent{})
+	}
+	return res, nil
+}
+
+// GitCommit makes a safe checkpoint commit for agent, defaulting AgentFiles to session-edited files.
+func (d *Daemon) GitCommit(ctx context.Context, agent string, opts linkgit.CommitOptions) (*linkgit.CommitResult, error) {
+	d.mu.Lock()
+	if s := d.sessionByAgentLocked(agent); s != nil && opts.WorktreeDir == "" {
+		opts.WorktreeDir = s.root
+	}
+	d.mu.Unlock()
+
+	if len(opts.Files) == 0 && len(opts.AgentFiles) == 0 && agent != "" {
+		opts.AgentFiles = d.SessionEditedFiles(agent, opts.WorktreeDir)
+	}
+
+	res, err := d.gitEngine().Commit(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if agent != "" {
+		d.ClearEditedFiles(agent, res.WorktreePath, res.Files)
+	}
+	return res, nil
+}
+
+// GitStatus returns working-tree status for dir or the agent's current worktree.
+func (d *Daemon) GitStatus(ctx context.Context, agent, dir string) (*linkgit.TreeStatus, error) {
+	if strings.TrimSpace(dir) == "" && agent != "" {
+		d.mu.Lock()
+		if s := d.sessionByAgentLocked(agent); s != nil {
+			dir = s.root
+		}
+		d.mu.Unlock()
+	}
+	return d.gitEngine().Status(ctx, dir)
+}
+
+// GitTeardown removes a task worktree/branch for agent and resets session tracking if its checkout moved.
+func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.TeardownOptions) (*linkgit.TeardownResult, error) {
+	d.mu.Lock()
+	if s := d.sessionByAgentLocked(agent); s != nil {
+		if opts.RepoDir == "" {
+			if s.repo != "" {
+				opts.RepoDir = s.repo
+			} else {
+				opts.RepoDir = s.root
+			}
+		}
+		if opts.WorktreePath == "" && opts.Branch == "" && s.root != "" && s.repo != "" && canonicalRoot(s.root) != canonicalRoot(s.repo) {
+			opts.WorktreePath = s.root
+		}
+	}
+	d.mu.Unlock()
+
+	res, err := d.gitEngine().Teardown(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	if !res.UnmanagedSkipped && res.WorktreeRemoved {
+		if agent != "" {
+			d.ClearEditedFiles(agent, res.WorktreePath, nil)
+		}
+		var joinReq *model.JoinRequest
+		d.mu.Lock()
+		if s := d.sessionByAgentLocked(agent); s != nil && canonicalRoot(s.root) == canonicalRoot(res.WorktreePath) {
+			s.root = res.MainRoot
+			s.target.Dir = res.MainRoot
+			if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {
+				joinReq = &model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: res.MainRoot}
+			}
+		}
+		d.mu.Unlock()
+		if joinReq != nil {
+			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, *joinReq, &model.Agent{})
+		}
+	}
+	return res, nil
 }

@@ -1,0 +1,380 @@
+package git
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	defaultCmdTimeout   = 30 * time.Second
+	defaultFetchTimeout = 60 * time.Second
+)
+
+// Engine runs deterministic local git operations.
+type Engine struct {
+	GitBin          string
+	WorktreeBaseDir string
+	CmdTimeout      time.Duration
+	FetchTimeout    time.Duration
+	Getenv          func(string) string
+}
+
+// New creates an Engine with default timeouts and git executable settings.
+func New() *Engine {
+	return &Engine{
+		GitBin:       "git",
+		CmdTimeout:   defaultCmdTimeout,
+		FetchTimeout: defaultFetchTimeout,
+		Getenv:       os.Getenv,
+	}
+}
+
+func (e *Engine) gitBin() string {
+	if e != nil && strings.TrimSpace(e.GitBin) != "" {
+		return e.GitBin
+	}
+	return "git"
+}
+
+func (e *Engine) cmdTimeout() time.Duration {
+	if e != nil && e.CmdTimeout > 0 {
+		return e.CmdTimeout
+	}
+	return defaultCmdTimeout
+}
+
+func (e *Engine) fetchTimeout() time.Duration {
+	if e != nil && e.FetchTimeout > 0 {
+		return e.FetchTimeout
+	}
+	return defaultFetchTimeout
+}
+
+func (e *Engine) getenv(key string) string {
+	if e != nil && e.Getenv != nil {
+		return e.Getenv(key)
+	}
+	return os.Getenv(key)
+}
+
+var strippedGitEnv = map[string]bool{
+	"GIT_DIR":                         true,
+	"GIT_WORK_TREE":                   true,
+	"GIT_INDEX_FILE":                  true,
+	"GIT_COMMON_DIR":                  true,
+	"GIT_OBJECT_DIRECTORY":            true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_TERMINAL_PROMPT":             true,
+	"GIT_PAGER":                       true,
+	"GIT_EDITOR":                      true,
+	"LC_ALL":                          true,
+}
+
+func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, extraEnv []string, args ...string) (stdout, stderr string, err error) {
+	if timeout <= 0 {
+		timeout = e.cmdTimeout()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	overrides := make(map[string]bool, len(extraEnv))
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrides[k] = true
+		}
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(extraEnv)+4)
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if strippedGitEnv[k] || overrides[k] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_PAGER=cat",
+		"GIT_EDITOR=false",
+		"LC_ALL=C",
+	)
+	env = append(env, extraEnv...)
+
+	cmd := exec.CommandContext(runCtx, e.gitBin(), args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = env
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.String(), strings.TrimSpace(errBuf.String()), err
+}
+
+// canonicalPath normalizes p to an absolute symlink-resolved path even when leaf
+// directories do not exist yet.
+func canonicalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real
+		}
+	}
+}
+
+// WorktreeInfo describes one checkout in `git worktree list --porcelain`.
+type WorktreeInfo struct {
+	Path     string `json:"path"`
+	Head     string `json:"head,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Detached bool   `json:"detached,omitempty"`
+	Bare     bool   `json:"bare,omitempty"`
+	Locked   bool   `json:"locked,omitempty"`
+	Prunable bool   `json:"prunable,omitempty"`
+}
+
+// RepoInfo summarizes the inspected repository and its worktrees.
+type RepoInfo struct {
+	MainRoot         string         `json:"main_root"`
+	CheckoutRoot     string         `json:"checkout_root"`
+	GitDir           string         `json:"git_dir"`
+	GitCommonDir     string         `json:"git_common_dir"`
+	IsLinkedWorktree bool           `json:"is_linked_worktree"`
+	Branch           string         `json:"branch,omitempty"`
+	Detached         bool           `json:"detached,omitempty"`
+	Unborn           bool           `json:"unborn,omitempty"`
+	HeadCommit       string         `json:"head_commit,omitempty"`
+	Worktrees        []WorktreeInfo `json:"worktrees,omitempty"`
+}
+
+// InspectRepo inspects dir as a git checkout or linked worktree.
+func (e *Engine) InspectRepo(ctx context.Context, dir string) (*RepoInfo, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, newError(ErrValidation, "repository directory is required", "")
+	}
+	canonDir := canonicalPath(dir)
+
+	out, stderr, err := e.run(ctx, canonDir, 0, nil, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return nil, &Error{
+			Code:    ErrNotGitRepo,
+			Message: fmt.Sprintf("%q is not inside a git working tree", dir),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	if len(lines) < 3 {
+		return nil, &Error{
+			Code:    ErrNotGitRepo,
+			Message: fmt.Sprintf("unexpected rev-parse output for %q", dir),
+			Stderr:  stderr,
+		}
+	}
+	resolve := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(canonDir, p)
+		}
+		return canonicalPath(p)
+	}
+
+	checkoutRoot := resolve(lines[0])
+	gitDir := resolve(lines[1])
+	gitCommonDir := resolve(lines[2])
+
+	wtOut, wtErr, err := e.run(ctx, checkoutRoot, 0, nil, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, &Error{
+			Code:    ErrGitCommand,
+			Message: "failed to list git worktrees",
+			Stderr:  wtErr,
+			Err:     err,
+		}
+	}
+	worktrees := parseWorktreeList(wtOut)
+
+	mainRoot := ""
+	for _, wt := range worktrees {
+		if !wt.Bare {
+			mainRoot = wt.Path
+			break
+		}
+	}
+	if mainRoot == "" {
+		if filepath.Base(gitCommonDir) == ".git" {
+			mainRoot = filepath.Dir(gitCommonDir)
+		} else {
+			mainRoot = checkoutRoot
+		}
+	}
+
+	info := &RepoInfo{
+		MainRoot:         mainRoot,
+		CheckoutRoot:     checkoutRoot,
+		GitDir:           gitDir,
+		GitCommonDir:     gitCommonDir,
+		IsLinkedWorktree: gitDir != gitCommonDir,
+		Worktrees:        worktrees,
+	}
+
+	if symOut, _, err := e.run(ctx, checkoutRoot, 0, nil, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+		info.Branch = strings.TrimSpace(symOut)
+	} else {
+		info.Detached = true
+	}
+
+	if headOut, _, err := e.run(ctx, checkoutRoot, 0, nil, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		info.HeadCommit = strings.TrimSpace(headOut)
+	} else {
+		info.Unborn = true
+	}
+
+	return info, nil
+}
+
+func parseWorktreeList(out string) []WorktreeInfo {
+	var list []WorktreeInfo
+	var cur *WorktreeInfo
+	flush := func() {
+		if cur != nil {
+			list = append(list, *cur)
+			cur = nil
+		}
+	}
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if path, ok := strings.CutPrefix(line, "worktree "); ok {
+			flush()
+			cur = &WorktreeInfo{Path: canonicalPath(path)}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "HEAD "):
+			cur.Head = strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+		case strings.HasPrefix(line, "branch "):
+			b := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(b, "refs/heads/")
+		case line == "detached":
+			cur.Detached = true
+		case line == "bare":
+			cur.Bare = true
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			cur.Locked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			cur.Prunable = true
+		}
+	}
+	flush()
+	return list
+}
+
+// FetchOptions configures Engine.Fetch.
+type FetchOptions struct {
+	Remote             string
+	Ref                string
+	NoPrune            bool
+	AllowMissingRemote bool
+}
+
+// FetchResult reports the outcome of Engine.Fetch.
+type FetchResult struct {
+	Remote  string `json:"remote"`
+	Skipped bool   `json:"skipped,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// Fetch updates remote-tracking refs from the configured remote.
+func (e *Engine) Fetch(ctx context.Context, repoDir string, opts FetchOptions) (*FetchResult, error) {
+	info, err := e.InspectRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	remote := strings.TrimSpace(opts.Remote)
+	if remote == "" {
+		remote = "origin"
+	}
+	if strings.HasPrefix(remote, "-") {
+		return nil, newError(ErrInvalidRef, fmt.Sprintf("invalid remote name %q", remote), "")
+	}
+	ref := strings.TrimSpace(opts.Ref)
+	if strings.HasPrefix(ref, "-") {
+		return nil, newError(ErrInvalidRef, fmt.Sprintf("invalid ref name %q", ref), "")
+	}
+
+	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "remote", "get-url", "--", remote); err != nil {
+		if opts.AllowMissingRemote {
+			return &FetchResult{
+				Remote:  remote,
+				Skipped: true,
+				Reason:  "remote not configured",
+			}, nil
+		}
+		return nil, &Error{
+			Code:    ErrRemoteFailed,
+			Message: fmt.Sprintf("remote %q is not configured", remote),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+
+	args := []string{"fetch"}
+	if !opts.NoPrune {
+		args = append(args, "--prune")
+	}
+	args = append(args, "--", remote)
+	if ref != "" {
+		args = append(args, ref)
+	}
+	if _, stderr, err := e.run(ctx, info.MainRoot, e.fetchTimeout(), nil, args...); err != nil {
+		return nil, &Error{
+			Code:    ErrRemoteFailed,
+			Message: fmt.Sprintf("git fetch %s failed", remote),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	return &FetchResult{Remote: remote}, nil
+}

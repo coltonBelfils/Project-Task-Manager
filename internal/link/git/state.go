@@ -1,0 +1,217 @@
+package git
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// BranchRecord stores task-branch metadata inside the shared git common directory
+// so later merge and cleanup stages know which parent branch to merge back into.
+type BranchRecord struct {
+	TaskKey         string `json:"task_key,omitempty"`
+	Branch          string `json:"branch"`
+	ParentBranch    string `json:"parent_branch"`
+	Remote          string `json:"remote,omitempty"`
+	BaseCommit      string `json:"base_commit,omitempty"`
+	WorktreePath    string `json:"worktree_path,omitempty"`
+	ManagedWorktree bool   `json:"managed_worktree"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+func branchRecordsDir(gitCommonDir string) string {
+	return filepath.Join(gitCommonDir, "ptm", "branches")
+}
+
+func sanitizePrefix(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), ".-")
+	if out == "" {
+		return "branch"
+	}
+	return out
+}
+
+func branchRecordPath(gitCommonDir, branch string) string {
+	sum := sha256.Sum256([]byte(branch))
+	hash := hex.EncodeToString(sum[:6])
+	return filepath.Join(branchRecordsDir(gitCommonDir), sanitizePrefix(branch)+"-"+hash+".json")
+}
+
+func loadBranchRecord(gitCommonDir, branch string) (*BranchRecord, error) {
+	if strings.TrimSpace(branch) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(branchRecordPath(gitCommonDir, branch))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var rec BranchRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
+	if strings.TrimSpace(rec.Branch) == "" {
+		return newError(ErrValidation, "branch is required to save branch record", "")
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = now
+	}
+	rec.UpdatedAt = now
+	if rec.WorktreePath != "" {
+		rec.WorktreePath = canonicalPath(rec.WorktreePath)
+	}
+
+	dir := branchRecordsDir(gitCommonDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, branchRecordPath(gitCommonDir, rec.Branch)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func deleteBranchRecord(gitCommonDir, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	err := os.Remove(branchRecordPath(gitCommonDir, branch))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func listBranchRecordsFromDir(gitCommonDir string) ([]BranchRecord, error) {
+	dir := branchRecordsDir(gitCommonDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []BranchRecord
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") || strings.HasPrefix(ent.Name(), ".tmp-") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if err != nil {
+			return nil, err
+		}
+		var rec BranchRecord
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Branch < out[j].Branch
+	})
+	return out, nil
+}
+
+// GetBranchRecord returns persisted metadata for branch in the repository containing repoDir,
+// or (nil, nil) when no record exists.
+func (e *Engine) GetBranchRecord(ctx context.Context, repoDir, branch string) (*BranchRecord, error) {
+	info, err := e.InspectRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return loadBranchRecord(info.GitCommonDir, strings.TrimSpace(branch))
+}
+
+// FindBranchRecordByWorktree finds the persisted record matching worktreePath,
+// or returns (nil, nil) if none matches.
+func (e *Engine) FindBranchRecordByWorktree(ctx context.Context, repoDir, worktreePath string) (*BranchRecord, error) {
+	info, err := e.InspectRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	target := canonicalPath(worktreePath)
+	if target == "" {
+		return nil, nil
+	}
+	records, err := listBranchRecordsFromDir(info.GitCommonDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == target {
+			rec := records[i]
+			return &rec, nil
+		}
+	}
+	return nil, nil
+}
+
+// ListBranchRecords returns all persisted branch records for the repository containing repoDir,
+// sorted by branch name.
+func (e *Engine) ListBranchRecords(ctx context.Context, repoDir string) ([]BranchRecord, error) {
+	info, err := e.InspectRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return listBranchRecordsFromDir(info.GitCommonDir)
+}

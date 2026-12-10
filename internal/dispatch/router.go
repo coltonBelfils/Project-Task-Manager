@@ -164,7 +164,7 @@ func Select(in RouteInput) Plan {
 	// Every enabled profile in the band, minus exclusions, ignoring cooldowns.
 	all := in.excluded(BandCandidates(in.Profiles, plan.Band, nil, in.Headroom))
 	if len(all) == 0 {
-		return plan.deferWith(DeferNoProfiles, fmt.Sprintf("band %d has no enabled model profile that is not excluded", plan.Band))
+		return plan.deferWith(DeferNoProfiles, fmt.Sprintf("band %d has no enabled model profile that is not excluded (profiles that train on data need allow_training_free_tiers)", plan.Band))
 	}
 	globalOK := func(pool string) bool { ok, _ := in.poolAvailable(pool, ""); return ok }
 	profiles := in.excluded(BandCandidates(in.Profiles, plan.Band, globalOK, in.Headroom))
@@ -227,13 +227,12 @@ func (in RouteInput) finish(plan *Plan) Plan {
 	return *plan
 }
 
+// excluded drops excluded profiles and, unless the project opted in, profiles that train on
+// the data they are sent.
 func (in RouteInput) excluded(ps []model.ModelProfile) []model.ModelProfile {
-	if len(in.Exclude) == 0 {
-		return ps
-	}
 	out := ps[:0:0]
 	for _, p := range ps {
-		drop := false
+		drop := !TrainingAllowed(in.Settings, p.TrainsOnData)
 		for _, e := range in.Exclude {
 			if e.matches(p) {
 				drop = true

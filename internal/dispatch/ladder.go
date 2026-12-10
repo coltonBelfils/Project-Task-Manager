@@ -68,3 +68,9 @@ func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
 	}
 	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
 }
+
+// TrainingAllowed reports whether a profile with this trains_on_data flag may run a project's
+// tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
+func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {
+	return !trainsOnData || settings.AllowTrainingFreeTiers
+}

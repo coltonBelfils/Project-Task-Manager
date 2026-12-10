@@ -78,13 +78,13 @@ func (s *Store) GetDispatchSettings(ctx context.Context, projectKey string) (mod
 
 func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.DispatchSettings, error) {
 	ds := model.DefaultDispatchSettings(p.Key)
-	var paused int
+	var paused, allowTraining int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, updated_at
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, updated_at
 		FROM dispatch_settings WHERE project_id = ? AND owner_id = ?`, p.ID, tx.userID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
-		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &ds.UpdatedAt)
+		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &allowTraining, &ds.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ds, nil
 	}
@@ -92,6 +92,7 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 		return ds, err
 	}
 	ds.DispatchPaused = paused != 0
+	ds.AllowTrainingFreeTiers = allowTraining != 0
 	ds.AutonomyPolicy = json.RawMessage(policy)
 	ds.Default = false
 	return ds, nil
@@ -128,6 +129,9 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 		}
 		if patch.DispatchPaused != nil {
 			ds.DispatchPaused = *patch.DispatchPaused
+		}
+		if patch.AllowTrainingFreeTiers != nil {
+			ds.AllowTrainingFreeTiers = *patch.AllowTrainingFreeTiers
 		}
 		for _, f := range []struct {
 			name string
@@ -173,16 +177,16 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 		now := nowUTC()
 		_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
 			max_escalations=excluded.max_escalations, max_failovers=excluded.max_failovers,
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
 			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band,
-			updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
+			allow_training_free_tiers=excluded.allow_training_free_tiers, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
 			p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-			ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, now)
+			ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), now)
 		if err != nil {
 			return err
 		}
@@ -298,15 +302,17 @@ func seedModelProfilesTx(ctx context.Context, tx *Tx) error {
 
 const modelProfileCols = `mp.id, COALESCE(p.key, ''), mp.band, mp.provider, mp.model_slug, mp.effort, mp.options_json, mp.locality,
 	mp.priority, mp.cost_weight, mp.capabilities_json, mp.machine_filter, mp.enabled, mp.source, mp.created_at, mp.updated_at,
-	mp.expense_tier`
+	mp.expense_tier, mp.trains_on_data, mp.non_commercial_only, mp.zero_data_retention`
 
 func scanModelProfile(r rowScanner) (model.ModelProfile, error) {
 	var m model.ModelProfile
 	var opts, caps string
-	var enabled int
+	var enabled, trains, nonCommercial, zdr int
 	err := r.Scan(&m.ID, &m.ProjectKey, &m.Band, &m.Provider, &m.ModelSlug, &m.Effort, &opts, &m.Locality,
-		&m.Priority, &m.CostWeight, &caps, &m.MachineFilter, &enabled, &m.Source, &m.CreatedAt, &m.UpdatedAt, &m.ExpenseTier)
+		&m.Priority, &m.CostWeight, &caps, &m.MachineFilter, &enabled, &m.Source, &m.CreatedAt, &m.UpdatedAt, &m.ExpenseTier,
+		&trains, &nonCommercial, &zdr)
 	m.Options, m.Capabilities, m.Enabled = json.RawMessage(opts), json.RawMessage(caps), enabled != 0
+	m.TrainsOnData, m.NonCommercialOnly, m.ZeroDataRetention = trains != 0, nonCommercial != 0, zdr != 0
 	return m, err
 }
 
@@ -394,6 +400,19 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 		if m.CostWeight < 0 {
 			return validationErr("cost_weight cannot be negative")
 		}
+		if m.TrainsOnData && m.ZeroDataRetention {
+			return validationErr("a profile cannot both train on data and retain none: set trains_on_data or zero_data_retention, not both")
+		}
+		// Provider API keys stay on the machine that runs the model (ptm-link's providers.env or
+		// environment), never in ptm.db.
+		for _, f := range []struct{ name, val string }{
+			{"options", string(m.Options)}, {"capabilities", string(m.Capabilities)}, {"machine_filter", m.MachineFilter},
+		} {
+			if containsSecret(f.val) {
+				return validationErr(f.name + " looks like it contains an API key or token. Keep provider keys on the ptm-link machine " +
+					"(environment or ~/.config/ptm/providers.env), never in a model profile")
+			}
+		}
 		opts, err := jsonObject("options", m.Options)
 		if err != nil {
 			return err
@@ -414,10 +433,12 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 		id := m.ID
 		if id == 0 {
 			res, err := tx.ExecContext(ctx, `INSERT INTO model_profiles(owner_id, project_id, band, provider, model_slug, effort, options_json,
-				locality, priority, cost_weight, capabilities_json, machine_filter, enabled, source, created_at, updated_at, expense_tier)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'user', ?, ?, ?)`,
+				locality, priority, cost_weight, capabilities_json, machine_filter, enabled, source, created_at, updated_at, expense_tier,
+				trains_on_data, non_commercial_only, zero_data_retention)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'user', ?, ?, ?, ?, ?, ?)`,
 				tx.userID, projectID, m.Band, m.Provider, m.ModelSlug, m.Effort, opts, m.Locality, m.Priority, m.CostWeight, caps,
-				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, now, m.ExpenseTier)
+				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, now, m.ExpenseTier,
+				boolInt(m.TrainsOnData), boolInt(m.NonCommercialOnly), boolInt(m.ZeroDataRetention))
 			if err != nil {
 				if strings.Contains(err.Error(), "UNIQUE") {
 					return model.NewAppError(model.ErrCodeConflict, "a profile for this provider, model and effort already exists", "Update it by id instead.")
@@ -427,10 +448,12 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 			id, _ = res.LastInsertId()
 		} else {
 			res, err := tx.ExecContext(ctx, `UPDATE model_profiles SET project_id=?, band=?, provider=?, model_slug=?, effort=?, options_json=?,
-				locality=?, priority=?, cost_weight=?, capabilities_json=?, machine_filter=?, enabled=?, updated_at=?, expense_tier=?
+				locality=?, priority=?, cost_weight=?, capabilities_json=?, machine_filter=?, enabled=?, updated_at=?, expense_tier=?,
+				trains_on_data=?, non_commercial_only=?, zero_data_retention=?
 				WHERE id = ? AND owner_id = ?`,
 				projectID, m.Band, m.Provider, m.ModelSlug, m.Effort, opts, m.Locality, m.Priority, m.CostWeight, caps,
-				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, m.ExpenseTier, id, tx.userID)
+				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, m.ExpenseTier,
+				boolInt(m.TrainsOnData), boolInt(m.NonCommercialOnly), boolInt(m.ZeroDataRetention), id, tx.userID)
 			if err != nil {
 				return err
 			}
@@ -767,8 +790,14 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		var tier *int
 		expensive := false
 		if band != model.BandScript {
-			if tier, err = expenseTierTx(ctx, tx, p.ID, cleanProvider(in.Provider), cleanModel(in.Model), effort); err != nil {
+			var trains bool
+			if tier, trains, err = profileTermsTx(ctx, tx, p.ID, cleanProvider(in.Provider), cleanModel(in.Model), effort); err != nil {
 				return err
+			}
+			if !dispatch.TrainingAllowed(ds, trains) {
+				return model.NewAppError(model.ErrCodeGuardrailUserTask,
+					fmt.Sprintf("%s/%s trains on the data it is sent, and project %s has not opted in", cleanProvider(in.Provider), cleanModel(in.Model), p.Key),
+					"Route to a model that does not train on data, or have the user set allow_training_free_tiers for this project (only for public or non-sensitive code).")
 			}
 			expensive = dispatch.NeedsApproval(ds, tier)
 		}
@@ -826,20 +855,22 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 	return out, err
 }
 
-// expenseTierTx returns the expense tier of the profile a run uses, preferring the project's
-// own over the global one. nil means unknown: no profile, or a profile without a tier.
-func expenseTierTx(ctx context.Context, tx *Tx, projectID int64, provider, slug, effort string) (*int, error) {
+// profileTermsTx returns the expense tier and trains_on_data flag of the profile a run uses,
+// preferring the project's own over the global one. A nil tier means unknown: no profile, or a
+// profile without a tier. A model with no profile is not known to train on data.
+func profileTermsTx(ctx context.Context, tx *Tx, projectID int64, provider, slug, effort string) (*int, bool, error) {
 	if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var tier *int
-	err := tx.QueryRowContext(ctx, `SELECT expense_tier FROM model_profiles
+	var trains int
+	err := tx.QueryRowContext(ctx, `SELECT expense_tier, trains_on_data FROM model_profiles
 		WHERE owner_id = ? AND (project_id IS NULL OR project_id = ?) AND provider = ? AND model_slug = ? AND effort = ?
-		ORDER BY project_id IS NULL LIMIT 1`, tx.userID, projectID, provider, slug, effort).Scan(&tier)
+		ORDER BY project_id IS NULL LIMIT 1`, tx.userID, projectID, provider, slug, effort).Scan(&tier, &trains)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, false, nil
 	}
-	return tier, err
+	return tier, trains != 0, err
 }
 
 // GetDispatchRun returns one of the user's runs.

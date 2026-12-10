@@ -161,10 +161,13 @@ type DispatchSettings struct {
 	AutonomyPolicy   json.RawMessage `json:"autonomy_policy,omitempty"` // {"action_class": "R0".."R3"}
 	DailyBudgetUSD   float64         `json:"daily_budget_usd"`
 	// ApproveFromExpense: runs at this expense tier or above need approval; 6 = never.
-	ApproveFromExpense int    `json:"approve_from_expense"`
-	ConsultBand        int    `json:"consult_band"` // band of the failure-diagnosis consult
-	UpdatedAt          string `json:"updated_at,omitempty"`
-	Default            bool   `json:"default,omitempty"` // no row stored yet
+	ApproveFromExpense int `json:"approve_from_expense"`
+	ConsultBand        int `json:"consult_band"` // band of the failure-diagnosis consult
+	// AllowTrainingFreeTiers lets profiles tagged trains_on_data run this project's tasks.
+	// Off by default, so a private repository's code never reaches a provider that trains on it.
+	AllowTrainingFreeTiers bool   `json:"allow_training_free_tiers"`
+	UpdatedAt              string `json:"updated_at,omitempty"`
+	Default                bool   `json:"default,omitempty"` // no row stored yet
 }
 
 // DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).
@@ -201,6 +204,8 @@ type DispatchSettingsPatch struct {
 
 	ApproveFromExpense *int `json:"approve_from_expense,omitempty"`
 	ConsultBand        *int `json:"consult_band,omitempty"`
+
+	AllowTrainingFreeTiers *bool `json:"allow_training_free_tiers,omitempty"`
 }
 
 // ModelProfile places one provider/model/effort candidate on the capability ladder.
@@ -220,10 +225,14 @@ type ModelProfile struct {
 	CostWeight    float64         `json:"cost_weight"`
 	Capabilities  json.RawMessage `json:"capabilities,omitempty"`
 	MachineFilter string          `json:"machine_filter,omitempty"`
-	Enabled       bool            `json:"enabled"`
-	Source        string          `json:"source"`
-	CreatedAt     string          `json:"created_at,omitempty"`
-	UpdatedAt     string          `json:"updated_at,omitempty"`
+	// Privacy and licensing terms of the provider's tier (PTM-306).
+	TrainsOnData      bool   `json:"trains_on_data,omitempty"`      // the provider may train on prompts and outputs
+	NonCommercialOnly bool   `json:"non_commercial_only,omitempty"` // terms allow evaluation/non-commercial use only
+	ZeroDataRetention bool   `json:"zero_data_retention,omitempty"` // the provider keeps no prompts or outputs
+	Enabled           bool   `json:"enabled"`
+	Source            string `json:"source"`
+	CreatedAt         string `json:"created_at,omitempty"`
+	UpdatedAt         string `json:"updated_at,omitempty"`
 }
 
 // ProviderHealth is a provider's cooldown state, globally or on one machine.

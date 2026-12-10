@@ -323,3 +323,24 @@ func TestSelectApproval(t *testing.T) {
 		t.Fatalf("custom approval: %+v", p)
 	}
 }
+
+func TestSelectSkipsTrainingProfilesUnlessOptedIn(t *testing.T) {
+	in := baseInput(readyTask(model.DifficultyEasy))
+	in.Profiles = []model.ModelProfile{
+		prof(1, 2, "antigravity", "gemini-4-hydrogen", "low", 5, 1),
+		prof(2, 2, "claude", "claude-haiku-5-5", "high", 10, 0.75),
+	}
+	in.Profiles[0].TrainsOnData = true
+	if p := Select(in); p.Deferred || !slices.Equal(profileIDs(p), []int64{2}) {
+		t.Fatalf("training profile not skipped: %v %+v", profileIDs(p), p)
+	}
+	in.Settings.AllowTrainingFreeTiers = true
+	if p := Select(in); !slices.Equal(profileIDs(p), []int64{1, 2}) {
+		t.Fatalf("opted in: %v", profileIDs(p))
+	}
+	in.Settings.AllowTrainingFreeTiers = false
+	in.Profiles = in.Profiles[:1]
+	if p := Select(in); !p.Deferred || p.DeferCode != DeferNoProfiles {
+		t.Fatalf("only training profile: %+v", p)
+	}
+}

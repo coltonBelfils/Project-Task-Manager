@@ -1,0 +1,275 @@
+package model
+
+import "encoding/json"
+
+// Dispatch modes (dispatch_settings.mode). manual is the safe default: nothing runs unless the
+// user starts it.
+const (
+	DispatchManual     = "manual"
+	DispatchSupervised = "supervised"
+	DispatchAuto       = "auto"
+)
+
+// Logical capability tiers. Go code routes over tiers; model_profiles maps them to slugs.
+const (
+	TierZero     = "zero"
+	TierFast     = "fast"
+	TierStandard = "standard"
+	TierStrong   = "strong"
+)
+
+// Execution modes of a dispatch run.
+const (
+	ExecScript      = "script"
+	ExecSingleAgent = "single_agent"
+	ExecMultiAgent  = "multi_agent"
+)
+
+// Risk levels of the autonomy gradient (spec §5.7).
+const (
+	RiskR0 = "R0" // autonomous, silent
+	RiskR1 = "R1" // autonomous with live visibility
+	RiskR2 = "R2" // soft configurable gate
+	RiskR3 = "R3" // hard for:user gate
+)
+
+// Dispatch run states (spec §5.5).
+const (
+	RunQueued            = "queued"
+	RunAwaitingApproval  = "awaiting_approval"
+	RunLaunching         = "launching"
+	RunRunning           = "running"
+	RunVerifying         = "verifying"
+	RunMerging           = "merging"
+	RunResolvingConflict = "resolving_conflict"
+	RunEscalating        = "escalating"
+	RunFailingOver       = "failing_over"
+	RunPausedRateLimit   = "paused_rate_limit"
+	RunCancelling        = "cancelling"
+	RunOrphaned          = "orphaned"
+	RunSucceeded         = "succeeded"
+	RunFailed            = "failed"
+	RunCancelled         = "cancelled"
+)
+
+// RunStateTerminal reports whether a dispatch run state is final.
+func RunStateTerminal(s string) bool {
+	return s == RunSucceeded || s == RunFailed || s == RunCancelled
+}
+
+// ValidRunState reports whether s is a known dispatch run state.
+func ValidRunState(s string) bool {
+	switch s {
+	case RunQueued, RunAwaitingApproval, RunLaunching, RunRunning, RunVerifying, RunMerging,
+		RunResolvingConflict, RunEscalating, RunFailingOver, RunPausedRateLimit, RunCancelling,
+		RunOrphaned, RunSucceeded, RunFailed, RunCancelled:
+		return true
+	}
+	return false
+}
+
+// Link command statuses.
+const (
+	CommandQueued     = "queued"
+	CommandDispatched = "dispatched"
+	CommandSucceeded  = "succeeded"
+	CommandFailed     = "failed"
+	CommandTimedOut   = "timed_out"
+	CommandCancelled  = "cancelled"
+)
+
+// Provider health states.
+const (
+	ProviderHealthy     = "healthy"
+	ProviderRateLimited = "rate_limited"
+	ProviderDegraded    = "degraded"
+)
+
+// ProviderScopeGlobal is provider_health.scope for a provider-wide cooldown.
+const ProviderScopeGlobal = "global"
+
+// DispatchSettings are a project's autonomy boundaries and guardrails.
+type DispatchSettings struct {
+	ProjectKey       string          `json:"project_key"`
+	Mode             string          `json:"mode"`
+	PreferredAdapter string          `json:"preferred_adapter"`
+	DispatchPaused   bool            `json:"dispatch_paused"`
+	MaxParallelRuns  int             `json:"max_parallel_runs"`
+	SoftParallelRuns int             `json:"soft_parallel_runs"`
+	MaxVerifyRetries int             `json:"max_verify_retries"`
+	MaxEscalations   int             `json:"max_escalations"`
+	MaxFailovers     int             `json:"max_failovers"`
+	AutonomyPolicy   json.RawMessage `json:"autonomy_policy,omitempty"` // {"action_class": "R0".."R3"}
+	DailyBudgetUSD   float64         `json:"daily_budget_usd"`
+	UpdatedAt        string          `json:"updated_at,omitempty"`
+	Default          bool            `json:"default,omitempty"` // no row stored yet
+}
+
+// DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).
+func DefaultDispatchSettings(projectKey string) DispatchSettings {
+	return DispatchSettings{
+		ProjectKey:       projectKey,
+		Mode:             DispatchManual,
+		PreferredAdapter: "t3",
+		MaxParallelRuns:  5,
+		SoftParallelRuns: 3,
+		MaxVerifyRetries: 2,
+		MaxEscalations:   1,
+		MaxFailovers:     2,
+		AutonomyPolicy:   json.RawMessage(`{}`),
+		Default:          true,
+	}
+}
+
+// DispatchSettingsPatch changes some settings; nil fields are kept.
+type DispatchSettingsPatch struct {
+	Mode             *string          `json:"mode,omitempty"`
+	PreferredAdapter *string          `json:"preferred_adapter,omitempty"`
+	DispatchPaused   *bool            `json:"dispatch_paused,omitempty"`
+	MaxParallelRuns  *int             `json:"max_parallel_runs,omitempty"`
+	SoftParallelRuns *int             `json:"soft_parallel_runs,omitempty"`
+	MaxVerifyRetries *int             `json:"max_verify_retries,omitempty"`
+	MaxEscalations   *int             `json:"max_escalations,omitempty"`
+	MaxFailovers     *int             `json:"max_failovers,omitempty"`
+	AutonomyPolicy   *json.RawMessage `json:"autonomy_policy,omitempty"`
+	DailyBudgetUSD   *float64         `json:"daily_budget_usd,omitempty"`
+}
+
+// ModelProfile maps a logical tier to a concrete provider model.
+type ModelProfile struct {
+	ID            int64           `json:"id"`
+	ProjectKey    string          `json:"project_key,omitempty"` // "" = global default
+	Tier          string          `json:"tier"`
+	Provider      string          `json:"provider"`
+	ModelSlug     string          `json:"model_slug"`
+	Options       json.RawMessage `json:"options,omitempty"`
+	Locality      string          `json:"locality"`
+	Priority      int             `json:"priority"`
+	CostWeight    float64         `json:"cost_weight"`
+	Capabilities  json.RawMessage `json:"capabilities,omitempty"`
+	MachineFilter string          `json:"machine_filter,omitempty"`
+	Enabled       bool            `json:"enabled"`
+	Source        string          `json:"source"`
+	CreatedAt     string          `json:"created_at,omitempty"`
+	UpdatedAt     string          `json:"updated_at,omitempty"`
+}
+
+// ProviderHealth is a provider's cooldown state, globally or on one machine.
+type ProviderHealth struct {
+	Provider            string `json:"provider"`
+	Scope               string `json:"scope"`
+	State               string `json:"state"`
+	StatusNote          string `json:"status_note,omitempty"`
+	CooldownUntil       string `json:"cooldown_until,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
+// MachineCapabilities is what one ptm-link machine reported it can run.
+type MachineCapabilities struct {
+	Machine         string          `json:"machine"`
+	OS              string          `json:"os,omitempty"`
+	Arch            string          `json:"arch,omitempty"`
+	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []runner.Capabilities
+	Providers       json.RawMessage `json:"providers,omitempty"` // []runner.ProviderOffering
+	Repos           json.RawMessage `json:"repos,omitempty"`     // [{root_path, default_branch}]
+	MaxConcurrency  int             `json:"max_concurrency"`
+	DispatchEnabled bool            `json:"dispatch_enabled"`
+	UpdatedAt       string          `json:"updated_at,omitempty"`
+}
+
+// DispatchRun is one dispatched attempt at a task.
+type DispatchRun struct {
+	ID                int64           `json:"id"`
+	ProjectKey        string          `json:"project_key"`
+	TaskKey           string          `json:"task_key"`
+	TaskID            int64           `json:"task_id"`
+	ParentRunID       *int64          `json:"parent_run_id,omitempty"`
+	FailoverFromRunID *int64          `json:"failover_from_run_id,omitempty"`
+	AttemptNum        int             `json:"attempt_num"`
+	ExecutionMode     string          `json:"execution_mode"`
+	Machine           string          `json:"machine,omitempty"`
+	Adapter           string          `json:"adapter,omitempty"`
+	Provider          string          `json:"provider,omitempty"`
+	Model             string          `json:"model,omitempty"`
+	ModelTier         string          `json:"model_tier"`
+	Options           json.RawMessage `json:"options,omitempty"`
+	ParentBranch      string          `json:"parent_branch,omitempty"`
+	TaskBranch        string          `json:"task_branch,omitempty"`
+	WorktreePath      string          `json:"worktree_path,omitempty"`
+	ThreadID          string          `json:"thread_id,omitempty"`
+	ThreadURL         string          `json:"thread_url,omitempty"`
+	AgentName         string          `json:"agent_name,omitempty"`
+	State             string          `json:"state"`
+	RiskLevel         string          `json:"risk_level"`
+	ApprovalTaskKey   string          `json:"approval_task_key,omitempty"`
+	VerifyAttempts    int             `json:"verify_attempts,omitempty"`
+	StatusNote        string          `json:"status_note,omitempty"`
+	Summary           string          `json:"summary,omitempty"`
+	ErrorCode         string          `json:"error_code,omitempty"`
+	CreatedAt         string          `json:"created_at"`
+	UpdatedAt         string          `json:"updated_at"`
+	StartedAt         string          `json:"started_at,omitempty"`
+	FinishedAt        string          `json:"finished_at,omitempty"`
+}
+
+// NewDispatchRun is the input for creating a run.
+type NewDispatchRun struct {
+	ProjectKey        string          `json:"project_key"`
+	TaskKey           string          `json:"task_key"`
+	ParentRunID       *int64          `json:"parent_run_id,omitempty"`
+	FailoverFromRunID *int64          `json:"failover_from_run_id,omitempty"`
+	ExecutionMode     string          `json:"execution_mode,omitempty"`
+	Machine           string          `json:"machine,omitempty"`
+	Adapter           string          `json:"adapter,omitempty"`
+	Provider          string          `json:"provider,omitempty"`
+	Model             string          `json:"model,omitempty"`
+	ModelTier         string          `json:"model_tier,omitempty"`
+	Options           json.RawMessage `json:"options,omitempty"`
+	ParentBranch      string          `json:"parent_branch,omitempty"`
+	TaskBranch        string          `json:"task_branch,omitempty"`
+	AgentName         string          `json:"agent_name,omitempty"`
+	RiskLevel         string          `json:"risk_level,omitempty"`
+	State             string          `json:"state,omitempty"` // queued (default) or awaiting_approval
+}
+
+// DispatchRunPatch changes a run; nil fields are kept. Moving to a terminal state stamps
+// finished_at; moving to running for the first time stamps started_at.
+type DispatchRunPatch struct {
+	State           *string `json:"state,omitempty"`
+	Machine         *string `json:"machine,omitempty"`
+	Provider        *string `json:"provider,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	WorktreePath    *string `json:"worktree_path,omitempty"`
+	TaskBranch      *string `json:"task_branch,omitempty"`
+	ThreadID        *string `json:"thread_id,omitempty"`
+	ThreadURL       *string `json:"thread_url,omitempty"`
+	AgentName       *string `json:"agent_name,omitempty"`
+	ApprovalTaskKey *string `json:"approval_task_key,omitempty"`
+	VerifyAttempts  *int    `json:"verify_attempts,omitempty"`
+	StatusNote      *string `json:"status_note,omitempty"`
+	Summary         *string `json:"summary,omitempty"`
+	ErrorCode       *string `json:"error_code,omitempty"`
+	// ExpectState, when set, makes the update fail with CONFLICT unless the run is in that state.
+	ExpectState string `json:"expect_state,omitempty"`
+}
+
+// LinkCommand is one queued command for a ptm-link machine, as stored and as sent down the
+// team stream.
+type LinkCommand struct {
+	ID           string          `json:"id"`
+	Machine      string          `json:"machine,omitempty"`
+	Kind         string          `json:"kind"`
+	ProjectKey   string          `json:"project_key,omitempty"`
+	TaskKey      string          `json:"task_key,omitempty"`
+	RunID        int64           `json:"run_id,omitempty"`
+	TimeoutSec   int             `json:"timeout_sec,omitempty"`
+	Payload      json.RawMessage `json:"payload"`
+	Status       string          `json:"status,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	DurationMS   int64           `json:"duration_ms,omitempty"`
+	CreatedAt    string          `json:"created_at,omitempty"`
+	DispatchedAt string          `json:"dispatched_at,omitempty"`
+	FinishedAt   string          `json:"finished_at,omitempty"`
+}

@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"sort"
+	"strings"
 
 	"ptm/internal/model"
 )
@@ -73,4 +74,73 @@ func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
 // tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
 func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {
 	return !trainsOnData || settings.AllowTrainingFreeTiers
+}
+
+// Model companies, as ModelCompany reports them.
+const (
+	CompanyAnthropic = "anthropic"
+	CompanyGoogle    = "google"
+	CompanyOpenAI    = "openai"
+)
+
+// ModelCompany returns who made a model, from its slug: anthropic, google, openai, or the
+// slug's first dash-separated word for others (mistral, llama, ...). It ignores the provider
+// and quota pool on purpose: Antigravity also serves Claude models, and a lateral move away
+// from a failing Claude model must not land on Claude-through-Antigravity (PTM-318).
+func ModelCompany(slug string) string {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if i := strings.LastIndexByte(s, '/'); i >= 0 { // openrouter-style "vendor/model"
+		if vendor := s[:i]; vendor != "" && !strings.Contains(vendor, "/") {
+			switch vendor {
+			case "anthropic", "google", "openai":
+				return vendor
+			}
+		}
+		s = s[i+1:]
+	}
+	switch {
+	case s == "":
+		return ""
+	case strings.HasPrefix(s, "claude"):
+		return CompanyAnthropic
+	case strings.HasPrefix(s, "gemini"), strings.HasPrefix(s, "gemma"):
+		return CompanyGoogle
+	case strings.HasPrefix(s, "gpt"), strings.HasPrefix(s, "codex"), len(s) > 1 && s[0] == 'o' && s[1] >= '0' && s[1] <= '9':
+		return CompanyOpenAI
+	}
+	if i := strings.IndexAny(s, "-_.:"); i > 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// CompanyExclusions excludes every profile whose model a company made, so a lateral move or a
+// consult routes to another company's model (PTM-318).
+func CompanyExclusions(profiles []model.ModelProfile, company string) []Exclusion {
+	if company == "" {
+		return nil
+	}
+	seen := map[[2]string]bool{}
+	var out []Exclusion
+	for _, p := range profiles {
+		k := [2]string{p.Provider, p.ModelSlug}
+		if seen[k] || ModelCompany(p.ModelSlug) != company {
+			continue
+		}
+		seen[k] = true
+		out = append(out, Exclusion{Provider: p.Provider, Model: p.ModelSlug})
+	}
+	return out
+}
+
+// LateralBands lists the bands a lateral move may use, nearest first: the band itself, then
+// one below and one above.
+func LateralBands(band int) []int {
+	out := []int{band}
+	for _, b := range []int{band - 1, band + 1} {
+		if model.ValidBand(b, false) {
+			out = append(out, b)
+		}
+	}
+	return out
 }

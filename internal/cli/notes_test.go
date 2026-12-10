@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"strings"
+	"regexp"
 	"testing"
 
 	"ptm/internal/model"
@@ -65,7 +65,8 @@ func TestCLINotesAndDoneTitle(t *testing.T) {
 
 	// Human-readable output names the logged task.
 	_, _, raw := runCLI(t, dbPath, "-p", "NT", "done", "--title", "Bump version", "--resolution", "v1.2")
-	if !strings.Contains(raw, "Completed NT-2: Bump version") {
+	// (NT-2 may be the review task opened for the agent's edit of the pinned note.)
+	if !regexp.MustCompile(`Completed NT-\d+: Bump version`).MatchString(raw) {
 		t.Fatalf("text output: %s", raw)
 	}
 }

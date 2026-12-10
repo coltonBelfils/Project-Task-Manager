@@ -126,6 +126,8 @@ func (s *Store) AddNote(ctx context.Context, in NoteInput, actorRole model.Owner
 			return err
 		}
 		id, _ = res.LastInsertId()
+		// A new pinned note is routine and shows in every ptm_next; only edits to existing
+		// standing rules are flagged for review (UpdateNote, ArchiveNote).
 		return logActivityTx(ctx, tx, proj.ID, nil, roleStr, nameStr, "note_added", map[string]any{"note": id, "title": strings.TrimSpace(*in.Title)})
 	})
 	if err != nil {
@@ -149,7 +151,7 @@ func (s *Store) GetNote(ctx context.Context, projectKey string, id int64) (model
 func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in NoteInput, actorRole model.OwnerRole, actorName string) (model.Note, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	err := s.withTx(ctx, func(tx *Tx) error {
-		_, projectID, err := getNoteTx(ctx, tx, projectKey, id)
+		before, projectID, err := getNoteTx(ctx, tx, projectKey, id)
 		if err != nil {
 			return err
 		}
@@ -188,7 +190,15 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 		if _, err := tx.ExecContext(ctx, `UPDATE notes SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
 			return err
 		}
-		return logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_updated", map[string]any{"note": id})
+		if err := logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_updated", map[string]any{"note": id}); err != nil {
+			return err
+		}
+		after, _, err := getNoteTx(ctx, tx, before.ProjectKey, id)
+		if err != nil || !(before.Pinned || after.Pinned) {
+			return err
+		}
+		return s.flagAgentChangeTx(ctx, tx, before.ProjectKey, roleStr, nameStr, fmt.Sprintf("pinned note #%d", id),
+			noteReviewDetail("Edited a pinned note.", &before, &after))
 	})
 	if err != nil {
 		return model.Note{}, err
@@ -200,7 +210,7 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, actorRole model.OwnerRole, actorName string) (model.Note, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	err := s.withTx(ctx, func(tx *Tx) error {
-		_, projectID, err := getNoteTx(ctx, tx, projectKey, id)
+		before, projectID, err := getNoteTx(ctx, tx, projectKey, id)
 		if err != nil {
 			return err
 		}
@@ -210,7 +220,14 @@ func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, ac
 		if _, err := tx.ExecContext(ctx, `UPDATE notes SET archived = 1, pinned = 0, updated_at = ? WHERE id = ?`, nowUTC(), id); err != nil {
 			return err
 		}
-		return logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_archived", map[string]any{"note": id})
+		if err := logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_archived", map[string]any{"note": id}); err != nil {
+			return err
+		}
+		if !before.Pinned {
+			return nil
+		}
+		return s.flagAgentChangeTx(ctx, tx, before.ProjectKey, roleStr, nameStr, fmt.Sprintf("pinned note #%d", id),
+			noteReviewDetail("Archived a pinned note (it no longer reaches agents).", &before, nil))
 	})
 	if err != nil {
 		return model.Note{}, err

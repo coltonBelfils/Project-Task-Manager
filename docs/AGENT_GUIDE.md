@@ -100,6 +100,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 - A note is for something that stays true across tasks. It is not work to do; that is a task.
   - Good notes: "Tests must use t.TempDir(); never touch ~/.local/share/ptm/ptm.db", "Release: make test && make install, then restart the MCP server", "The parser is hand-written; don't add a generator dependency".
 - `pinned: true` puts a note in every `ptm_next`. Keep pinned notes few and short.
+- Pinned notes and team settings steer every session, so when an agent edits, archives or pins an existing note or changes a team setting (`git_flow`), ptm opens a non-blocking review task for the user (tag `agent-change-review`) with the before and after. The change still applies. Tell the user you made it; the activity log (`ptm_audit {include: ["activity"]}`) records which agent did it.
 - `tags` and `file_refs` surface a note when someone starts a task with a matching tag or file. Use them for area-specific gotchas.
 - Before you add a note, check for an existing one with `ptm_note {query}`. Update it rather than adding a duplicate.
 - `ptm_note {action: "archive", id}` when a note stops being true. Archived notes drop out of `ptm_next` and task context.

@@ -569,7 +569,16 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 			return nil
 		}
 		role, name := normalizeActor(actorRole, actorName)
-		return logActivityTx(ctx, tx, p.ID, nil, role, name, "team_settings_changed", changes)
+		if err := logActivityTx(ctx, tx, p.ID, nil, role, name, "team_settings_changed", changes); err != nil {
+			return err
+		}
+		var lines []string
+		for _, k := range []string{"git_flow", "wake_paused"} {
+			if c, ok := changes[k].(map[string]bool); ok {
+				lines = append(lines, fmt.Sprintf("- %s: %t → %t", k, c["from"], c["to"]))
+			}
+		}
+		return s.flagAgentChangeTx(ctx, tx, p.Key, role, name, "team settings", "Changed team settings:\n"+strings.Join(lines, "\n"))
 	})
 }
 

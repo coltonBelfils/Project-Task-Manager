@@ -366,7 +366,11 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	intro, undoIntro := d.introLocked(s)
-	msgs, undoMsgs := d.takeLocked(ctx, s)
+	var msgs string
+	var undoMsgs func(bool)
+	if !onlyFreshBroadcasts(s.inbox, time.Now()) {
+		msgs, undoMsgs = d.takeLocked(ctx, s)
+	}
 	parts := slices.DeleteFunc([]string{intro.Text, msgs}, func(p string) bool { return p == "" })
 	if len(parts) == 0 {
 		return Reply{}, nil
@@ -457,6 +461,29 @@ func (d *Daemon) introLocked(s *session) (Reply, func(bool)) {
 	}
 }
 
+// broadcastHold is how long agents' plain broadcasts wait before a step injects them on their
+// own. Until then they come with the agent's next ptm reply or with the next message that is
+// addressed to it, so several agents' broadcasts don't each interrupt it (feedback #19).
+const broadcastHold = 5 * time.Minute
+
+// onlyFreshBroadcasts reports whether the inbox holds nothing but agent broadcasts that need
+// no reply and arrived less than broadcastHold ago. Holding the whole inbox (rather than
+// skipping broadcasts) keeps messages in order, so the read position can never pass one.
+func onlyFreshBroadcasts(inbox []model.TeamMessage, now time.Time) bool {
+	if len(inbox) == 0 {
+		return false
+	}
+	for _, m := range inbox {
+		if m.To != "" || m.NeedsReply || m.FromRole != "agent" {
+			return false
+		}
+		if at, err := time.Parse(time.RFC3339Nano, m.CreatedAt); err != nil || now.Sub(at) >= broadcastHold {
+			return false
+		}
+	}
+	return true
+}
+
 // takeLocked empties the inbox into one text. Messages count as read once the agent has them.
 func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)) {
 	if len(s.inbox) == 0 && len(s.warnings) == 0 {
@@ -470,7 +497,7 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 		for _, m := range msgs {
 			parts = append(parts, m.Format())
 		}
-		parts = append(parts, "(Mention these messages briefly in your next normal update, so the user can follow. Keep working; don't stop to do it.)")
+		parts = append(parts, "(Mention these briefly in your next update; keep working.)")
 	}
 	return strings.Join(parts, "\n"), func(ok bool) {
 		d.mu.Lock()

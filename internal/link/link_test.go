@@ -559,3 +559,43 @@ func TestRateLimitHookPausesWakeAndRecovers(t *testing.T) {
 		return err == nil && ag.State == model.AgentBusy && ag.StatusNote == "" && ag.ResumeAt == ""
 	})
 }
+
+// TestBroadcastsWaitForSomethingAddressed: feedback #19. A plain broadcast is not injected on
+// its own after a step; it comes along, in order, with the next direct message.
+func TestBroadcastsWaitForSomethingAddressed(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	w.agy("two", "PreInvocation", "")
+	b := w.name("two")
+
+	w.send(b, "", "status: all green", false)
+	w.until("the broadcast arrives", func() bool { return strings.Contains(w.waiting(), "status: all green") })
+	if got := w.claude("one", "PostToolUse", ""); got != "{}\n" {
+		t.Fatalf("a fresh broadcast was injected on its own: %s", got)
+	}
+	w.send(b, a, "please review", false)
+	got := w.claude("one", "PostToolUse", "")
+	first, second := strings.Index(got, "status: all green"), strings.Index(got, "please review")
+	if first < 0 || second < first || strings.Count(got, "Delivered by ptm-link") != 1 || strings.Count(got, "Mention these") != 1 {
+		t.Fatalf("want broadcast then direct message in one batch with one header and one reminder: %s", got)
+	}
+}
+
+func TestOnlyFreshBroadcasts(t *testing.T) {
+	now := time.Now()
+	at := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	bc := model.TeamMessage{FromRole: "agent", From: "b", CreatedAt: at(time.Minute)}
+	if !onlyFreshBroadcasts([]model.TeamMessage{bc}, now) {
+		t.Fatal("a fresh broadcast is held")
+	}
+	old := bc
+	old.CreatedAt = at(broadcastHold + time.Second)
+	direct, ask, user := bc, bc, bc
+	direct.To, ask.NeedsReply, user.FromRole = "a", true, "user"
+	for name, inbox := range map[string][]model.TeamMessage{"old": {old}, "direct": {bc, direct}, "needs reply": {ask}, "user": {user}, "empty": nil} {
+		if onlyFreshBroadcasts(inbox, now) {
+			t.Errorf("%s: should be delivered", name)
+		}
+	}
+}

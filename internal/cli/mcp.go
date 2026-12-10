@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"net"
@@ -19,7 +20,7 @@ import (
 )
 
 func (a *App) newMCPCmd() *cobra.Command {
-	var cwdFlag, httpAddr string
+	var cwdFlag, httpAddr, worker string
 	var allowOrigins []string
 	var noAuth bool
 
@@ -74,7 +75,15 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				if in == nil {
 					in = os.Stdin
 				}
+				if worker != "" {
+					opts.WorkerTask = worker
+					opts.WorkerAgent = cmp.Or(os.Getenv("PTM_WORKER_AGENT"), a.ActorName)
+				}
 				return mcp.NewServer(st, opts).Serve(ctx, in, a.Out)
+			}
+
+			if worker != "" {
+				return model.NewAppError(model.ErrCodeValidation, "--worker is for stdio", "Over HTTP, add ?worker=KEY&agent=NAME to the /mcp URL.")
 			}
 
 			if os.Getenv("PTM_MCP_TOKENS") != "" {
@@ -131,6 +140,7 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Default workspace directory for project auto-detection")
 	cmd.Flags().StringVar(&httpAddr, "http", "", "Serve MCP over HTTP on this address (e.g. 127.0.0.1:8788) instead of stdio")
 	cmd.Flags().StringSliceVar(&allowOrigins, "allow-origin", nil, "Browser Origin allowed to call the HTTP server (repeatable)")
+	cmd.Flags().StringVar(&worker, "worker", "", "Serve worker mode for one task: only ptm_task and ptm_finish (agent name: $PTM_WORKER_AGENT or --actor-name)")
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Skip auth for --http and act as the local user (loopback addresses only)")
 	return cmd
 }

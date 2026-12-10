@@ -37,6 +37,9 @@ Asked to set up or refresh ptm in a repository? ptm_guide {topic: "setup", proje
 
 // instructions are the server instructions, with the ptm-link notice when it is due.
 func (s *Server) instructions(ctx context.Context) string {
+	if s.opts.WorkerTask != "" {
+		return workerInstructions
+	}
 	if n := s.linkNotice(ctx); n != "" {
 		return serverInstructions + "\n\n" + n
 	}
@@ -72,6 +75,11 @@ type Options struct {
 	// SeenNotes remembers which notes each agent was already shown in full. nil: NewServer
 	// makes one (enough for a long-lived stdio server); an HTTP host shares one across requests.
 	SeenNotes *SeenNotes
+	// WorkerTask, when set, serves worker mode for that one task: only ptm_task and
+	// ptm_finish (see worker.go). WorkerAgent is the worker's agent name; empty derives one
+	// from the task key.
+	WorkerTask  string
+	WorkerAgent string
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
@@ -112,7 +120,16 @@ func NewServer(st *store.Store, opts Options) *Server {
 		opts:  opts,
 		tools: make(map[string]toolEntry),
 	}
-	s.registerTools()
+	s.opts.WorkerTask = strings.TrimSpace(s.opts.WorkerTask)
+	if s.opts.WorkerTask == "" {
+		s.registerTools()
+		return s
+	}
+	if strings.TrimSpace(s.opts.WorkerAgent) == "" {
+		s.opts.WorkerAgent = "worker-" + strings.ToLower(s.opts.WorkerTask)
+	}
+	s.opts.Feedback = nil // no feedback nudges or tool in a worker's context
+	s.registerWorkerTools()
 	return s
 }
 
@@ -249,6 +266,11 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 	}
 
 	id := responseID(req.ID)
+	if s.opts.WorkerTask != "" {
+		if resp, ok := s.handleWorkerMethod(ctx, req.Method, id); ok {
+			return resp
+		}
+	}
 	switch req.Method {
 	case "initialize":
 		var params struct {
@@ -270,11 +292,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			ID:      id,
 			Result: map[string]any{
 				"protocolVersion": negotiated,
-				"capabilities": map[string]any{
-					"tools":     map[string]any{"listChanged": false},
-					"resources": map[string]any{"subscribe": false, "listChanged": false},
-					"prompts":   map[string]any{"listChanged": false},
-				},
+				"capabilities": s.capabilities(),
 				"serverInfo": map[string]any{
 					"name":    "ptm",
 					"version": s.opts.Version,
@@ -420,7 +438,22 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 	}
 }
 
+func (s *Server) capabilities() map[string]any {
+	c := map[string]any{"tools": map[string]any{"listChanged": false}}
+	if s.opts.WorkerTask == "" {
+		c["resources"] = map[string]any{"subscribe": false, "listChanged": false}
+		c["prompts"] = map[string]any{"listChanged": false}
+	}
+	return c
+}
+
+// textReply is a tool result sent as plain text rather than JSON.
+type textReply string
+
 func toolSuccessResult(data any) CallToolResult {
+	if t, ok := data.(textReply); ok {
+		return CallToolResult{Content: []ContentBlock{{Type: "text", Text: string(t)}}}
+	}
 	var lead []ContentBlock
 	if lr, ok := data.(leadReply); ok {
 		lead, data = []ContentBlock{{Type: "text", Text: lr.lead}}, lr.data

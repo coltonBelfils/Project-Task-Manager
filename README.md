@@ -95,6 +95,15 @@ claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authoriz
 
 **Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-user` and `make aws-token` manage users and tokens, `make aws-backup` downloads a snapshot, and `make aws-restore` replaces the hosted database with a local one. See [deploy/aws/README.md](deploy/aws/README.md).
 
+### Worker mode
+
+For a small model doing one leaf task, the server can serve just that task: `POST /mcp?worker=PTM-12&agent=cedar` over HTTP, or `ptm mcp --worker PTM-12` over stdio (agent name from `$PTM_WORKER_AGENT` or `--actor-name`; without one it is `worker-<key>`). The connection lists two tools, with no notes list, planning tools or team docs:
+
+- `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag, and the stop instruction.
+- `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, either outcome is recorded as a comment and the task stays claimed for the harness. Otherwise `done` completes the task, and `escalate` records the reason and returns it to `todo`.
+
+Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.
+
 ### ptm-link: team messages on your machine
 
 `ptm-link` connects the AI agents on one machine to the ptm server. It is only a client, with no database, so it can run on machines that must not run ptm itself.

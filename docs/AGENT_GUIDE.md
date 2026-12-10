@@ -229,6 +229,15 @@ Exit codes:
 - **Team messages** reach agents mid-step, and wake idle ones, on computers that run `ptm-link`: a background client with no database, which holds one connection to this server. Without it, messages still come with ptm replies. The user installs it with one command, which sets up its hooks for Claude Code, Antigravity and Codex in every repository. On a computer that has never run it, every `ptm_next` reply starts with a notice marked `install_link` that gives the command: tell the user. Sessions opened before the install need a restart to get its hooks. Once installed, it updates itself from the server; a notice marked `update_link` means the one there is too old to, and the user should rerun the install command once. If they don't want it there, `ptm_team {action: "settings", link_notice: false}`.
 - Session hooks are optional and only for machines that run `ptm` themselves: `ptm setup claude --remote URL` wires `ptm prime --remote URL` with `$PTM_TOKEN` / `$PTM_REMOTE_TOKEN`. To keep the URL out of a shared repo, put it in `~/.config/ptm/prime-remote` and the token in `~/.config/ptm/token`: plain `ptm prime` then uses that server (other commands ignore the file). Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
 
+### Worker mode
+
+For a small model doing one leaf task, the server can serve just that task: `POST /mcp?worker=PTM-12&agent=cedar` over HTTP, or `ptm mcp --worker PTM-12` over stdio (agent name from `$PTM_WORKER_AGENT` or `--actor-name`; without one it is `worker-<key>`). The connection lists two tools, with no notes list, planning tools or team docs:
+
+- `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag, and the stop instruction.
+- `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, either outcome is recorded as a comment and the task stays claimed for the harness. Otherwise `done` completes the task, and `escalate` records the reason and returns it to `todo`.
+
+Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.
+
 ## Team
 
 Several agents can work in one project at once. ptm tells you who they are, stops two of you holding the same task, and carries messages between you.

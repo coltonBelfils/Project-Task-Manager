@@ -349,6 +349,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(opts.ActorName) == "" {
 		opts.ActorName = user.Handle
 	}
+	// ?worker=KEY&agent=NAME serves the narrow worker profile for one task (PTM-255).
+	opts.WorkerTask = r.URL.Query().Get("worker")
+	opts.WorkerAgent = r.URL.Query().Get("agent")
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore

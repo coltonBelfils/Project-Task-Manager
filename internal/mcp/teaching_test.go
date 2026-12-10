@@ -40,6 +40,8 @@ func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
 	for _, n := range coreTools {
 		listed[n] = true
 	}
+	// The worker-mode tools are listed on worker connections only.
+	listed["ptm_task"], listed["ptm_finish"] = true, true
 	toolName := regexp.MustCompile(`\bptm_[a-z_]+\b`)
 	for label, text := range texts {
 		for _, name := range toolName.FindAllString(text, -1) {

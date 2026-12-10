@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"ptm/internal/db"
@@ -65,6 +66,9 @@ func TestExportImportRoundTripByteIdentical(t *testing.T) {
 		Description:        "Implement feature",
 		AcceptanceCriteria: "Tests pass",
 		Difficulty:         model.DifficultyMedium,
+		FileRefs:           []string{"internal/store/tasks.go"},
+		VerifyCmds:         []string{"go vet ./...", "go test ./internal/store"},
+		FileScopePolicy:    model.FileScopeStrict,
 		Tags:               []string{"core"},
 	})
 	if err != nil {
@@ -170,6 +174,21 @@ func TestExportImportRoundTripByteIdentical(t *testing.T) {
 		if !bytes.Equal(b1, b2) {
 			t.Fatalf("%s mismatch after round-trip:\n--- exp1 ---\n%s\n--- exp2 ---\n%s", name, b1, b2)
 		}
+	}
+
+	importedA, err := s2.GetTask(ctx, "EXP", childA.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(importedA.VerifyCmds, []string{"go vet ./...", "go test ./internal/store"}) || importedA.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("imported childA verify fields = cmds:%v policy:%q", importedA.VerifyCmds, importedA.FileScopePolicy)
+	}
+	importedB, err := s2.GetTask(ctx, "EXP", childB.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(importedB.VerifyCmds) != 0 || importedB.FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("imported childB without verify fields got cmds:%v policy:%q", importedB.VerifyCmds, importedB.FileScopePolicy)
 	}
 }
 

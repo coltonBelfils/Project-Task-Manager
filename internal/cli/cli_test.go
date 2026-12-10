@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -257,5 +258,97 @@ func TestCLIPermissionDeniedDBError(t *testing.T) {
 	}
 	if strings.Contains(env.Error.Message, "file exists") {
 		t.Fatalf("error message must not contain misleading 'file exists': %s", env.Error.Message)
+	}
+}
+
+func TestCLIVerifyCmdsAndFileScopePolicy(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "verify.db")
+
+	code, env, raw := runCLI(t, dbPath, "--json", "project", "create", "Verify", "--key", "VRF")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("project create failed: code=%d raw=%s", code, raw)
+	}
+
+	// Add with repeatable --verify-cmd (including commas) and --file-scope-policy.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "VRF", "add", "Check parser",
+		"--files", "internal/cli/task.go",
+		"--verify-cmd", "go vet ./...",
+		"--verify-cmd", "go test -tags a,b ./internal/cli",
+		"--file-scope-policy", "strict")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("add failed: code=%d raw=%s", code, raw)
+	}
+	var added model.Task
+	_ = json.Unmarshal(env.Data, &added)
+	wantCmds := []string{"go vet ./...", "go test -tags a,b ./internal/cli"}
+	if !slices.Equal(added.VerifyCmds, wantCmds) || added.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("added verify fields = cmds:%v policy:%q", added.VerifyCmds, added.FileScopePolicy)
+	}
+
+	// Plain text show and context display File Scope Policy and Verify Commands.
+	code, _, raw = runCLI(t, dbPath, "-p", "VRF", "show", added.Key)
+	if code != model.ExitOK || !strings.Contains(raw, "File Scope Policy: strict") ||
+		!strings.Contains(raw, "Verify Commands:") || !strings.Contains(raw, "$ go test -tags a,b ./internal/cli") {
+		t.Fatalf("show text missing verify fields: code=%d raw=%s", code, raw)
+	}
+	code, _, raw = runCLI(t, dbPath, "-p", "VRF", "context", added.Key)
+	if code != model.ExitOK || !strings.Contains(raw, "File Scope Policy: strict") ||
+		!strings.Contains(raw, "Verify Commands:") || !strings.Contains(raw, "$ go vet ./...") {
+		t.Fatalf("context text missing verify fields: code=%d raw=%s", code, raw)
+	}
+
+	// JSON show and context round-trip.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "VRF", "show", added.Key)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("show json failed: code=%d raw=%s", code, raw)
+	}
+	var detail model.TaskDetail
+	_ = json.Unmarshal(env.Data, &detail)
+	if !slices.Equal(detail.VerifyCmds, wantCmds) || detail.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("show json verify fields = cmds:%v policy:%q", detail.VerifyCmds, detail.FileScopePolicy)
+	}
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "VRF", "context", added.Key)
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("context json failed: code=%d raw=%s", code, raw)
+	}
+	var dossier model.ContextDossier
+	_ = json.Unmarshal(env.Data, &dossier)
+	if !slices.Equal(dossier.Task.VerifyCmds, wantCmds) || dossier.Task.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("context json verify fields = cmds:%v policy:%q", dossier.Task.VerifyCmds, dossier.Task.FileScopePolicy)
+	}
+
+	// Update replaces verify commands and policy, then clears both.
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "VRF", "update", added.Key,
+		"--verify-cmd", "make test", "--file-scope-policy", "warn")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("update failed: code=%d raw=%s", code, raw)
+	}
+	var updated model.Task
+	_ = json.Unmarshal(env.Data, &updated)
+	if !slices.Equal(updated.VerifyCmds, []string{"make test"}) || updated.FileScopePolicy != model.FileScopeWarn {
+		t.Fatalf("updated verify fields = cmds:%v policy:%q", updated.VerifyCmds, updated.FileScopePolicy)
+	}
+
+	code, env, raw = runCLI(t, dbPath, "--json", "-p", "VRF", "update", added.Key,
+		"--verify-cmd", "", "--file-scope-policy", "none")
+	if code != model.ExitOK || !env.OK {
+		t.Fatalf("clear update failed: code=%d raw=%s", code, raw)
+	}
+	var cleared model.Task
+	_ = json.Unmarshal(env.Data, &cleared)
+	if len(cleared.VerifyCmds) != 0 || cleared.FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("cleared verify fields = cmds:%v policy:%q", cleared.VerifyCmds, cleared.FileScopePolicy)
+	}
+
+	// Invalid --file-scope-policy fails with ExitValidation.
+	code, _, _ = runCLI(t, dbPath, "--json", "-p", "VRF", "add", "Bad policy", "--file-scope-policy", "always")
+	if code != model.ExitValidation {
+		t.Fatalf("expected ExitValidation(2) for invalid --file-scope-policy, got %d", code)
+	}
+
+	// Schema exposes file_scope_policy enum.
+	code, env, raw = runCLI(t, dbPath, "schema")
+	if code != model.ExitOK || !env.OK || !strings.Contains(string(env.Data), `"file_scope_policy"`) {
+		t.Fatalf("schema missing file_scope_policy: code=%d raw=%s", code, raw)
 	}
 }

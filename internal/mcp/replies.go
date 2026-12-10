@@ -200,7 +200,7 @@ var taskFieldNames = func() []string {
 		names = append(names, k)
 	}
 	// omitempty fields that the zero value above does not show
-	names = append(names, "project_key", "parent_key", "difficulty", "needs_update_source",
+	names = append(names, "project_key", "parent_key", "difficulty", "verify_cmds", "file_scope_policy", "needs_update_source",
 		"needs_update_origin_key", "needs_update_reason", "needs_update_at", "completed_at",
 		"tags", "blocking_deps", "review_after", "claimed_by", "claimed_last_active")
 	sort.Strings(names)

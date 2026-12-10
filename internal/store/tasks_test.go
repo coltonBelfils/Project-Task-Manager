@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"ptm/internal/db"
@@ -437,5 +438,139 @@ func TestCompleteTaskGuardrailsAndCompleteChildren(t *testing.T) {
 	}
 	if !foundDownstream {
 		t.Fatalf("expected NewlyUnblocked to include %s (unblocked by completed descendant %s), got %+v", downstream.Key, subB.Key, res.NewlyUnblocked)
+	}
+}
+
+func TestVerifyCmdsAndFileScopePolicyRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "VRF", Name: "Verify"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CreateTask preserves command order, trims/dedups empty entries, normalizes policy.
+	created, err := s.CreateTask(ctx, CreateTaskInput{
+		ProjectKey:      "VRF",
+		Title:           "Run checks",
+		FileRefs:        []string{"internal/store/tasks.go"},
+		VerifyCmds:      []string{"  go vet ./... ", "", "go test ./internal/store", "go vet ./..."},
+		FileScopePolicy: "  STRICT ",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	wantCmds := []string{"go vet ./...", "go test ./internal/store"}
+	if !slices.Equal(created.VerifyCmds, wantCmds) || created.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("CreateTask got cmds=%v policy=%q, want %v %q", created.VerifyCmds, created.FileScopePolicy, wantCmds, model.FileScopeStrict)
+	}
+
+	// Invalid policy on CreateTask fails with ExitValidation.
+	if _, err := s.CreateTask(ctx, CreateTaskInput{
+		ProjectKey:      "VRF",
+		Title:           "Bad policy",
+		FileScopePolicy: "always",
+	}); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected ExitValidation on CreateTask, got %v", err)
+	}
+
+	// GetTask & GetContext round-trip.
+	detail, err := s.GetTask(ctx, "VRF", created.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(detail.VerifyCmds, wantCmds) || detail.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("GetTask got cmds=%v policy=%q", detail.VerifyCmds, detail.FileScopePolicy)
+	}
+	dossier, err := s.GetContext(ctx, "VRF", created.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dossier.Task.VerifyCmds, wantCmds) || dossier.Task.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("GetContext got cmds=%v policy=%q", dossier.Task.VerifyCmds, dossier.Task.FileScopePolicy)
+	}
+
+	// 2. UpdateTask replaces, rejects invalid policy, and clears via empty slice / "none".
+	warn := model.FileScopeWarn
+	updated, err := s.UpdateTask(ctx, "VRF", created.Key, UpdateTaskInput{
+		VerifyCmds:      &[]string{"make vet", "make test"},
+		FileScopePolicy: &warn,
+	})
+	if err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	if !slices.Equal(updated.VerifyCmds, []string{"make vet", "make test"}) || updated.FileScopePolicy != model.FileScopeWarn {
+		t.Fatalf("UpdateTask got cmds=%v policy=%q", updated.VerifyCmds, updated.FileScopePolicy)
+	}
+
+	bad := model.FileScopePolicy("bogus")
+	if _, err := s.UpdateTask(ctx, "VRF", created.Key, UpdateTaskInput{FileScopePolicy: &bad}); model.ExitCodeFor(err) != model.ExitValidation {
+		t.Fatalf("expected ExitValidation on UpdateTask, got %v", err)
+	}
+
+	none := model.FileScopePolicy("none")
+	cleared, err := s.UpdateTask(ctx, "VRF", created.Key, UpdateTaskInput{
+		VerifyCmds:      &[]string{},
+		FileScopePolicy: &none,
+	})
+	if err != nil {
+		t.Fatalf("UpdateTask clear: %v", err)
+	}
+	if len(cleared.VerifyCmds) != 0 || cleared.FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("UpdateTask clear got cmds=%v policy=%q", cleared.VerifyCmds, cleared.FileScopePolicy)
+	}
+
+	// 3. BatchCreateTasks round-trips verify_cmds and file_scope_policy.
+	batchRes, err := s.BatchCreateTasks(ctx, BatchCreateTasksInput{
+		ProjectKey: "VRF",
+		Tasks: []BatchTaskItem{
+			{
+				TmpID:           "a",
+				Title:           "Batch A",
+				VerifyCmds:      []string{"go test ./internal/db"},
+				FileScopePolicy: model.FileScopeOff,
+			},
+			{
+				Title:     "Batch B",
+				DependsOn: []string{"@a"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BatchCreateTasks: %v", err)
+	}
+	if !slices.Equal(batchRes.Tasks[0].VerifyCmds, []string{"go test ./internal/db"}) || batchRes.Tasks[0].FileScopePolicy != model.FileScopeOff {
+		t.Fatalf("Batch[0] got cmds=%v policy=%q", batchRes.Tasks[0].VerifyCmds, batchRes.Tasks[0].FileScopePolicy)
+	}
+	if len(batchRes.Tasks[1].VerifyCmds) != 0 || batchRes.Tasks[1].FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("Batch[1] got cmds=%v policy=%q", batchRes.Tasks[1].VerifyCmds, batchRes.Tasks[1].FileScopePolicy)
+	}
+
+	// 4. SplitTaskRich (including JSON unmarshaling with DisallowUnknownFields) does not inherit verify fields.
+	parent, err := s.CreateTask(ctx, CreateTaskInput{
+		ProjectKey:      "VRF",
+		Title:           "Parent",
+		VerifyCmds:      []string{"make test"},
+		FileScopePolicy: model.FileScopeStrict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var splitItems []SplitSubtaskInput
+	rawJSON := `[
+		{"title":"Sub 1","verify_cmds":["go vet ./internal/store","go test ./internal/store"],"file_scope_policy":"warn"},
+		{"title":"Sub 2"}
+	]`
+	if err := json.Unmarshal([]byte(rawJSON), &splitItems); err != nil {
+		t.Fatalf("unmarshal SplitSubtaskInput: %v", err)
+	}
+	children, err := s.SplitTaskRich(ctx, "VRF", parent.Key, splitItems, false, nil, model.OwnerAgent, "")
+	if err != nil {
+		t.Fatalf("SplitTaskRich: %v", err)
+	}
+	if !slices.Equal(children[0].VerifyCmds, []string{"go vet ./internal/store", "go test ./internal/store"}) || children[0].FileScopePolicy != model.FileScopeWarn {
+		t.Fatalf("split child[0] got cmds=%v policy=%q", children[0].VerifyCmds, children[0].FileScopePolicy)
+	}
+	if len(children[1].VerifyCmds) != 0 || children[1].FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("split child[1] should not inherit verify fields, got cmds=%v policy=%q", children[1].VerifyCmds, children[1].FileScopePolicy)
 	}
 }

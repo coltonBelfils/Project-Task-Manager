@@ -31,9 +31,11 @@ type CreateTaskInput struct {
 	Kind                      model.Kind       `json:"kind,omitempty"`
 	OwnerRole                 model.OwnerRole  `json:"owner_role,omitempty"`
 	Priority                  *model.Priority  `json:"priority,omitempty"`
-	Difficulty                model.Difficulty `json:"difficulty,omitempty"`
-	FileRefs                  []string         `json:"file_refs,omitempty"`
-	Tags                      []string         `json:"tags,omitempty"`
+	Difficulty                model.Difficulty      `json:"difficulty,omitempty"`
+	FileRefs                  []string              `json:"file_refs,omitempty"`
+	VerifyCmds                []string              `json:"verify_cmds,omitempty"`
+	FileScopePolicy           model.FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Tags                      []string              `json:"tags,omitempty"`
 	DependsOn                 []string         `json:"depends_on,omitempty"`
 	Refs                      []InlineRefInput `json:"refs,omitempty"`
 	SortOrder                 *float64         `json:"sort_order,omitempty"`
@@ -50,9 +52,11 @@ type UpdateTaskInput struct {
 	Kind               *model.Kind       `json:"kind,omitempty"`
 	OwnerRole          *model.OwnerRole  `json:"owner_role,omitempty"`
 	Priority           *model.Priority   `json:"priority,omitempty"`
-	Difficulty         *model.Difficulty `json:"difficulty,omitempty"`
-	FileRefs           *[]string         `json:"file_refs,omitempty"`
-	Tags               *[]string         `json:"tags,omitempty"`
+	Difficulty         *model.Difficulty      `json:"difficulty,omitempty"`
+	FileRefs           *[]string              `json:"file_refs,omitempty"`
+	VerifyCmds         *[]string              `json:"verify_cmds,omitempty"`
+	FileScopePolicy    *model.FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Tags               *[]string              `json:"tags,omitempty"`
 	Refs               []InlineRefInput  `json:"refs,omitempty"`
 	Resolution         *string           `json:"resolution,omitempty"`
 	SortOrder          *float64          `json:"sort_order,omitempty"`
@@ -74,9 +78,11 @@ type BatchTaskItem struct {
 	Kind               model.Kind       `json:"kind,omitempty"`
 	OwnerRole          model.OwnerRole  `json:"owner_role,omitempty"`
 	Priority           *model.Priority  `json:"priority,omitempty"`
-	Difficulty         model.Difficulty `json:"difficulty,omitempty"`
-	FileRefs           []string         `json:"file_refs,omitempty"`
-	Tags               []string         `json:"tags,omitempty"`
+	Difficulty         model.Difficulty      `json:"difficulty,omitempty"`
+	FileRefs           []string              `json:"file_refs,omitempty"`
+	VerifyCmds         []string              `json:"verify_cmds,omitempty"`
+	FileScopePolicy    model.FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Tags               []string              `json:"tags,omitempty"`
 	DependsOn          []string         `json:"depends_on,omitempty"`
 	Refs               []InlineRefInput `json:"refs,omitempty"`
 	SortOrder          *float64         `json:"sort_order,omitempty"`
@@ -106,9 +112,11 @@ type SplitSubtaskInput struct {
 	OwnerRole          model.OwnerRole  `json:"owner_role,omitempty"`
 	Priority           *model.Priority  `json:"priority,omitempty"`
 	Difficulty         model.Difficulty `json:"difficulty,omitempty"`
-	DifficultySet      bool             `json:"-"`
-	FileRefs           []string         `json:"file_refs,omitempty"`
-	Tags               []string         `json:"tags,omitempty"`
+	DifficultySet      bool                  `json:"-"`
+	FileRefs           []string              `json:"file_refs,omitempty"`
+	VerifyCmds         []string              `json:"verify_cmds,omitempty"`
+	FileScopePolicy    model.FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Tags               []string              `json:"tags,omitempty"`
 	DependsOn          []string         `json:"depends_on,omitempty"`
 	Refs               []InlineRefInput `json:"refs,omitempty"`
 }
@@ -137,6 +145,8 @@ func (s *SplitSubtaskInput) UnmarshalJSON(data []byte) error {
 		Priority           *model.Priority  `json:"priority"`
 		Difficulty         *string          `json:"difficulty"`
 		FileRefs           []string         `json:"file_refs"`
+		VerifyCmds         []string         `json:"verify_cmds"`
+		FileScopePolicy    string           `json:"file_scope_policy"`
 		Tags               []string         `json:"tags"`
 		DependsOn          []string         `json:"depends_on"`
 		Refs               []InlineRefInput `json:"refs"`
@@ -160,6 +170,8 @@ func (s *SplitSubtaskInput) UnmarshalJSON(data []byte) error {
 		OwnerRole:          raw.OwnerRole,
 		Priority:           raw.Priority,
 		FileRefs:           raw.FileRefs,
+		VerifyCmds:         raw.VerifyCmds,
+		FileScopePolicy:    model.FileScopePolicy(raw.FileScopePolicy),
 		Tags:               raw.Tags,
 		DependsOn:          raw.DependsOn,
 		Refs:               raw.Refs,
@@ -228,6 +240,10 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", prio), "Priority must be 0 (critical), 1 (high), 2 (medium), or 3 (low).")
 	}
 	diff, err := model.NormalizeDifficulty(string(in.Difficulty))
+	if err != nil {
+		return model.Task{}, err
+	}
+	scopePolicy, err := model.NormalizeFileScopePolicy(string(in.FileScopePolicy))
 	if err != nil {
 		return model.Task{}, err
 	}
@@ -300,11 +316,11 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO tasks(
 				project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-				kind, status, owner_role, priority, difficulty, file_refs, sort_order, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, 1, ?, ?)
+				kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		`, proj.ID, taskNum, key, parentID, title, strings.TrimSpace(in.Description),
 			strings.TrimSpace(in.AcceptanceCriteria), string(kind), string(owner), int(prio), string(diff),
-			marshalFileRefs(in.FileRefs), sortOrder, now, now)
+			marshalFileRefs(in.FileRefs), marshalVerifyCmds(in.VerifyCmds), string(scopePolicy), sortOrder, now, now)
 		if err != nil {
 			return err
 		}
@@ -565,14 +581,15 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 	}
 
 	type validatedItem struct {
-		item  BatchTaskItem
-		tmpID string
-		title string
-		kind  model.Kind
-		owner model.OwnerRole
-		prio  model.Priority
-		diff  model.Difficulty
-		refs  []normalizedInlineRef
+		item        BatchTaskItem
+		tmpID       string
+		title       string
+		kind        model.Kind
+		owner       model.OwnerRole
+		prio        model.Priority
+		diff        model.Difficulty
+		scopePolicy model.FileScopePolicy
+		refs        []normalizedInlineRef
 	}
 
 	seenTmpIDs := make(map[string]bool)
@@ -607,6 +624,10 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 		if err != nil {
 			return BatchCreateResult{}, err
 		}
+		scopePolicy, err := model.NormalizeFileScopePolicy(string(raw.FileScopePolicy))
+		if err != nil {
+			return BatchCreateResult{}, err
+		}
 		tmpID, err := validateTmpID(raw.TmpID, seenTmpIDs)
 		if err != nil {
 			return BatchCreateResult{}, err
@@ -616,14 +637,15 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 			return BatchCreateResult{}, err
 		}
 		items[i] = validatedItem{
-			item:  raw,
-			tmpID: tmpID,
-			title: title,
-			kind:  kind,
-			owner: owner,
-			prio:  prio,
-			diff:  diff,
-			refs:  normRefs,
+			item:        raw,
+			tmpID:       tmpID,
+			title:       title,
+			kind:        kind,
+			owner:       owner,
+			prio:        prio,
+			diff:        diff,
+			scopePolicy: scopePolicy,
+			refs:        normRefs,
 		}
 	}
 
@@ -680,11 +702,11 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 			res, err := tx.ExecContext(ctx, `
 				INSERT INTO tasks(
 					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-					kind, status, owner_role, priority, difficulty, file_refs, sort_order, version, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, 1, ?, ?)
+					kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 			`, proj.ID, taskNum, key, parentID, v.title, strings.TrimSpace(v.item.Description),
 				strings.TrimSpace(v.item.AcceptanceCriteria), string(v.kind), string(v.owner), int(v.prio), string(v.diff),
-				marshalFileRefs(v.item.FileRefs), sortOrder, now, now)
+				marshalFileRefs(v.item.FileRefs), marshalVerifyCmds(v.item.VerifyCmds), string(v.scopePolicy), sortOrder, now, now)
 			if err != nil {
 				return err
 			}
@@ -1181,6 +1203,16 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 		if in.FileRefs != nil {
 			t.FileRefs = *in.FileRefs
 		}
+		if in.VerifyCmds != nil {
+			t.VerifyCmds = *in.VerifyCmds
+		}
+		if in.FileScopePolicy != nil {
+			p, err := model.NormalizeFileScopePolicy(string(*in.FileScopePolicy))
+			if err != nil {
+				return err
+			}
+			t.FileScopePolicy = p
+		}
 		if in.Resolution != nil {
 			t.Resolution = strings.TrimSpace(*in.Resolution)
 		}
@@ -1228,13 +1260,13 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			SET title = ?, description = ?, acceptance_criteria = ?, kind = ?, owner_role = ?,
-			    priority = ?, difficulty = ?, file_refs = ?, resolution = ?, sort_order = ?,
+			    priority = ?, difficulty = ?, file_refs = ?, verify_cmds = ?, file_scope_policy = ?, resolution = ?, sort_order = ?,
 			    needs_update = ?, needs_update_source = ?, needs_update_origin_id = ?,
 			    needs_update_reason = ?, needs_update_at = ?, review_after = ?,
 			    version = version + 1, updated_at = ?
 			WHERE id = ?
 		`, t.Title, t.Description, t.AcceptanceCriteria, string(t.Kind), string(t.OwnerRole),
-			int(t.Priority), string(t.Difficulty), marshalFileRefs(t.FileRefs), t.Resolution, t.SortOrder,
+			int(t.Priority), string(t.Difficulty), marshalFileRefs(t.FileRefs), marshalVerifyCmds(t.VerifyCmds), string(t.FileScopePolicy), t.Resolution, t.SortOrder,
 			needsUpdateInt, staleSrc, originID, t.NeedsUpdateReason, staleAt, t.ReviewAfter,
 			now, t.ID); err != nil {
 			return err
@@ -2211,11 +2243,12 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 	}
 
 	type validatedSplit struct {
-		item  SplitSubtaskInput
-		tmpID string
-		title string
-		kind  model.Kind
-		refs  []normalizedInlineRef
+		item        SplitSubtaskInput
+		tmpID       string
+		title       string
+		kind        model.Kind
+		scopePolicy model.FileScopePolicy
+		refs        []normalizedInlineRef
 	}
 
 	seenTmpIDs := make(map[string]bool)
@@ -2242,6 +2275,10 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 				return nil, err
 			}
 		}
+		scopePolicy, err := model.NormalizeFileScopePolicy(string(raw.FileScopePolicy))
+		if err != nil {
+			return nil, err
+		}
 		tmpID, err := validateTmpID(raw.TmpID, seenTmpIDs)
 		if err != nil {
 			return nil, err
@@ -2251,11 +2288,12 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 			return nil, err
 		}
 		validated[i] = validatedSplit{
-			item:  raw,
-			tmpID: tmpID,
-			title: title,
-			kind:  kind,
-			refs:  normRefs,
+			item:        raw,
+			tmpID:       tmpID,
+			title:       title,
+			kind:        kind,
+			scopePolicy: scopePolicy,
+			refs:        normRefs,
 		}
 	}
 
@@ -2322,12 +2360,12 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 			res, err := tx.ExecContext(ctx, `
 				INSERT INTO tasks(
 					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-					kind, status, owner_role, priority, difficulty, file_refs, sort_order, version, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, 1, ?, ?)
+					kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 			`, proj.ID, taskNum, key, parent.ID, v.title,
 				strings.TrimSpace(v.item.Description), strings.TrimSpace(v.item.AcceptanceCriteria),
 				string(childKind), string(childOwner), int(childPrio), string(childDiff),
-				marshalFileRefs(v.item.FileRefs), maxSort+float64(i+1), now, now)
+				marshalFileRefs(v.item.FileRefs), marshalVerifyCmds(v.item.VerifyCmds), string(v.scopePolicy), maxSort+float64(i+1), now, now)
 			if err != nil {
 				return err
 			}

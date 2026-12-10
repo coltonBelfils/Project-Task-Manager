@@ -225,7 +225,7 @@ func strPtr(s string) *string { return &s }
 // parameters of each mode. Calls are generated once per mode so every mode is exercised.
 var modeVariants = map[string][][]string{
 	"ptm_add": {
-		{"title", "description", "acceptance_criteria", "kind", "owner_role", "priority", "difficulty", "file_refs", "tags", "depends_on", "refs", "parent"},
+		{"title", "description", "acceptance_criteria", "kind", "owner_role", "priority", "difficulty", "file_refs", "verify_cmds", "file_scope_policy", "tags", "depends_on", "refs", "parent"},
 		{"tasks"},
 		{"split", "tasks", "chain"},
 	},

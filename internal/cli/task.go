@@ -13,9 +13,9 @@ import (
 )
 
 func (a *App) newAddCmd() *cobra.Command {
-	var desc, accept, kindStr, ownerStr, parentRef, diffStr string
+	var desc, accept, kindStr, ownerStr, parentRef, diffStr, scopePolicyStr string
 	var priority int
-	var files, tags, deps []string
+	var files, verifyCmds, tags, deps []string
 
 	cmd := &cobra.Command{
 		Use:   "add <title>",
@@ -47,6 +47,10 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 			if err != nil {
 				return err
 			}
+			scopePolicy, err := model.NormalizeFileScopePolicy(scopePolicyStr)
+			if err != nil {
+				return err
+			}
 			t, err := st.CreateTask(cmd.Context(), store.CreateTaskInput{
 				ProjectKey:         projKey,
 				ParentRef:          parentRef,
@@ -58,6 +62,8 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 				Priority:           &prio,
 				Difficulty:         diff,
 				FileRefs:           files,
+				VerifyCmds:         verifyCmds,
+				FileScopePolicy:    scopePolicy,
 				Tags:               tags,
 				DependsOn:          deps,
 				ActorRole:          role,
@@ -86,6 +92,8 @@ acceptance criteria, tags, and ownership (agent vs user).`,
 	cmd.Flags().StringVar(&diffStr, "difficulty", "", "Estimated difficulty: trivial|easy|medium|hard|expert")
 	cmd.Flags().StringVar(&parentRef, "parent", "", "Parent task key or number (makes this a subtask)")
 	cmd.Flags().StringArrayVar(&files, "files", nil, "Relevant file/symbol reference (repeatable; commas are kept as part of the ref)")
+	cmd.Flags().StringArrayVar(&verifyCmds, "verify-cmd", nil, "Executable shell verification command (repeatable; commas are kept)")
+	cmd.Flags().StringVar(&scopePolicyStr, "file-scope-policy", "", "File-scope check policy against --files: off|warn|strict")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Tags (repeatable or comma-separated)")
 	cmd.Flags().StringSliceVar(&deps, "depends-on", nil, "Blocking prerequisite task keys (repeatable or comma-separated)")
 	return cmd
@@ -328,10 +336,10 @@ func (a *App) newTreeCmd() *cobra.Command {
 }
 
 func (a *App) newUpdateCmd() *cobra.Command {
-	var title, desc, accept, kindStr, ownerStr, resolution, diffStr string
+	var title, desc, accept, kindStr, ownerStr, resolution, diffStr, scopePolicyStr string
 	var priority int
 	var expectedVer int64
-	var files, tags []string
+	var files, verifyCmds, tags []string
 	var clearUpdate bool
 	var reviewAfter string
 
@@ -386,6 +394,16 @@ func (a *App) newUpdateCmd() *cobra.Command {
 			if cmd.Flags().Changed("files") {
 				in.FileRefs = &files
 			}
+			if cmd.Flags().Changed("verify-cmd") {
+				in.VerifyCmds = &verifyCmds
+			}
+			if cmd.Flags().Changed("file-scope-policy") {
+				p, err := model.NormalizeFileScopePolicy(scopePolicyStr)
+				if err != nil {
+					return err
+				}
+				in.FileScopePolicy = &p
+			}
 			if cmd.Flags().Changed("tag") {
 				in.Tags = &tags
 			}
@@ -423,6 +441,8 @@ func (a *App) newUpdateCmd() *cobra.Command {
 	cmd.Flags().IntVar(&priority, "priority", 0, "New priority (0-3); unchanged when omitted")
 	cmd.Flags().StringVar(&diffStr, "difficulty", "", "New difficulty: trivial|easy|medium|hard|expert|none")
 	cmd.Flags().StringArrayVar(&files, "files", nil, "Replace file references (repeatable; commas are kept as part of the ref)")
+	cmd.Flags().StringArrayVar(&verifyCmds, "verify-cmd", nil, "Replace executable verification commands (repeatable; pass \"\" to clear)")
+	cmd.Flags().StringVar(&scopePolicyStr, "file-scope-policy", "", "New file-scope check policy: off|warn|strict|none")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Replace tags")
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Update resolution text")
 	cmd.Flags().BoolVar(&clearUpdate, "clear-update", false, "Atomically clear needs_update flag on this task")

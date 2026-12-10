@@ -316,7 +316,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
 	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-	t.file_refs, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
+	t.file_refs, t.verify_cmds, t.file_scope_policy, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.rolled_up_into_id, COALESCE(roll.key, ''),
@@ -343,16 +343,16 @@ const taskFromJoins = `
 func scanTask(sc rowScanner) (model.Task, error) {
 	var t model.Task
 	var parentID, originID, rolledUpIntoID sql.NullInt64
-	var fileRefsJSON string
+	var fileRefsJSON, verifyCmdsJSON string
 	var needsUpdate int
 	var staleSrc string
-	var kindStr, statusStr, ownerStr, diffStr, waitKindStr string
+	var kindStr, statusStr, ownerStr, diffStr, fileScopeStr, waitKindStr string
 	var prio int
 
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
 		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
-		&fileRefsJSON, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
+		&fileRefsJSON, &verifyCmdsJSON, &fileScopeStr, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&rolledUpIntoID, &t.RolledUpIntoKey,
@@ -379,6 +379,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	t.OwnerRole = model.OwnerRole(ownerStr)
 	t.Priority = model.Priority(prio)
 	t.Difficulty = model.Difficulty(diffStr)
+	t.FileScopePolicy = model.FileScopePolicy(fileScopeStr)
 	t.WaitKind = model.WaitKind(waitKindStr)
 	t.NeedsUpdate = needsUpdate != 0
 	t.NeedsUpdateSource = model.StaleSource(staleSrc)
@@ -389,6 +390,14 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	}
 	if t.FileRefs == nil {
 		t.FileRefs = []string{}
+	}
+	if verifyCmdsJSON != "" {
+		if err := json.Unmarshal([]byte(verifyCmdsJSON), &t.VerifyCmds); err != nil {
+			return model.Task{}, fmt.Errorf("store: decode verify_cmds for task %s: %w", t.Key, err)
+		}
+	}
+	if len(t.VerifyCmds) == 0 {
+		t.VerifyCmds = nil
 	}
 	return t, nil
 }
@@ -516,10 +525,18 @@ func logActivityTx(ctx context.Context, tx *Tx, projectID int64, taskID *int64, 
 }
 
 func marshalFileRefs(refs []string) string {
-	clean := make([]string, 0, len(refs))
-	seen := make(map[string]struct{}, len(refs))
-	for _, r := range refs {
-		trimmed := strings.TrimSpace(r)
+	return marshalStringList(refs)
+}
+
+func marshalVerifyCmds(cmds []string) string {
+	return marshalStringList(cmds)
+}
+
+func marshalStringList(items []string) string {
+	clean := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
 		if trimmed == "" {
 			continue
 		}

@@ -147,6 +147,51 @@ func NormalizeDifficulty(raw string) (Difficulty, error) {
 	return d, nil
 }
 
+// FileScopePolicy controls how strictly a verification harness checks edited files against file_refs.
+type FileScopePolicy string
+
+const (
+	FileScopeUnset  FileScopePolicy = ""
+	FileScopeOff    FileScopePolicy = "off"
+	FileScopeWarn   FileScopePolicy = "warn"
+	FileScopeStrict FileScopePolicy = "strict"
+)
+
+var ValidFileScopePolicies = []FileScopePolicy{
+	FileScopeOff,
+	FileScopeWarn,
+	FileScopeStrict,
+}
+
+func (p FileScopePolicy) Valid() bool {
+	if p == FileScopeUnset {
+		return true
+	}
+	for _, v := range ValidFileScopePolicies {
+		if p == v {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeFileScopePolicy trims/lowercases raw policy strings ("none" maps to "").
+func NormalizeFileScopePolicy(raw string) (FileScopePolicy, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "none" {
+		return FileScopeUnset, nil
+	}
+	p := FileScopePolicy(s)
+	if !p.Valid() {
+		return "", NewAppError(
+			ErrCodeValidation,
+			fmt.Sprintf("invalid file_scope_policy %q", raw),
+			"Valid file_scope_policy values: off, warn, strict (or none to clear).",
+		)
+	}
+	return p, nil
+}
+
 // RelationType classifies non-blocking references between tasks.
 type RelationType string
 
@@ -314,9 +359,11 @@ type Task struct {
 	Status               Status      `json:"status"`
 	OwnerRole            OwnerRole   `json:"owner_role"`
 	Priority             Priority    `json:"priority"`
-	Difficulty           Difficulty  `json:"difficulty,omitempty"`
-	FileRefs             []string    `json:"file_refs"`
-	Resolution           string      `json:"resolution"`
+	Difficulty           Difficulty      `json:"difficulty,omitempty"`
+	FileRefs             []string        `json:"file_refs"`
+	VerifyCmds           []string        `json:"verify_cmds,omitempty"`
+	FileScopePolicy      FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Resolution           string          `json:"resolution"`
 	BlockedReason        string      `json:"blocked_reason"`
 	ReviewAfter          string      `json:"review_after,omitempty"`
 	WaitKind             WaitKind    `json:"wait_kind,omitempty"`

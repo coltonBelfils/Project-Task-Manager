@@ -134,7 +134,7 @@ type coreUpdateItem struct {
 func (it coreUpdateItem) hasFieldEdits() bool {
 	a := it.updateArgs
 	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
-		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.Tags != nil ||
+		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.VerifyCmds != nil || a.FileScopePolicy != nil || a.Tags != nil ||
 		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate || a.ExpectedVersion != nil ||
 		(a.ReviewAfter != nil && it.Action != "block")
 }
@@ -388,7 +388,7 @@ func (s *Server) registerCoreWriteTools() {
 				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
 			}
 			res, err := s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
-				"difficulty", "file_refs", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
+				"difficulty", "file_refs", "verify_cmds", "file_scope_policy", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
 			if err != nil || !isUserDecisionKind(rawString(m, "kind")) {
 				return res, err
 			}

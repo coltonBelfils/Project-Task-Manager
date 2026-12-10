@@ -1,8 +1,8 @@
 # Active dispatch, runner adapters, model routing, and failover: design
 
-Date: 2026-12-10 · Status: proposed (awaiting user review) · Task: PTM-258 · Epic: PTM-257
+Date: 2026-12-10 · Status: approved by user 2026-12-10 (PTM-300, with clarifications) · Task: PTM-258 · Epic: PTM-257
 
-Informed by resolved user decisions **PTM-261**, **PTM-262**, **PTM-263**, and **PTM-264** (including its 2026-12-09 amendment) and evaluated against [`docs/PRINCIPLES.md`](../../PRINCIPLES.md).
+Informed by resolved user decisions **PTM-261**, **PTM-262**, **PTM-263**, **PTM-264** (including its 2026-12-09 amendment), and the approval **PTM-300** (2026-12-10) and evaluated against [`docs/PRINCIPLES.md`](../../PRINCIPLES.md).
 
 ---
 
@@ -18,6 +18,9 @@ What the user decided:
 - **PTM-263 (Model routing):** Route to **cloud small/fast tiers across existing providers first** (e.g., Claude Haiku/Sonnet-low, Gemini Flash/Flash-Lite/Carbon-low, Codex mini), while keeping the model/capability registry provider-agnostic and open so local models (Ollama, llama.cpp, MLX over Tailscale in `PTM-266`) plug into the same registry later.
 - **PTM-264 + 2026-12-09 amendment (Gradient autonomy):** Model autonomy as a **configurable risk gradient**, not a binary toggle, refined iteratively over time. Nondestructive git operations (**worktrees, edits, checkpoint commits, tested merges to the parent branch, and non-force pushes**) run autonomously with live visibility. **Deploys** require user approval right now (configurable/revisable later). **Destructive operations** (force-pushes, hard resets, branch/file/database deletions outside a task worktree) and **high-cost runs** remain behind hard `for: user` approval gates (`ptm_ask`).
 - **PTM-261 (Interface trajectory):** Build a shared `ptm` backend dispatch & live-operations API powering `ptm`'s Web UI first, a thin T3 Code chat client (`PTM-259`), and eventually native platform apps (`PTM-267`) sharing the same controls, hooks, and live visibility.
+- **PTM-300 approval clarifications (2026-12-10):**
+  1. *MCP surface:* the MCP interface is not frozen and may change as needed, but it must not become bloated: a tool is added or reshaped only when it earns its prompt-token cost. Operator/dispatch controls still live primarily in the REST/SSE API, Web UI, and CLI.
+  2. *T3 Code:* modifying T3 Code itself (for example, adding a native thread cancel/interrupt) is acceptable when necessary or useful. `ptm` may move away from T3 Code, so it must not become over-reliant on it: all T3-specific behavior stays behind the swappable `Runner` adapter, unless some form of T3 Code becomes the foundation of the `ptm` apps.
 - **Branch model (`PTM-270`, user 2026-12-10):** Every task branches from whatever branch work was started in (its *parent branch* — `main` or any feature/release branch), records that parent branch at creation, makes as many checkpoint commits as sensible, and merges back into that exact parent branch. Never hard-code `main`.
 
 ---
@@ -33,14 +36,14 @@ What the user decided:
 - **Bounded escalation on failure (`PTM-256`):** Capture exact failing verify excerpts and escalate `fast -> standard -> strong` once rather than burning tokens looping.
 - **Configurable risk-gradient autonomy (`R0`–`R3`) enforced in code:** Guarantee destructive/deploy/high-cost invariants in `ptm` and `ptm-link` rather than relying on agent prompt compliance.
 - **Harness-driven verification and completion:** Mark dispatched tasks `done` only after deterministic verification (`PTM-250`) and merge (`PTM-273`) succeed.
-- **Zero MCP `tools/list` bloat:** Keep the default 16-tool MCP surface untouched so small and large agents pay zero extra tool-definition token tax.
+- **No MCP `tools/list` bloat:** The MCP surface may evolve when a change earns its token cost (PTM-300), but this design adds no dispatch tools to it in Phase 1, so agents pay no extra tool-definition token tax for dispatch.
 
 ### Non-goals
 
 - Implementing local model backends (`Ollama`, `llama.cpp`, `MLX`) — deferred to `PTM-266` using the registry defined here.
 - Building the conversational natural-language intent planner/chat UI (`PTM-259`) or native platform apps (`PTM-267`) — this spec provides the backend dispatch & operations API they consume.
 - Adding a database or MCP server inside `ptm-link` — the Raspberry Pi remains the single canonical SQLite database and server.
-- Modifying T3 Code itself.
+- Depending on changes to T3 Code. Upstream or local T3 Code changes (e.g., a native cancel/interrupt) are allowed when necessary or useful (PTM-300), but the design must work with stock `t3` and keep T3 knowledge inside `internal/link/t3`.
 
 ### Anti-goals
 
@@ -293,7 +296,7 @@ type Runner interface {
      - **Honest `Cancel` behavior & limitation:** In `t3@0.1.15`, `t3 thread` exposes `list`, `start`, `send`, and `show`, with **no CLI `cancel` or `interrupt` subcommand**. `T3Runner` therefore reports `SupportsCancel: true, CancelMode: "soft_hook_stop"`. When cancelled:
        1. Pi marks the run `cancelling` / `cancelled`, invalidates its merge eligibility, and releases/guards the task claim.
        2. `ptm-link`'s `PreToolUse` hook immediately denies any new file edits in that `SessionKey` (`"Dispatch run cancelled by user — stop work immediately."`), and `PostToolUse` / `PreInvocation` injects a stop directive.
-       3. If a future `t3` CLI adds `t3 thread cancel|interrupt`, `T3Runner.Cancel` calls it automatically; until then, the UI displays `cancel_mode: "soft_hook_stop"` with a direct click-through `thread_url` so the user can hard-abort a long-running shell step in T3 if needed.
+       3. If `t3` gains `t3 thread cancel|interrupt` (from upstream, or from a T3 Code change we make ourselves when soft-stop proves insufficient, per PTM-300), `T3Runner.Cancel` calls it and reports `CancelMode: "hard_kill"`; until then, the UI displays `cancel_mode: "soft_hook_stop"` with a direct click-through `thread_url` so the user can hard-abort a long-running shell step in T3 if needed.
    - **Pre-claim & Hook Correlation:** Before issuing `runner.launch`, the Pi pre-claims the task for a pre-allocated agent identity (e.g., `cedar`) and writes `dispatch_runs.agent_name`. Once `T3Runner.Launch` returns `threadId`, Pi binds `agents.session_key = "t3:" + threadId` and `agents.thread = threadId`. When the T3 thread runs its `SessionStart` hook, `ptm-link` resolves that exact pre-joined agent name (`cedar`) and delivers zero-bloat orientation (`"Assigned PTM-250 on branch ptm-250 (parent: main); follow your prompt packet."`).
 
 #### Future Swappable Adapters (Phase 2+, Enabled by the Same Contract)
@@ -471,7 +474,7 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
 
 #### Protecting Agent Token Budgets (`PTM-244`)
 
-- **Zero additions to default MCP `tools/list`:** Phase 1 dispatch controls live in the shared REST/SSE API, Web UI, and `ptm dispatch` CLI, keeping the 16-tool MCP surface untouched so every agent's startup context stays minimal.
+- **No dispatch additions to MCP `tools/list` in Phase 1:** Dispatch controls live in the shared REST/SSE API, Web UI, and `ptm dispatch` CLI. The MCP interface may still change when needed (PTM-300), but any added or reshaped tool must justify its token cost; prefer extending an existing tool's actions over adding a tool.
 - **Worker-side efficiency:** Dispatched T3 workers receive the `PTM-255` narrow task packet and (when configured) narrow worker profile instead of full team/git documentation, since `ptm-link` owns git and verify steps.
 
 ### 5.9 Security & Multi-User Isolation
@@ -485,7 +488,7 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
 
 ## Principles & Feature Review Checklist (`docs/PRINCIPLES.md`)
 
-1. **Token impact:** Zero new tools or bytes added to MCP `tools/list` (`PTM-244`); builds, tests, diff-scope checks, git worktrees/commits/merges, and health probes run at `0` LLM tokens; workers receive compact `PTM-255` task dossiers instead of full repo/git ceremony; small models handle `trivial`/`easy` leaves so expensive models only handle planning, hard leaves, and escalations.
+1. **Token impact:** No dispatch tools added to MCP `tools/list` in Phase 1 (`PTM-244`; the MCP surface may change later only where it earns its cost, PTM-300); builds, tests, diff-scope checks, git worktrees/commits/merges, and health probes run at `0` LLM tokens; workers receive compact `PTM-255` task dossiers instead of full repo/git ceremony; small models handle `trivial`/`easy` leaves so expensive models only handle planning, hard leaves, and escalations.
 2. **Deterministic vs. LLM boundary:**
 
    | Deterministic Code (`0` LLM tokens) | LLM Reasoning (Paid Tokens) |
@@ -544,10 +547,12 @@ All automated tests run against temporary SQLite databases (`t.TempDir()`) and t
 
 ## Calls to Check
 
+Approved by the user on 2026-12-10 (PTM-300), with the clarifications to calls 3 and 4 noted inline.
+
 1. **Safe default dispatch mode:** New and existing projects default to `mode: "manual"` (`supervised` and `auto` require explicit opt-in) so `ptm` never starts paid LLM runs unprompted.
 2. **Unified command channel shared with `PTM-272`:** Dispatch, verification (`PTM-250`), and programmatic git (`PTM-272`) share one SQLite-backed `link_commands` queue delivered over `/v1/team/stream`, bridging `ptm-web` and `ptm-mcp` with zero inter-process RPC.
-3. **`T3Runner.Cancel` honest boundary:** Because `t3@0.1.15` has no CLI `cancel`/`interrupt` command, `T3Runner.Cancel` uses `soft_hook_stop` (marking the run cancelled, rejecting merge, and denying further tool edits via `ptm-link` hooks) plus a direct UI thread link until `t3` adds native cancel or launchers move to `ptm`'s own runner.
-4. **Zero default MCP prompt inflation:** Default MCP `tools/list` stays at 16 tools in Phase 1; dispatch operations go through the shared REST/SSE API, Web UI, and `ptm dispatch` CLI to protect `PTM-244` token budgets.
+3. **`T3Runner.Cancel` honest boundary:** Because `t3@0.1.15` has no CLI `cancel`/`interrupt` command, `T3Runner.Cancel` uses `soft_hook_stop` (marking the run cancelled, rejecting merge, and denying further tool edits via `ptm-link` hooks) plus a direct UI thread link until `t3` adds native cancel or launchers move to `ptm`'s own runner. *PTM-300:* adding native cancel to T3 Code ourselves is acceptable if soft-stop proves insufficient; keep it behind the `Runner` adapter so `ptm` never depends on T3 beyond `internal/link/t3`.
+4. **No MCP prompt bloat:** Phase 1 adds no dispatch tools to MCP `tools/list`; dispatch operations go through the shared REST/SSE API, Web UI, and `ptm dispatch` CLI to protect `PTM-244` token budgets. *PTM-300:* the MCP interface is not frozen and may change as needed, as long as it does not become bloated.
 5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic tier escalation per task, `2` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
 6. **Harness-driven completion:** Dispatched runs transition a task to `done` only after `PTM-250` verification and `PTM-273` merge into `parent_branch` succeed.
 

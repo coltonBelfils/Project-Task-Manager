@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -533,5 +534,154 @@ func TestCompactUserItemsAndIncludeNotes(t *testing.T) {
 	startNoNotesRaw := rawTool(t, srv, "ptm_start", map[string]any{"project": "FB", "task": work.Key, "include_notes": false})
 	if strings.Contains(startNoNotesRaw, "secret-project-desc") || strings.Contains(startNoNotesRaw, "pinned-body-text") || !strings.Contains(startNoNotesRaw, `"note_titles"`) {
 		t.Fatalf("ptm_start include_notes:false unexpected reply: %s", startNoNotesRaw)
+	}
+}
+
+func TestVerifyCmdsAndFileScopePolicyMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+
+	// 1. Single ptm_add round-trips via ptm_show (brief and full) and ptm_start.
+	t1 := addTask(t, srv, map[string]any{
+		"title":             "Single verify task",
+		"file_refs":         []string{"internal/mcp/tools.go"},
+		"verify_cmds":       []string{"go vet ./...", "go test ./internal/mcp"},
+		"file_scope_policy": "strict",
+	})
+
+	var brief model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": t1.Key}, &brief)
+	if !slices.Equal(brief.VerifyCmds, []string{"go vet ./...", "go test ./internal/mcp"}) || brief.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("ptm_show brief got cmds=%v policy=%q", brief.VerifyCmds, brief.FileScopePolicy)
+	}
+
+	var full struct {
+		Context shapedContext `json:"context"`
+	}
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": t1.Key, "detail": "full"}, &full)
+	if !slices.Equal(full.Context.Task.VerifyCmds, []string{"go vet ./...", "go test ./internal/mcp"}) || full.Context.Task.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("ptm_show full got cmds=%v policy=%q", full.Context.Task.VerifyCmds, full.Context.Task.FileScopePolicy)
+	}
+
+	var started struct {
+		Task    model.Task    `json:"task"`
+		Context shapedContext `json:"context"`
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": t1.Key, "verbose": true}, &started)
+	if !slices.Equal(started.Task.VerifyCmds, []string{"go vet ./...", "go test ./internal/mcp"}) || started.Task.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("ptm_start verbose task got cmds=%v policy=%q", started.Task.VerifyCmds, started.Task.FileScopePolicy)
+	}
+	if !slices.Equal(started.Context.Task.VerifyCmds, []string{"go vet ./...", "go test ./internal/mcp"}) || started.Context.Task.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("ptm_start context.task got cmds=%v policy=%q", started.Context.Task.VerifyCmds, started.Context.Task.FileScopePolicy)
+	}
+
+	// 2. ptm_update edits verify_cmds alone, file_scope_policy alone, items:[], clears, and rejects invalid policy.
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":     "FB",
+		"task":        t1.Key,
+		"verify_cmds": []string{"make test"},
+	}, nil)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": t1.Key}, &brief)
+	if !slices.Equal(brief.VerifyCmds, []string{"make test"}) || brief.FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("after verify_cmds update got cmds=%v policy=%q", brief.VerifyCmds, brief.FileScopePolicy)
+	}
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":           "FB",
+		"task":              t1.Key,
+		"file_scope_policy": "warn",
+	}, nil)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": t1.Key}, &brief)
+	if !slices.Equal(brief.VerifyCmds, []string{"make test"}) || brief.FileScopePolicy != model.FileScopeWarn {
+		t.Fatalf("after file_scope_policy update got cmds=%v policy=%q", brief.VerifyCmds, brief.FileScopePolicy)
+	}
+
+	expectToolAppError(t, srv, "ptm_update", map[string]any{
+		"project":           "FB",
+		"task":              t1.Key,
+		"file_scope_policy": "always",
+	}, model.ErrCodeValidation)
+
+	// 3. ptm_add batch and split rich objects, plus ptm_find fields projection.
+	var batchReply multiWriteReply
+	mustToolJSON(t, srv, "ptm_add", map[string]any{
+		"project": "FB",
+		"verbose": true,
+		"tasks": []any{
+			map[string]any{"tmp_id": "p", "title": "Parent epic", "kind": "epic"},
+			map[string]any{
+				"title":             "Batch verify",
+				"parent":            "@p",
+				"verify_cmds":       []string{"go test ./internal/store"},
+				"file_scope_policy": "off",
+			},
+		},
+	}, &batchReply)
+	if !slices.Equal(batchReply.Full[1].VerifyCmds, []string{"go test ./internal/store"}) || batchReply.Full[1].FileScopePolicy != model.FileScopeOff {
+		t.Fatalf("batch add got cmds=%v policy=%q", batchReply.Full[1].VerifyCmds, batchReply.Full[1].FileScopePolicy)
+	}
+
+	splitParent := addTask(t, srv, map[string]any{"title": "Split target"})
+	var splitReply multiWriteReply
+	mustToolJSON(t, srv, "ptm_add", map[string]any{
+		"project": "FB",
+		"split":   splitParent.Key,
+		"verbose": true,
+		"tasks": []any{
+			map[string]any{
+				"title":             "Split A",
+				"verify_cmds":       []string{"go vet ./internal/mcp"},
+				"file_scope_policy": "strict",
+			},
+			map[string]any{"title": "Split B"},
+		},
+	}, &splitReply)
+	if !slices.Equal(splitReply.Full[0].VerifyCmds, []string{"go vet ./internal/mcp"}) || splitReply.Full[0].FileScopePolicy != model.FileScopeStrict {
+		t.Fatalf("split[0] got cmds=%v policy=%q", splitReply.Full[0].VerifyCmds, splitReply.Full[0].FileScopePolicy)
+	}
+	if len(splitReply.Full[1].VerifyCmds) != 0 || splitReply.Full[1].FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("split[1] got cmds=%v policy=%q", splitReply.Full[1].VerifyCmds, splitReply.Full[1].FileScopePolicy)
+	}
+
+	// Clear t1 and update split child via items:[...].
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project": "FB",
+		"items": []any{
+			map[string]any{"task": t1.Key, "verify_cmds": []string{}, "file_scope_policy": "none"},
+			map[string]any{"task": splitReply.Tasks[1].Key, "verify_cmds": []string{"make vet"}, "file_scope_policy": "warn"},
+		},
+	}, nil)
+	var clearedBrief model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": t1.Key}, &clearedBrief)
+	if len(clearedBrief.VerifyCmds) != 0 || clearedBrief.FileScopePolicy != model.FileScopeUnset {
+		t.Fatalf("after items clear got cmds=%v policy=%q", clearedBrief.VerifyCmds, clearedBrief.FileScopePolicy)
+	}
+
+	var found struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_find", map[string]any{
+		"project": "FB",
+		"fields":  []string{"verify_cmds", "file_scope_policy"},
+	}, &found)
+	var sawSplitB bool
+	for _, row := range found.Tasks {
+		if row["key"] == splitReply.Tasks[1].Key {
+			sawSplitB = true
+			if row["file_scope_policy"] != "warn" {
+				t.Fatalf("ptm_find fields missing file_scope_policy: %+v", row)
+			}
+		}
+	}
+	if !sawSplitB {
+		t.Fatalf("ptm_find did not include %s", splitReply.Tasks[1].Key)
+	}
+
+	// 4. ptm://schema resource includes file_scope_policy enum.
+	res, rpcErr := srv.readResource(t.Context(), "ptm://schema")
+	if rpcErr != nil {
+		t.Fatalf("readResource ptm://schema: %v", rpcErr)
+	}
+	if !strings.Contains(res.Text, `"file_scope_policy"`) {
+		t.Fatalf("ptm://schema missing file_scope_policy enum: %s", res.Text)
 	}
 }

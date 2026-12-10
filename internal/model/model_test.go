@@ -67,6 +67,35 @@ func TestEnumValidatorsAndHelpers(t *testing.T) {
 		t.Fatalf("expected validation error for impossible difficulty, got %v", err)
 	}
 
+	if !FileScopeUnset.Valid() {
+		t.Fatal("expected empty file_scope_policy to be valid")
+	}
+	for _, p := range ValidFileScopePolicies {
+		if !p.Valid() {
+			t.Fatalf("expected file_scope_policy %q to be valid", p)
+		}
+	}
+	if FileScopePolicy("always").Valid() {
+		t.Fatal("expected invalid file_scope_policy to fail Valid()")
+	}
+	if got, err := NormalizeFileScopePolicy(""); err != nil || got != FileScopeUnset {
+		t.Fatalf("expected empty file_scope_policy to normalize to '', got %q err=%v", got, err)
+	}
+	if got, err := NormalizeFileScopePolicy("  NoNe "); err != nil || got != FileScopeUnset {
+		t.Fatalf("expected 'none' to normalize to '', got %q err=%v", got, err)
+	}
+	if got, err := NormalizeFileScopePolicy("  StRiCt "); err != nil || got != FileScopeStrict {
+		t.Fatalf("expected ' StRiCt ' to normalize to strict, got %q err=%v", got, err)
+	}
+	for _, p := range []string{"off", "warn", "strict"} {
+		if got, err := NormalizeFileScopePolicy(p); err != nil || string(got) != p {
+			t.Fatalf("expected %q, got %q err=%v", p, got, err)
+		}
+	}
+	if _, err := NormalizeFileScopePolicy("always"); ExitCodeFor(err) != ExitValidation {
+		t.Fatalf("expected validation error for invalid file_scope_policy, got %v", err)
+	}
+
 	for _, rt := range ValidRelationTypes {
 		if !rt.Valid() {
 			t.Fatalf("expected relation type %q to be valid", rt)

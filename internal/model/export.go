@@ -36,9 +36,11 @@ type ExportTask struct {
 	Status               Status      `json:"status"`
 	OwnerRole            OwnerRole   `json:"owner_role"`
 	Priority             Priority    `json:"priority"`
-	Difficulty           Difficulty  `json:"difficulty,omitempty"`
-	FileRefs             []string    `json:"file_refs,omitempty"`
-	Resolution           string      `json:"resolution,omitempty"`
+	Difficulty           Difficulty      `json:"difficulty,omitempty"`
+	FileRefs             []string        `json:"file_refs,omitempty"`
+	VerifyCmds           []string        `json:"verify_cmds,omitempty"`
+	FileScopePolicy      FileScopePolicy `json:"file_scope_policy,omitempty"`
+	Resolution           string          `json:"resolution,omitempty"`
 	BlockedReason        string      `json:"blocked_reason,omitempty"`
 	ReviewAfter          string      `json:"review_after,omitempty"`
 	WaitKind             WaitKind    `json:"wait_kind,omitempty"`

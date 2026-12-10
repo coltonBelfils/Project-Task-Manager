@@ -67,6 +67,7 @@ func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.Pro
 			tags := append([]string(nil), t.Tags...)
 			sort.Strings(tags)
 			fileRefs := append([]string(nil), t.FileRefs...)
+			verifyCmds := append([]string(nil), t.VerifyCmds...)
 			exp.Tasks = append(exp.Tasks, model.ExportTask{
 				Key:                  t.Key,
 				TaskNum:              t.TaskNum,
@@ -80,6 +81,8 @@ func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.Pro
 				Priority:             t.Priority,
 				Difficulty:           t.Difficulty,
 				FileRefs:             fileRefs,
+				VerifyCmds:           verifyCmds,
+				FileScopePolicy:      t.FileScopePolicy,
 				Resolution:           t.Resolution,
 				BlockedReason:        t.BlockedReason,
 				ReviewAfter:          t.ReviewAfter,
@@ -387,6 +390,10 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			if err != nil {
 				return err
 			}
+			scopePolicy, err := model.NormalizeFileScopePolicy(string(t.FileScopePolicy))
+			if err != nil {
+				return err
+			}
 			wk, wt, err := normalizeWait(t.WaitKind, t.WaitTarget)
 			if err != nil {
 				return err
@@ -405,14 +412,14 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			insRes, err := tx.ExecContext(ctx, `
 				INSERT INTO tasks(
 					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-					kind, status, owner_role, priority, difficulty, file_refs, resolution, blocked_reason,
+					kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, resolution, blocked_reason,
 					review_after, wait_kind, wait_target,
 					needs_update, needs_update_source, needs_update_origin_id, needs_update_reason, needs_update_at,
 					sort_order, version, created_at, updated_at, completed_at
-				) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
 			`, projID, t.TaskNum, t.Key, t.Title, t.Description, t.AcceptanceCriteria,
 				string(kind), string(status), string(owner), int(t.Priority), string(diff),
-				marshalFileRefs(t.FileRefs), t.Resolution, t.BlockedReason,
+				marshalFileRefs(t.FileRefs), marshalVerifyCmds(t.VerifyCmds), string(scopePolicy), t.Resolution, t.BlockedReason,
 				t.ReviewAfter, string(wk), wt,
 				needsUpdate, nullStr(string(t.NeedsUpdateSource)), t.NeedsUpdateReason, nullStr(t.NeedsUpdateAt),
 				t.SortOrder, ver, tCreated, tUpdated, nullStr(t.CompletedAt))

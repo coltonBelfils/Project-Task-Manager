@@ -147,6 +147,9 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 	if len(t.FileRefs) > 0 {
 		fmt.Fprintf(a.Out, "Files: %s\n", strings.Join(t.FileRefs, ", "))
 	}
+	if t.FileScopePolicy != "" {
+		fmt.Fprintf(a.Out, "File Scope Policy: %s\n", t.FileScopePolicy)
+	}
 	if t.NeedsUpdate {
 		fmt.Fprintf(a.Out, "NEEDS UPDATE (%s, origin=%s): %s\n", t.NeedsUpdateSource, t.NeedsUpdateOriginKey, t.NeedsUpdateReason)
 	}
@@ -161,6 +164,12 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 	}
 	if t.AcceptanceCriteria != "" {
 		fmt.Fprintf(a.Out, "\nAcceptance Criteria:\n%s\n", t.AcceptanceCriteria)
+	}
+	if len(t.VerifyCmds) > 0 {
+		fmt.Fprintln(a.Out, "\nVerify Commands:")
+		for _, cmd := range t.VerifyCmds {
+			fmt.Fprintf(a.Out, "  $ %s\n", cmd)
+		}
 	}
 	if t.Resolution != "" {
 		fmt.Fprintf(a.Out, "\nResolution:\n%s\n", t.Resolution)
@@ -252,6 +261,9 @@ func (a *App) renderContextDossier(c model.ContextDossier) {
 	if len(t.FileRefs) > 0 {
 		fmt.Fprintf(a.Out, "Files: %s\n", strings.Join(t.FileRefs, ", "))
 	}
+	if t.FileScopePolicy != "" {
+		fmt.Fprintf(a.Out, "File Scope Policy: %s\n", t.FileScopePolicy)
+	}
 	if t.NeedsUpdate {
 		fmt.Fprintf(a.Out, "WARNING NEEDS UPDATE (%s, origin=%s): %s\n", t.NeedsUpdateSource, t.NeedsUpdateOriginKey, t.NeedsUpdateReason)
 	}
@@ -260,6 +272,12 @@ func (a *App) renderContextDossier(c model.ContextDossier) {
 	}
 	if t.AcceptanceCriteria != "" {
 		fmt.Fprintf(a.Out, "\nAcceptance Criteria:\n%s\n", t.AcceptanceCriteria)
+	}
+	if len(t.VerifyCmds) > 0 {
+		fmt.Fprintln(a.Out, "\nVerify Commands:")
+		for _, cmd := range t.VerifyCmds {
+			fmt.Fprintf(a.Out, "  $ %s\n", cmd)
+		}
 	}
 	if len(c.OwnDependencies) > 0 || len(c.InheritedDeps) > 0 {
 		fmt.Fprintln(a.Out, "\nPrerequisites:")

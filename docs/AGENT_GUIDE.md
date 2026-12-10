@@ -75,7 +75,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 
 - **Plan for the next week or two.** Detailed leaf tasks rot when they sit for weeks while the code changes under them. Keep later work as coarse parent tasks (`kind: "epic"`) and split them when you get there. `ptm_audit` reports ready tasks untouched for 21 days (`STALE_READY`): update, flag or cancel them.
 - **Leaves are the work.** Only tasks with no open subtasks can be started. Parents track progress and complete on their own when their last subtask finishes. Once an epic is finished and its list grows large, `ptm_update {task, action: "rollup"}` (or `ptm rollup <id>`) summarizes its subtasks into the epic's resolution and hides the leaves from default listings (`include_rolled_up: true` shows them again).
-- **A good leaf** is one change you can verify in one pass: an imperative `title`, `acceptance_criteria` with the command or check that proves it, and `file_refs` naming the files or symbols involved. If a leaf has several deliverables or touches many unrelated files, `ptm_add {split: "KEY", tasks: [...], chain: true}`.
+- **A good leaf** is one change you can verify in one pass: an imperative `title`, `acceptance_criteria` with the command or check that proves it, optional `verify_cmds` (ordered executable shell commands) and `file_scope_policy` (`off`, `warn`, `strict`; `none` clears on update) checked against `file_refs`, and `file_refs` naming the files or symbols involved. If a leaf has several deliverables or touches many unrelated files, `ptm_add {split: "KEY", tasks: [...], chain: true}`.
 - **Three kinds of link.**
   - `parent`: decomposition.
   - `depends_on` / `add_deps`: ordering. B waits until A is done; a cancelled A never counts as done.
@@ -175,7 +175,7 @@ ptm next --json
 ptm context LOW-2 --json && ptm start LOW-2   # --agent NAME to claim it as that agent, --take-over if its holder is gone
 ptm done LOW-2 --resolution "..." --file-ref src/pool.go
 ptm done --title "Fix README typo" --resolution "Corrected install path"   # record work already finished without a task
-ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass"   # repeat --files per ref; commas stay in the ref
+ptm add "Implement ThreadPool" --depends-on LOW-1 --files std/sync/pool.ll --accept "pool tests pass" --verify-cmd "go test ./..." --file-scope-policy warn   # repeat --files/--verify-cmd per entry; commas stay in the value
 ptm resolve LOW-1 --by-user --resolution "Use 1:1 OS threads"
 ptm flag-update LOW-3 --reason "Syscall signature changed"
 ptm stale-rule add LOW-45 --when LOW-42 --reason "Parser API will change"   # also: rm, list

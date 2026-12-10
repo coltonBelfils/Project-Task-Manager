@@ -166,9 +166,11 @@ var (
 	kindEnums       = []string{"task", "decision", "question", "bug", "chore", "epic"}
 	statusEnums     = []string{"todo", "in_progress", "blocked", "done", "cancelled"}
 	ownerEnums      = []string{"agent", "user"}
-	diffEnums       = []string{"trivial", "easy", "medium", "hard", "expert"}
-	diffFilterEnums = []string{"trivial", "easy", "medium", "hard", "expert", "none"}
-	relEnums        = []string{"related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"}
+	diffEnums            = []string{"trivial", "easy", "medium", "hard", "expert"}
+	diffFilterEnums      = []string{"trivial", "easy", "medium", "hard", "expert", "none"}
+	fileScopeEnums       = []string{"off", "warn", "strict"}
+	fileScopeUpdateEnums = []string{"off", "warn", "strict", "none"}
+	relEnums             = []string{"related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"}
 )
 
 func (s *Server) registerTools() {
@@ -975,6 +977,8 @@ func (s *Server) registerTaskMutationTools() {
 			"priority":            intProp("Priority: 0 (critical), 1 (high), 2 (medium, default), 3 (low).", intPtr(0), intPtr(3)),
 			"difficulty":          strProp("Estimated difficulty.", diffEnums...),
 			"file_refs":           strArrayProp("Relevant file/symbol pointers."),
+			"verify_cmds":         strArrayProp("Executable shell commands to verify completion, run in order."),
+			"file_scope_policy":   strProp("Diff-scope check policy against file_refs.", fileScopeEnums...),
 			"tags":                strArrayProp("Tags to attach."),
 			"depends_on":          strArrayProp("Blocking prerequisite task keys."),
 			"refs":                refsArrayProp("Non-blocking references to attach to this task."),
@@ -994,6 +998,8 @@ func (s *Server) registerTaskMutationTools() {
 			Priority           *int                   `json:"priority"`
 			Difficulty         string                 `json:"difficulty"`
 			FileRefs           []string               `json:"file_refs"`
+			VerifyCmds         []string               `json:"verify_cmds"`
+			FileScopePolicy    string                 `json:"file_scope_policy"`
 			Tags               []string               `json:"tags"`
 			DependsOn          []string               `json:"depends_on"`
 			Refs               []store.InlineRefInput `json:"refs"`
@@ -1019,6 +1025,10 @@ func (s *Server) registerTaskMutationTools() {
 		if err != nil {
 			return nil, err
 		}
+		scopePolicy, err := model.NormalizeFileScopePolicy(in.FileScopePolicy)
+		if err != nil {
+			return nil, err
+		}
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
 			t, err := s.store.CreateTask(ctx, store.CreateTaskInput{
 				ProjectKey:         projKey,
@@ -1031,6 +1041,8 @@ func (s *Server) registerTaskMutationTools() {
 				Priority:           prioPtr,
 				Difficulty:         diff,
 				FileRefs:           in.FileRefs,
+				VerifyCmds:         in.VerifyCmds,
+				FileScopePolicy:    scopePolicy,
 				Tags:               in.Tags,
 				DependsOn:          in.DependsOn,
 				Refs:               in.Refs,
@@ -1057,6 +1069,8 @@ func (s *Server) registerTaskMutationTools() {
 			"priority":            intProp("New priority (0-3).", intPtr(0), intPtr(3)),
 			"difficulty":          strProp("New difficulty ('none' clears difficulty).", diffFilterEnums...),
 			"file_refs":           strArrayProp("Replace file references."),
+			"verify_cmds":         strArrayProp("Replace executable verify commands ([] clears)."),
+			"file_scope_policy":   strProp("Diff-scope policy against file_refs ('none' clears).", fileScopeUpdateEnums...),
 			"tags":                strArrayProp("Replace tags."),
 			"refs":                refsArrayProp("Non-blocking references to add or upsert on this task."),
 			"resolution":          strProp("Update resolution text."),
@@ -1128,7 +1142,7 @@ func (s *Server) registerTaskMutationTools() {
 			"task": strProp("Parent task key to split."),
 			"subtasks": map[string]any{
 				"type":        "array",
-				"description": "List of at least 2 subtasks (each either a string title or a rich object with title and optional description, acceptance_criteria, difficulty, file_refs, tags, depends_on, refs, tmp_id).",
+				"description": "List of at least 2 subtasks (each either a string title or a rich object with title and optional description, acceptance_criteria, difficulty, file_refs, verify_cmds, file_scope_policy, tags, depends_on, refs, tmp_id).",
 				"items": map[string]any{
 					"oneOf": []any{
 						map[string]any{"type": "string"},
@@ -1142,6 +1156,8 @@ func (s *Server) registerTaskMutationTools() {
 							"priority":            intProp("Priority 0-3 (inherits parent if omitted).", intPtr(0), intPtr(3)),
 							"difficulty":          strProp("Estimated difficulty ('none' clears inherited difficulty).", diffFilterEnums...),
 							"file_refs":           strArrayProp("Relevant file/symbol pointers."),
+							"verify_cmds":         strArrayProp("Executable shell commands to verify completion, run in order."),
+							"file_scope_policy":   strProp("Diff-scope check policy against file_refs.", fileScopeEnums...),
 							"tags":                strArrayProp("Tags to attach."),
 							"depends_on":          strArrayProp("Blocking prerequisite task keys or @tmp_id references."),
 							"refs":                refsArrayProp("Non-blocking references from this subtask."),
@@ -1529,6 +1545,8 @@ func (s *Server) registerTaskMutationTools() {
 					"priority":            intProp("Priority: 0 (critical), 1 (high), 2 (medium, default), 3 (low).", intPtr(0), intPtr(3)),
 					"difficulty":          strProp("Estimated difficulty.", diffEnums...),
 					"file_refs":           strArrayProp("Relevant file/symbol pointers."),
+					"verify_cmds":         strArrayProp("Executable shell commands to verify completion, run in order."),
+					"file_scope_policy":   strProp("Diff-scope check policy against file_refs.", fileScopeEnums...),
 					"tags":                strArrayProp("Tags to attach."),
 					"depends_on":          strArrayProp("Blocking prerequisite task keys or @tmp_id symbolic references."),
 					"refs":                refsArrayProp("Non-blocking references to task keys or @tmp_id symbolic references."),
@@ -1553,6 +1571,8 @@ func (s *Server) registerTaskMutationTools() {
 				Priority           *int                   `json:"priority"`
 				Difficulty         string                 `json:"difficulty"`
 				FileRefs           []string               `json:"file_refs"`
+				VerifyCmds         []string               `json:"verify_cmds"`
+				FileScopePolicy    string                 `json:"file_scope_policy"`
 				Tags               []string               `json:"tags"`
 				DependsOn          []string               `json:"depends_on"`
 				Refs               []store.InlineRefInput `json:"refs"`
@@ -1578,6 +1598,10 @@ func (s *Server) registerTaskMutationTools() {
 			if err != nil {
 				return nil, err
 			}
+			scopePolicy, err := model.NormalizeFileScopePolicy(t.FileScopePolicy)
+			if err != nil {
+				return nil, err
+			}
 			items[i] = store.BatchTaskItem{
 				TmpID:              t.TmpID,
 				ParentRef:          t.Parent,
@@ -1589,6 +1613,8 @@ func (s *Server) registerTaskMutationTools() {
 				Priority:           prioPtr,
 				Difficulty:         diff,
 				FileRefs:           t.FileRefs,
+				VerifyCmds:         t.VerifyCmds,
+				FileScopePolicy:    scopePolicy,
 				Tags:               t.Tags,
 				DependsOn:          t.DependsOn,
 				Refs:               t.Refs,

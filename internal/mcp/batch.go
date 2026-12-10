@@ -21,6 +21,8 @@ type updateArgs struct {
 	Priority           *int                   `json:"priority"`
 	Difficulty         *string                `json:"difficulty"`
 	FileRefs           *[]string              `json:"file_refs"`
+	VerifyCmds         *[]string              `json:"verify_cmds"`
+	FileScopePolicy    *string                `json:"file_scope_policy"`
 	Tags               *[]string              `json:"tags"`
 	Refs               []store.InlineRefInput `json:"refs"`
 	Resolution         *string                `json:"resolution"`
@@ -35,6 +37,7 @@ func (s *Server) updateInput(in updateArgs) (store.UpdateTaskInput, error) {
 		Description:        in.Description,
 		AcceptanceCriteria: in.AcceptanceCriteria,
 		FileRefs:           in.FileRefs,
+		VerifyCmds:         in.VerifyCmds,
 		Tags:               in.Tags,
 		Refs:               in.Refs,
 		Resolution:         in.Resolution,
@@ -63,6 +66,13 @@ func (s *Server) updateInput(in updateArgs) (store.UpdateTaskInput, error) {
 		}
 		upd.Difficulty = &d
 	}
+	if in.FileScopePolicy != nil {
+		p, err := model.NormalizeFileScopePolicy(*in.FileScopePolicy)
+		if err != nil {
+			return upd, err
+		}
+		upd.FileScopePolicy = &p
+	}
 	return upd, nil
 }
 
@@ -86,6 +96,8 @@ func updateItemSchema() map[string]any {
 		"priority":            intProp("New priority (0-3).", intPtr(0), intPtr(3)),
 		"difficulty":          strProp("New difficulty ('none' clears difficulty).", diffFilterEnums...),
 		"file_refs":           strArrayProp("Replace file references."),
+		"verify_cmds":         strArrayProp("Replace executable verify commands ([] clears)."),
+		"file_scope_policy":   strProp("Diff-scope policy against file_refs ('none' clears).", fileScopeUpdateEnums...),
 		"tags":                strArrayProp("Replace tags."),
 		"refs":                refsArrayProp("Non-blocking references to add or upsert."),
 		"resolution":          strProp("Update resolution text."),

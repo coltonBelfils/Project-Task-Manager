@@ -574,8 +574,9 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 				"status":        model.ValidStatuses,
 				"owner_role":    []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
 				"priority":      []int{0, 1, 2, 3},
-				"difficulty":    model.ValidDifficulties,
-				"relation_type": model.ValidRelationTypes,
+				"difficulty":        model.ValidDifficulties,
+				"file_scope_policy": model.ValidFileScopePolicies,
+				"relation_type":     model.ValidRelationTypes,
 				"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
 			},
 			"error_codes": []string{

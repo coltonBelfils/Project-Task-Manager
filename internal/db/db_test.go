@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 13 {
-		t.Fatalf("expected 13 migrations applied, got %d", count)
+	if count != 14 {
+		t.Fatalf("expected 14 migrations applied, got %d", count)
 	}
 }
 
@@ -690,5 +690,86 @@ func TestMigration013RebuildsAgentsSafely(t *testing.T) {
 
 	if _, err := conn.Exec(`UPDATE agents SET state = 'rate_limited', status_note = 'rate_limit', resume_at = ? WHERE id = 1`, now); err != nil {
 		t.Fatalf("failed to set rate_limited after v13: %v", err)
+	}
+}
+
+func TestVerifyScopeColumnsFreshAndUpgrade(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+
+	// 1. Fresh DB: defaults and CHECK constraint.
+	freshConn, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatalf("Open fresh failed: %v", err)
+	}
+	defer freshConn.Close()
+
+	if _, err := freshConn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'VRF', 'vrf', 'Verify', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshConn.Exec(`
+		INSERT INTO tasks(project_id, task_num, key, title, created_at, updated_at)
+		VALUES (1, 1, 'VRF-1', 'Default verify fields', ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert default verify fields: %v", err)
+	}
+	var cmds, policy string
+	if err := freshConn.QueryRow(`SELECT verify_cmds, file_scope_policy FROM tasks WHERE key = 'VRF-1'`).Scan(&cmds, &policy); err != nil {
+		t.Fatal(err)
+	}
+	if cmds != "[]" || policy != "" {
+		t.Fatalf("got defaults verify_cmds=%q file_scope_policy=%q, want '[]' and ''", cmds, policy)
+	}
+	for i, p := range []string{"", "off", "warn", "strict"} {
+		k := fmt.Sprintf("VRF-%d", i+2)
+		if _, err := freshConn.Exec(`
+			INSERT INTO tasks(project_id, task_num, key, title, verify_cmds, file_scope_policy, created_at, updated_at)
+			VALUES (1, ?, ?, 'Policy check', '["go test ./..."]', ?, ?, ?)`, i+2, k, p, now, now); err != nil {
+			t.Fatalf("insert policy %q: %v", p, err)
+		}
+	}
+	if _, err := freshConn.Exec(`
+		INSERT INTO tasks(project_id, task_num, key, title, file_scope_policy, created_at, updated_at)
+		VALUES (1, 99, 'VRF-99', 'Bad policy', 'always', ?, ?)`, now, now); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid file_scope_policy on fresh DB")
+	}
+
+	// 2. Upgraded DB: migrate to v13, insert a task, then upgrade to v14 via Open.
+	upgPath := filepath.Join(t.TempDir(), "upgrade.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 13); err != nil {
+		t.Fatalf("migrateTo(13): %v", err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawConn.Exec(`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'UPG-1', 'Existing task', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgConn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 14): %v", err)
+	}
+	defer upgConn.Close()
+
+	if err := upgConn.QueryRow(`SELECT verify_cmds, file_scope_policy FROM tasks WHERE key = 'UPG-1'`).Scan(&cmds, &policy); err != nil {
+		t.Fatal(err)
+	}
+	if cmds != "[]" || policy != "" {
+		t.Fatalf("upgraded task got verify_cmds=%q file_scope_policy=%q, want '[]' and ''", cmds, policy)
+	}
+	if _, err := upgConn.Exec(`UPDATE tasks SET verify_cmds = '["go vet ./...","go test ./..."]', file_scope_policy = 'strict' WHERE key = 'UPG-1'`); err != nil {
+		t.Fatalf("update upgraded task verify fields: %v", err)
+	}
+	if _, err := upgConn.Exec(`UPDATE tasks SET file_scope_policy = 'invalid' WHERE key = 'UPG-1'`); err == nil {
+		t.Fatal("expected CHECK constraint error for invalid file_scope_policy on upgraded DB")
 	}
 }

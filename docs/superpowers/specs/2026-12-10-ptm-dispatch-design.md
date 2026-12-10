@@ -1,0 +1,558 @@
+# Active dispatch, runner adapters, model routing, and failover: design
+
+Date: 2026-12-10 · Status: proposed (awaiting user review) · Task: PTM-258 · Epic: PTM-257
+
+Informed by resolved user decisions **PTM-261**, **PTM-262**, **PTM-263**, and **PTM-264** (including its 2026-12-09 amendment) and evaluated against [`docs/PRINCIPLES.md`](../../PRINCIPLES.md).
+
+---
+
+## Intent & What the User Decided
+
+`ptm` currently provides cross-session task memory and multi-agent team coordination (`PTM-191` / `docs/superpowers/specs/2026-12-09-agent-team-design.md`): agents claim tasks, receive pushed messages via `ptm-link`, avoid file collisions, and coordinate merges. However, the user still has to pick which model or harness to start, open each session manually, wire branches/worktrees, monitor rate limits, and manually re-dispatch work when a session hits quota or gets stuck.
+
+This design turns `ptm` into an **active dispatch and execution layer** spanning the Pi server (control plane) and `ptm-link` (execution plane): `ptm` selects the cheapest reliable execution path (a deterministic zero-token script, a cloud small/fast model, a strong model, or bounded parallel workers), launches and monitors runs behind swappable harness adapters, verifies outputs independently before marking tasks done, and recovers cleanly from verify failures, rate limits, and machine disconnects.
+
+What the user decided:
+
+- **PTM-262 (Launcher & live visibility):** Launch agents inside **T3 Code** first so all activity remains live and inspectable in T3 threads, strictly behind a swappable `Runner` / launcher adapter. Once `ptm`'s own Web UI (`PTM-259`) and native apps (`PTM-267`) are rich enough to replace T3, launching and live visibility move there cleanly without changing `ptm` orchestration.
+- **PTM-263 (Model routing):** Route to **cloud small/fast tiers across existing providers first** (e.g., Claude Haiku/Sonnet-low, Gemini Flash/Flash-Lite/Carbon-low, Codex mini), while keeping the model/capability registry provider-agnostic and open so local models (Ollama, llama.cpp, MLX over Tailscale in `PTM-266`) plug into the same registry later.
+- **PTM-264 + 2026-12-09 amendment (Gradient autonomy):** Model autonomy as a **configurable risk gradient**, not a binary toggle, refined iteratively over time. Nondestructive git operations (**worktrees, edits, checkpoint commits, tested merges to the parent branch, and non-force pushes**) run autonomously with live visibility. **Deploys** require user approval right now (configurable/revisable later). **Destructive operations** (force-pushes, hard resets, branch/file/database deletions outside a task worktree) and **high-cost runs** remain behind hard `for: user` approval gates (`ptm_ask`).
+- **PTM-261 (Interface trajectory):** Build a shared `ptm` backend dispatch & live-operations API powering `ptm`'s Web UI first, a thin T3 Code chat client (`PTM-259`), and eventually native platform apps (`PTM-267`) sharing the same controls, hooks, and live visibility.
+- **Branch model (`PTM-270`, user 2026-12-10):** Every task branches from whatever branch work was started in (its *parent branch* — `main` or any feature/release branch), records that parent branch at creation, makes as many checkpoint commits as sensible, and merges back into that exact parent branch. Never hard-code `main`.
+
+---
+
+## Goals, Non-goals, and Anti-goals
+
+### Goals
+
+- **Zero-token deterministic execution first:** Run scripts, verification commands (`PTM-250`), diff-scope checks, and git lifecycle (`PTM-271`/`PTM-273`) directly in `ptm-link` without waking an LLM.
+- **Live-visible T3 dispatch behind a swappable `Runner` contract:** Start and steer T3 threads via `t3` CLI today while keeping the orchestrator independent of T3.
+- **Provider-agnostic tier routing:** Map task `difficulty` (`trivial`/`easy`/`medium`/`hard`/`expert`), readiness (`PTM-254`), and historical telemetry (`PTM-251`) onto abstract capability tiers (`zero`, `fast`, `standard`, `strong`) resolved dynamically against available providers/models.
+- **Automatic rate-limit failover without losing work:** Capture a safe WIP checkpoint commit on the task branch and hand off cleanly to another healthy provider or pause until `resume_at`.
+- **Bounded escalation on failure (`PTM-256`):** Capture exact failing verify excerpts and escalate `fast -> standard -> strong` once rather than burning tokens looping.
+- **Configurable risk-gradient autonomy (`R0`–`R3`) enforced in code:** Guarantee destructive/deploy/high-cost invariants in `ptm` and `ptm-link` rather than relying on agent prompt compliance.
+- **Harness-driven verification and completion:** Mark dispatched tasks `done` only after deterministic verification (`PTM-250`) and merge (`PTM-273`) succeed.
+- **Zero MCP `tools/list` bloat:** Keep the default 16-tool MCP surface untouched so small and large agents pay zero extra tool-definition token tax.
+
+### Non-goals
+
+- Implementing local model backends (`Ollama`, `llama.cpp`, `MLX`) — deferred to `PTM-266` using the registry defined here.
+- Building the conversational natural-language intent planner/chat UI (`PTM-259`) or native platform apps (`PTM-267`) — this spec provides the backend dispatch & operations API they consume.
+- Adding a database or MCP server inside `ptm-link` — the Raspberry Pi remains the single canonical SQLite database and server.
+- Modifying T3 Code itself.
+
+### Anti-goals
+
+- Silently launching paid LLM sessions unprompted (`manual` dispatch mode is the safe project default).
+- Letting a worker agent self-certify `ptm_done` without independent harness verification on dispatched runs.
+- Infinite retry, failover, or escalation loops when a task or environment is broken.
+- Hard-coding fast-moving vendor model slugs inside Go switch statements.
+- Letting agent-to-agent messages or prompt injections bypass `R3` user approval gates or execute destructive git operations.
+
+---
+
+## Approaches Considered
+
+### 1. Control Plane vs. Execution Plane
+
+| Approach | Trade-off |
+|---|---|
+| **Pi SQLite control plane + stateless `ptm-link` execution plane over `/v1/team/stream` (Chosen)** | Matches existing architecture (`PTM-191`): Pi owns state, routing, and policy; each developer/runner machine initiates an outbound authenticated stream so NAT/Tailscale topologies need no inbound ports or SSH keys on the Pi. |
+| Pi SSHs into worker machines to launch `t3` / scripts | Requires inbound SSH access and credentials on the Pi, breaks behind NAT, and duplicates `ptm-link`'s already-running daemon and local socket. |
+| Put a local scheduler + SQLite DB inside `ptm-link` | Violates single-canonical-DB invariant, creates split-brain state across Mac/Pi, and prevents Web UI control from other devices. |
+
+### 2. Cross-Process Coordination on the Pi (`ptm-web` and `ptm-mcp`)
+
+On the Pi, `ptm-web.service` (REST API / Web UI / SSE) and `ptm-mcp.service` (MCP `/mcp` + `ptm-link` `/v1/team/stream`) run as **two separate OS processes** sharing `~/.local/share/ptm/ptm.db` in WAL mode.
+
+| Approach | Trade-off |
+|---|---|
+| **Persist `dispatch_runs` & `link_commands` in SQLite, reusing `TeamHead` / `data_version` 400 ms polling (Chosen)** | Zero inter-process RPC or extra sockets; survives restarts of either service; every state change written by Web UI, CLI, or MCP is immediately visible to `/v1/team/stream` and SSE. |
+| In-memory command queues inside `ptm-mcp` | Broken whenever the user clicks Launch/Pause/Cancel in the Web UI (`ptm-web` cannot reach `ptm-mcp` memory). |
+| Merge `ptm-web` and `ptm-mcp` into one process | Unnecessary coupling; breaks existing deployment layout and independent service restarts. |
+
+### 3. Agent Launch Path
+
+| Approach | Trade-off |
+|---|---|
+| **T3 Code first via documented `t3 thread start` CLI behind swappable `Runner` interface (Chosen, PTM-262)** | Every agent runs inside a live, inspectable T3 thread with built-in worktree/provider/model flags, while `Runner` keeps all T3 knowledge isolated to `internal/link/t3` so `ptm`'s own Web UI/CLI/native runners can drop in later. |
+| Headless provider CLIs (`claude -p`, `agy -p`) immediately | Lower per-launch overhead, but hides active agent streams from T3 Code until `ptm`'s own rich live operations UI (`PTM-259`) is ready. |
+| Hard-code T3 thread IDs and CLI calls in `store` / `dispatch` | Locks `ptm` to T3 and violates Principle 6 (Cross-harness portability). |
+
+### 4. Completion Certification
+
+| Approach | Trade-off |
+|---|---|
+| **Harness-driven checkpoint, verify (`PTM-250`), and merge (`PTM-273`) before `ptm_done` (Chosen)** | Guarantees ground truth independently of whether a small or large model claims success; prevents untested or out-of-scope edits from landing on the parent branch. |
+| Trust worker calling `ptm_done` | Fails Principle 4; small models frequently misread partial test output or edit unintended files. |
+
+---
+
+## Architecture & Component Integration
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Interfaces (all talk to one shared backend API)                         │
+│  Web UI (web/)   CLI (ptm dispatch)   Future T3 thin chat & Native Apps │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ REST + SSE (/api/v1/...)
+┌───────────────────────────────▼─────────────────────────────────────────┐
+│ Pi Server (ptm-web.service & ptm-mcp.service sharing SQLite WAL)        │
+│                                                                         │
+│  ┌─────────────────────┐  ┌──────────────────┐  ┌────────────────────┐  │
+│  │ Dispatch Orchestrator│  │ Model Router     │  │ Risk Policy Engine │  │
+│  │ & State Machine     │◄─┤ (tier/health/    │◄─┤ (R0..R3 gradient   │  │
+│  │ (internal/dispatch) │  │  telemetry/deps) │  │  + ptm_ask gates)  │  │
+│  └──────────┬──────────┘  └──────────────────┘  └────────────────────┘  │
+│             │ SQLite: dispatch_runs, link_commands, model_profiles,     │
+│             │         machine_capabilities, provider_health             │
+│             ▼                                                           │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │ Remote Team Stream & Dispatch Endpoints (internal/remote)         │  │
+│  │  GET /v1/team/stream (400ms poll -> StreamLine{command})          │  │
+│  │  POST /v1/link/command-result, POST /v1/link/capabilities         │  │
+│  └──────────────────────────┬────────────────────────────────────────┘  │
+└─────────────────────────────┼───────────────────────────────────────────┘
+                              │ HTTPS NDJSON stream + POST callbacks (per-user Bearer token)
+┌─────────────────────────────▼───────────────────────────────────────────┐
+│ Developer / Runner Machine: ptm-link daemon (internal/link)             │
+│                                                                         │
+│  ┌──────────────┐  ┌───────────────────┐  ┌──────────────────────────┐  │
+│  │ Hook Server  │  │ Command Dispatcher│  │ Capability Probe         │  │
+│  │ (link.sock)  │  │ (idempotent by ID)│  │ (PATH, CLIs, repos, OS)  │  │
+│  └──────┬───────┘  └───────┬───────────┘  └──────────────────────────┘  │
+│         │                  │                                            │
+│         │     ┌────────────┼────────────┬─────────────────┐             │
+│         ▼     ▼            ▼            ▼                 ▼             │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌─────────────┐  │
+│  │ T3Runner     │  │ ScriptRunner │  │ VerifyRunner │  │ Git Engine  │  │
+│  │ (internal/   │  │ (zero-token  │  │ (PTM-250:    │  │ (PTM-271 /  │  │
+│  │  link/t3)    │  │  process)    │  │  cmds+scope) │  │  PTM-273)   │  │
+│  └──────┬───────┘  └──────────────┘  └──────────────┘  └─────────────┘  │
+│         │ t3 thread start/show/send                                     │
+│         ▼                                                               │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │ T3 Code Server -> Claude Code / Antigravity / Codex threads       │  │
+│  │ (hooks call `ptm-link hook` -> correlated via T3CODE_THREAD_ID)   │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Integration Boundaries with Sibling Epics
+
+`PTM-257` orchestrates existing and planned epics rather than reimplementing them:
+
+- **`PTM-243` (Token overhead & compact dossiers):** Compact dossier mode (`PTM-246`) and token budget tests (`PTM-244`) keep launched prompt contexts and MCP schemas tiny.
+- **`PTM-248` (`PTM-249`, `PTM-250`, `PTM-251`, `PTM-252`):** Tasks supply `verify_cmds` and `file_scope_policy` (`PTM-249`); `ptm-link` executes verification and diff-scope checks deterministically (`PTM-250`); every dispatch attempt records `PTM-251` telemetry (provider, model, duration, tokens, verify attempts, escalations), which feeds back into router scoring.
+- **`PTM-253` (`PTM-254`, `PTM-255`, `PTM-256`):** Readiness linting (`PTM-254`) gates whether a leaf can route to `fast` models; `PTM-255` builds the self-contained worker packet and narrow MCP profile for dispatched leaves; `PTM-256` (`ptm_update {action: "escalate"}`) provides the clean worker-initiated escalation signal consumed by the orchestrator.
+- **`PTM-270` (`PTM-271`, `PTM-272`, `PTM-273`):** `PTM-272` and this design share one unified Pi-to-`ptm-link` `link_commands` queue and stream command protocol; `PTM-271` provides branch/worktree/checkpoint commits anchored on the recorded *parent branch*; `PTM-273` executes the full merge, conflict-packet assembly, verify gate, fast-forward, non-force push, and worktree cleanup pipeline.
+- **`PTM-275` (`PTM-276`, `PTM-277`):** `ptm-link`'s harness scanner detects installed CLIs, T3 availability, and MCP configuration health so the Pi knows which machines and providers can accept dispatch before launching.
+
+---
+
+## Detailed Design
+
+### 5.1 Unified Pi-to-`ptm-link` Command Channel (Shared with `PTM-272`)
+
+Today `GET /v1/team/stream` sends `StreamLine` objects of `type`: `"agents"`, `"message"`, `"ping"`, and `"update"`. Rather than inventing a second stream or separate protocol for git (`PTM-272`), verification (`PTM-250`), and active dispatch (`PTM-257`), we add **one** command envelope to `model.StreamLine`:
+
+```go
+type StreamLine struct {
+    Type    string       `json:"type"` // agents, message, ping, update, command
+    Update  *LinkBuild   `json:"update,omitempty"`
+    Agents  []Agent      `json:"agents,omitempty"`
+    Agent   string       `json:"agent,omitempty"`
+    Message *TeamMessage `json:"message,omitempty"`
+    Command *LinkCommand `json:"command,omitempty"`
+}
+
+type LinkCommand struct {
+    ID         string          `json:"id"`
+    Kind       string          `json:"kind"` // git.*, verify.run, script.run, runner.launch, runner.inspect, runner.deliver, runner.cancel, runner.probe
+    ProjectKey string          `json:"project_key,omitempty"`
+    TaskKey    string          `json:"task_key,omitempty"`
+    RunID      int64           `json:"run_id,omitempty"`
+    TimeoutSec int             `json:"timeout_sec,omitempty"`
+    Payload    json.RawMessage `json:"payload"`
+}
+```
+
+**Flow & Delivery Guarantees:**
+
+1. Any Pi process (`ptm-web` or `ptm-mcp`) inserts a row into `link_commands` with `status = 'queued'`, scoped by `(owner_id, machine)`.
+2. `serveTeamStream`'s 400 ms `collect` tick queries queued commands for that authenticated `user` and `machine`, atomically transitions them to `dispatched` (`dispatched_at = now`), and emits `{"type":"command","command":{...}}` down the NDJSON stream.
+3. On stream reconnect, any command stuck in `dispatched` older than `30s` (or not yet acknowledged locally by `ptm-link`) is re-sent or reconciled; `ptm-link` deduplicates executed `command.ID`s in memory (bounded LRU) and re-posts cached results if needed, making dispatch **at-least-once delivery with idempotent execution**.
+4. `ptm-link` executes each command asynchronously in a bounded worker goroutine (so a 10-minute `go test` or `t3 thread start` never stalls the stream reader or 45 s keep-alive) and posts compact output to `POST /v1/link/command-result`:
+   ```json
+   {
+     "command_id": "cmd_01J...",
+     "ok": true,
+     "result": { "...": "..." },
+     "error": "",
+     "duration_ms": 1420
+   }
+   ```
+5. Results write to `link_commands` (`status = 'succeeded' | 'failed' | 'timed_out' | 'cancelled'`), wake any waiting orchestrator coroutine / `ptm_team` call, and emit an SSE `ChangeEvent` for UI subscribers.
+6. **Machine opt-out:** Mirroring `~/.config/ptm/link-no-update` / `$PTM_LINK_NO_UPDATE`, `~/.config/ptm/link-no-dispatch` or `$PTM_LINK_NO_DISPATCH=1` causes `ptm-link` to advertise `dispatch_enabled: false` in its capabilities snapshot and reject remote `script.*` / `runner.*` commands while keeping team messaging and hooks active.
+
+### 5.2 Swappable `Runner` Adapter Interface (`internal/link/runner`)
+
+`internal/link/connector.go` defines `Connector` (`State`, `Deliver`, `Open`) for waking *existing* agent sessions. Active dispatch adds `internal/link/runner` alongside it (and adapters that launch threads can satisfy both):
+
+```go
+package runner
+
+type Capabilities struct {
+    Adapter         string             `json:"adapter"` // "t3", "script", "claude_cli", "agy_cli", "codex_cli", "local_llm", "ptm_native"
+    Available       bool               `json:"available"`
+    Version         string             `json:"version,omitempty"`
+    SupportsLaunch  bool               `json:"supports_launch"`
+    SupportsCancel  bool               `json:"supports_cancel"`  // true only for hard process/API abort
+    CancelMode      string             `json:"cancel_mode"`      // "hard_kill", "soft_hook_stop"
+    SupportsWorktree bool              `json:"supports_worktree"`
+    LiveUI          bool               `json:"live_ui"`
+    Providers       []ProviderOffering `json:"providers,omitempty"`
+}
+
+type ProviderOffering struct {
+    Provider string   `json:"provider"` // e.g. "claude", "antigravity", "codex", "ollama"
+    Models   []string `json:"models,omitempty"`
+}
+
+type LaunchSpec struct {
+    RunID        int64             `json:"run_id"`
+    ProjectKey   string            `json:"project_key"`
+    TaskKey      string            `json:"task_key"`
+    Title        string            `json:"title"`
+    RepoPath     string            `json:"repo_path"`     // main repo checkout on this machine
+    WorktreePath string            `json:"worktree_path"` // populated if git worktree already exists
+    ParentBranch string            `json:"parent_branch"`
+    TaskBranch   string            `json:"task_branch"`
+    Provider     string            `json:"provider"`
+    Model        string            `json:"model"`
+    Options      map[string]string `json:"options,omitempty"` // e.g. effort=medium, reasoningEffort=low
+    Prompt       string            `json:"prompt"`            // compact worker packet (PTM-255)
+    Command      []string          `json:"command,omitempty"` // populated for ScriptRunner
+    Env          map[string]string `json:"env,omitempty"`     // e.g. PTM_WORKER_MODE, PTM_DISPATCH_RUN_ID
+    TimeoutSec   int               `json:"timeout_sec,omitempty"`
+}
+
+type Handle struct {
+    Adapter      string `json:"adapter"`
+    ExternalID   string `json:"external_id"` // T3 threadId, OS PID, or process UUID
+    ThreadURL    string `json:"thread_url,omitempty"`
+    WorktreePath string `json:"worktree_path,omitempty"`
+    Branch       string `json:"branch,omitempty"`
+    SessionKey   string `json:"session_key,omitempty"` // e.g. "t3:<threadId>"
+    CancelMode   string `json:"cancel_mode"`
+}
+
+type RunStatus struct {
+    State       string `json:"state"` // launching, running, idle, failed, rate_limited, cancelled, missing
+    ActiveRunID string `json:"active_run_id,omitempty"`
+    Archived    bool   `json:"archived,omitempty"`
+    ExitCode    *int   `json:"exit_code,omitempty"`
+    Error       string `json:"error,omitempty"` // sanitized
+    Excerpt     string `json:"excerpt,omitempty"` // tail output on failure (script runners)
+}
+
+type Runner interface {
+    Capabilities(ctx context.Context) Capabilities
+    Launch(ctx context.Context, spec LaunchSpec) (Handle, error)
+    Inspect(ctx context.Context, h Handle) (RunStatus, error)
+    Deliver(ctx context.Context, h Handle, text string) error
+    Cancel(ctx context.Context, h Handle) error
+}
+```
+
+#### Concrete Phase 1 Adapters
+
+1. **`ScriptRunner` (`adapter: "script"`):**
+   - Runs zero-token deterministic commands (`verify_cmds`, `git` recipes, `make test`, `make vet`) directly inside `spec.WorktreePath` (or `spec.RepoPath` for read-only jobs) without invoking any LLM or shell interpolation unless explicitly configured.
+   - Assigns a dedicated process group (`SysProcAttr{Setpgid: true}` on Unix) so timeouts or `Cancel` cleanly terminate child trees (`SIGKILL` after `3s` `SIGTERM` grace).
+   - Captures stdout/stderr into a bounded tail buffer (e.g., 32 KiB raw, truncated to <= 4 KiB sanitized failing excerpt on non-zero exit; 1-line summary on success).
+
+2. **`T3Runner` (`adapter: "t3"` — Phase 1 Primary Agent Launcher):**
+   - Wraps the documented `t3` CLI (verified against `t3@0.1.15`):
+     - **Probe:** Verifies `t3` binary exists and `t3 status` reports the local service active.
+     - **Launch:** Invokes:
+       ```text
+       t3 thread start <spec.RepoPath> - \
+         --title "<TaskKey>: <Title>" \
+         --provider <spec.Provider> \
+         --model <spec.Model> \
+         [--option k=v ...] \
+         [--worktree <spec.ParentBranch> --branch <spec.TaskBranch>] \
+         --json
+       ```
+       passing `spec.Prompt` via **stdin (`-`)** so large packets never hit `ARG_MAX` or leak into `ps` command lines.
+     - **Hydrate Handle:** Immediately calls `t3 thread show --messages 1 --json <threadId>` to read `thread.link`, `thread.worktreePath`, `thread.branch`, `thread.status`, and `thread.activeRunId`, then binds `SessionKey = "t3:" + threadId` and returns `Handle` so `ptm-link` and Pi correlate future hooks instantly.
+     - **Inspect:** Runs `t3 thread show --messages 1 --json <threadId>`, mapping `activeRunId != null` -> `running`, `archived` -> `missing`, `"interrupt"`/`"cancel"` status -> `cancelled`, `error != null` -> `failed`, otherwise `idle`.
+     - **Deliver:** Pipes follow-up instructions (verification failures, conflict packets, escalation notices) via `t3 thread send <threadId> -`.
+     - **Honest `Cancel` behavior & limitation:** In `t3@0.1.15`, `t3 thread` exposes `list`, `start`, `send`, and `show`, with **no CLI `cancel` or `interrupt` subcommand**. `T3Runner` therefore reports `SupportsCancel: true, CancelMode: "soft_hook_stop"`. When cancelled:
+       1. Pi marks the run `cancelling` / `cancelled`, invalidates its merge eligibility, and releases/guards the task claim.
+       2. `ptm-link`'s `PreToolUse` hook immediately denies any new file edits in that `SessionKey` (`"Dispatch run cancelled by user — stop work immediately."`), and `PostToolUse` / `PreInvocation` injects a stop directive.
+       3. If a future `t3` CLI adds `t3 thread cancel|interrupt`, `T3Runner.Cancel` calls it automatically; until then, the UI displays `cancel_mode: "soft_hook_stop"` with a direct click-through `thread_url` so the user can hard-abort a long-running shell step in T3 if needed.
+   - **Pre-claim & Hook Correlation:** Before issuing `runner.launch`, the Pi pre-claims the task for a pre-allocated agent identity (e.g., `cedar`) and writes `dispatch_runs.agent_name`. Once `T3Runner.Launch` returns `threadId`, Pi binds `agents.session_key = "t3:" + threadId` and `agents.thread = threadId`. When the T3 thread runs its `SessionStart` hook, `ptm-link` resolves that exact pre-joined agent name (`cedar`) and delivers zero-bloat orientation (`"Assigned PTM-250 on branch ptm-250 (parent: main); follow your prompt packet."`).
+
+#### Future Swappable Adapters (Phase 2+, Enabled by the Same Contract)
+
+- **`ClaudeCLIRunner` / `AgyCLIRunner` / `CodexCLIRunner`:** Headless CLI execution (`claude -p --model ... --output-format stream-json --max-budget-usd ...`, `agy -p --model ... --effort ... --output-format stream-json`) with `CancelMode: "hard_kill"` and structured JSON usage/token extraction directly into `PTM-251`.
+- **`LocalModelRunner` (`PTM-266`):** OpenAI-compatible HTTP client targeting Ollama / `llama.cpp` / MLX over Tailscale with deterministic tool-loop sandbox.
+- **`PTMNativeRunner` (`PTM-259` / `PTM-267`):** Launches and streams runs directly inside `ptm`'s own rich Web UI and native platform apps once they replace T3 Code. Switching a project from `t3` to `ptm_native` requires changing only `dispatch_settings.preferred_adapter`.
+
+### 5.3 Data Model & Storage (SQLite Migration on Pi)
+
+All dispatch state lives in `ptm.db` (new SQLite migration following `013_agent_rate_limit.sql`), strictly scoped by `owner_id`:
+
+| Table | Key Columns | Purpose |
+|---|---|---|
+| `dispatch_runs` | `id`, `owner_id`, `project_id`, `task_id`, `parent_run_id`, `failover_from_run_id`, `attempt_num`, `execution_mode` (`script`\|`single_agent`\|`multi_agent`), `machine`, `adapter`, `provider`, `model`, `model_tier` (`zero`\|`fast`\|`standard`\|`strong`), `options_json`, `parent_branch`, `task_branch`, `worktree_path`, `thread_id`, `thread_url`, `agent_name`, `state`, `risk_level` (`R0`..`R3`), `approval_task_id` (FK `tasks.id`), `verify_attempts`, `status_note`, `summary`, `error_code`, `created_at`, `started_at`, `finished_at` | Durable lifecycle of every dispatched attempt, parent/failover chain, git branch provenance, and UI inspection link. |
+| `link_commands` | `id` (TEXT PK), `owner_id`, `machine`, `run_id`, `kind`, `payload_json`, `timeout_sec`, `status` (`queued`\|`dispatched`\|`succeeded`\|`failed`\|`timed_out`\|`cancelled`), `result_json`, `error`, `created_at`, `dispatched_at`, `finished_at` | Persistent cross-process queue (`ptm-web` <-> `ptm-mcp` <-> `ptm-link`) shared by `PTM-272` git ops, `PTM-250` verification, and dispatch runners. |
+| `machine_capabilities` | `(owner_id, machine)` PK, `os`, `arch`, `adapters_json`, `providers_json`, `repos_json` (`root_path` -> local checkout paths + default branch), `max_concurrency`, `dispatch_enabled`, `updated_at` | Live inventory reported on connect and periodic probe by `ptm-link`, informing router placement without hard-coding machine setups. |
+| `model_profiles` | `id`, `owner_id`, `project_id` (nullable global default), `tier` (`fast`\|`standard`\|`strong`), `provider`, `model_slug`, `options_json`, `locality` (`cloud`\|`local`), `priority`, `cost_weight`, `capabilities_json`, `machine_filter`, `enabled`, `updated_at` | Declarative user/default capability registry mapping logical tiers to provider-specific model IDs (ready for local models in `PTM-266`). |
+| `provider_health` | `(owner_id, provider, scope)` PK (`scope`: `global` or machine), `state` (`healthy`\|`rate_limited`\|`degraded`), `status_note`, `cooldown_until`, `consecutive_failures`, `updated_at` | Cross-run provider cooldown tracker fed by `internal/link/failure.go` rate-limit hooks and runner errors so new dispatches automatically route around throttled providers. |
+| `dispatch_settings` | `project_id` PK, `mode` (`manual`\|`supervised`\|`auto`), `preferred_adapter`, `dispatch_paused`, `max_parallel_runs`, `soft_parallel_runs`, `max_verify_retries`, `max_escalations`, `max_failovers`, `autonomy_policy_json`, `daily_budget_usd` | Per-project autonomy boundaries, concurrency guardrails, and adapter selection. |
+
+### 5.4 Model Capability Registry, Execution Mode Selection & Router
+
+Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 provider IDs and standalone CLIs). Therefore **Go code routes exclusively over abstract capability tiers**, while `model_profiles` holds the concrete provider/slug/options mappings (seeded with sensible defaults and editable via API/Web UI without recompiling `ptm`).
+
+| Logical Tier | Intended Tasks | Initial Cloud Examples (Configurable in `model_profiles`) |
+|---|---|---|
+| `zero` | Deterministic verify, builds, lints, git lifecycle, repeated recipes | `ScriptRunner` (`0` LLM tokens) |
+| `fast` | Ready `trivial` / `easy` leaves with `file_refs` + `verify_cmds` | Claude Haiku / Sonnet-low, Gemini Flash / Flash-Lite / Carbon-low, Codex mini |
+| `standard` | `medium` leaves, leaves missing `difficulty`, 1st escalation from `fast` | Claude Sonnet, Gemini Neon/Hydrogen-medium, Codex standard |
+| `strong` | `hard` / `expert` tasks, decomposition, complex merge conflicts, escalated leaves | Claude Opus, Gemini Pro / Neon-high, Codex high |
+
+*(Note: when launching via `T3Runner`, `model_profiles` maps `(provider, model_slug, options_json)` to T3's `providerInstanceId` and `--model`/`--option` values discovered by `ptm-link` from the local T3 manifest/CLI rather than guessing.)*
+
+#### `Router.Select(task)` Decision Pipeline
+
+1. **Deterministic script check (`zero` tier):** If the task or recipe specifies an executable `script` mode (no code authoring required — e.g., build/test/lint/chore script), route directly to `ScriptRunner` (`execution_mode = "script"`). Zero LLM tokens spent.
+2. **Base tier from difficulty & escalation state:**
+   - `trivial` / `easy` -> `fast`
+   - `medium` or unset `difficulty` -> `standard`
+   - `hard` / `expert` -> `strong`
+   - Prior escalation on this task bumps the floor up one tier (`fast -> standard -> strong`).
+3. **Readiness gate (`PTM-254`):** If a candidate `fast` leaf lacks concrete `file_refs` or machine-checkable verification (`verify_cmds` and non-empty `acceptance_criteria`), bump to `standard` (or hold for planning/enrichment if `supervised` readiness enforcement is enabled) so small models are never sent in blind.
+4. **Candidate filtering:** Select enabled `model_profiles` matching `tier` (or `project_id` overrides) paired with online `machine_capabilities` where:
+   - `dispatch_enabled == true`,
+   - the machine holds a local checkout matching `project.RootPath`,
+   - running jobs on that machine `< max_concurrency`,
+   - `provider_health` for that provider is `healthy` (or `cooldown_until <= now`), and
+   - the requested `adapter` (`preferred_adapter`, default `t3`) reports that provider/model available.
+5. **Deterministic ranking:** Score valid `(machine, profile)` candidates by:
+   1. Explicit `model_profiles.priority` (user preference first, cloud-fast before local unless configured otherwise),
+   2. Historical first-pass verification rate from `PTM-251` telemetry (`difficulty x model_tier x provider`, weighted only once `sample_count >= 5` so cold starts follow user priority),
+   3. Cost weight (lower `cost_weight` breaks ties),
+   4. Machine load balance (fewest active runs).
+6. **File-overlap deferral (parallel safety):** Before launching multiple leaves concurrently, run `store.Overlaps` against all active agents and `running` `dispatch_runs`. If a candidate leaf's `file_refs` overlap an active run's `file_refs` or edited files, defer it in `queued` (rather than racing to a guaranteed merge conflict) until the active run merges.
+
+### 5.5 End-to-End Dispatched Run State Machine & Worktree Lifecycle
+
+```
+                (R3 gate)
+  queued ──────────────────────► awaiting_approval ──(user rejects)──► cancelled
+    │                                   │
+    │ (R0..R2 allowed)                  │ (user approves via ptm_ask/resolve)
+    ▼                                   ▼
+ launching ──(launch err)──────► failing_over / failed
+    │
+    │ (handle bound)
+    ▼
+ running ◄────(Deliver retry / conflict packet)───┐
+    │                                             │
+    ├──(rate_limited hook / err)──► failing_over ─┼──(all cooled)──► paused_rate_limit
+    │                                             │                        │
+    ├──(worker calls escalate)────────────────────┼──► escalating ─────────┘
+    │                                             │    (new run at tier+1)
+    ▼ (worker turn finishes / submits)            │
+ verifying (PTM-250: zero-token cmds + diff scope)│
+    ├──(fail, retries left)───────────────────────┘
+    ├──(fail, retries exhausted)──► escalating ──(at strong)──► failed (ptm_ask user)
+    │
+    ▼ (verify pass)
+ merging (PTM-273: turn -> fetch -> merge parent_branch -> verify -> ff -> non-force push -> cleanup)
+    ├──(real git conflict)────────► resolving_conflict ──► running (or escalate if fast)
+    ├──(verify on merged fails)───► running (retry / escalate)
+    ▼ (merge + non-force push + cleanup pass)
+ succeeded ──► record PTM-251 telemetry ──► ptm_done(task)
+```
+
+Also reachable from any active state:
+- `cancelling -> cancelled` (user cancel / `R3` abort)
+- `orphaned` (`ptm-link` disconnected beyond orphan threshold)
+
+#### Worktree Lifecycle Integration (`PTM-270`)
+
+- **T3-bound worktrees:** When `T3Runner` launches a code-modifying leaf, `--worktree <parentBranch> --branch <taskBranch>` creates the worktree and binds the T3 thread to it. `ptm-link` immediately records `{parent_branch, task_branch, worktree_path}` with `internal/link/git` (`PTM-271`) so `PTM-271` checkpoint commits and `PTM-273` merge/push/cleanup adopt the T3-created worktree cleanly without creating a second worktree.
+- **Non-T3 runners (future CLI/local runners):** `ptm-link` invokes `internal/link/git` to create the task worktree from `parent_branch` *before* `Runner.Launch`.
+- **Proportionality (`ScriptRunner` / read-only tasks):** Deterministic script runs and read-only investigations skip worktree creation unless they declare write scope.
+
+#### Harness-Driven Completion
+
+1. Dispatched worker agents receive the compact `PTM-255` packet containing **only** the task spec, exact `file_refs`, relevant notes, prerequisite resolutions, `verify_cmds`, and one clear stop instruction (using the narrow worker profile when available).
+2. When the worker finishes its turn (via `Stop` hook or explicit submit), the worker **does not** run manual git merge choreography or mark the task `done`. Instead, `ptm-link` deterministically:
+   - creates a scoped checkpoint commit via `PTM-271` (rejecting secrets/untracked junk),
+   - runs `PTM-250` `verify_cmds` and `file_scope_policy` diff checks in the worktree (`0` LLM tokens),
+   - if verification fails and `verify_attempts < max_verify_retries` (default `2`), builds a compact `<= 4 KiB` failure excerpt and delivers it back via `Runner.Deliver` to fix in place,
+   - if verification passes, triggers `PTM-273` (`merge_start` -> fetch `parent_branch` -> merge `parent_branch` into `task_branch` -> re-run verification on merged result -> fast-forward `parent_branch` -> non-force `git push` -> `merge_done` -> worktree/branch teardown).
+3. If `PTM-273` hits a real merge conflict, it builds the compact conflict packet (conflicting hunks + `ptm` resolutions of commits landed since branch base) and delivers it to the running worker (or escalates to `standard`/`strong` if the worker was `fast`).
+4. Only after `merge_done` succeeds does the Pi record `PTM-251` telemetry and transition the task to `done` (clearing the claim and triggering `possibly_stale` checks).
+
+### 5.6 Escalation, Rate-Limit Failover & Crash Recovery
+
+#### Rate-Limit Failover
+
+1. **Detection:** `ptm-link` already captures Claude `StopFailure` and Antigravity `ERROR` / `MAX_TOKEN_BUDGET_EXCEEDED` `Stop` hooks via `internal/link/failure.go` (`classifyFailure`), producing `rate_limited`, `status_note`, and optional `resume_at`. Runners also inspect CLI exit stderr for quota/429 failures.
+2. **Cooldown update:** `ptm-link` / orchestrator updates `provider_health` (`state = 'rate_limited'`, `cooldown_until = resume_at` or `now + 15m` conservative fallback if unknown).
+3. **Preserve WIP before switching:** `ptm-link` runs `PTM-271` to create a safe checkpoint commit on `task_branch` (`wip(<KEY>): checkpoint before rate-limit failover`). Zero code changes are lost.
+4. **Reroute or pause:**
+   - The orchestrator releases/transfers the claim and re-runs `Router.Select` excluding the cooled provider.
+   - If a healthy fallback provider is available (same tier, same `task_branch`, same `worktree_path`) and `failovers < max_failovers` (default `2`), it creates a successor `dispatch_run` (`failover_from_run_id`) and launches a new worker thread on that **existing worktree/branch** with a compact handoff summary (`git diff --stat <parent_branch>..HEAD` + remaining steps).
+   - If *all* eligible providers are in cooldown, the run transitions to `paused_rate_limit` showing the earliest `resume_at` countdown in the Web UI; an automatic timer/ticker wakes and resumes once `now >= resume_at`.
+   - If `failovers >= max_failovers`, pause and notify the user to prevent cross-provider thrashing.
+
+#### Capability Escalation (`PTM-256`)
+
+- **Triggers:**
+  1. Worker explicitly calls `ptm_update {action: "escalate", reason, ...}` (`PTM-256`).
+  2. `verify_attempts` exceeds `max_verify_retries` (default `2`).
+  3. Out-of-scope file modifications trigger an unrecoverable `file_scope_policy: "strict"` rejection.
+- **Behavior:**
+  1. Checkpoint WIP commits and attach exact structured evidence (failing verify command, sanitized stderr excerpt, out-of-scope paths, worker escalation reason).
+  2. Stop the lower-tier worker cleanly, increment escalation telemetry (`PTM-251`), and re-dispatch on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree) at `tier + 1` (`fast -> standard` or `standard -> strong`), capped at `max_escalations = 1` per task.
+  3. If a `strong`-tier run still fails or hits ambiguity, stop automated retries and call `ptm_ask` (`for: user`) with the exact failure summary so the user decides the next move.
+
+#### Crash & Offline Recovery (`ptm-link` or T3 Service Restart)
+
+- **Grace period (`90s`):** Brief stream drops (including `ptm-link`'s `syscall.Exec` self-update restart!) do **not** fail active runs. T3 threads keep running (`KillMode=process`).
+- **Reconnect reconciliation:** As soon as `ptm-link` reconnects `/v1/team/stream`, the Pi pushes any active `dispatch_runs` assigned to that machine. `ptm-link` calls `Runner.Inspect` for each handle:
+  - If `running` or `idle`, re-sync state and resume normal verify/merge monitoring.
+  - If `missing` / crashed, preserve any WIP commits in the local worktree and retry or escalate once.
+- **Prolonged offline (`10m` default):** Transition the run to `orphaned` and alert the user. Fail over automatically to another online machine **only** if no unpushed local commits exist on the offline machine; otherwise wait for recovery so local WIP is never silently forked.
+
+### 5.7 Configurable Risk-Gradient Autonomy (`PTM-264` + Amendment)
+
+Autonomy is implemented as a discrete configurable policy engine (`internal/dispatch/policy.go`) classifying every dispatched action into `R0`–`R3`. Over time, per-project `autonomy_policy_json` allows moving individual action classes up or down the gradient without code changes, **except** for a hard-coded safety floor that prompt injections or agent messages can never override.
+
+| Level | Policy Semantics | Default Action Classes (`PTM-264` + 2026-12-09 Amendment) | Hard Safety Floor? |
+|---|---|---|---|
+| **R0** | **Autonomous, silent** | Read-only repo/status inspections, `verify_cmds` & `test`/`vet` runs, task worktree/branch setup, scoped file edits, checkpoint commits, capability probes | Always autonomous |
+| **R1** | **Autonomous with live visibility** | Single-leaf dispatch (`script`, `fast`, `standard`), tested merge to recorded `parent_branch`, **non-force `git push`**, worktree cleanup, same-tier rate-limit failover | Configurable up/down per project |
+| **R2** | **Soft configurable gate** (UI preview / countdown or confirm in `supervised` mode) | Escalating a task to `strong` tier, parallel batch `> soft_parallel_runs` (default `3`), dispatching a leaf without `verify_cmds`, out-of-scope file warnings when `file_scope_policy` allows override | Configurable (`auto` proceeds with log; `supervised` confirms) |
+| **R3** | **Hard `for: user` gate** (`ptm_ask` blocking the run; requires `ptm_resolve {by_user: true}`) | **Deploys** (`make deploy`, `make install`, `aws-deploy`, production rollout — required for now, revisable later), **destructive ops** (`git push --force`, `git reset --hard`, branch/DB/outside-worktree file deletions, `ptm_delete {force: true}`), **high-cost runs** (`> max_parallel_runs` default `5`, or exceeding `daily_budget_usd`) | Destructive ops locked >= `R3` in code; deploys & cost caps configurable later |
+
+- **Enforcement:** `internal/link/git` and `ScriptRunner` explicitly reject destructive flags/subcommands unless linked to an explicit verified `R3` `approval_task_id` resolved with `by_user = true` in SQLite. Agent-to-agent messages can never resolve an `R3` task (`GUARDRAIL_USER_TASK`).
+
+### 5.8 Dispatch Modes, Shared Operations API & Token Budget Protection
+
+#### Project Dispatch Modes
+
+- **`manual` (default):** Nothing runs automatically. The user clicks **Dispatch** in the Web UI (or runs `ptm dispatch run <KEY>` / future `PTM-259` intent command). Safe default matching existing projects.
+- **`supervised`:** `ptm` proposes an execution plan (ready queue + chosen `script`/`fast`/`standard`/`strong` route + risk tier) and pauses at `R2`/`R3` confirmations before launching.
+- **`auto`:** Automatically dispatches unblocked, overlap-free ready leaves up to `max_parallel_runs` for `R0`/`R1` work, pausing only when an `R2` (if configured) or `R3` (`for: user`) gate is reached.
+- **Global kill-switch:** `dispatch_paused` stops new launches immediately and transitions queued items to paused without dropping running state.
+
+#### Shared Operations API (Backend for Web UI, CLI, Future T3 Chat & Native Apps)
+
+Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract consumed identically by the Web UI (`web/`), CLI (`ptm dispatch`), future T3 thin chat interface (`PTM-259`), and future native platform apps (`PTM-267`):
+
+- `GET  /api/v1/projects/{key}/dispatch/plan` — Dry-run routing preview: ready tasks, chosen execution mode (`script`/`agent`), tier, target provider/model/machine, risk level (`R0`–`R3`), and overlap warnings.
+- `POST /api/v1/projects/{key}/dispatch/runs` — Enqueue and dispatch one task or an explicit batch (subject to risk policy).
+- `GET  /api/v1/projects/{key}/dispatch/runs` — List active and recent `dispatch_runs` (with T3 thread links, branch, provider/model, verify attempts, and status notes).
+- `GET/PATCH /api/v1/projects/{key}/dispatch/settings` — Read/update `dispatch_settings` (mode, adapter, caps, autonomy policy overrides; user-only via `actorGuard`).
+- `POST /api/v1/dispatch/runs/{id}/{pause,resume,redirect,cancel,retry}` — Live human controls (user-only): cancel run, retry failed verify, redirect to a different tier/provider, or pause/resume queue.
+- `GET  /api/v1/dispatch/machines` — Online `machine_capabilities` reported by `ptm-link`.
+- `GET/PUT/DELETE /api/v1/dispatch/models` — Manage `model_profiles` and inspect `provider_health` cooldowns.
+- **Live SSE stream:** Reuse existing `GET /api/v1/events` SSE broadcaster (`internal/api/sse.go`) to push `dispatch_run_*`, `provider_health_*`, and `link_command_*` events in real time.
+
+#### Protecting Agent Token Budgets (`PTM-244`)
+
+- **Zero additions to default MCP `tools/list`:** Phase 1 dispatch controls live in the shared REST/SSE API, Web UI, and `ptm dispatch` CLI, keeping the 16-tool MCP surface untouched so every agent's startup context stays minimal.
+- **Worker-side efficiency:** Dispatched T3 workers receive the `PTM-255` narrow task packet and (when configured) narrow worker profile instead of full team/git documentation, since `ptm-link` owns git and verify steps.
+
+### 5.9 Security & Multi-User Isolation
+
+- **Strict `owner_id` scoping:** Every table (`dispatch_runs`, `link_commands`, `machine_capabilities`, `model_profiles`, `provider_health`) filters strictly by the authenticated token's `owner_id`. One user's Pi server can never enqueue commands to another user's `ptm-link`.
+- **User-only control gates:** Mutating `dispatch_settings`, `model_profiles`, `R3` approvals, and run `cancel`/`redirect` require `model.OwnerUser` (`actorGuard`), preventing agent prompts from escalating their own autonomy or budgets.
+- **Secret redaction:** Every `status_note`, `error`, and verify failure excerpt passes through `store.cleanStatusNote` (redacting `ptm_...`, `sk-...`, `AIza...`, `Bearer ...`) before persistence or UI/SSE broadcast.
+- **Local opt-out:** `~/.config/ptm/link-no-dispatch` ensures a machine explicitly opted out of remote execution can never receive remote `script.*` or `runner.*` commands even if its token is active for messaging.
+
+---
+
+## Principles & Feature Review Checklist (`docs/PRINCIPLES.md`)
+
+1. **Token impact:** Zero new tools or bytes added to MCP `tools/list` (`PTM-244`); builds, tests, diff-scope checks, git worktrees/commits/merges, and health probes run at `0` LLM tokens; workers receive compact `PTM-255` task dossiers instead of full repo/git ceremony; small models handle `trivial`/`easy` leaves so expensive models only handle planning, hard leaves, and escalations.
+2. **Deterministic vs. LLM boundary:**
+
+   | Deterministic Code (`0` LLM tokens) | LLM Reasoning (Paid Tokens) |
+   |---|---|
+   | Routing selection, difficulty -> tier mapping, provider cooldown checks | Writing code & tests inside the scoped task worktree |
+   | Readiness lint (`PTM-254`) & file-overlap scheduling (`store.Overlaps`) | Interpreting ambiguous specs or diagnosing genuine test failures |
+   | Worktree creation, scoped staging, secret rejection, checkpoint commits (`PTM-271`) | Resolving semantic git merge conflicts from a compact conflict packet |
+   | Running `verify_cmds`, truncating passing logs, checking diff vs. `file_refs` (`PTM-250`) | Calling `escalate` (`PTM-256`) when a task is out of scope or unexpectedly hard |
+   | Risk policy evaluation (`R0`–`R3`), fast-forward merge, non-force push, cleanup (`PTM-273`) | Authoring new tasks / decompositions (handled by planner/user) |
+
+3. **Small-model readiness:** `Router.Select` enforces `PTM-254` readiness (explicit `file_refs` + executable `verify_cmds`/criteria) before routing to `fast` tiers, uses `PTM-255` narrow task packets, captures compact failure excerpts automatically on stop, and offers bounded 1-step escalation (`fast -> standard -> strong`) via `PTM-256`.
+4. **Independent verification:** Dispatched workers never self-certify completion. `ptm-link` runs `PTM-250` `verify_cmds` and `file_scope_policy` diff checks in the task worktree *and* re-verifies the merged result in `PTM-273` before the Pi marks the task `done`.
+5. **Proportionality:** Deterministic chores (`script` mode) bypass T3 thread creation and worktrees entirely. Single `easy` leaves spawn one `fast`-tier T3 thread without multi-agent overhead; parallel fan-out, soft gates (`R2`), and hard approval gates (`R3`) activate only when concurrency, risk, or cost warrant them.
+6. **Cross-harness portability:** Orchestration, routing, policy, and UI speak only to `Runner` handles and abstract tiers (`fast`/`standard`/`strong`). `T3Runner` is isolated in `internal/link/t3`; swapping in `ClaudeCLIRunner`, `AgyCLIRunner`, `LocalModelRunner` (`PTM-266`), or `PTMNativeRunner` (`PTM-259`/`PTM-267`) requires no changes to routing, state machine, or verification.
+
+---
+
+## Build Order & Epic `PTM-257` Decomposition
+
+Splitting `PTM-257` into 8 atomic, incremental leaves (each useful and independently testable):
+
+| Step | Leaf Summary | Key Files | Dependencies | Difficulty |
+|---|---|---|---|---|
+| **D1** | Dispatch SQLite migration, model structs, store CRUD, `model_profiles` / `provider_health`, and `R0`–`R3` risk policy engine | `internal/db/migrations/`, `internal/model/dispatch.go`, `internal/store/dispatch.go` | `PTM-258` | `medium` |
+| **D2** | Swappable `Runner` adapter interface & zero-token `ScriptRunner` with process-group timeout/cancel and sanitized log excerpts | `internal/link/runner/`, `internal/link/connector.go`, `internal/link/daemon.go` | `PTM-258` | `medium` |
+| **D3** | `T3Runner` launcher adapter wrapping `t3 thread start`, `show`, `send`, worktree binding, and hook `soft_hook_stop` cancel | `internal/link/t3/runner.go`, `internal/link/t3/t3.go`, `cmd/ptm-link/main.go` | `D2` | `medium` |
+| **D4** | Wire `machine_capabilities` reporting and `link_commands` execution (`runner.*`, `script.run`) over the Pi-to-`ptm-link` stream | `internal/link/daemon.go`, `internal/link/client.go`, `internal/remote/team.go`, `internal/remote/dispatch.go`, `internal/model/team.go` | `D1`, `D2`, `D3`, `PTM-272` | `hard` |
+| **D5** | Difficulty-based `Router` with `PTM-254` readiness gating, `store.Overlaps` deferral, `provider_health` filtering, and `PTM-251` scoring | `internal/dispatch/router.go`, `internal/store/dispatch.go`, `internal/store/queries.go` | `D1`, `PTM-251`, `PTM-254` | `medium` |
+| **D6** | Dispatch orchestrator driving state machine, `PTM-255` worker packets, `PTM-250` verify loop, `PTM-273` merge into `parent_branch`, `PTM-256` escalation, rate-limit WIP failover, and reconnect reconciliation | `internal/dispatch/orchestrator.go`, `internal/store/dispatch.go`, `internal/remote/dispatch.go` | `D4`, `D5`, `PTM-250`, `PTM-255`, `PTM-256`, `PTM-273` | `hard` |
+| **D7** | Shared dispatch & live operations REST/SSE API, `ptm dispatch` CLI subcommands, Web UI dispatch queue/controls/model profiles panel, and docs (`AGENT_GUIDE.md`, `README.md`) | `internal/api/handlers_dispatch.go`, `internal/api/server.go`, `internal/cli/dispatch.go`, `web/`, `docs/AGENT_GUIDE.md`, `README.md` | `D6` | `medium` |
+| **D8** | Live end-to-end validation drill in scratch repo + scratch `PTM_DB` covering `ScriptRunner`, `T3Runner`, small-model leaf, verify failure retry/escalation, merge to parent branch, and simulated rate-limit failover | `docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md`, `internal/link/t3/runner.go`, `internal/dispatch/orchestrator.go` | `D7` | `medium` |
+
+---
+
+## Testing & Live Validation
+
+All automated tests run against temporary SQLite databases (`t.TempDir()`) and temporary git repositories/bare remotes — never against the production Pi database.
+
+- **Unit tests:**
+  - `Router.Select`: tier selection (`zero`/`fast`/`standard`/`strong`), `PTM-254` unready bump, `provider_health` cooldown exclusion, `store.Overlaps` deferral, `PTM-251` telemetry scoring threshold (`n >= 5`).
+  - Risk policy engine: `R0`–`R3` classification, safety floor immutability against prompt/agent overrides, `actorGuard` enforcement.
+  - `ScriptRunner`: exit codes, process-group timeout kill, bounded excerpt truncation, secret redaction.
+  - `T3Runner`: mocked `t3` CLI script testing stdin prompt passing, JSON parsing (`threadId`, `link`, `worktreePath`, `branch`, `activeRunId`), `Inspect`, `Deliver`, and `soft_hook_stop` denial via `PreToolUse`.
+  - Multi-user isolation: user A cannot read/cancel/dispatch to user B's runs or `ptm-link` machines.
+- **Integration tests (fake `Runner` + temporary bare git remote):**
+  - Happy path: `queued -> launching -> running -> verifying -> merging -> succeeded` merging cleanly into both `main` and a non-`main` `parent_branch`.
+  - Verify retry -> capability escalation (`fast -> standard`) preserving WIP commits.
+  - Rate-limit failover: `StopFailure` hook -> WIP checkpoint commit -> re-route to backup provider on same branch/worktree -> resume.
+  - All-providers-cooled -> `paused_rate_limit` -> automatic resume after `resume_at`.
+  - `ptm-link` disconnect/reconnect reconciliation within `90s` grace vs. `10m` orphan handling.
+  - `R3` gate (`deploy`, `force-push`, `> max_parallel_runs`) blocking via `ptm_ask` until `by_user: true` resolution.
+- **Stage 8 live validation (required before closing `D8`):**
+  - Against a scratch `PTM_DB` and scratch git repo connected to local `t3` and `ptm-link`: dispatch (1) a deterministic script task, (2) a small-model leaf in T3 verifying worktree/parent-branch tracking + `PTM-250` verify + `PTM-273` merge/cleanup, and (3) a simulated rate-limit failover preserving WIP commits.
+
+---
+
+## Calls to Check
+
+1. **Safe default dispatch mode:** New and existing projects default to `mode: "manual"` (`supervised` and `auto` require explicit opt-in) so `ptm` never starts paid LLM runs unprompted.
+2. **Unified command channel shared with `PTM-272`:** Dispatch, verification (`PTM-250`), and programmatic git (`PTM-272`) share one SQLite-backed `link_commands` queue delivered over `/v1/team/stream`, bridging `ptm-web` and `ptm-mcp` with zero inter-process RPC.
+3. **`T3Runner.Cancel` honest boundary:** Because `t3@0.1.15` has no CLI `cancel`/`interrupt` command, `T3Runner.Cancel` uses `soft_hook_stop` (marking the run cancelled, rejecting merge, and denying further tool edits via `ptm-link` hooks) plus a direct UI thread link until `t3` adds native cancel or launchers move to `ptm`'s own runner.
+4. **Zero default MCP prompt inflation:** Default MCP `tools/list` stays at 16 tools in Phase 1; dispatch operations go through the shared REST/SSE API, Web UI, and `ptm dispatch` CLI to protect `PTM-244` token budgets.
+5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic tier escalation per task, `2` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
+6. **Harness-driven completion:** Dispatched runs transition a task to `done` only after `PTM-250` verification and `PTM-273` merge into `parent_branch` succeed.
+
+---
+
+## Left to the Builder
+
+Exact SQL column defaults and index names, HTTP pagination query parameters, initial default seed rows for `model_profiles`, Web UI dispatch panel styling within existing CSS, and `ptm dispatch` CLI subcommand flag ergonomics.

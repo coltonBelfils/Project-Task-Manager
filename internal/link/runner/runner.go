@@ -1,0 +1,189 @@
+// Package runner is ptm-link's swappable execution-adapter contract for active dispatch
+// (PTM-257). A Runner launches a unit of work (a zero-token script, a T3 Code thread, a
+// headless CLI agent, a local model, or a future ptm-native runner) and lets the dispatch
+// orchestrator inspect, steer and cancel it without knowing which adapter is behind it.
+//
+// link.Connector wakes agent sessions that already exist; a Runner starts new ones. An
+// adapter that launches threads may satisfy both. Nothing in this package knows about T3
+// Code: T3-specific behavior lives in internal/link/t3.
+package runner
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"strings"
+)
+
+// Adapter names reported in Capabilities.Adapter and Handle.Adapter.
+const (
+	AdapterScript    = "script"
+	AdapterT3        = "t3"
+	AdapterClaudeCLI = "claude_cli"
+	AdapterAgyCLI    = "agy_cli"
+	AdapterCodexCLI  = "codex_cli"
+	AdapterLocalLLM  = "local_llm"
+	AdapterPTMNative = "ptm_native"
+)
+
+// Cancel modes. A hard kill stops the work itself; a soft hook stop marks the run cancelled
+// and relies on ptm-link hooks to deny further edits.
+const (
+	CancelHardKill     = "hard_kill"
+	CancelSoftHookStop = "soft_hook_stop"
+)
+
+// Run states reported in RunStatus.State.
+const (
+	StateLaunching   = "launching"
+	StateRunning     = "running"
+	StateIdle        = "idle"
+	StateSucceeded   = "succeeded"
+	StateFailed      = "failed"
+	StateTimedOut    = "timed_out"
+	StateRateLimited = "rate_limited"
+	StateCancelled   = "cancelled"
+	StateMissing     = "missing"
+)
+
+// ErrUnsupported is returned by an adapter for an operation it cannot perform (for example
+// Deliver on a script run).
+var ErrUnsupported = errors.New("runner: operation not supported by this adapter")
+
+// ErrUnknownHandle is returned when a Handle does not name a run this adapter knows.
+var ErrUnknownHandle = errors.New("runner: unknown run handle")
+
+// Capabilities describes what an adapter on this machine can do. ptm-link reports it to
+// the Pi so the router can place work without hard-coding machine setups.
+type Capabilities struct {
+	Adapter          string             `json:"adapter"`
+	Available        bool               `json:"available"`
+	Version          string             `json:"version,omitempty"`
+	SupportsLaunch   bool               `json:"supports_launch"`
+	SupportsCancel   bool               `json:"supports_cancel"`
+	CancelMode       string             `json:"cancel_mode"`
+	SupportsWorktree bool               `json:"supports_worktree"`
+	LiveUI           bool               `json:"live_ui"`
+	Providers        []ProviderOffering `json:"providers,omitempty"`
+}
+
+// ProviderOffering is one provider (and its models) an adapter can launch.
+type ProviderOffering struct {
+	Provider string   `json:"provider"`
+	Models   []string `json:"models,omitempty"`
+}
+
+// LaunchSpec is everything an adapter needs to start one dispatched attempt.
+type LaunchSpec struct {
+	RunID        int64             `json:"run_id"`
+	ProjectKey   string            `json:"project_key"`
+	TaskKey      string            `json:"task_key"`
+	Title        string            `json:"title"`
+	RepoPath     string            `json:"repo_path"`     // main repo checkout on this machine
+	WorktreePath string            `json:"worktree_path"` // set if the task worktree already exists
+	ParentBranch string            `json:"parent_branch"`
+	TaskBranch   string            `json:"task_branch"`
+	Provider     string            `json:"provider"`
+	Model        string            `json:"model"`
+	Options      map[string]string `json:"options,omitempty"`
+	Prompt       string            `json:"prompt"`            // compact worker packet (PTM-255)
+	Command      []string          `json:"command,omitempty"` // argv for ScriptRunner; never run through a shell
+	Env          map[string]string `json:"env,omitempty"`
+	TimeoutSec   int               `json:"timeout_sec,omitempty"`
+}
+
+// Dir returns the directory the work runs in: the worktree when there is one, else the repo.
+func (s LaunchSpec) Dir() string {
+	if s.WorktreePath != "" {
+		return s.WorktreePath
+	}
+	return s.RepoPath
+}
+
+// Handle identifies a launched run to the adapter that launched it.
+type Handle struct {
+	Adapter      string `json:"adapter"`
+	ExternalID   string `json:"external_id"` // T3 threadId, process run ID, ...
+	ThreadURL    string `json:"thread_url,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	SessionKey   string `json:"session_key,omitempty"` // e.g. "t3:<threadId>"
+	CancelMode   string `json:"cancel_mode"`
+}
+
+// RunStatus is a point-in-time view of a run.
+type RunStatus struct {
+	State       string `json:"state"`
+	ActiveRunID string `json:"active_run_id,omitempty"`
+	Archived    bool   `json:"archived,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	Error       string `json:"error,omitempty"`   // sanitized
+	Excerpt     string `json:"excerpt,omitempty"` // sanitized output tail (failure) or one-line summary (success)
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+}
+
+// Terminal reports whether the run has finished and will not change state again.
+func (s RunStatus) Terminal() bool {
+	switch s.State {
+	case StateSucceeded, StateFailed, StateTimedOut, StateCancelled, StateMissing:
+		return true
+	}
+	return false
+}
+
+// Runner is the swappable adapter contract the dispatch orchestrator talks to.
+type Runner interface {
+	Capabilities(ctx context.Context) Capabilities
+	Launch(ctx context.Context, spec LaunchSpec) (Handle, error)
+	Inspect(ctx context.Context, h Handle) (RunStatus, error)
+	Deliver(ctx context.Context, h Handle, text string) error
+	Cancel(ctx context.Context, h Handle) error
+}
+
+// secretPatterns match credentials that must never leave the machine in excerpts, errors
+// or status notes. Kept in step with store.cleanStatusNote and link.hookSecretPatterns.
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
+	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
+	regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY))\s*[=:]\s*\S+`),
+}
+
+// Redact replaces credentials in s with "[redacted]". Multi-line text keeps its lines.
+func Redact(s string) string {
+	for i, pat := range secretPatterns {
+		if i == len(secretPatterns)-1 {
+			s = pat.ReplaceAllString(s, "$1=[redacted]")
+			continue
+		}
+		s = pat.ReplaceAllString(s, "[redacted]")
+	}
+	return s
+}
+
+// TailExcerpt redacts s and returns at most max bytes from its end, cut on a line boundary
+// (and a UTF-8 rune boundary) when possible, prefixed with a truncation marker.
+func TailExcerpt(s string, max int) string {
+	s = strings.TrimRight(Redact(s), "\n")
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	const marker = "…[truncated]\n"
+	prefix := marker
+	keep := max - len(marker)
+	if keep <= 0 {
+		prefix, keep = "", max
+	}
+	cut := len(s) - keep
+	if nl := strings.IndexByte(s[cut:], '\n'); nl >= 0 && nl < keep/2 {
+		cut += nl + 1
+	}
+	for cut < len(s) && !utf8Start(s[cut]) {
+		cut++
+	}
+	return prefix + s[cut:]
+}
+
+func utf8Start(b byte) bool { return b&0xC0 != 0x80 }

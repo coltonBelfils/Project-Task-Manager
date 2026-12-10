@@ -1468,3 +1468,25 @@ func TestSessionWithoutWorkGoesDormantAndRejoins(t *testing.T) {
 		t.Fatalf("after rejoin: %+v err=%v", ag, err)
 	}
 }
+
+func TestUserMessageWakesADormantSession(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	w.t3.set(model.AgentIdle, nil)
+	w.claude("one", "Stop", "")
+	w.until("ptm-link forgot its name", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:one"]
+		return s != nil && s.name == ""
+	})
+
+	if _, err := w.st.SendTeamMessage(context.Background(), store.SendInput{Project: "TM", To: a, Body: "come back"}); err != nil {
+		t.Fatal(err)
+	}
+	w.until("the user's message wakes it", func() bool { return strings.Contains(w.t3.got(), "come back") })
+	if b := w.name("one"); b != a {
+		t.Fatalf("woken as %q, want %q", b, a)
+	}
+}

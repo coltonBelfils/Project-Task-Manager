@@ -226,7 +226,10 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			}
 			switch {
 			case s.name == "":
-				s.name = a.Name // its join reply is still on the way
+				// Its join reply is still on the way, or the user's message brought it back from
+				// dormancy. Keep only the messages meant for it.
+				s.name, s.prevName = a.Name, ""
+				s.inbox = slices.DeleteFunc(s.inbox, func(m model.TeamMessage) bool { return m.To != "" && m.To != a.Name })
 			case s.name != a.Name && s.joining == nil:
 				// The Pi bound this session to the agent pre-claimed for a dispatch run (its first
 				// hook may have joined it under a name of its own). Join again as that agent, to
@@ -284,7 +287,9 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 		}
 	case "message":
 		for _, s := range d.sessions {
-			if s.name == l.Agent && l.Message != nil && l.Message.ID > s.readTo &&
+			// A dormant session keeps a message for its old name: the user's message brings it back.
+			mine := s.name == l.Agent || (s.name == "" && s.prevName != "" && s.prevName == l.Agent)
+			if mine && l.Message != nil && l.Message.ID > s.readTo &&
 				!slices.ContainsFunc(s.inbox, func(m model.TeamMessage) bool { return m.ID == l.Message.ID }) {
 				s.inbox = append(s.inbox, *l.Message)
 			}

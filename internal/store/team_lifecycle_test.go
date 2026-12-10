@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,5 +163,40 @@ func TestSweepEndsAgentsWithNothingToDo(t *testing.T) {
 		if onTeam(t, s, n) != stays {
 			t.Errorf("%s on team = %v, want %v", n, !stays, stays)
 		}
+	}
+}
+
+func TestOnlyTheUserReachesAFinishedAgent(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "blue")
+	join(t, s, "green")
+	idle(t, s, "blue")
+
+	_, err := s.SendTeamMessage(ctx, SendInput{From: "green", To: "blue", Body: "still there?", NeedsReply: true})
+	if err == nil || !strings.Contains(err.Error(), "finished its work") {
+		t.Fatalf("agent to finished agent: %v", err)
+	}
+	if _, err := s.SendTeamMessage(ctx, SendInput{From: "green", To: "nobody", Body: "hi"}); err == nil || strings.Contains(err.Error(), "finished") {
+		t.Fatalf("agent to unknown name: %v", err)
+	}
+
+	// The user's message brings it back, idle, to be woken; the unread message is its work.
+	m, err := s.SendTeamMessage(ctx, SendInput{Project: "RV", To: "blue", Body: "one more thing"})
+	if err != nil || m.To != "blue" {
+		t.Fatalf("user to finished agent: %+v err=%v", m, err)
+	}
+	a, err := s.GetAgent(ctx, "blue")
+	if err != nil || a.State != model.AgentIdle {
+		t.Fatalf("after the user's message: %+v err=%v", a, err)
+	}
+	age(t, s, "blue", 5*time.Minute)
+	if err := s.SweepIdleAgents(ctx); err != nil || !onTeam(t, s, "blue") {
+		t.Fatalf("swept before reading the user's message: %v", err)
+	}
+	if _, err := s.TakeUnread(ctx, "blue", 10); err != nil {
+		t.Fatal(err)
+	}
+	if a := idle(t, s, "blue"); !a.Dormant {
+		t.Fatal("still on the team after reading the message and ending its turn")
 	}
 }

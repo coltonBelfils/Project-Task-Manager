@@ -52,24 +52,13 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 
 ### The 16 tools
 
-| Tool | Use it to |
-|---|---|
-| `ptm_next` | Orient: summary, notes, user decisions, stale, in progress, ready (`section: "user"` for the full user queue, `include_notes: false` to omit pinned notes) |
-| `ptm_show` | Read one task (`detail: "full"` for its whole context and why it is blocked, `detail: "compact"` for the same context token-budgeted; `include_notes: false` returns `note_titles` only) |
-| `ptm_find` | Search (`query`), list ready work (`ready`), stale work (`stale`), the tree (`view: "tree"`), or filter |
-| `ptm_add` | Plan: one task, a batch (`tasks`), or `split` an existing task |
-| `ptm_ask` | Ask the user to decide something, blocking the work that waits on it |
-| `ptm_start` | Claim a task and get its context (`compact: true` for a token-budgeted dossier; `include_notes: false` returns `note_titles` only) |
-| `ptm_done` | Finish tasks (`task` / `items`) or record work that was finished without a task (`title`) |
-| `ptm_update` | Change tasks: fields, `parent`, deps, refs, `action` (block/unblock/cancel/reopen/release/escalate), `flag_stale`/`clear_stale`, `comment`; `items` for many |
-| `ptm_resolve` | Record the user's answer (`by_user: true`), or their later amendment to it |
-| `ptm_note` | Project memory that is not a task |
-| `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency. `removed_subtasks` lists subtasks deleted with it |
-| `ptm_project` | List, create, update, rename, merge, reset or delete projects |
-| `ptm_audit` | Health check: lint findings, recent activity, and the execution efficiency report |
-| `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `team`, `feedback`, `setup` (put ptm into a repository), `all` |
-| `ptm_team` | Work alongside other agents: who is here, messages, file claims, the turn to merge. See the `team` topic |
-| `ptm_feedback` | Tell the ptm maintainers what would make ptm work better for you: `{category, summary, tool, suggestion}`. Stored apart from your projects; it never changes tasks |
+Each tool's description and parameters are in your tool list; `topic: "reference"` has the rest.
+
+- Read: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`
+- Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work)
+- User: `ptm_ask`, `ptm_resolve`
+- Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `team`, `feedback`, `setup`, `all`)
+- Others: `ptm_team` (agents working alongside you), `ptm_feedback` (tell the ptm maintainers what got in your way)
 
 ## Planning
 

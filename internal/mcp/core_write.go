@@ -159,7 +159,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action": strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), escalate (you cannot finish it and a stronger model should: needs reason; optional evidence and a harder difficulty), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
+		"action": strProp("block (needs reason or wait_kind+wait_target), unblock, cancel, reopen, release (give back a task you started), escalate (a stronger model is needed; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
 		"reason": strProp("Reason for block, cancel, release or escalate."),
 		"evidence": objSchema(map[string]any{
 			"command": strProp("The failing command."),
@@ -398,11 +398,8 @@ func (s *Server) registerCoreWriteTools() {
 	addProps["split"] = strProp("Break this existing task into the given tasks (they become its subtasks).")
 	addProps["chain"] = boolProp("With split: make each subtask depend on the previous one.")
 	addDef := Tool{
-		Name: "ptm_add",
-		Description: "Plan work. Log every task the user gives you here before you start it, even a quick one, as atomic tasks with acceptance_criteria, file_refs and relationships, not a placeholder. One task: title (+ description, acceptance_criteria, file_refs, depends_on, parent …). " +
-			"Many at once: tasks:[…] with tmp_id and @tmp_id references for parent/depends_on/refs, created atomically. " +
-			"Break up an existing task: split:\"KEY\" with tasks (strings or objects) and optional chain. " +
-			"Plan in detail only what is coming soon; keep later work as coarse parent tasks. To ask the user something, use ptm_ask.",
+		Name:        "ptm_add",
+		Description: "Plan work. Log every task the user gives you before you start it, as atomic tasks with acceptance_criteria, file_refs and relationships, not a placeholder. Pass one task's fields, tasks:[…] (tmp_id and @tmp_id link them, atomically), or split:\"KEY\" with tasks. Keep distant work coarse. Questions for the user go to ptm_ask.",
 		InputSchema: objSchema(addProps),
 		Annotations: writeHints(false),
 	}
@@ -458,11 +455,8 @@ func (s *Server) registerCoreWriteTools() {
 
 	// ptm_ask: a decision or question for the user, wired to the work that waits on it.
 	askDef := Tool{
-		Name: "ptm_ask",
-		Description: "Ask the user to decide something. Creates a for:user decision (or question) with your context and options, " +
-			"and makes each task in blocks wait on the answer, so no agent proceeds without it. Then tell the user, in the conversation, " +
-			"what you need and why. Record their answer with ptm_resolve (by_user: true). Never answer it yourself. " +
-			"Ask one question the user can answer in a sentence; several independent choices are several ptm_ask calls.",
+		Name:        "ptm_ask",
+		Description: "Ask the user to decide something: creates a for:user decision and makes the tasks in blocks wait on it. Then tell the user in the conversation, and record their answer with ptm_resolve (by_user: true). Never answer it yourself. One question per call.",
 		InputSchema: objSchema(map[string]any{
 			"question": strProp("The question, phrased for the user (becomes the title)."),
 			"context":  strProp("What the user needs to know to answer: background, trade-offs, your recommendation."),
@@ -564,10 +558,8 @@ func (s *Server) registerCoreWriteTools() {
 	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
 	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
-		Name: "ptm_start",
-		Description: "Claim a ready task (marks it in_progress so others see it) and return its full context: ancestors, dependencies with " +
-			"the resolutions of finished prerequisites, dependents, references, comments and relevant project notes. " +
-			"Lists other agents working in the same files (overlaps). Refuses tasks another agent holds, for:user tasks, blocked tasks, parents with open subtasks and needs_update tasks (refresh with ptm_update first, or ack_stale).",
+		Name:        "ptm_start",
+		Description: "Claim a ready task and get its context: ancestors, prerequisite resolutions, dependents, comments, relevant notes, and agents working in the same files (overlaps). Refuses held, for:user, blocked, parent and needs_update tasks.",
 		InputSchema: objSchema(startProps, "task"),
 		Annotations: writeHints(true),
 	}
@@ -634,11 +626,8 @@ func (s *Server) registerCoreWriteTools() {
 	doneProps["tags"] = strArrayProp("With title: tags.")
 	doneProps["description"] = strProp("With title: optional longer description.")
 	doneDef := Tool{
-		Name: "ptm_done",
-		Description: "Finish work and record what happened (the resolution is what later sessions rely on: say what changed, where, and how it was verified). " +
-			"task: complete one task (from todo or in_progress). items:[…]: complete several atomically. " +
-			"title (no task): record work that was already finished without a task; normally log it with ptm_add before you start. Pass file_refs with the files you changed: the reply lists open tasks " +
-			"touching the same files (possibly_stale) so you can check whether their plans still hold.",
+		Name:        "ptm_done",
+		Description: "Finish work: task (one), items (several, atomically) or title (work already done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass file_refs you changed; the reply lists possibly_stale tasks to check.",
 		InputSchema: objSchema(doneProps),
 		Annotations: writeHints(false),
 	}
@@ -728,10 +717,8 @@ func (s *Server) registerCoreWriteTools() {
 	updProps["cwd"] = cwdProp()
 	updProps["verbose"] = verboseProp()
 	updDef := Tool{
-		Name: "ptm_update",
-		Description: "Change existing tasks: edit fields; move (parent); add_deps/remove_deps; refs/remove_refs; action block|unblock|cancel|reopen|release; " +
-			"flag_stale (code changed under a plan: flags the subtree needs_update) and clear_stale (after refreshing it); comment. " +
-			"One call is atomic: if any part fails nothing changes. Use items:[…] to change many tasks at once (replanning).",
+		Name:        "ptm_update",
+		Description: "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan) and clear_stale (after refreshing it). Atomic; use items:[…] for many tasks.",
 		InputSchema: objSchema(updProps),
 		Annotations: writeHints(false),
 	}
@@ -804,11 +791,8 @@ func (s *Server) registerCoreWriteTools() {
 
 	// ptm_note: project memory that is not tied to a task.
 	noteDef := Tool{
-		Name: "ptm_note",
-		Description: "Project notes: durable memory that is not a task — conventions, gotchas, architecture facts, how to test or release. " +
-			"Pinned notes appear in ptm_next; notes sharing a tag or file with a task appear when you start it. " +
-			"action: add (title, body, tags, file_refs, pinned), update (id + fields), archive (id), list (query, tag, pinned_only), show (id). " +
-			"Write a note when you learn something the next session would otherwise rediscover; archive it when it stops being true.",
+		Name:        "ptm_note",
+		Description: "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
 		InputSchema: objSchema(map[string]any{
 			"action":           strProp("add, update, archive, list (default) or show.", "add", "update", "archive", "list", "show"),
 			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),

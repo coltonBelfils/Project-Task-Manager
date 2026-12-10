@@ -16,9 +16,7 @@ import (
 // receive feedback never create the feedback database.
 type FeedbackOpener func() (*feedback.Store, error)
 
-const feedbackDescription = "Tell the ptm maintainers what would make ptm better for you: a tool that cost you extra calls, " +
-	"a confusing parameter or error, a missing capability, misleading docs, or a bug. One call; it never changes tasks or projects. " +
-	"Be concrete: name the tool, say what you tried and what you expected, and suggest a fix."
+const feedbackDescription = "Tell the ptm maintainers what would make ptm better for you: extra calls, confusing parameters or errors, missing capabilities, docs, bugs. Name the tool, what you expected and a fix. Never changes tasks."
 
 func (s *Server) registerFeedbackTool() {
 	def := Tool{

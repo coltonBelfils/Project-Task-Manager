@@ -154,11 +154,11 @@ func refsArrayProp(desc string) map[string]any {
 }
 
 func projectProp() map[string]any {
-	return strProp("Project key or slug (optional when cwd or server default resolves the project).")
+	return strProp("Project key; optional if cwd resolves it.")
 }
 
 func cwdProp() map[string]any {
-	return strProp("Workspace directory path used to auto-detect the active project.")
+	return strProp("Workspace path, to detect the project.")
 }
 
 func allProjectsProp() map[string]any {
@@ -207,6 +207,7 @@ func (s *Server) registerTools() {
 	s.registerFeedbackTool()
 	s.finalizeToolSurface()
 	s.addAgentParam()
+	s.trimNestedSchemas()
 }
 
 func (s *Server) registerQueryTools() {
@@ -839,7 +840,7 @@ func (s *Server) registerQueryTools() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the ptm agent guide. With no topic: the short core guide (session loop, logging work before starting it, asking the user, notes, the 16 tools). Topics go deeper; \"reference\" lists every reply field, error code and the old→new tool-name mapping; \"all\" is the whole manual. Asked to set up or refresh ptm in a repository: topic \"setup\" with project returns the files to write and the steps.",
+		Description: "Return the ptm agent guide: no topic for the short core guide; \"reference\" for fields and error codes; \"setup\" (with project) to set up or refresh ptm in a repository.",
 		InputSchema: objSchema(map[string]any{
 			"topic":   strProp("Optional topic (default core).", docs.GuideTopics...),
 			"project": strProp("With topic setup: the project key to put in AGENTS.md."),
@@ -1325,7 +1326,7 @@ func (s *Server) registerTaskMutationTools() {
 	// 24. ptm_resolve
 	s.registerTool(Tool{
 		Name:        "ptm_resolve",
-		Description: "Record the user's answer or completion for a decision/user task and report newly unblocked tasks. On one already answered, by_user: true records the user's changed or refined answer: it is appended to the resolution as a dated amendment, and the open tasks that depend on it are flagged needs_update.",
+		Description: "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update.",
 		InputSchema: objSchema(map[string]any{
 			"task":       strProp("Task key to resolve."),
 			"resolution": strProp("Recorded user decision, answer, or outcome (required). On an answered task: the amendment only, not the whole answer again."),

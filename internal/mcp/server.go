@@ -19,21 +19,17 @@ import (
 	"ptm/internal/store"
 )
 
-const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> on calls unless the server has a default.
+const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> unless the server has a default.
 
 Every session:
-1. ptm_next first. Follow its pinned notes; raise blocking_user decisions with the user early; refresh needs_update tasks before working on them; then pick from ready_agent, unless the user gave you other work.
-2. Log every task the user gives you in ptm before you start it, even one you will finish in minutes. Check ptm_find for an existing task, then ptm_add the real plan, not a placeholder: atomic leaf tasks with description, acceptance_criteria and file_refs, wired with parent, depends_on and refs. One atomic change is one task. Add work you discover on the way before you do it.
-3. ptm_start {task} claims it and returns its context (prerequisites and their resolutions, relevant notes). Read it before changing code.
-4. ptm_done {task, resolution, file_refs}: write the resolution for the next session (what changed, where, how verified). Check any possibly_stale tasks it lists.
+1. ptm_next first. Follow its pinned notes and raise blocking_user decisions early.
+2. Log every task the user gives you before you start it, even a quick one: ptm_find, then ptm_add atomic leaf tasks with acceptance_criteria and file_refs, not a placeholder.
+3. ptm_start {task}, read its context, work, then ptm_done {task, resolution, file_refs}.
 
-Work already finished without a task: ptm_done {title, resolution} records it. Never use it to skip logging first.
-Need the user? ptm_ask {question, context, options, blocks}, then ask them; record their answer with ptm_resolve {by_user: true}. Never answer, cancel, or route around a for:user task.
-Other agents may be working here too: ptm_next lists them under team. If you were given an agent name, pass agent on every ptm call; otherwise ptm_start gives you one (or get one with ptm_team {action: "join"}). Read ptm_guide {topic: "team"} before you work alongside them.
-Durable facts that are not tasks (conventions, gotchas, how to test): ptm_note.
-If ptm cost you extra calls, confused you, or lacked something you needed, send one ptm_feedback {category, summary, tool, suggestion}; it is quick and never changes your tasks.
-Read ptm_guide (no topic) once per session if you have not; ptm_guide {topic: "reference"} lists every parameter.
-Asked to set up or refresh ptm in a repository? ptm_guide {topic: "setup", project} returns the files to write and the steps. It needs no ptm command on this machine.`
+Need the user? ptm_ask, then ptm_resolve {by_user: true} with their answer. Never answer, cancel or route around a for:user task.
+Pass your agent name as agent on every call if you have one. If ptm_next lists a team, read ptm_guide {topic: "team"} before you change code.
+Durable facts: ptm_note. Trouble with ptm itself: ptm_feedback.
+Read ptm_guide once per session; to set up ptm in a repository use ptm_guide {topic: "setup", project}.`
 
 // instructions are the server instructions, with the ptm-link notice when it is due.
 func (s *Server) instructions(ctx context.Context) string {

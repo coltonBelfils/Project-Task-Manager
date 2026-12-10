@@ -58,6 +58,46 @@ func (s *Server) finalizeToolSurface() {
 	s.toolList = listed
 }
 
+// trimNestedSchemas drops descriptions below the top-level parameters of the listed tools.
+// Batch items, telemetry and the like repeat fields already described (or named plainly
+// enough), and every session pays for each copy. tmp_id keeps its text: it exists only there.
+func (s *Server) trimNestedSchemas() {
+	var strip func(v any) any
+	strip = func(v any) any {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return v
+		}
+		out := make(map[string]any, len(m))
+		for k, c := range m {
+			if _, text := c.(string); text && k == "description" {
+				continue
+			}
+			if k == "tmp_id" {
+				out[k] = c
+				continue
+			}
+			out[k] = strip(c)
+		}
+		return out
+	}
+	for _, t := range s.toolList {
+		props, _ := t.InputSchema["properties"].(map[string]any)
+		for name, p := range props {
+			m, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			// Keep the parameter's own description; copy, because legacy schemas share these maps.
+			top := strip(m).(map[string]any)
+			if d, ok := m["description"]; ok {
+				top["description"] = d
+			}
+			props[name] = top
+		}
+	}
+}
+
 // argMap decodes tool arguments into raw fields, rejecting keys the tool's schema does not declare.
 func argMap(raw json.RawMessage, def Tool) (map[string]json.RawMessage, error) {
 	m := map[string]json.RawMessage{}
@@ -122,10 +162,8 @@ func (s *Server) registerCoreReadTools() {
 
 	// ptm_next: orientation.
 	nextDef := Tool{
-		Name: "ptm_next",
-		Description: "Start every session here. Returns the project summary, pinned notes, decisions waiting on the user " +
-			"(blocking_user first), stale tasks to refresh, work in progress, blocked tasks due for review, and the top ready tasks. " +
-			"section:\"user\" returns the full user queue sorted by how much work each item unblocks.",
+		Name:        "ptm_next",
+		Description: "Start every session here: project summary, pinned notes, decisions waiting on the user (blocking_user), stale and in-progress tasks, and the top ready tasks. section:\"user\" gives the full user queue.",
 		InputSchema: objSchema(map[string]any{
 			"project":       projectProp(),
 			"cwd":           cwdProp(),
@@ -171,11 +209,8 @@ func (s *Server) registerCoreReadTools() {
 
 	// ptm_show: one task, brief or full.
 	showDef := Tool{
-		Name: "ptm_show",
-		Description: "Show one task. detail:\"brief\" (default) gives the task, children, dependencies, dependents, references and comments. " +
-			"detail:\"full\" adds everything needed to work on it: ancestors, inherited dependencies with the resolutions of finished prerequisites, " +
-			"relevant project notes, and why it is blocked (when it is). detail:\"compact\" is the same context token-budgeted (trimmed resolutions and comments, only file/tag-matching notes in full). " +
-			"deps:\"up\"|\"down\" adds the dependency tree.",
+		Name:        "ptm_show",
+		Description: "Show one task. detail: brief (default: children, dependencies, references, comments), full (adds ancestors, prerequisite resolutions, relevant notes, why blocked) or compact (full, token-budgeted). deps:\"up\"|\"down\" adds the dependency tree.",
 		InputSchema: objSchema(map[string]any{
 			"task":          strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
 			"detail":        strProp("brief (default), full, or compact (full context, token-budgeted).", "brief", "full", "compact"),
@@ -243,10 +278,8 @@ func (s *Server) registerCoreReadTools() {
 
 	// ptm_find: list, ready, search, tree, stale.
 	findDef := Tool{
-		Name: "ptm_find",
-		Description: "Find tasks. With query: full-text search (whole words by default). ready:true: actionable leaves ordered by impact. " +
-			"stale:true: needs_update tasks grouped by origin. view:\"tree\": the hierarchy (under parent, to max_depth). " +
-			"Otherwise a filtered list. Results are compact and paged; use ptm_show for one task.",
+		Name:        "ptm_find",
+		Description: "Find tasks: query (full-text search), ready:true (actionable leaves by impact), stale:true (needs_update by origin), view:\"tree\" (hierarchy), else a filtered list. Compact and paged.",
 		InputSchema: objSchema(map[string]any{
 			"project":           projectProp(),
 			"cwd":               cwdProp(),
@@ -312,10 +345,8 @@ func (s *Server) registerCoreReadTools() {
 
 	// ptm_audit: lint and activity.
 	auditDef := Tool{
-		Name: "ptm_audit",
-		Description: "Check the plan's health. include:[\"lint\"] (default) reports oversized leaves, cancelled dependencies, stale or long-untouched ready tasks " +
-			"(STALE_READY), placement-only blocks and blocks due for review; include:[\"activity\"] returns the recent audit log; " +
-			"include:[\"efficiency\"] reports execution telemetry by difficulty and model (first-pass verify rate, retries, escalations, tokens).",
+		Name:        "ptm_audit",
+		Description: "Check the plan's health. include: lint (default; oversized, stale or wrongly blocked tasks), activity (audit log), efficiency (verify rate, retries, escalations, tokens by difficulty and model).",
 		InputSchema: objSchema(map[string]any{
 			"project":      projectProp(),
 			"cwd":          cwdProp(),
@@ -381,7 +412,7 @@ func (s *Server) registerCoreReadTools() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",
-		Description: "Manage projects. action:\"list\" (default) lists them with counts; \"create\" needs key and name; \"update\" needs project; \"rename\" (project, key) changes the key of the project and all its tasks; \"merge\" (project, into) moves all its tasks and notes into another project; \"reset\" deletes its tasks and notes; \"delete\" deletes it. reset and delete only report what would go until you pass confirm with the project key, which you may do only when the user asked for it.",
+		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete. reset and delete only report until confirm is the project key; confirm only if the user asked.",
 		InputSchema: objSchema(map[string]any{
 			"action":           strProp("list (default), create, update, rename, merge, reset or delete.", "list", "create", "update", "rename", "merge", "reset", "delete"),
 			"renumber":         boolProp("With rename: also number the tasks from 1 without gaps."),

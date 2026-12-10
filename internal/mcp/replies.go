@@ -16,7 +16,7 @@ import (
 // verbose=true, which adds the full task under "task".
 
 func verboseProp() map[string]any {
-	return boolProp("Return the full task(s) in the reply. Default false: a short summary (key, title, status, effective_state, blockers) plus side effects on other tasks.")
+	return boolProp("Reply with full tasks, not a short summary.")
 }
 
 // taskSummary is the short form of a task used in write replies and compact listings.

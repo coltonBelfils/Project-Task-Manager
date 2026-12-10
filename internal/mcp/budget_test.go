@@ -13,6 +13,8 @@ import (
 // needs more room, raise the budget in the same change and say why; when you shrink a payload,
 // lower its budget to keep the gain. `go test -run TokenBudget -v ./internal/mcp` prints the
 // current sizes. Tokens are roughly bytes / 4.
+//
+// PTM-245 cut tools/list plus initialize from 54039 to about 39200 bytes (27%).
 func TestTokenBudget(t *testing.T) {
 	check := func(name string, got, budget int) {
 		t.Helper()
@@ -38,12 +40,12 @@ func TestTokenBudget(t *testing.T) {
 		}
 		return b
 	}
-	check("initialize", len(result(srv, "initialize")), 2650)
-	check("tools/list", len(result(srv, "tools/list")), 52500)
-	check("serverInstructions", len(serverInstructions), 2350)
-	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 2250)
-	check("SKILL.md", len(docs.SkillMD), 3000)
-	check("ptm_guide core", len(docs.GuideCore()), 7200)
+	check("initialize", len(result(srv, "initialize")), 1350)
+	check("tools/list", len(result(srv, "tools/list")), 38700)
+	check("serverInstructions", len(serverInstructions), 1070)
+	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1150)
+	check("SKILL.md", len(docs.SkillMD), 1050)
+	check("ptm_guide core", len(docs.GuideCore()), 5600)
 	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
 	if rpcErr != nil {
 		t.Fatal(rpcErr)

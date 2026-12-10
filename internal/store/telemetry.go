@@ -670,6 +670,12 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 			LEFT JOIN tasks t ON t.id = ta.task_id
 			WHERE ta.id = ?
 		`, outID))
+		if err != nil {
+			return err
+		}
+		priced := []model.TaskAttempt{attempt}
+		err = priceAttemptsTx(ctx, tx, priced)
+		attempt = priced[0]
 		return err
 	})
 	return attempt, err
@@ -690,7 +696,10 @@ func (s *Store) ListTaskAttempts(ctx context.Context, projectKey, ref string) ([
 			WHERE ta.task_id = ?
 			ORDER BY ta.attempt_num ASC
 		`, t.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		return priceAttemptsTx(ctx, tx, out)
 	})
 	return out, err
 }
@@ -739,7 +748,10 @@ func (s *Store) ListProjectAttempts(ctx context.Context, projectKey string, allP
 		}
 		var err error
 		out, err = queryTaskAttemptsTx(ctx, tx, q, args...)
-		return err
+		if err != nil {
+			return err
+		}
+		return priceAttemptsTx(ctx, tx, out)
 	})
 	return out, err
 }

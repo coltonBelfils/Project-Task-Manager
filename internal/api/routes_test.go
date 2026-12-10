@@ -80,6 +80,10 @@ func TestEveryRoute(t *testing.T) {
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=RT", "", 200},
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=NONE", "", 404},
 
+		{"PUT /api/v1/model-prices", "", `{"model":"m","input":1}`, 200},
+		{"GET /api/v1/model-prices", "", "", 200},
+		{"DELETE /api/v1/model-prices", "/api/v1/model-prices?model=m", "", 200},
+
 		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/RT/team", "", 200},
 		{"GET /api/v1/projects/{key}/team", "/api/v1/projects/NONE/team", "", 404},
 		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/send", `{"message":"hello"}`, 200},

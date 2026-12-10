@@ -40,6 +40,9 @@ type TaskAttempt struct {
 	EscalationReason string     `json:"escalation_reason,omitempty"`
 	CreatedAt        string     `json:"created_at"`
 	UpdatedAt        string     `json:"updated_at"`
+	// CostUSD is nil when the attempt used no tokens or a model without a price (CostBasis).
+	CostUSD   *float64 `json:"cost_usd,omitempty"`
+	CostBasis string   `json:"cost_basis,omitempty"`
 }
 
 // TelemetryInput holds optional execution telemetry supplied via ptm_done or ptm_update.
@@ -118,6 +121,10 @@ type UsageDelta struct {
 	CachedTokens     int64  `json:"cached_tokens"`
 	CacheWriteTokens int64  `json:"cache_write_tokens"`
 	Requests         int64  `json:"requests"`
+	// CostUSD on a report from an agent is what the provider charged, if it said. On a total
+	// it is the cost, and CostBasis says whether that was charged or estimated.
+	CostUSD   *float64 `json:"cost_usd,omitempty"`
+	CostBasis string   `json:"cost_basis,omitempty"`
 }
 
 // EfficiencyReport aggregates task attempt telemetry (ptm_audit include:["efficiency"]).

@@ -118,7 +118,12 @@ func TestHooksReportTranscriptUsage(t *testing.T) {
 	w.claude("s1", "PostToolUse", more)
 	w.until(name+"'s usage is stored", func() bool {
 		rep, err := w.st.EfficiencyReport(context.Background(), "TM", false)
-		return err == nil && len(rep.Usage) == 1 && rep.Usage[0] == model.UsageDelta{Provider: "claude", Model: "claude-opus-5-5",
+		if err != nil || len(rep.Usage) != 1 || rep.Usage[0].CostBasis != model.CostEstimate {
+			return false
+		}
+		got := rep.Usage[0]
+		got.CostUSD, got.CostBasis = nil, ""
+		return got == model.UsageDelta{Provider: "claude", Model: "claude-opus-5-5",
 			Effort: "high", InputTokens: 3, OutputTokens: 70, CachedTokens: 900, CacheWriteTokens: 80, Requests: 1}
 	})
 }

@@ -140,7 +140,7 @@ func Run(ctx context.Context, spec Spec, exec Exec, differ Differ) Result {
 		case o.TimedOut:
 			cr.Status = StatusTimedOut
 		case o.Err != "":
-			cr.Status, cr.Excerpt = StatusError, o.Err
+			cr.Status = StatusError
 		case o.ExitCode != 0:
 			cr.Status = StatusFailed
 		default:
@@ -150,8 +150,9 @@ func Run(ctx context.Context, spec Spec, exec Exec, differ Differ) Result {
 			cr.Summary = firstLine(o.Excerpt)
 		} else {
 			failed = true
+			cr.Excerpt = strings.TrimRight(o.Excerpt, "\n")
 			if cr.Excerpt == "" {
-				cr.Excerpt = strings.TrimRight(o.Excerpt, "\n")
+				cr.Excerpt = o.Err
 			}
 		}
 		res.Commands = append(res.Commands, cr)

@@ -112,3 +112,18 @@ func localAddrs() []string {
 	}
 	return out
 }
+
+// VerifySpec fetches what ptm-link needs to verify a task: its verify_cmds, file_refs and
+// file_scope_policy.
+func (c Client) VerifySpec(ctx context.Context, task string) (model.VerifySpec, error) {
+	var s model.VerifySpec
+	err := c.call(ctx, "/v1/team/verify-spec", 15*time.Second, model.VerifyRequest{Task: task}, &s)
+	return s, err
+}
+
+// ReportVerify records a finished verification run in the task's telemetry.
+func (c Client) ReportVerify(ctx context.Context, task string, passed bool) (model.TaskTelemetrySummary, error) {
+	var s model.TaskTelemetrySummary
+	err := c.call(ctx, "/v1/team/verify-report", 15*time.Second, model.VerifyReport{Task: task, Passed: passed}, &s)
+	return s, err
+}

@@ -31,7 +31,7 @@
 - **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`), `priority` (`0`–`3`), `verify_cmds` (ordered executable shell verification commands), and `file_scope_policy` (`off`, `warn`, `strict`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish. Finished epics can be rolled up (`ptm rollup <id>` / `ptm_update {action: "rollup"}`) to summarize subtasks into the epic's resolution and hide leaves from default listings (`--include-rolled-up` / `include_rolled_up: true`).
-- **Per-Task Execution Telemetry**: Tracks attempt counts, retries, releases, escalations, provider/model, duration, tokens, and verification outcomes per task across lifecycle transitions, `ptm_done`/`ptm_update` `telemetry` inputs, and `ptm-link` session hooks (privacy-safe metadata only), surfaced as a `telemetry` summary on `ptm_show`.
+- **Per-Task Execution Telemetry**: Tracks attempt counts, retries, releases, escalations, provider/model, duration, tokens, and verification outcomes per task across lifecycle transitions, `ptm_done`/`ptm_update` `telemetry` inputs, `ptm-link verify` runs, and `ptm-link` session hooks (privacy-safe metadata only), surfaced as a `telemetry` summary on `ptm_show`.
 - **Blocking Dependencies & Typed References**: Separate DAG dependencies (`depends_on` with combined parent/child deadlock & cycle detection) and non-blocking typed references (`related`, `see_also`, `supersedes`, `informed_by`, `duplicates`, `discovered_from`). Ancestor dependencies inherit top-down to subtasks; `ptm why-blocked <id>` explains inherited chains and their root blockers.
 - **Deferral & self-clearing waits**: postpone work by depending on a milestone, blocking with a review date (`ptm block <id> --reason "..." --review-after 2027-01-15`), or attaching a self-clearing wait (`--wait-date YYYY-MM-DD`, `--wait-pr <num>`, `--wait-run <id>`) that unblocks the task automatically on `ptm_next` / `ptm_find` once the date arrives, the PR merges, or CI passes via `gh`.
 - **Recursive `needs_update` Staleness**: When code changes invalidate a planned approach, `ptm_update {flag_stale: "..."}` / `ptm flag-update <id> --reason "..."` flags the task and all its open subtasks, holding them back from `ready`/`next` until refreshed. Tasks added under a stale parent inherit the flag. `ptm_done` reports open tasks whose file refs overlap the completed work, and `ptm_audit` reports ready tasks left untouched for 21 days (`STALE_READY`).
@@ -118,6 +118,17 @@ The server hands out the programs in `link/` next to its database. `make publish
 | Codex | yes (untested) | in T3 Code (untested) | yes (untested) |
 
 An edit is blocked when another agent has claimed the file, or has edited it in the same checkout. In separate worktrees the agent only gets a warning. Edits made by shell commands are not checked. If `ptm-link` or the server is down, agents carry on without it.
+
+#### Verifying a task without an LLM
+
+`ptm-link verify KEY` checks a task's work in the current checkout (`--dir` for another) and spends no LLM tokens:
+
+- It runs the task's `verify_cmds` in order with `sh -c`, each in its own process group with a time limit (`--cmd-timeout`, default 10m; `--timeout` for the whole run, default 30m), and stops at the first failure unless `--keep-going`.
+- It lists the files the checkout changed (commits since the branch left its parent branch, from the ptm-link worktree record or the default branch, or `--base REF`, plus staged, unstaged and untracked files) and compares them with the task's `file_refs` (paths, directories, globs; `:symbol` and `#anchor` suffixes are ignored). Under `file_scope_policy` `warn` (or unset) files outside them are listed; under `strict` they fail the run; `off` skips the check.
+- It prints a compact report: one line per passing command, a redacted output excerpt (at most 4 KiB) for a failing one, and the out-of-scope files. `--json` prints it as JSON.
+- It records the run as one verify attempt (`verify_attempts`, `verify_passed`) in the task's telemetry (`--no-report` skips this) and exits with status 1 when a check fails.
+
+`--cmd`, `--ref` and `--policy` replace the task's values; with them and no task key it checks without the server.
 
 ## CLI Quickstart & Web UI
 

@@ -33,6 +33,9 @@ const usage = `ptm-link carries ptm team messages to the AI agents on this machi
   ptm-link status                         is it connected, and which agents does it know
   ptm-link run                            run it in this terminal
   ptm-link hook claude|codex|antigravity [-p KEY]   called by the agents' hooks
+  ptm-link verify TASK [--dir D] [--base REF]      run the task's verify_cmds here and check the
+                                          changed files against its file_refs (no LLM tokens);
+                                          exit status 1 if a check fails. --help lists more flags
 
 The server address comes from --server, $PTM_LINK_SERVER or ~/.config/ptm/prime-remote.
 The API token comes from $PTM_REMOTE_TOKEN or ~/.config/ptm/token. It must belong to the ptm
@@ -167,6 +170,12 @@ func run(args []string) error {
 			exe = real
 		}
 		_, err = link.InstallHooks(home, exe)
+		return err
+	case "verify":
+		err := runVerify(args[1:], os.Stdout, os.Stderr)
+		if errors.Is(err, errVerifyFailed) {
+			os.Exit(1) // the result is already printed
+		}
 		return err
 	case "uninstall":
 		return uninstall()

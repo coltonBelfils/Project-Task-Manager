@@ -179,3 +179,28 @@ func TestRunOverallTimeout(t *testing.T) {
 		t.Fatalf("commands after the deadline time out without running: %+v", r.Commands)
 	}
 }
+
+func TestShellExecWithRealCommands(t *testing.T) {
+	dir := t.TempDir()
+	r := Run(context.Background(), Spec{Dir: dir, KeepGoing: true, CmdTimeout: 300 * time.Millisecond, Env: map[string]string{"PTM_V": "hi"}, Commands: []string{
+		`echo noise; echo "last $PTM_V"`,
+		`echo before; echo boom >&2; exit 3`,
+		`sleep 5`,
+	}}, ShellExec, nil)
+	c := r.Commands
+	if c[0].Status != StatusPassed || c[0].Summary != "last hi" {
+		t.Fatalf("passing: %+v", c[0])
+	}
+	if c[1].Status != StatusFailed || c[1].ExitCode != 3 || !strings.Contains(c[1].Excerpt, "boom") {
+		t.Fatalf("failing: %+v", c[1])
+	}
+	if c[2].Status != StatusTimedOut || c[2].DurationMs > 4000 {
+		t.Fatalf("timeout: %+v", c[2])
+	}
+
+	// The run's deadline reads as a timeout, not a cancellation.
+	r = Run(context.Background(), Spec{Dir: dir, Timeout: 200 * time.Millisecond, Commands: []string{"sleep 5"}}, ShellExec, nil)
+	if r.Commands[0].Status != StatusTimedOut {
+		t.Fatalf("deadline: %+v", r.Commands[0])
+	}
+}

@@ -1,0 +1,102 @@
+package mcp
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"ptm/docs"
+	"ptm/internal/model"
+)
+
+// Every byte here is prompt overhead an agent pays, so growth must be deliberate. If a change
+// needs more room, raise the budget in the same change and say why; when you shrink a payload,
+// lower its budget to keep the gain. `go test -run TokenBudget -v ./internal/mcp` prints the
+// current sizes. Tokens are roughly bytes / 4.
+func TestTokenBudget(t *testing.T) {
+	check := func(name string, got, budget int) {
+		t.Helper()
+		t.Logf("%-22s %6d bytes (budget %d)", name, got, budget)
+		if got > budget {
+			t.Errorf("%s is %d bytes, over its budget of %d by %d", name, got, budget, got-budget)
+		}
+	}
+
+	// No root_path and no feedback database: temp paths and nudges would vary the sizes.
+	srv := NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "budget-agent"})
+	mustToolJSON(t, srv, "ptm_project_create", map[string]any{"key": "FB", "name": "Budget"}, nil)
+
+	result := func(s *Server, method string) []byte {
+		t.Helper()
+		res, rpcErr := request(t, s, method)
+		if rpcErr != nil {
+			t.Fatalf("%s: %+v", method, rpcErr)
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	check("initialize", len(result(srv, "initialize")), 2650)
+	check("tools/list", len(result(srv, "tools/list")), 52500)
+	check("serverInstructions", len(serverInstructions), 2350)
+	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 2250)
+	check("SKILL.md", len(docs.SkillMD), 3000)
+	check("ptm_guide core", len(docs.GuideCore()), 7200)
+	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	check("session_start prompt", len(prompt.Messages[0].Content.Text), 1000)
+
+	// A small but typical project: a pinned note, a finished prerequisite, a claimable leaf
+	// under an epic, a few more ready tasks and a decision waiting on the user.
+	desc := strings.Repeat("Parse the config file and reject unknown keys. ", 6)
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add", "pinned": true,
+		"title": "Testing conventions", "body": strings.Repeat("Tests use temp databases. ", 10)}, nil)
+	epic := addTask(t, srv, map[string]any{"title": "Config loading", "kind": "epic"})
+	leaf := func(title string, deps ...string) writeReply {
+		t.Helper()
+		return addTask(t, srv, map[string]any{"title": title, "parent": epic.Key, "description": desc,
+			"acceptance_criteria": "make test passes", "file_refs": []string{"internal/config/load.go"},
+			"depends_on": deps})
+	}
+	first := leaf("Define the config schema")
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": first.Key,
+		"resolution": "Added the schema in internal/config/schema.go; covered by schema_test.go."}, nil)
+	next := leaf("Load the config file", first.Key)
+	for _, title := range []string{"Validate the config", "Document the config", "Add a config flag"} {
+		leaf(title)
+	}
+	mustToolJSON(t, srv, "ptm_ask", map[string]any{"project": "FB", "question": "TOML or YAML?",
+		"context": "The loader needs one format.", "options": []string{"TOML", "YAML"}}, nil)
+
+	// reply is the size of everything the call puts in the agent's context. want proves the
+	// fixture really is in the reply, so an empty reply cannot pass the budget.
+	reply := func(tool string, args map[string]any, want ...string) int {
+		t.Helper()
+		_, ctr := callTool(t, srv, 1, tool, args)
+		if ctr.IsError {
+			t.Fatalf("%s failed: %+v", tool, ctr)
+		}
+		var text strings.Builder
+		for _, c := range ctr.Content {
+			text.WriteString(c.Text)
+		}
+		for _, w := range want {
+			if !strings.Contains(text.String(), w) {
+				t.Fatalf("%s reply lacks %q: %s", tool, w, text.String())
+			}
+		}
+		return text.Len()
+	}
+	check("ptm_next reply", reply("ptm_next", map[string]any{"project": "FB"},
+		"Testing conventions", "TOML or YAML?", "Load the config file"), 2400)
+	check("ptm_start reply", reply("ptm_start", map[string]any{"project": "FB", "task": next.Key},
+		"Tests use temp databases", "Added the schema"), 3000)
+
+	worker := workerFor(t, srv, next.Key, "budget-agent")
+	check("worker instructions", len(workerInstructions), 150)
+	check("worker tools/list", len(result(worker, "tools/list")), 800)
+}

@@ -44,7 +44,15 @@ func teamCall[In any](a *App, f func(ctx context.Context, st *store.Store, in In
 }
 
 func teamJoin(ctx context.Context, st *store.Store, in model.JoinRequest) (any, error) {
-	return st.JoinTeam(ctx, in)
+	a, err := st.JoinTeam(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	// A dispatched session joins as its pre-claimed agent; tell ptm-link what it was given.
+	if d, err := st.AgentDispatch(ctx, a.Name); err == nil {
+		a.Dispatch = d
+	}
+	return a, nil
 }
 
 func teamEvent(ctx context.Context, st *store.Store, in model.TeamEvent) (any, error) {

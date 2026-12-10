@@ -660,3 +660,60 @@ func TestRateLimitedStateWakeAndAutoClear(t *testing.T) {
 		t.Fatalf("expected busy transition to clear rate limit metadata, got %+v", active)
 	}
 }
+
+func TestBindAgentSession(t *testing.T) {
+	s, ctx := setupProject(t)
+	pre, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "cedar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "cedar", SessionKey: "t3:th1", Machine: "pi", Thread: "th1", ThreadURL: "u"})
+	if err != nil || bound.ID != pre.ID || bound.SessionKey != "t3:th1" || bound.Thread != "th1" || bound.Machine != "pi" {
+		t.Fatalf("bind: %+v %v", bound, err)
+	}
+	// The session's hooks now join as cedar; binding again is a no-op.
+	if a, _ := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:th1"}); a.ID != pre.ID {
+		t.Fatalf("session joined as %+v", a)
+	}
+	if _, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "cedar", SessionKey: "t3:th1"}); err != nil {
+		t.Fatal(err)
+	}
+	// cedar cannot be moved to another session.
+	if _, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "cedar", SessionKey: "t3:th2"}); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("rebind: %v", err)
+	}
+	// A session that joined first under its own name gives it up, unless it holds a task.
+	stray, _ := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:th3"})
+	s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "dune"})
+	if a, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "dune", SessionKey: "t3:th3"}); err != nil || a.SessionKey != "t3:th3" {
+		t.Fatalf("bind over stray: %+v %v", a, err)
+	}
+	if _, err := agentByNameTxForTest(ctx, s, stray.Name); appCode(err) != model.ErrCodeNotFound {
+		t.Fatalf("stray %s still live: %v", stray.Name, err)
+	}
+	busy, _ := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:th4"})
+	tk, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "RV", Title: "held"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTask(WithAgent(ctx, busy.Name), "RV", tk.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "elm"})
+	if _, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "elm", SessionKey: "t3:th4"}); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("bind over a working agent: %v", err)
+	}
+	if _, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "nobody", SessionKey: "t3:th5"}); appCode(err) != model.ErrCodeNotFound {
+		t.Fatalf("unknown agent: %v", err)
+	}
+}
+
+func agentByNameTxForTest(ctx context.Context, s *Store, name string) (model.Agent, error) {
+	var a model.Agent
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		a, err = agentByNameTx(ctx, tx, name)
+		return err
+	})
+	return a, err
+}

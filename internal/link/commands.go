@@ -52,6 +52,9 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 	if d.cmdSem == nil {
 		d.cmdSem = make(chan struct{}, maxLinkCommandWorkers)
 	}
+	if d.dispatchSem == nil {
+		d.dispatchSem = make(chan struct{}, maxDispatchWorkers)
+	}
 	if d.cmdCache == nil {
 		d.cmdCache = make(map[string]cachedCommandResult)
 	}
@@ -69,6 +72,9 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 	d.cmdOrder = append(d.cmdOrder, id)
 	d.pruneCommandCacheLocked()
 	sem := d.cmdSem
+	if longDispatchCommand(cmd.Kind) {
+		sem = d.dispatchSem
+	}
 	d.cmdMu.Unlock()
 
 	go d.executeAndReportCommand(ctx, sem, cmd)
@@ -166,7 +172,8 @@ func commandTimeout(cmd model.LinkCommand) time.Duration {
 		return t
 	}
 	switch cmd.Kind {
-	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun:
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun,
+		model.LinkCmdScriptRun, model.LinkCmdRunnerLaunch:
 		return defaultLongCmdTimeout
 	default:
 		return defaultCmdExecTimeout
@@ -351,6 +358,9 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 		return res, nil
 
 	default:
+		if model.IsDispatchCommand(cmd.Kind) {
+			return d.executeDispatch(ctx, cmd)
+		}
 		return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
 	}
 }

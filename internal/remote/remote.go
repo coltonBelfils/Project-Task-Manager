@@ -218,6 +218,8 @@ func (a *App) refreshIfReplaced() error {
 //	GET    /link/ptm-link-{os}-{arch}       the ptm-link program (no auth)
 //	GET    /v1/team/stream                  agents and messages for ?machine=, pushed as NDJSON
 //	POST   /v1/team/join, event, wake       what ptm-link reports and asks
+//	POST   /v1/link/command-result          a finished link command (git.*, verify.run, script.run, runner.*)
+//	POST   /v1/link/capabilities            a ptm-link machine's adapters, repos and dispatch opt-out
 //	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
 //	GET    /v1/feedback/{id}                one piece of feedback
 //	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
@@ -254,6 +256,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /v1/team/merge-done", a.guard(false, teamCall(a, teamMergeDone)))
 	mux.Handle("POST /v1/team/task-resolutions", a.guard(false, teamCall(a, teamTaskResolutions)))
 	mux.Handle("POST /v1/link/command-result", a.guard(false, a.serveLinkCommandResult))
+	mux.Handle("POST /v1/link/capabilities", a.guard(false, a.serveLinkCapabilities))
 	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
 	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
 	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))

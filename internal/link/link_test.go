@@ -68,7 +68,7 @@ type world struct {
 }
 
 // newWorld runs a ptm server and a ptm-link against temporary files.
-func newWorld(t *testing.T) *world {
+func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 	t.Helper()
 	tok, _ := store.GenerateToken()
 	dir := t.TempDir()
@@ -98,6 +98,9 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	w.d = &Daemon{Client: Client{Server: srv.URL + "/mcp", Token: tok}, Machine: "pi", T3: w.t3, Logf: t.Logf}
+	for _, o := range opts {
+		o(w.d)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.d.Run(ctx, w.socket) }()

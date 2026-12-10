@@ -106,7 +106,8 @@ func (a *App) notifyCmdWaiter(userID int64, res model.LinkCommandResult) {
 
 func defaultLinkCommandTimeoutSec(kind string) int {
 	switch kind {
-	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun:
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun,
+		model.LinkCmdScriptRun, model.LinkCmdRunnerLaunch:
 		return defaultLongLinkCmdTimeoutSec
 	default:
 		return defaultLinkCmdTimeoutSec
@@ -146,7 +147,12 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		a.mu.RUnlock()
 		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
 	}
-	enqueued, err := store.ForUser(conn, userID).EnqueueLinkCommand(ctx, cmd)
+	st := store.ForUser(conn, userID)
+	err := checkDispatchAllowed(ctx, st, machine, cmd.Kind)
+	var enqueued model.LinkCommand
+	if err == nil {
+		enqueued, err = st.EnqueueLinkCommand(ctx, cmd)
+	}
 	a.mu.RUnlock()
 	if err != nil {
 		return model.LinkCommandResult{}, err
@@ -261,9 +267,13 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 
 	user := principal(r.Context())
 	st := store.ForUser(a.conn, user.ID)
-	if _, err := st.CompleteLinkCommand(r.Context(), in.CommandID, status, storedResult, in.Error, in.DurationMs); err != nil {
+	stored, err := st.CompleteLinkCommand(r.Context(), in.CommandID, status, storedResult, in.Error, in.DurationMs)
+	if err != nil {
 		a.writeErr(w, err)
 		return
+	}
+	if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
+		a.logf("%v", err)
 	}
 	a.notifyCmdWaiter(user.ID, in)
 	writeData(w, http.StatusOK, map[string]any{"ok": true})

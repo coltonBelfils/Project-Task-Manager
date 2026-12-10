@@ -18,6 +18,7 @@ import (
 	"time"
 
 	linkgit "ptm/internal/link/git"
+	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
 )
@@ -46,6 +47,12 @@ type Daemon struct {
 	Update *Updater
 	// Git runs local repository, worktree, and checkpoint commit operations.
 	Git *linkgit.Engine
+	// Runners launch dispatched work, by adapter (runner.AdapterT3, ...). A script runner is
+	// added when missing.
+	Runners map[string]runner.Runner
+	// NoDispatch refuses script.run and runner.* commands and reports dispatch_enabled: false
+	// (~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH). Messaging and hooks still work.
+	NoDispatch bool
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -53,10 +60,14 @@ type Daemon struct {
 	edits    []localEdit
 	online   bool
 
-	cmdMu    sync.Mutex
-	cmdSem   chan struct{}
-	cmdCache map[string]cachedCommandResult
-	cmdOrder []string
+	cmdMu       sync.Mutex
+	cmdSem      chan struct{}
+	dispatchSem chan struct{}
+	cmdCache    map[string]cachedCommandResult
+	cmdOrder    []string
+	runners     map[string]runner.Runner
+	projects    []model.LinkProject // the user's project roots, from the last capabilities reply
+	capsKick    chan struct{}
 }
 
 // session is one agent on this machine.
@@ -86,7 +97,8 @@ type session struct {
 	pendingDur             int64
 	synced                 bool
 	waking                 bool
-	joining                chan struct{} // closed when the running join ends
+	joining                chan struct{}        // closed when the running join ends
+	dispatch               *model.AgentDispatch // the dispatch run this session was launched for
 	edited                 map[string]map[string]struct{}
 }
 
@@ -116,6 +128,7 @@ func sessionKey(r Request) string {
 // Run serves hooks on socket and follows the server until ctx ends.
 func (d *Daemon) Run(ctx context.Context, socket string) error {
 	d.sessions = map[string]*session{}
+	d.capsKick = make(chan struct{}, 1)
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		return err
 	}
@@ -135,6 +148,7 @@ func (d *Daemon) Run(ctx context.Context, socket string) error {
 	go func() { <-ctx.Done(); _ = ln.Close() }()
 	go d.follow(ctx)
 	go d.tick(ctx)
+	go d.reportCapabilitiesLoop(ctx)
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -176,6 +190,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 	if !d.online {
 		d.online = true
 		d.Logf("connected to %s as machine %s", d.Client.Server, d.Machine)
+		d.kickCapabilities()
 	}
 	switch l.Type {
 	case "agents":
@@ -203,8 +218,17 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				}
 				d.sessions[a.SessionKey] = s
 			}
-			if s.name == "" {
+			switch {
+			case s.name == "":
 				s.name = a.Name // its join reply is still on the way
+			case s.name != a.Name && s.joining == nil:
+				// The Pi bound this session to the agent pre-claimed for a dispatch run (its first
+				// hook may have joined it under a name of its own). Join again as that agent, to
+				// learn its run, and tell the agent its name at the next step.
+				d.Logf("%s is now %s", s.key, a.Name)
+				s.name, s.intro = a.Name, true
+				s.joining = make(chan struct{})
+				go d.join(ctx, s, s.joining)
 			}
 			s.dropRead(a.ReadPos)
 			switch {
@@ -488,6 +512,7 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	default:
 		s.project = a.ProjectKey
 		s.name, s.reported = a.Name, time.Now()
+		s.dispatch = a.Dispatch
 		if a.Model != "" {
 			s.reportedModel = a.Model
 		} else if in.Model != "" {
@@ -557,6 +582,16 @@ func (d *Daemon) introLocked(s *session) (Reply, func(bool)) {
 	}
 	if len(others) > 0 {
 		fmt.Fprintf(&b, " Also here: %s. Read ptm_guide {topic: \"team\"} before you change code.", strings.Join(others, ", "))
+	}
+	if r := s.dispatch; r != nil && r.TaskKey != "" {
+		fmt.Fprintf(&b, " Assigned %s", r.TaskKey)
+		if r.TaskBranch != "" {
+			fmt.Fprintf(&b, " on branch %s", r.TaskBranch)
+			if r.ParentBranch != "" {
+				fmt.Fprintf(&b, " (parent: %s)", r.ParentBranch)
+			}
+		}
+		b.WriteString("; follow your prompt packet.")
 	}
 	if f := outdatedAgentsFile(s.root); f != "" {
 		fmt.Fprintf(&b, " This repository's %s has ptm instructions from before ptm supported agent teams: offer the user to refresh them with ptm_guide {topic: \"setup\", project: %q}.", f, s.project)
@@ -986,7 +1021,7 @@ func (d *Daemon) status() any {
 		out = append(out, fmt.Sprintf("%s %s %s %s (%d waiting)", s.project, s.name, s.state, k, len(s.inbox)))
 	}
 	slices.Sort(out)
-	st := map[string]any{"connected": d.online, "server": d.Client.Server, "machine": d.Machine, "agents": out, "updates": d.Update != nil}
+	st := map[string]any{"connected": d.online, "server": d.Client.Server, "machine": d.Machine, "agents": out, "updates": d.Update != nil, "dispatch": !d.NoDispatch}
 	if d.Update != nil {
 		st["build"] = short(d.Update.Build())
 	}

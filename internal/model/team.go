@@ -46,30 +46,39 @@ type AgentTask struct {
 	FileRefs []string `json:"file_refs,omitempty"`
 }
 
+// AgentDispatch carries the active dispatch run bound to a pre-claimed agent session.
+type AgentDispatch struct {
+	RunID        int64  `json:"run_id,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	TaskBranch   string `json:"task_branch,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+}
+
 // Agent is one agent session working in a project.
 type Agent struct {
-	ID           int64       `json:"id"`
-	Name         string      `json:"name"`
-	ProjectKey   string      `json:"project_key"`
-	SessionKey   string      `json:"session_key,omitempty"`
-	Provider     string      `json:"provider,omitempty"`
-	Model        string      `json:"model,omitempty"`
-	Machine      string      `json:"machine,omitempty"`
-	Worktree     string      `json:"worktree,omitempty"`
-	Thread       string      `json:"thread,omitempty"`
-	ThreadURL    string      `json:"thread_url,omitempty"`
-	State        string      `json:"state"`
-	Stale        bool        `json:"stale,omitempty"`
-	WakePaused   bool        `json:"wake_paused,omitempty"`
-	WakeError    string      `json:"wake_error,omitempty"`
-	WakeErrorAt  string      `json:"wake_error_at,omitempty"`
-	StatusNote   string      `json:"status_note,omitempty"`
-	ResumeAt     string      `json:"resume_at,omitempty"`
-	ReadPos      int64       `json:"read_pos"`
-	Unread       int         `json:"unread,omitempty"`
-	LastActiveAt string      `json:"last_active_at,omitempty"`
-	Tasks        []AgentTask `json:"tasks,omitempty"`
-	Files        []AgentFile `json:"files,omitempty"`
+	ID           int64          `json:"id"`
+	Name         string         `json:"name"`
+	ProjectKey   string         `json:"project_key"`
+	SessionKey   string         `json:"session_key,omitempty"`
+	Provider     string         `json:"provider,omitempty"`
+	Model        string         `json:"model,omitempty"`
+	Machine      string         `json:"machine,omitempty"`
+	Worktree     string         `json:"worktree,omitempty"`
+	Thread       string         `json:"thread,omitempty"`
+	ThreadURL    string         `json:"thread_url,omitempty"`
+	State        string         `json:"state"`
+	Stale        bool           `json:"stale,omitempty"`
+	WakePaused   bool           `json:"wake_paused,omitempty"`
+	WakeError    string         `json:"wake_error,omitempty"`
+	WakeErrorAt  string         `json:"wake_error_at,omitempty"`
+	StatusNote   string         `json:"status_note,omitempty"`
+	ResumeAt     string         `json:"resume_at,omitempty"`
+	ReadPos      int64          `json:"read_pos"`
+	Unread       int            `json:"unread,omitempty"`
+	LastActiveAt string         `json:"last_active_at,omitempty"`
+	Tasks        []AgentTask    `json:"tasks,omitempty"`
+	Files        []AgentFile    `json:"files,omitempty"`
+	Dispatch     *AgentDispatch `json:"dispatch,omitempty"`
 }
 
 // TeamMessage is one chat message or ptm event.
@@ -159,6 +168,18 @@ type JoinRequest struct {
 	ThreadURL  string `json:"thread_url,omitempty"`
 	// Paths find the project when Project is empty: the checkout and its main repository.
 	Paths []string `json:"paths,omitempty"`
+}
+
+// BindSessionRequest attaches an agent session to a live agent that was joined ahead of it
+// (a dispatch run's pre-claimed agent), so the session's hooks resolve to that agent.
+type BindSessionRequest struct {
+	Agent      string `json:"agent"`
+	SessionKey string `json:"session_key"`
+	Provider   string `json:"provider,omitempty"`
+	Machine    string `json:"machine,omitempty"`
+	Worktree   string `json:"worktree,omitempty"`
+	Thread     string `json:"thread,omitempty"`
+	ThreadURL  string `json:"thread_url,omitempty"`
 }
 
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
@@ -282,6 +303,7 @@ type LinkCommandResult struct {
 }
 
 // LinkCommand kinds handled over the Pi-to-ptm-link command channel.
+// Dispatch command kinds (script.run, runner.*) live in dispatch.go.
 const (
 	LinkCmdGitBranch   = "git.branch"
 	LinkCmdGitCommit   = "git.commit"

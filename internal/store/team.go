@@ -1516,3 +1516,70 @@ func (s *Store) TeamHead(ctx context.Context) (int64, error) {
 	})
 	return head, err
 }
+
+// BindAgentSession attaches an agent session (SessionKey "t3:<threadId>", say) to a live agent
+// that was joined ahead of it by name, such as a dispatch run's pre-claimed agent. From then on
+// the session's hooks join as that agent. If the session's first hook already joined it under a
+// name of its own, that stray agent leaves, unless it holds a task.
+func (s *Store) BindAgentSession(ctx context.Context, in model.BindSessionRequest) (model.Agent, error) {
+	var out model.Agent
+	key := strings.TrimSpace(in.SessionKey)
+	if strings.TrimSpace(in.Agent) == "" || key == "" {
+		return out, model.NewAppError(model.ErrCodeValidation, "agent and session_key are required", "")
+	}
+	err := s.withTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, in.Agent)
+		if err != nil {
+			return err
+		}
+		if a.SessionKey != "" && a.SessionKey != key {
+			return model.NewAppError(model.ErrCodeConflict,
+				fmt.Sprintf("agent %q already belongs to another session", a.Name), "Pre-claim a fresh agent for each launched session.")
+		}
+		var strayID int64
+		var strayName string
+		err = tx.QueryRowContext(ctx, `SELECT id, name FROM agents WHERE owner_id = ? AND session_key = ? AND left_at IS NULL AND id != ?`,
+			tx.userID, key, a.ID).Scan(&strayID, &strayName)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		default:
+			var held int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_claims WHERE agent_id = ?`, strayID).Scan(&held); err != nil {
+				return err
+			}
+			if held > 0 {
+				return model.NewAppError(model.ErrCodeConflict,
+					fmt.Sprintf("session %s already works as agent %q, which holds a task", key, strayName), "")
+			}
+			if err := leaveTx(ctx, tx, strayID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET session_key = ?, last_active_at = ?,
+			provider = COALESCE(NULLIF(?, ''), provider), machine = COALESCE(NULLIF(?, ''), machine),
+			worktree = COALESCE(NULLIF(?, ''), worktree), thread = COALESCE(NULLIF(?, ''), thread),
+			thread_url = COALESCE(NULLIF(?, ''), thread_url) WHERE id = ?`,
+			key, nowUTC(), strings.TrimSpace(in.Provider), strings.TrimSpace(in.Machine), strings.TrimSpace(in.Worktree),
+			strings.TrimSpace(in.Thread), strings.TrimSpace(in.ThreadURL), a.ID); err != nil {
+			return err
+		}
+		out, err = agentByNameTx(ctx, tx, a.Name)
+		return err
+	})
+	return out, err
+}
+
+// AgentDispatch returns the active dispatch run pre-claimed for agent, or nil.
+func (s *Store) AgentDispatch(ctx context.Context, agent string) (*model.AgentDispatch, error) {
+	if strings.TrimSpace(agent) == "" {
+		return nil, nil
+	}
+	runs, err := s.ListDispatchRuns(ctx, DispatchRunFilter{AgentName: agent, ActiveOnly: true, Limit: 1})
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	r := runs[0]
+	return &model.AgentDispatch{RunID: r.ID, TaskKey: r.TaskKey, TaskBranch: r.TaskBranch, ParentBranch: r.ParentBranch}, nil
+}

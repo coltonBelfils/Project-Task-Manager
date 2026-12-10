@@ -335,3 +335,112 @@ type LinkCommand struct {
 	DispatchedAt string          `json:"dispatched_at,omitempty"`
 	FinishedAt   string          `json:"finished_at,omitempty"`
 }
+
+// Dispatch LinkCommand kinds handled over the Pi-to-ptm-link command channel.
+const (
+	LinkCmdScriptRun     = "script.run"
+	LinkCmdRunnerLaunch  = "runner.launch"
+	LinkCmdRunnerInspect = "runner.inspect"
+	LinkCmdRunnerDeliver = "runner.deliver"
+	LinkCmdRunnerCancel  = "runner.cancel"
+	LinkCmdRunnerProbe   = "runner.probe"
+)
+
+// MachineRepo summarizes one local repository checkout reported by ptm-link.
+type MachineRepo struct {
+	RootPath      string `json:"root_path"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+	ProjectKey    string `json:"project_key,omitempty"`
+}
+
+// LinkProject is a project's registered root path returned to ptm-link for repo discovery.
+type LinkProject struct {
+	Key      string `json:"key"`
+	RootPath string `json:"root_path"`
+}
+
+// LinkCapabilitiesReply answers POST /v1/link/capabilities: what was stored, and the user's
+// projects with a root path, so ptm-link can report which of them it has checked out.
+type LinkCapabilitiesReply struct {
+	Machine  MachineCapabilities `json:"machine"`
+	Projects []LinkProject       `json:"projects,omitempty"`
+}
+
+// IsDispatchCommand reports whether kind is a dispatch command (script.run, runner.*), which a
+// machine that opted out of dispatch refuses.
+func IsDispatchCommand(kind string) bool {
+	return kind == LinkCmdScriptRun || strings.HasPrefix(kind, "runner.")
+}
+
+// RunnerHandle mirrors internal/link/runner.Handle for Pi <-> ptm-link JSON payloads.
+type RunnerHandle struct {
+	Adapter      string `json:"adapter"`
+	ExternalID   string `json:"external_id"`
+	ThreadURL    string `json:"thread_url,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	SessionKey   string `json:"session_key,omitempty"`
+	CancelMode   string `json:"cancel_mode"`
+}
+
+// ScriptRunPayload configures script.run on ptm-link.
+type ScriptRunPayload struct {
+	Dir        string            `json:"dir,omitempty"`
+	RepoPath   string            `json:"repo_path,omitempty"`
+	Agent      string            `json:"agent,omitempty"`
+	Command    []string          `json:"command,omitempty"`
+	Shell      string            `json:"shell,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	ApprovedR3 bool              `json:"approved_r3,omitempty"`
+}
+
+// RunnerLaunchPayload configures runner.launch on ptm-link.
+type RunnerLaunchPayload struct {
+	Adapter      string            `json:"adapter,omitempty"`
+	Agent        string            `json:"agent,omitempty"`
+	RunID        int64             `json:"run_id,omitempty"`
+	ProjectKey   string            `json:"project_key,omitempty"`
+	TaskKey      string            `json:"task_key,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	RepoPath     string            `json:"repo_path,omitempty"`
+	WorktreePath string            `json:"worktree_path,omitempty"`
+	ParentBranch string            `json:"parent_branch,omitempty"`
+	TaskBranch   string            `json:"task_branch,omitempty"`
+	Provider     string            `json:"provider,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	Effort       string            `json:"effort,omitempty"`
+	Options      map[string]string `json:"options,omitempty"`
+	Prompt       string            `json:"prompt,omitempty"`
+	Command      []string          `json:"command,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	TimeoutSec   int               `json:"timeout_sec,omitempty"`
+	ApprovedR3   bool              `json:"approved_r3,omitempty"`
+}
+
+// RunnerInspectPayload configures runner.inspect on ptm-link.
+type RunnerInspectPayload struct {
+	Handle RunnerHandle `json:"handle"`
+}
+
+// RunnerDeliverPayload configures runner.deliver on ptm-link.
+type RunnerDeliverPayload struct {
+	Handle RunnerHandle `json:"handle"`
+	Text   string       `json:"text"`
+}
+
+// RunnerDeliverResult is the command result payload of runner.deliver.
+type RunnerDeliverResult struct {
+	Delivered bool `json:"delivered"`
+}
+
+// RunnerCancelPayload configures runner.cancel on ptm-link.
+type RunnerCancelPayload struct {
+	Handle RunnerHandle `json:"handle"`
+}
+
+// RunnerCancelResult is the command result payload of runner.cancel.
+type RunnerCancelResult struct {
+	Cancelled  bool   `json:"cancelled"`
+	CancelMode string `json:"cancel_mode,omitempty"`
+}

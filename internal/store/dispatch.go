@@ -812,6 +812,7 @@ type DispatchRunFilter struct {
 	ProjectKey string // "" = all the user's projects
 	TaskKey    string
 	Machine    string
+	AgentName  string // runs whose pre-claimed agent has this name (case-insensitive)
 	ActiveOnly bool
 	Limit      int // default 100
 }
@@ -841,6 +842,10 @@ func (s *Store) ListDispatchRuns(ctx context.Context, f DispatchRunFilter) ([]mo
 		if f.Machine != "" {
 			q += ` AND r.machine = ?`
 			args = append(args, f.Machine)
+		}
+		if f.AgentName != "" {
+			q += ` AND LOWER(r.agent_name) = LOWER(?)`
+			args = append(args, strings.TrimSpace(f.AgentName))
 		}
 		if f.ActiveOnly {
 			q += ` AND r.state NOT IN ('succeeded', 'failed', 'cancelled')`

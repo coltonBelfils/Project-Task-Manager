@@ -21,6 +21,7 @@ import (
 
 	"ptm/internal/link"
 	"ptm/internal/link/agy"
+	"ptm/internal/link/runner"
 	"ptm/internal/link/t3"
 	"ptm/internal/model"
 )
@@ -43,6 +44,10 @@ user who owns the projects.
 
 It updates itself when the server has a newer build. To stop that on this computer, create
 ~/.config/ptm/link-no-update or set $PTM_LINK_NO_UPDATE.
+
+It runs work the server dispatches to this computer (scripts, agent threads in T3 Code). To
+refuse that while keeping messages and hooks, create ~/.config/ptm/link-no-dispatch or set
+$PTM_LINK_NO_DISPATCH.
 `
 
 func main() {
@@ -143,6 +148,13 @@ func run(args []string) error {
 		defer stop()
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
 			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf}}
+		if bin := find("t3"); bin != "" {
+			d.Runners = map[string]runner.Runner{runner.AdapterT3: &t3.Runner{Bin: bin, BaseDir: os.Getenv("T3CODE_HOME")}}
+		}
+		if off, why := link.NoDispatch(); off {
+			d.NoDispatch = true
+			log.Printf("not taking dispatched work: %s", why)
+		}
 		updated := false
 		if exe, why := updatable(); why != "" {
 			log.Printf("not updating itself: %s", why)

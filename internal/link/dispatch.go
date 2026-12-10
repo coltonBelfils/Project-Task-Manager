@@ -1,0 +1,416 @@
+package link
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"ptm/internal/dispatch"
+	"ptm/internal/link/runner"
+	"ptm/internal/model"
+)
+
+// Dispatch commands (script.run, runner.*) sent by the Pi over the team stream, and the
+// capability snapshot that tells the Pi what this machine can run. See
+// docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
+
+const (
+	// maxDispatchWorkers bounds the long dispatch commands (script.run, runner.launch) running
+	// at once. They have their own slots, so a 30-minute test run never holds up a git merge or
+	// a runner.cancel.
+	maxDispatchWorkers = 4
+	// capabilitiesEvery is how often a connected ptm-link reports its snapshot again.
+	capabilitiesEvery = 15 * time.Minute
+	// ErrCodeDispatchDisabled answers dispatch commands on a machine that opted out.
+	ErrCodeDispatchDisabled = "DISPATCH_DISABLED"
+)
+
+// NoDispatch reports whether this computer opted out of dispatched work, and why:
+// ~/.config/ptm/link-no-dispatch exists or $PTM_LINK_NO_DISPATCH is set.
+func NoDispatch() (bool, string) {
+	if os.Getenv("PTM_LINK_NO_DISPATCH") != "" {
+		return true, "$PTM_LINK_NO_DISPATCH is set"
+	}
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		if _, err := os.Stat(filepath.Join(home, ".config", "ptm", "link-no-dispatch")); err == nil {
+			return true, "~/.config/ptm/link-no-dispatch exists"
+		}
+	}
+	return false, ""
+}
+
+// longDispatchCommand reports whether kind takes a dispatch worker slot.
+func longDispatchCommand(kind string) bool {
+	return kind == model.LinkCmdScriptRun || kind == model.LinkCmdRunnerLaunch
+}
+
+// runnerFor returns the adapter's runner. The script runner is always there.
+func (d *Daemon) runnerFor(adapter string) (runner.Runner, error) {
+	if adapter == "" {
+		adapter = runner.AdapterT3
+	}
+	d.cmdMu.Lock()
+	defer d.cmdMu.Unlock()
+	d.initRunnersLocked()
+	if r := d.runners[adapter]; r != nil {
+		return r, nil
+	}
+	return nil, newCmdError("UNSUPPORTED_ADAPTER", fmt.Sprintf("runner adapter %q is not available on %s", adapter, d.Machine), "")
+}
+
+func (d *Daemon) initRunnersLocked() {
+	if d.runners != nil {
+		return
+	}
+	d.runners = map[string]runner.Runner{}
+	for k, r := range d.Runners {
+		if r != nil {
+			d.runners[k] = r
+		}
+	}
+	if d.runners[runner.AdapterScript] == nil {
+		d.runners[runner.AdapterScript] = runner.NewScriptRunner()
+	}
+}
+
+func (d *Daemon) allRunners() []runner.Runner {
+	d.cmdMu.Lock()
+	defer d.cmdMu.Unlock()
+	d.initRunnersLocked()
+	keys := make([]string, 0, len(d.runners))
+	for k := range d.runners {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]runner.Runner, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, d.runners[k])
+	}
+	return out
+}
+
+// guardRisk refuses a destructive or deploy command unless the Pi says the user approved it
+// (approved_r3). The Pi gates these already; this keeps a faulty orchestrator from running one.
+func guardRisk(argv []string, shell string, approved bool) error {
+	if approved {
+		return nil
+	}
+	class, why := dispatch.ClassifyCommand(argv)
+	if shell != "" {
+		class, why = dispatch.ClassifyShell(shell)
+	}
+	if class == dispatch.ClassDestructive || class == dispatch.ClassDeploy {
+		return newCmdError("APPROVAL_REQUIRED", fmt.Sprintf("refusing a %s command without the user's approval: %s", class, why),
+			"Dispatch it as an R3 run so the user approves it first.")
+	}
+	return nil
+}
+
+// ScriptRunResult is the result of script.run: compact, with the output's tail only on failure.
+type ScriptRunResult struct {
+	OK         bool   `json:"ok"`
+	ExitCode   int    `json:"exit_code"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+	Excerpt    string `json:"excerpt,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// executeDispatch runs a script.run or runner.* command. A script that runs and fails is a
+// successful command whose result says ok: false, as with verify.run.
+func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	if d.NoDispatch {
+		return nil, newCmdError(ErrCodeDispatchDisabled, fmt.Sprintf("%s does not accept dispatched work", d.Machine),
+			"This computer has ~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH.")
+	}
+	switch cmd.Kind {
+	case model.LinkCmdScriptRun:
+		var p model.ScriptRunPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid script.run payload: %v", err), "")
+		}
+		dir := firstNonEmpty(p.Dir, p.RepoPath)
+		if dir == "" && p.Agent != "" {
+			dir = d.sessionCheckout(p.Agent)
+		}
+		if dir == "" {
+			dir = d.projectRepo(cmd.ProjectKey)
+		}
+		switch {
+		case dir == "":
+			return nil, newCmdError(model.ErrCodeValidation, "script.run needs dir, repo_path, a known agent or a project checked out here", "")
+		case (len(p.Command) == 0) == (strings.TrimSpace(p.Shell) == ""):
+			return nil, newCmdError(model.ErrCodeValidation, "script.run takes either command (argv) or shell", "")
+		}
+		if err := guardRisk(p.Command, p.Shell, p.ApprovedR3); err != nil {
+			return nil, err
+		}
+		timeout := commandTimeout(cmd)
+		if p.TimeoutSec > 0 {
+			timeout = min(timeout, time.Duration(p.TimeoutSec)*time.Second)
+		}
+		res := runner.RunScript(ctx, runner.ScriptSpec{Dir: dir, Argv: p.Command, Shell: p.Shell, Env: p.Env, Timeout: timeout})
+		return ScriptRunResult{OK: res.OK(), ExitCode: res.ExitCode, TimedOut: res.TimedOut, Cancelled: res.Cancelled,
+			DurationMS: res.DurationMS, Excerpt: res.Excerpt, Error: res.Err}, nil
+
+	case model.LinkCmdRunnerLaunch:
+		var p model.RunnerLaunchPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid runner.launch payload: %v", err), "")
+		}
+		r, err := d.runnerFor(p.Adapter)
+		if err != nil {
+			return nil, err
+		}
+		if p.Adapter == runner.AdapterScript {
+			shell := ""
+			if p.Options["shell"] == "true" && len(p.Command) == 1 {
+				shell = p.Command[0]
+			}
+			if err := guardRisk(p.Command, shell, p.ApprovedR3); err != nil {
+				return nil, err
+			}
+		}
+		spec := runner.LaunchSpec{
+			RunID: p.RunID, ProjectKey: firstNonEmpty(p.ProjectKey, cmd.ProjectKey), TaskKey: firstNonEmpty(p.TaskKey, cmd.TaskKey),
+			Title: p.Title, RepoPath: p.RepoPath, WorktreePath: p.WorktreePath, ParentBranch: p.ParentBranch,
+			TaskBranch: p.TaskBranch, Provider: p.Provider, Model: p.Model, Effort: p.Effort, Options: p.Options,
+			Prompt: p.Prompt, Command: p.Command, Env: p.Env, TimeoutSec: p.TimeoutSec,
+		}
+		if spec.RunID == 0 {
+			spec.RunID = cmd.RunID
+		}
+		if spec.RepoPath == "" && spec.WorktreePath == "" {
+			spec.RepoPath = d.projectRepo(spec.ProjectKey)
+		}
+		h, err := r.Launch(ctx, spec)
+		if err != nil {
+			return nil, runnerError(err)
+		}
+		return model.RunnerHandle(h), nil
+
+	case model.LinkCmdRunnerInspect, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerCancel:
+		var p model.RunnerDeliverPayload // the widest of the three: {handle, text}
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid %s payload: %v", cmd.Kind, err), "")
+		}
+		if p.Handle.ExternalID == "" {
+			return nil, newCmdError(model.ErrCodeValidation, cmd.Kind+" needs handle.external_id", "")
+		}
+		r, err := d.runnerFor(p.Handle.Adapter)
+		if err != nil {
+			return nil, err
+		}
+		h := runner.Handle(p.Handle)
+		switch cmd.Kind {
+		case model.LinkCmdRunnerInspect:
+			st, err := r.Inspect(ctx, h)
+			if err != nil {
+				return nil, runnerError(err)
+			}
+			return st, nil
+		case model.LinkCmdRunnerDeliver:
+			if strings.TrimSpace(p.Text) == "" {
+				return nil, newCmdError(model.ErrCodeValidation, "runner.deliver needs text", "")
+			}
+			if err := r.Deliver(ctx, h, p.Text); err != nil {
+				return nil, runnerError(err)
+			}
+			return model.RunnerDeliverResult{Delivered: true}, nil
+		default:
+			if err := r.Cancel(ctx, h); err != nil {
+				return nil, runnerError(err)
+			}
+			mode := h.CancelMode
+			if mode == "" {
+				mode = r.Capabilities(ctx).CancelMode
+			}
+			return model.RunnerCancelResult{Cancelled: true, CancelMode: mode}, nil
+		}
+
+	case model.LinkCmdRunnerProbe:
+		return d.ReportCapabilities(ctx)
+	}
+	return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
+}
+
+func runnerError(err error) error {
+	switch {
+	case errors.Is(err, runner.ErrUnsupported):
+		return newCmdError("UNSUPPORTED", err.Error(), "")
+	case errors.Is(err, runner.ErrUnknownHandle):
+		return newCmdError(model.ErrCodeNotFound, err.Error(), "")
+	}
+	return err
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// projectRepo returns this machine's checkout of project: one an agent here works in, else the
+// project's registered root if it exists here.
+func (d *Daemon) projectRepo(project string) string {
+	if project == "" {
+		return ""
+	}
+	for _, r := range d.knownRepos() {
+		if strings.EqualFold(r.ProjectKey, project) {
+			return r.RootPath
+		}
+	}
+	return ""
+}
+
+// knownRepos lists the repositories this machine has checked out that belong to ptm projects:
+// those its agents work in, and the projects' registered roots that exist here.
+func (d *Daemon) knownRepos() []model.MachineRepo {
+	seen := map[string]bool{}
+	var out []model.MachineRepo
+	add := func(root, project string) {
+		root = canonicalRoot(root)
+		if root == "" || project == "" || seen[root] {
+			return
+		}
+		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+			return
+		}
+		seen[root] = true
+		out = append(out, model.MachineRepo{RootPath: root, ProjectKey: project})
+	}
+	d.mu.Lock()
+	for _, s := range d.sessions {
+		add(firstNonEmpty(s.repo, s.root), s.project)
+	}
+	d.mu.Unlock()
+	d.cmdMu.Lock()
+	projects := d.projects
+	d.cmdMu.Unlock()
+	for _, p := range projects {
+		add(p.RootPath, p.Key)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RootPath < out[j].RootPath })
+	return out
+}
+
+// defaultBranch is the branch origin/HEAD names, or "" when the clone does not say.
+func defaultBranch(ctx context.Context, root string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
+}
+
+// Capabilities is this machine's snapshot: its adapters and what they launch, its checkouts,
+// and whether it takes dispatched work.
+func (d *Daemon) Capabilities(ctx context.Context) model.MachineCapabilities {
+	var adapters []runner.Capabilities
+	var providers []runner.ProviderOffering
+	seen := map[string]bool{}
+	for _, r := range d.allRunners() {
+		c := r.Capabilities(ctx)
+		adapters = append(adapters, c)
+		for _, p := range c.Providers {
+			if !seen[p.Provider] {
+				seen[p.Provider] = true
+				providers = append(providers, p)
+			}
+		}
+	}
+	repos := d.knownRepos()
+	for i := range repos {
+		repos[i].DefaultBranch = defaultBranch(ctx, repos[i].RootPath)
+	}
+	m := model.MachineCapabilities{Machine: d.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		MaxConcurrency: maxDispatchWorkers, DispatchEnabled: !d.NoDispatch}
+	m.Adapters, _ = json.Marshal(adapters)
+	if providers == nil {
+		providers = []runner.ProviderOffering{}
+	}
+	m.Providers, _ = json.Marshal(providers)
+	if repos == nil {
+		repos = []model.MachineRepo{}
+	}
+	m.Repos, _ = json.Marshal(repos)
+	return m
+}
+
+// ReportCapabilities sends the snapshot to the server. The reply lists the projects' roots; if
+// that reveals checkouts the snapshot missed, it sends the snapshot once more.
+func (d *Daemon) ReportCapabilities(ctx context.Context) (model.MachineCapabilities, error) {
+	var last model.MachineCapabilities
+	for try := 0; try < 2; try++ {
+		m := d.Capabilities(ctx)
+		var reply model.LinkCapabilitiesReply
+		if err := d.Client.call(ctx, "/v1/link/capabilities", 15*time.Second, m, &reply); err != nil {
+			return m, err
+		}
+		last = reply.Machine
+		d.cmdMu.Lock()
+		d.projects = reply.Projects
+		d.cmdMu.Unlock()
+		if len(d.knownRepos()) <= countRepos(m.Repos) {
+			break
+		}
+	}
+	return last, nil
+}
+
+func countRepos(raw json.RawMessage) int {
+	var r []model.MachineRepo
+	_ = json.Unmarshal(raw, &r)
+	return len(r)
+}
+
+// reportCapabilitiesLoop reports the snapshot when the stream connects (kick) and every
+// capabilitiesEvery while connected.
+func (d *Daemon) reportCapabilitiesLoop(ctx context.Context) {
+	t := time.NewTicker(capabilitiesEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.capsKick:
+		case <-t.C:
+			d.mu.Lock()
+			online := d.online
+			d.mu.Unlock()
+			if !online {
+				continue
+			}
+		}
+		if strings.TrimSpace(d.Client.Server) == "" {
+			continue
+		}
+		if _, err := d.ReportCapabilities(ctx); err != nil && ctx.Err() == nil {
+			d.Logf("capabilities: %v", err)
+		}
+	}
+}
+
+// kickCapabilities asks reportCapabilitiesLoop to report now.
+func (d *Daemon) kickCapabilities() {
+	select {
+	case d.capsKick <- struct{}{}:
+	default:
+	}
+}

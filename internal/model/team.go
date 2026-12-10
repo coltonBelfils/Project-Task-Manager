@@ -146,8 +146,11 @@ type TeamStatus struct {
 	Agents     []Agent     `json:"agents"`
 	Unnamed    []AgentTask `json:"claimed_without_agent,omitempty"`
 	Merge      []MergeTurn `json:"merge_turns"`
-	WakePaused bool        `json:"wake_paused"`
-	GitFlow    bool        `json:"git_flow"`
+	// Finished lists sessions that finished their work and left the team in the last day,
+	// newest first. Only the user can message them (the team page), which brings them back.
+	Finished   []Agent `json:"finished,omitempty"`
+	WakePaused bool    `json:"wake_paused"`
+	GitFlow    bool    `json:"git_flow"`
 }
 
 // Overlap names an agent whose files overlap a task's.

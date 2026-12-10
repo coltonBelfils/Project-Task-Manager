@@ -306,6 +306,35 @@ func (s *Store) JoinTeam(ctx context.Context, in model.JoinRequest) (model.Agent
 	return out, err
 }
 
+// finishedAgentsTx returns the project's sessions that left the team within agentHiddenAfter
+// and could come back (they have a session or thread), newest first, one per name, leaving out
+// names someone on the team holds now.
+func finishedAgentsTx(ctx context.Context, tx *Tx, projectID int64) ([]model.Agent, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+		WHERE a.owner_id = ? AND a.project_id = ? AND a.left_at IS NOT NULL AND a.left_at > ?
+		AND (a.session_key != '' OR a.thread != '')
+		AND NOT EXISTS (SELECT 1 FROM agents b WHERE b.owner_id = a.owner_id AND b.left_at IS NULL AND LOWER(b.name) = LOWER(a.name))
+		ORDER BY a.left_at DESC, a.id DESC`, tx.userID, projectID, time.Now().Add(-agentHiddenAfter).UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Agent
+	seen := map[string]bool{}
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		if k := strings.ToLower(a.Name); !seen[k] && len(out) < 30 {
+			seen[k] = true
+			a.Stale = false
+			out = append(out, a)
+		}
+	}
+	return out, rows.Err()
+}
+
 func liveAgentsTx(ctx context.Context, tx *Tx) ([]model.Agent, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
 		WHERE a.owner_id = ? AND a.left_at IS NULL ORDER BY a.id`, tx.userID)
@@ -717,6 +746,9 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 			return err
 		}
 		if out.Unnamed, err = unnamedInProgressLeavesTx(ctx, tx, p.ID); err != nil {
+			return err
+		}
+		if out.Finished, err = finishedAgentsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
 		if out.WakePaused, out.GitFlow, err = teamSettingsTx(ctx, tx, p.ID); err != nil {

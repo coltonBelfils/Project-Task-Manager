@@ -79,6 +79,11 @@ type App struct {
 	linksMu      sync.Mutex
 	links        map[linkAddr]*linkCount
 	linkMachines map[linkMachine]int
+	// cmdMu coordinates instant stream wakes and command result waiters.
+	cmdMu                 sync.Mutex
+	cmdWake               map[linkMachine][]chan struct{}
+	cmdWaiters            map[string]*linkCmdWaiter
+	linkCmdRedeliverAfter time.Duration
 	// builds caches the hashes of the published ptm-link programs.
 	buildsMu sync.Mutex
 	builds   map[string]cachedBuild
@@ -248,6 +253,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /v1/team/merge-start", a.guard(false, teamCall(a, teamMergeStart)))
 	mux.Handle("POST /v1/team/merge-done", a.guard(false, teamCall(a, teamMergeDone)))
 	mux.Handle("POST /v1/team/task-resolutions", a.guard(false, teamCall(a, teamTaskResolutions)))
+	mux.Handle("POST /v1/link/command-result", a.guard(false, a.serveLinkCommandResult))
 	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
 	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
 	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))

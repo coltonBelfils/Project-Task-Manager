@@ -52,6 +52,11 @@ type Daemon struct {
 	agents   []model.Agent // every agent of the user, from the server
 	edits    []localEdit
 	online   bool
+
+	cmdMu    sync.Mutex
+	cmdSem   chan struct{}
+	cmdCache map[string]cachedCommandResult
+	cmdOrder []string
 }
 
 // session is one agent on this machine.
@@ -244,6 +249,10 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				!slices.ContainsFunc(s.inbox, func(m model.TeamMessage) bool { return m.ID == l.Message.ID }) {
 				s.inbox = append(s.inbox, *l.Message)
 			}
+		}
+	case "command":
+		if l.Command != nil {
+			d.dispatchCommandLocked(ctx, *l.Command)
 		}
 	}
 }

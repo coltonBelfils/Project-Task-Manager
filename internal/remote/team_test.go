@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -47,6 +48,14 @@ func openStream(t *testing.T, base, tok, machine string) (<-chan model.StreamLin
 
 // nextMessage returns the next message line, or nil if none comes within d.
 func nextMessage(ch <-chan model.StreamLine, d time.Duration) *model.StreamLine {
+	return nextStreamType(ch, "message", d)
+}
+
+func nextCommand(ch <-chan model.StreamLine, d time.Duration) *model.StreamLine {
+	return nextStreamType(ch, "command", d)
+}
+
+func nextStreamType(ch <-chan model.StreamLine, typ string, d time.Duration) *model.StreamLine {
 	timeout := time.After(d)
 	for {
 		select {
@@ -54,7 +63,7 @@ func nextMessage(ch <-chan model.StreamLine, d time.Duration) *model.StreamLine 
 			if !ok {
 				return nil
 			}
-			if l.Type == "message" {
+			if l.Type == typ {
 				return &l
 			}
 		case <-timeout:
@@ -302,5 +311,165 @@ func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {
 	api(t, h, other, "POST", "/v1/team/task-resolutions", `{"tasks":["`+tk1.Key+`","`+tk2.Key+`"]}`, 200, &otherRes)
 	if len(otherRes.Tasks) != 0 {
 		t.Fatalf("other user saw tasks: %+v", otherRes.Tasks)
+	}
+}
+
+func TestTeamStreamLinkCommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app.linkCmdRedeliverAfter = 120 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- Serve(ctx, ln, app.Handler()) }()
+	defer stop()
+	base := "http://" + ln.Addr().String()
+	h := app.Handler()
+
+	var me, other model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	api(t, h, tokA, "POST", "/v1/users", `{"handle":"other"}`, 201, &other)
+	otherTok, err := store.NewAccounts(app.conn).CreateToken(ctx, model.User{ID: me.ID, IsAdmin: true}, "other", store.CreateTokenInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.ForUser(app.conn, me.ID)
+	stOther := store.ForUser(app.conn, other.ID)
+
+	// 1. Offline error when machine is not connected.
+	_, err = app.RunLinkCommand(ctx, me.ID, "pi", model.LinkCommand{
+		Kind:    model.LinkCmdGitStatus,
+		Payload: json.RawMessage(`{"dir":"/repo"}`),
+	})
+	var appErr *model.AppError
+	if !errors.As(err, &appErr) || appErr.Code != model.ErrCodeConflict {
+		t.Fatalf("expected CONFLICT when offline, got %v", err)
+	}
+
+	// Connect pi + mac for me, and pi for other user.
+	onPi, closePi := openStream(t, base, tokA, "pi")
+	onMac, _ := openStream(t, base, tokA, "mac")
+	theirs, _ := openStream(t, base, otherTok.Token, "pi")
+	deadline := time.Now().Add(3 * time.Second)
+	for (!app.machineLinked(me.ID, "pi") || !app.machineLinked(me.ID, "mac") || !app.machineLinked(other.ID, "pi")) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !app.machineLinked(me.ID, "pi") || !app.machineLinked(me.ID, "mac") || !app.machineLinked(other.ID, "pi") {
+		t.Fatal("streams did not register in time")
+	}
+
+	// 2. Round-trip to the right machine + cross-user isolation.
+	type cmdOut struct {
+		res model.LinkCommandResult
+		err error
+	}
+	done := make(chan cmdOut, 1)
+	go func() {
+		r, err := app.RunLinkCommand(ctx, me.ID, "pi", model.LinkCommand{
+			Kind:       model.LinkCmdGitStatus,
+			ProjectKey: "PTM",
+			TaskKey:    "PTM-272",
+			Payload:    json.RawMessage(`{"dir":"/repo"}`),
+		})
+		done <- cmdOut{r, err}
+	}()
+
+	cmdLine := nextCommand(onPi, 3*time.Second)
+	if cmdLine == nil || cmdLine.Command == nil || cmdLine.Command.Kind != model.LinkCmdGitStatus {
+		t.Fatalf("pi did not receive command: %+v", cmdLine)
+	}
+	if macLine := nextCommand(onMac, 120*time.Millisecond); macLine != nil {
+		t.Fatalf("mac unexpectedly received pi's command: %+v", macLine)
+	}
+	if theirLine := nextCommand(theirs, 120*time.Millisecond); theirLine != nil {
+		t.Fatalf("other user unexpectedly received me's command: %+v", theirLine)
+	}
+
+	// Other user cannot complete my command (gets 404).
+	api(t, h, otherTok.Token, "POST", "/v1/link/command-result",
+		`{"command_id":"`+cmdLine.Command.ID+`","ok":true,"result":{"branch":"main"}}`, 404, nil)
+
+	// My ptm-link posts the real result -> RunLinkCommand unblocks and SQLite stores succeeded.
+	api(t, h, tokA, "POST", "/v1/link/command-result",
+		`{"command_id":"`+cmdLine.Command.ID+`","ok":true,"result":{"branch":"ptm-272"},"duration_ms":42}`, 200, nil)
+	out := <-done
+	if out.err != nil || !out.res.OK || !strings.Contains(string(out.res.Result), "ptm-272") {
+		t.Fatalf("RunLinkCommand result = %+v err=%v", out.res, out.err)
+	}
+	stored, err := st.GetLinkCommand(ctx, cmdLine.Command.ID)
+	if err != nil || stored.Status != model.CommandSucceeded || stored.DurationMS != 42 {
+		t.Fatalf("stored command = %+v err=%v", stored, err)
+	}
+
+	// 3. Other user cannot dispatch to me's mac (only me has mac).
+	if _, err := app.RunLinkCommand(ctx, other.ID, "mac", model.LinkCommand{Kind: model.LinkCmdGitStatus}); !errors.As(err, &appErr) || appErr.Code != model.ErrCodeConflict {
+		t.Fatalf("expected CONFLICT for other user targeting me's mac, got %v", err)
+	}
+
+	// 4. Queued-before-connect SQLite EnqueueLinkCommand delivers on stream connect (cross-process path).
+	queued, err := stOther.EnqueueLinkCommand(ctx, model.LinkCommand{
+		Machine: "queued-box",
+		Kind:    model.LinkCmdGitCommit,
+		Payload: json.RawMessage(`{"message":"hello"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onQueued, _ := openStream(t, base, otherTok.Token, "queued-box")
+	if got := nextCommand(onQueued, 3*time.Second); got == nil || got.Command == nil || got.Command.ID != queued.ID {
+		t.Fatalf("pre-queued command did not arrive on stream connect: %+v", got)
+	}
+
+	// 5. Timeout marks the command timed_out in SQLite.
+	onTimeout, closeTimeout := openStream(t, base, tokA, "pi-timeout")
+	defer closeTimeout()
+	for !app.machineLinked(me.ID, "pi-timeout") && time.Now().Before(time.Now().Add(3*time.Second)) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	_, err = app.RunLinkCommand(ctx, me.ID, "pi-timeout", model.LinkCommand{
+		ID:         "cmd_timeout_test",
+		Kind:       model.LinkCmdGitMerge,
+		TimeoutSec: 1,
+		Payload:    json.RawMessage(`{}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+	_ = nextCommand(onTimeout, time.Second)
+	timedOutCmd, err := st.GetLinkCommand(ctx, "cmd_timeout_test")
+	if err != nil || timedOutCmd.Status != model.CommandTimedOut {
+		t.Fatalf("expected timed_out stored status, got %+v err=%v", timedOutCmd, err)
+	}
+
+	// 6. Stale dispatched command redelivers on reconnect after redeliverAfter.
+	redeliverDone := make(chan cmdOut, 1)
+	go func() {
+		r, err := app.RunLinkCommand(ctx, me.ID, "pi", model.LinkCommand{
+			ID:         "cmd_redeliver_test",
+			Kind:       model.LinkCmdGitStatus,
+			TimeoutSec: 5,
+			Payload:    json.RawMessage(`{"dir":"/repo"}`),
+		})
+		redeliverDone <- cmdOut{r, err}
+	}()
+	firstDelivery := nextCommand(onPi, 3*time.Second)
+	if firstDelivery == nil || firstDelivery.Command == nil || firstDelivery.Command.ID != "cmd_redeliver_test" {
+		t.Fatalf("missing initial delivery: %+v", firstDelivery)
+	}
+	closePi()
+	time.Sleep(160 * time.Millisecond) // past 120ms redeliverAfter
+	onPi, _ = openStream(t, base, tokA, "pi")
+	secondDelivery := nextCommand(onPi, 3*time.Second)
+	if secondDelivery == nil || secondDelivery.Command == nil || secondDelivery.Command.ID != "cmd_redeliver_test" {
+		t.Fatalf("missing redelivery after reconnect: %+v", secondDelivery)
+	}
+	api(t, h, tokA, "POST", "/v1/link/command-result",
+		`{"command_id":"cmd_redeliver_test","ok":true,"result":{"branch":"main"}}`, 200, nil)
+	rdOut := <-redeliverDone
+	if rdOut.err != nil || !rdOut.res.OK {
+		t.Fatalf("redelivered command failed: %+v err=%v", rdOut.res, rdOut.err)
 	}
 }

@@ -1,0 +1,421 @@
+package link
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	linkgit "ptm/internal/link/git"
+	linkverify "ptm/internal/link/verify"
+	"ptm/internal/model"
+)
+
+const (
+	maxLinkCommandWorkers   = 4
+	maxCachedCommandResults = 256
+	defaultCmdExecTimeout   = 60 * time.Second
+	defaultLongCmdTimeout   = 300 * time.Second
+	maxCmdExecTimeout       = 1800 * time.Second
+)
+
+type cachedCommandResult struct {
+	inFlight bool
+	result   model.LinkCommandResult
+}
+
+type commandError struct {
+	Code    string
+	Message string
+	Hint    string
+}
+
+func (e *commandError) Error() string { return e.Message }
+
+func newCmdError(code, msg, hint string) *commandError {
+	return &commandError{Code: code, Message: msg, Hint: hint}
+}
+
+// dispatchCommandLocked schedules cmd asynchronously in a bounded worker goroutine,
+// deduplicating duplicate deliveries of the same command ID. Caller holds d.mu.
+func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkCommand) {
+	id := strings.TrimSpace(cmd.ID)
+	if id == "" {
+		return
+	}
+	cmd.ID = id
+
+	d.cmdMu.Lock()
+	if d.cmdSem == nil {
+		d.cmdSem = make(chan struct{}, maxLinkCommandWorkers)
+	}
+	if d.cmdCache == nil {
+		d.cmdCache = make(map[string]cachedCommandResult)
+	}
+	if prev, ok := d.cmdCache[id]; ok {
+		if prev.inFlight {
+			d.cmdMu.Unlock()
+			return
+		}
+		cached := prev.result
+		d.cmdMu.Unlock()
+		go d.postCommandResult(ctx, cached)
+		return
+	}
+	d.cmdCache[id] = cachedCommandResult{inFlight: true}
+	d.cmdOrder = append(d.cmdOrder, id)
+	d.pruneCommandCacheLocked()
+	sem := d.cmdSem
+	d.cmdMu.Unlock()
+
+	go d.executeAndReportCommand(ctx, sem, cmd)
+}
+
+func (d *Daemon) pruneCommandCacheLocked() {
+	if len(d.cmdOrder) <= maxCachedCommandResults {
+		return
+	}
+	kept := d.cmdOrder[:0]
+	excess := len(d.cmdOrder) - maxCachedCommandResults
+	for _, oldID := range d.cmdOrder {
+		entry, ok := d.cmdCache[oldID]
+		if !ok {
+			continue
+		}
+		if excess > 0 && !entry.inFlight {
+			delete(d.cmdCache, oldID)
+			excess--
+			continue
+		}
+		kept = append(kept, oldID)
+	}
+	d.cmdOrder = kept
+}
+
+func (d *Daemon) finishCommandCache(id string, res model.LinkCommandResult) {
+	d.cmdMu.Lock()
+	if d.cmdCache == nil {
+		d.cmdCache = make(map[string]cachedCommandResult)
+	}
+	d.cmdCache[id] = cachedCommandResult{inFlight: false, result: res}
+	d.cmdMu.Unlock()
+}
+
+func (d *Daemon) executeAndReportCommand(ctx context.Context, sem chan struct{}, cmd model.LinkCommand) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		d.finishCommandCache(cmd.ID, model.LinkCommandResult{
+			CommandID: cmd.ID,
+			OK:        false,
+			Status:    model.CommandCancelled,
+			ErrorCode: "CANCELLED",
+			Error:     "daemon stopped before command started",
+		})
+		return
+	}
+
+	res := d.runCommand(ctx, cmd)
+	d.finishCommandCache(cmd.ID, res)
+	d.postCommandResult(ctx, res)
+}
+
+func (d *Daemon) postCommandResult(ctx context.Context, res model.LinkCommandResult) {
+	if strings.TrimSpace(d.Client.Server) == "" {
+		return
+	}
+	for try := range 3 {
+		postCtx := ctx
+		var cancel context.CancelFunc
+		if postCtx.Err() != nil {
+			postCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		}
+		err := d.Client.PostCommandResult(postCtx, res)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return
+		}
+		var app *model.AppError
+		if errors.As(err, &app) {
+			return
+		}
+		if try == 2 {
+			d.Logf("command result %s (%s): %v", res.CommandID, res.Status, err)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func commandTimeout(cmd model.LinkCommand) time.Duration {
+	if cmd.TimeoutSec > 0 {
+		t := time.Duration(cmd.TimeoutSec) * time.Second
+		if t > maxCmdExecTimeout {
+			return maxCmdExecTimeout
+		}
+		return t
+	}
+	switch cmd.Kind {
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun:
+		return defaultLongCmdTimeout
+	default:
+		return defaultCmdExecTimeout
+	}
+}
+
+func (d *Daemon) runCommand(ctx context.Context, cmd model.LinkCommand) model.LinkCommandResult {
+	cmdCtx, cancel := context.WithTimeout(ctx, commandTimeout(cmd))
+	defer cancel()
+
+	start := time.Now()
+	val, err := d.executeCommandKind(cmdCtx, cmd)
+	dur := time.Since(start).Milliseconds()
+	if err != nil {
+		return buildCommandErrorResult(cmd.ID, err, cmdCtx.Err(), dur)
+	}
+	raw, mErr := json.Marshal(val)
+	if mErr != nil {
+		return buildCommandErrorResult(cmd.ID, mErr, nil, dur)
+	}
+	return model.LinkCommandResult{
+		CommandID:  cmd.ID,
+		OK:         true,
+		Status:     model.CommandSucceeded,
+		Result:     raw,
+		DurationMs: dur,
+	}
+}
+
+func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	switch cmd.Kind {
+	case model.LinkCmdGitBranch:
+		var p model.GitBranchPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.branch payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		opts := linkgit.PrepareWorktreeOptions{
+			RepoDir:      p.RepoDir,
+			TaskKey:      p.TaskKey,
+			Branch:       p.Branch,
+			ParentBranch: p.ParentBranch,
+			Remote:       p.Remote,
+			Fetch:        p.Fetch,
+			WorktreeDir:  p.WorktreeDir,
+			BindExisting: p.BindExisting,
+		}
+		if opts.RepoDir == "" && p.Agent != "" {
+			opts.RepoDir = d.sessionCheckout(p.Agent)
+		}
+		if !opts.BindExisting && strings.TrimSpace(opts.Branch) == "" && opts.RepoDir != "" {
+			if info, err := d.gitEngine().InspectRepo(ctx, opts.RepoDir); err == nil && info.IsLinkedWorktree && !info.Detached && info.Branch != "" {
+				opts.BindExisting = true
+				if opts.WorktreeDir == "" {
+					opts.WorktreeDir = info.CheckoutRoot
+				}
+			}
+		}
+		return d.GitPrepareWorktree(ctx, p.Agent, opts)
+
+	case model.LinkCmdGitCommit:
+		var p model.GitCommitPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.commit payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		return d.GitCommit(ctx, p.Agent, linkgit.CommitOptions{
+			WorktreeDir: p.WorktreeDir,
+			Files:       p.Files,
+			Message:     p.Message,
+			TaskKey:     p.TaskKey,
+			TaskTitle:   p.TaskTitle,
+		})
+
+	case model.LinkCmdGitMerge:
+		var p model.GitMergePayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.merge payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		return d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
+			WorktreeDir:     p.WorktreeDir,
+			Branch:          p.Branch,
+			ParentBranch:    p.ParentBranch,
+			Remote:          p.Remote,
+			TaskKey:         p.TaskKey,
+			Agent:           p.Agent,
+			SkipVerify:      p.SkipVerify,
+			KeepWorktree:    p.KeepWorktree,
+			KeepBranch:      p.KeepBranch,
+			RemoveUnmanaged: p.RemoveUnmanaged,
+			MaxPushRetries:  p.MaxPushRetries,
+		})
+
+	case model.LinkCmdGitResume:
+		var p model.GitResumePayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.resume payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		return d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
+			WorktreeDir:     p.WorktreeDir,
+			Branch:          p.Branch,
+			ParentBranch:    p.ParentBranch,
+			Remote:          p.Remote,
+			TaskKey:         p.TaskKey,
+			Agent:           p.Agent,
+			Abort:           p.Abort,
+			SkipVerify:      p.SkipVerify,
+			KeepWorktree:    p.KeepWorktree,
+			KeepBranch:      p.KeepBranch,
+			RemoveUnmanaged: p.RemoveUnmanaged,
+			MaxPushRetries:  p.MaxPushRetries,
+		})
+
+	case model.LinkCmdGitStatus:
+		var p model.GitStatusPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.status payload: %v", err), "")
+		}
+		return d.GitStatus(ctx, p.Agent, p.Dir)
+
+	case model.LinkCmdGitTeardown:
+		var p model.GitTeardownPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.teardown payload: %v", err), "")
+		}
+		return d.GitTeardown(ctx, p.Agent, linkgit.TeardownOptions{
+			RepoDir:         p.RepoDir,
+			Branch:          p.Branch,
+			WorktreePath:    p.WorktreePath,
+			KeepBranch:      p.KeepBranch,
+			Force:           p.Force,
+			RemoveUnmanaged: p.RemoveUnmanaged,
+		})
+
+	case model.LinkCmdVerifyRun:
+		var p model.VerifyRunPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid verify.run payload: %v", err), "")
+		}
+		dir := strings.TrimSpace(p.Dir)
+		if dir == "" && p.Agent != "" {
+			dir = d.sessionCheckout(p.Agent)
+		}
+		if dir == "" {
+			return nil, newCmdError(model.ErrCodeValidation, "dir is required for verify.run", "")
+		}
+		taskKey := strings.TrimSpace(p.TaskKey)
+		if taskKey == "" {
+			taskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		commands, fileRefs, policy := p.Commands, p.FileRefs, p.Policy
+		if taskKey != "" && len(commands) == 0 && len(fileRefs) == 0 && policy == "" && strings.TrimSpace(d.Client.Server) != "" {
+			spec, err := d.Client.VerifySpec(ctx, taskKey)
+			if err != nil {
+				return nil, err
+			}
+			taskKey = spec.Key
+			commands, fileRefs, policy = spec.VerifyCmds, spec.FileRefs, string(spec.FileScopePolicy)
+		}
+		res := linkverify.Run(ctx, linkverify.Spec{
+			TaskKey:   taskKey,
+			Dir:       dir,
+			Commands:  commands,
+			FileRefs:  fileRefs,
+			Policy:    policy,
+			Base:      p.Base,
+			KeepGoing: p.KeepGoing,
+		}, linkverify.ShellExec, d.gitEngine())
+		if !p.NoReport && taskKey != "" && res.Ran() && strings.TrimSpace(d.Client.Server) != "" {
+			_, _ = d.Client.ReportVerify(ctx, taskKey, res.Passed)
+		}
+		return res, nil
+
+	default:
+		return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
+	}
+}
+
+func (d *Daemon) sessionCheckout(agent string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s := d.sessionByAgentLocked(agent); s != nil {
+		if s.root != "" {
+			return s.root
+		}
+		return s.repo
+	}
+	return ""
+}
+
+func payloadBytes(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return []byte("{}")
+	}
+	return trimmed
+}
+
+func buildCommandErrorResult(cmdID string, err error, ctxErr error, durMs int64) model.LinkCommandResult {
+	res := model.LinkCommandResult{
+		CommandID:  cmdID,
+		OK:         false,
+		Status:     model.CommandFailed,
+		ErrorCode:  "COMMAND_FAILED",
+		Error:      err.Error(),
+		DurationMs: durMs,
+	}
+
+	var ce *commandError
+	var ge *linkgit.Error
+	var ae *model.AppError
+	switch {
+	case errors.As(err, &ce):
+		res.ErrorCode = ce.Code
+		res.Error = ce.Message
+		res.Hint = ce.Hint
+	case errors.As(err, &ge):
+		res.ErrorCode = string(ge.Code)
+		res.Error = ge.Error()
+		res.Hint = ge.Hint
+		if len(ge.Findings) > 0 {
+			if raw, mErr := json.Marshal(struct {
+				Findings []linkgit.SecretFinding `json:"findings"`
+			}{Findings: ge.Findings}); mErr == nil {
+				res.Result = raw
+			}
+		}
+	case errors.As(err, &ae):
+		res.ErrorCode = ae.Code
+		res.Error = ae.Message
+		res.Hint = ae.Hint
+	}
+
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		res.Status = model.CommandTimedOut
+		res.ErrorCode = "TIMEOUT"
+	} else if errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled) {
+		res.Status = model.CommandCancelled
+		res.ErrorCode = "CANCELLED"
+	}
+	return res
+}

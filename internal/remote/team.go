@@ -199,6 +199,8 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	goos, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
 	// A ptm-link that does not say what it runs on predates self-update.
 	defer a.linkOpen(principal(ctx).ID, machine, addrs, goos == "")()
+	wakeCh, unregisterWake := a.registerLinkWake(principal(ctx).ID, machine)
+	defer unregisterWake()
 	stopping, _ := ctx.Value(stoppingKey{}).(<-chan struct{})
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
@@ -211,7 +213,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 		return rc.Flush()
 	}
 
-	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, sent: map[int64]int64{}, head: -1}
+	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, wakeCh: wakeCh, sent: map[int64]int64{}, head: -1}
 	if goos != "" {
 		s.build = "ptm-link-" + goos + "-" + arch
 	}
@@ -231,6 +233,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-stopping:
 			return
+		case <-wakeCh:
 		case <-tick.C:
 		}
 	}
@@ -242,6 +245,7 @@ type teamStream struct {
 	user    int64
 	machine string
 	send    func(model.StreamLine) error
+	wakeCh  chan struct{}
 
 	conn                  *sql.DB
 	head                  int64
@@ -293,6 +297,22 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		}
 	}
 	st := store.ForUser(a.conn, s.user)
+	if s.machine != "" {
+		cmds, err := st.ClaimLinkCommands(ctx, s.machine, a.redeliverAfter(), teamBatch)
+		if err != nil {
+			return nil, err
+		}
+		for i := range cmds {
+			c := cmds[i]
+			lines = append(lines, model.StreamLine{Type: "command", Command: &c})
+		}
+		if len(cmds) == teamBatch && s.wakeCh != nil {
+			select {
+			case s.wakeCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 	if now.Sub(s.swp) >= teamSweep {
 		s.swp = now
 		if err := st.SweepMergeTurns(ctx); err != nil {

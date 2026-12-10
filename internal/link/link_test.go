@@ -18,6 +18,7 @@ import (
 	"ptm/internal/db"
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/runner"
+	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
 	"ptm/internal/remote"
 	"ptm/internal/store"
@@ -56,6 +57,8 @@ func (f *fakeConnector) got() string {
 
 type world struct {
 	t      *testing.T
+	app    *remote.App
+	userID int64
 	st     *store.Store
 	d      *Daemon
 	t3     *fakeConnector
@@ -89,7 +92,7 @@ func newWorld(t *testing.T) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &world{t: t, st: st, t3: &fakeConnector{state: model.AgentIdle}, socket: filepath.Join(sock, "s", "l.sock"), repo: filepath.Join(dir, "repo")}
+	w := &world{t: t, app: app, userID: users.ID, st: st, t3: &fakeConnector{state: model.AgentIdle}, socket: filepath.Join(sock, "s", "l.sock"), repo: filepath.Join(dir, "repo")}
 	if err := os.MkdirAll(filepath.Join(w.repo, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1003,5 +1006,270 @@ func TestHooksDenyEditsOfCancelledDispatchRuns(t *testing.T) {
 	}
 	if stop := run("claude", "th-cancel", `{"hook_event_name":"Stop","session_id":"s1","cwd":"DIR"}`); len(stop) != 0 {
 		t.Fatalf("stop must let the turn end: %v", stop)
+	}
+}
+
+func TestRemoteLinkCommandGitLifecycle(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=Remote Cmd",
+			"GIT_AUTHOR_EMAIL=remcmd@example.com",
+			"GIT_COMMITTER_NAME=Remote Cmd",
+			"GIT_COMMITTER_EMAIL=remcmd@example.com",
+		)
+		var out, stderr bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("git %s: %v\nstderr: %s", strings.Join(args, " "), err, stderr.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	w := newWorld(t)
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	run(t.TempDir(), "init", "--bare", bareDir)
+	run(w.repo, "init", "-b", "main")
+	run(w.repo, "config", "user.name", "Remote Cmd")
+	run(w.repo, "config", "user.email", "remcmd@example.com")
+	if err := os.WriteFile(filepath.Join(w.repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(w.repo, "add", "README.md")
+	run(w.repo, "commit", "-m", "init")
+	run(w.repo, "remote", "add", "origin", bareDir)
+	run(w.repo, "push", "-u", "origin", "main")
+	run(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	run(w.repo, "fetch", "origin")
+
+	ctx := context.Background()
+	tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{
+		ProjectKey:      "TM",
+		Title:           "Remote command git flow",
+		FileRefs:        []string{"work.txt"},
+		VerifyCmds:      []string{"test -f work.txt"},
+		FileScopePolicy: model.FileScopeStrict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	if _, err := w.st.StartTask(ctx, "TM", tk.Key, false, model.OwnerAgent, a); err != nil {
+		t.Fatal(err)
+	}
+
+	mustCmd := func(kind string, payload any, out any) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{
+			Kind:       kind,
+			ProjectKey: "TM",
+			TaskKey:    tk.Key,
+			Payload:    raw,
+		})
+		if err != nil {
+			t.Fatalf("%s RunLinkCommand: %v", kind, err)
+		}
+		if !res.OK {
+			t.Fatalf("%s failed: code=%s err=%s hint=%s", kind, res.ErrorCode, res.Error, res.Hint)
+		}
+		if out != nil {
+			if err := json.Unmarshal(res.Result, out); err != nil {
+				t.Fatalf("%s decode %s: %v", kind, string(res.Result), err)
+			}
+		}
+	}
+
+	// 1. git.branch creates worktree & branch, and calling git.branch again inside the linked worktree adopts cleanly.
+	var wtRes linkgit.WorktreeResult
+	mustCmd(model.LinkCmdGitBranch, model.GitBranchPayload{Agent: a, TaskKey: tk.Key, Fetch: true}, &wtRes)
+	if wtRes.Branch != strings.ToLower(tk.Key) || wtRes.ParentBranch != "main" {
+		t.Fatalf("unexpected git.branch result: %+v", wtRes)
+	}
+	var wtReused linkgit.WorktreeResult
+	mustCmd(model.LinkCmdGitBranch, model.GitBranchPayload{Agent: a, TaskKey: tk.Key}, &wtReused)
+	if wtReused.WorktreePath != wtRes.WorktreePath || !wtReused.ReusedWorktree {
+		t.Fatalf("expected existing linked worktree reused cleanly, got %+v", wtReused)
+	}
+
+	// 2. Edit file -> git.commit -> git.status -> verify.run -> git.merge.
+	if err := os.WriteFile(filepath.Join(wtRes.WorktreePath, "work.txt"), []byte("remote change\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stBefore linkgit.TreeStatus
+	mustCmd(model.LinkCmdGitStatus, model.GitStatusPayload{Agent: a}, &stBefore)
+	if !stBefore.Dirty {
+		t.Fatalf("expected dirty status before commit: %+v", stBefore)
+	}
+	var commitRes linkgit.CommitResult
+	mustCmd(model.LinkCmdGitCommit, model.GitCommitPayload{
+		Agent:     a,
+		Files:     []string{"work.txt"},
+		TaskKey:   tk.Key,
+		TaskTitle: tk.Title,
+	}, &commitRes)
+	if !slices.Equal(commitRes.Files, []string{"work.txt"}) {
+		t.Fatalf("unexpected commit files: %+v", commitRes)
+	}
+
+	var vRes linkverify.Result
+	mustCmd(model.LinkCmdVerifyRun, model.VerifyRunPayload{
+		Agent:    a,
+		TaskKey:  tk.Key,
+		NoReport: true,
+	}, &vRes)
+	if !vRes.Passed || vRes.Status != linkverify.StatusPassed {
+		t.Fatalf("unexpected verify.run result: %+v", vRes)
+	}
+
+	var mRes linkgit.MergeResult
+	mustCmd(model.LinkCmdGitMerge, model.GitMergePayload{Agent: a, TaskKey: tk.Key}, &mRes)
+	if mRes.Status != linkgit.MergeStatusMerged || !mRes.Pushed || mRes.Teardown == nil || !mRes.Teardown.WorktreeRemoved {
+		t.Fatalf("unexpected git.merge result: %+v", mRes)
+	}
+	if got := run(bareDir, "rev-parse", "refs/heads/main"); got != mRes.CommitSHA {
+		t.Fatalf("remote main = %s, want %s", got, mRes.CommitSHA)
+	}
+
+	// 3. Conflict pause via git.merge -> resolve -> git.resume over the command channel.
+	confTk, err := w.st.CreateTask(ctx, store.CreateTaskInput{
+		ProjectKey: "TM",
+		Title:      "Remote conflict",
+		FileRefs:   []string{"README.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.st.CompleteTask(ctx, "TM", tk.Key, "Finished remote flow", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.st.StartTask(ctx, "TM", confTk.Key, false, model.OwnerAgent, a); err != nil {
+		t.Fatal(err)
+	}
+	var wt2 linkgit.WorktreeResult
+	mustCmd(model.LinkCmdGitBranch, model.GitBranchPayload{Agent: a, TaskKey: confTk.Key, Fetch: true}, &wt2)
+	if err := os.WriteFile(filepath.Join(wt2.WorktreePath, "README.md"), []byte("branch README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustCmd(model.LinkCmdGitCommit, model.GitCommitPayload{
+		Agent:     a,
+		Files:     []string{"README.md"},
+		TaskKey:   confTk.Key,
+		TaskTitle: confTk.Title,
+	}, nil)
+
+	peer := filepath.Join(t.TempDir(), "peer")
+	run(t.TempDir(), "clone", bareDir, peer)
+	run(peer, "config", "user.name", "Peer")
+	run(peer, "config", "user.email", "peer@example.com")
+	if err := os.WriteFile(filepath.Join(peer, "README.md"), []byte("peer README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(peer, "add", "README.md")
+	run(peer, "commit", "-m", tk.Key+": peer readme")
+	run(peer, "push", "origin", "main")
+
+	var cRes linkgit.MergeResult
+	mustCmd(model.LinkCmdGitMerge, model.GitMergePayload{Agent: a, TaskKey: confTk.Key}, &cRes)
+	if cRes.Status != linkgit.MergeStatusConflict || cRes.Conflict == nil {
+		t.Fatalf("expected conflict result, got %+v", cRes)
+	}
+	if err := os.WriteFile(filepath.Join(wt2.WorktreePath, "README.md"), []byte("resolved README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rRes linkgit.MergeResult
+	mustCmd(model.LinkCmdGitResume, model.GitResumePayload{Agent: a, TaskKey: confTk.Key}, &rRes)
+	if rRes.Status != linkgit.MergeStatusMerged || !rRes.Pushed {
+		t.Fatalf("expected merged after git.resume, got %+v", rRes)
+	}
+
+	// 4. Duplicate command ID is idempotent (does not fail or re-execute).
+	dupPayload, _ := json.Marshal(model.VerifyRunPayload{
+		Dir:      w.repo,
+		Commands: []string{"echo ok >> " + filepath.Join(t.TempDir(), "count.txt")},
+		NoReport: true,
+	})
+	dupID := "cmd_idempotent_test_1"
+	first, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{
+		ID:      dupID,
+		Kind:    model.LinkCmdVerifyRun,
+		Payload: dupPayload,
+	})
+	if err != nil || !first.OK {
+		t.Fatalf("first dup command: res=%+v err=%v", first, err)
+	}
+	// Simulate redelivery of the exact same command.ID directly through handleLine.
+	countFile := filepath.Join(t.TempDir(), "calls.txt")
+	p2, _ := json.Marshal(model.VerifyRunPayload{
+		Dir:      w.repo,
+		Commands: []string{"echo hit >> " + countFile},
+		NoReport: true,
+	})
+	id2 := "cmd_idempotent_test_2"
+	resA, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{
+		ID:      id2,
+		Kind:    model.LinkCmdVerifyRun,
+		Payload: p2,
+	})
+	if err != nil || !resA.OK {
+		t.Fatalf("id2 command: res=%+v err=%v", resA, err)
+	}
+	w.d.handleLine(ctx, model.StreamLine{
+		Type: "command",
+		Command: &model.LinkCommand{
+			ID:      id2,
+			Kind:    model.LinkCmdVerifyRun,
+			Payload: p2,
+		},
+	})
+	time.Sleep(150 * time.Millisecond)
+	b, _ := os.ReadFile(countFile)
+	if got := strings.Count(string(b), "hit"); got != 1 {
+		t.Fatalf("expected idempotent execution count=1, got %d (%q)", got, string(b))
+	}
+
+	// 5. Slow command does not block stream delivery of concurrent commands or messages.
+	slowPayload, _ := json.Marshal(model.VerifyRunPayload{
+		Dir:      w.repo,
+		Commands: []string{"sleep 0.4"},
+		NoReport: true,
+	})
+	slowDone := make(chan model.LinkCommandResult, 1)
+	go func() {
+		r, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{
+			Kind:    model.LinkCmdVerifyRun,
+			Payload: slowPayload,
+		})
+		if err != nil {
+			t.Errorf("slow verify.run err: %v", err)
+		}
+		slowDone <- r
+	}()
+	fastPayload, _ := json.Marshal(model.GitStatusPayload{Dir: w.repo})
+	fastRes, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{
+		Kind:    model.LinkCmdGitStatus,
+		Payload: fastPayload,
+	})
+	if err != nil || !fastRes.OK {
+		t.Fatalf("concurrent fast git.status during slow verify: res=%+v err=%v", fastRes, err)
+	}
+	if sr := <-slowDone; !sr.OK {
+		t.Fatalf("slow command failed: %+v", sr)
 	}
 }

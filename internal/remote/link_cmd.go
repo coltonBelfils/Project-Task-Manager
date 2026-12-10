@@ -1,0 +1,270 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+const (
+	defaultLinkCmdRedeliverAfter = 30 * time.Second
+	defaultLinkCmdTimeoutSec     = 60
+	defaultLongLinkCmdTimeoutSec = 300
+	maxLinkCmdTimeoutSec         = 1800
+	linkCmdFallbackPollInterval  = 150 * time.Millisecond
+)
+
+type linkCmdWaiter struct {
+	userID int64
+	ch     chan model.LinkCommandResult
+}
+
+func (a *App) redeliverAfter() time.Duration {
+	if a != nil && a.linkCmdRedeliverAfter > 0 {
+		return a.linkCmdRedeliverAfter
+	}
+	return defaultLinkCmdRedeliverAfter
+}
+
+func (a *App) registerLinkWake(userID int64, machine string) (chan struct{}, func()) {
+	mk := linkMachine{user: userID, machine: strings.TrimSpace(machine)}
+	ch := make(chan struct{}, 1)
+	a.cmdMu.Lock()
+	if a.cmdWake == nil {
+		a.cmdWake = map[linkMachine][]chan struct{}{}
+	}
+	a.cmdWake[mk] = append(a.cmdWake[mk], ch)
+	a.cmdMu.Unlock()
+	return ch, func() {
+		a.cmdMu.Lock()
+		defer a.cmdMu.Unlock()
+		list := a.cmdWake[mk]
+		idx := slices.Index(list, ch)
+		if idx >= 0 {
+			list = slices.Delete(list, idx, idx+1)
+		}
+		if len(list) == 0 {
+			delete(a.cmdWake, mk)
+		} else {
+			a.cmdWake[mk] = list
+		}
+	}
+}
+
+func (a *App) wakeLinkStreams(userID int64, machine string) {
+	mk := linkMachine{user: userID, machine: strings.TrimSpace(machine)}
+	a.cmdMu.Lock()
+	list := slices.Clone(a.cmdWake[mk])
+	a.cmdMu.Unlock()
+	for _, ch := range list {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *App) registerCmdWaiter(cmdID string, userID int64) *linkCmdWaiter {
+	w := &linkCmdWaiter{userID: userID, ch: make(chan model.LinkCommandResult, 1)}
+	a.cmdMu.Lock()
+	if a.cmdWaiters == nil {
+		a.cmdWaiters = map[string]*linkCmdWaiter{}
+	}
+	a.cmdWaiters[cmdID] = w
+	a.cmdMu.Unlock()
+	return w
+}
+
+func (a *App) unregisterCmdWaiter(cmdID string, w *linkCmdWaiter) {
+	a.cmdMu.Lock()
+	if a.cmdWaiters[cmdID] == w {
+		delete(a.cmdWaiters, cmdID)
+	}
+	a.cmdMu.Unlock()
+}
+
+func (a *App) notifyCmdWaiter(userID int64, res model.LinkCommandResult) {
+	a.cmdMu.Lock()
+	w := a.cmdWaiters[res.CommandID]
+	a.cmdMu.Unlock()
+	if w == nil || w.userID != userID {
+		return
+	}
+	select {
+	case w.ch <- res:
+	default:
+	}
+}
+
+func defaultLinkCommandTimeoutSec(kind string) int {
+	switch kind {
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun:
+		return defaultLongLinkCmdTimeoutSec
+	default:
+		return defaultLinkCmdTimeoutSec
+	}
+}
+
+// RunLinkCommand enqueues a command for userID's machine in SQLite, wakes the stream,
+// and waits for ptm-link's result or timeout.
+func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+	machine = strings.TrimSpace(machine)
+	cmd.Kind = strings.TrimSpace(cmd.Kind)
+	if machine == "" || cmd.Kind == "" {
+		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeValidation, "machine and command kind are required", "")
+	}
+	if !a.machineLinked(userID, machine) {
+		return model.LinkCommandResult{}, model.NewAppError(
+			model.ErrCodeConflict,
+			fmt.Sprintf("ptm-link is not connected on %s", machine),
+			`Check "ptm-link status" on that machine, or fall back to manual git steps (ptm_team {action: "merge_start"}).`,
+		)
+	}
+
+	if cmd.TimeoutSec <= 0 {
+		cmd.TimeoutSec = defaultLinkCommandTimeoutSec(cmd.Kind)
+	}
+	if cmd.TimeoutSec > maxLinkCmdTimeoutSec {
+		cmd.TimeoutSec = maxLinkCmdTimeoutSec
+	}
+	cmd.Machine = machine
+	if len(bytes.TrimSpace(cmd.Payload)) == 0 {
+		cmd.Payload = json.RawMessage("{}")
+	}
+
+	a.mu.RLock()
+	conn := a.conn
+	if conn == nil {
+		a.mu.RUnlock()
+		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
+	}
+	enqueued, err := store.ForUser(conn, userID).EnqueueLinkCommand(ctx, cmd)
+	a.mu.RUnlock()
+	if err != nil {
+		return model.LinkCommandResult{}, err
+	}
+
+	waiter := a.registerCmdWaiter(enqueued.ID, userID)
+	defer a.unregisterCmdWaiter(enqueued.ID, waiter)
+	a.wakeLinkStreams(userID, machine)
+
+	timeout := time.Duration(enqueued.TimeoutSec) * time.Second
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	poll := time.NewTicker(linkCmdFallbackPollInterval)
+	defer poll.Stop()
+
+	for {
+		select {
+		case res := <-waiter.ch:
+			return res, nil
+		case <-poll.C:
+			a.mu.RLock()
+			curConn := a.conn
+			var stored model.LinkCommand
+			var getErr error
+			if curConn != nil {
+				stored, getErr = store.ForUser(curConn, userID).GetLinkCommand(ctx, enqueued.ID)
+			}
+			a.mu.RUnlock()
+			if curConn != nil && getErr == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
+				return resultFromStoredCommand(stored), nil
+			}
+		case <-timer.C:
+			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandTimedOut, nil,
+				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
+				int64(timeout/time.Millisecond))
+			return model.LinkCommandResult{}, model.NewAppError(
+				model.ErrCodeGeneral,
+				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
+				`Check "ptm-link status" and local git/verify state on that machine.`,
+			)
+		case <-ctx.Done():
+			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandCancelled, nil, "caller cancelled", 0)
+			return model.LinkCommandResult{}, ctx.Err()
+		}
+	}
+}
+
+func (a *App) completeCommandBestEffort(userID int64, cmdID, status string, result json.RawMessage, errText string, durationMs int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a.mu.RLock()
+	conn := a.conn
+	if conn != nil {
+		_, _ = store.ForUser(conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
+	}
+	a.mu.RUnlock()
+}
+
+func resultFromStoredCommand(c model.LinkCommand) model.LinkCommandResult {
+	res := model.LinkCommandResult{
+		CommandID:  c.ID,
+		OK:         c.Status == model.CommandSucceeded,
+		Status:     c.Status,
+		Result:     c.Result,
+		Error:      c.Error,
+		DurationMs: c.DurationMS,
+	}
+	if !res.OK && len(bytes.TrimSpace(c.Result)) > 0 {
+		var meta struct {
+			ErrorCode string `json:"error_code"`
+			Hint      string `json:"hint"`
+		}
+		if json.Unmarshal(c.Result, &meta) == nil {
+			res.ErrorCode = meta.ErrorCode
+			res.Hint = meta.Hint
+		}
+	}
+	return res
+}
+
+// serveLinkCommandResult records a finished LinkCommand result from ptm-link (POST /v1/link/command-result).
+func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
+	var in model.LinkCommandResult
+	if err := decodeBody(w, r, &in); err != nil {
+		a.writeErr(w, err)
+		return
+	}
+	in.CommandID = strings.TrimSpace(in.CommandID)
+	if in.CommandID == "" {
+		a.writeErr(w, model.NewAppError(model.ErrCodeValidation, "command_id is required", ""))
+		return
+	}
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		if in.OK {
+			status = model.CommandSucceeded
+		} else {
+			status = model.CommandFailed
+		}
+	}
+	in.Status = status
+
+	storedResult := in.Result
+	if !in.OK && len(bytes.TrimSpace(storedResult)) == 0 && (in.ErrorCode != "" || in.Hint != "") {
+		if b, err := json.Marshal(struct {
+			ErrorCode string `json:"error_code,omitempty"`
+			Hint      string `json:"hint,omitempty"`
+		}{ErrorCode: in.ErrorCode, Hint: in.Hint}); err == nil {
+			storedResult = b
+		}
+	}
+
+	user := principal(r.Context())
+	st := store.ForUser(a.conn, user.ID)
+	if _, err := st.CompleteLinkCommand(r.Context(), in.CommandID, status, storedResult, in.Error, in.DurationMs); err != nil {
+		a.writeErr(w, err)
+		return
+	}
+	a.notifyCmdWaiter(user.ID, in)
+	writeData(w, http.StatusOK, map[string]any{"ok": true})
+}

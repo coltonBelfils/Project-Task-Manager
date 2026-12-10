@@ -147,3 +147,9 @@ func (c Client) TaskResolutions(ctx context.Context, tasks []string) (model.Task
 	err := c.call(ctx, "/v1/team/task-resolutions", 15*time.Second, model.TaskResolutionsRequest{Tasks: tasks}, &r)
 	return r, err
 }
+
+// PostCommandResult reports the outcome of a LinkCommand back to the ptm server.
+func (c Client) PostCommandResult(ctx context.Context, res model.LinkCommandResult) error {
+	var ok map[string]any
+	return c.call(ctx, "/v1/link/command-result", 15*time.Second, res, &ok)
+}

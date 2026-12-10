@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"strings"
@@ -190,11 +191,12 @@ type WakeReply struct {
 
 // StreamLine is one line of the team stream.
 type StreamLine struct {
-	Type    string       `json:"type"` // agents, message, ping or update
+	Type    string       `json:"type"` // agents, message, ping, update, command
 	Update  *LinkBuild   `json:"update,omitempty"`
 	Agents  []Agent      `json:"agents,omitempty"`
 	Agent   string       `json:"agent,omitempty"`
 	Message *TeamMessage `json:"message,omitempty"`
+	Command *LinkCommand `json:"command,omitempty"`
 }
 
 // LinkBuild is the ptm-link program the server hands out for one OS and architecture.
@@ -265,4 +267,111 @@ type TaskResolution struct {
 // TaskResolutionsReply returns the looked-up task resolutions.
 type TaskResolutionsReply struct {
 	Tasks []TaskResolution `json:"tasks"`
+}
+
+// LinkCommandResult is posted by ptm-link to POST /v1/link/command-result.
+type LinkCommandResult struct {
+	CommandID  string          `json:"command_id"`
+	OK         bool            `json:"ok"`
+	Status     string          `json:"status,omitempty"` // succeeded, failed, timed_out, cancelled
+	Result     json.RawMessage `json:"result,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	ErrorCode  string          `json:"error_code,omitempty"`
+	Hint       string          `json:"hint,omitempty"`
+	DurationMs int64           `json:"duration_ms,omitempty"`
+}
+
+// LinkCommand kinds handled over the Pi-to-ptm-link command channel.
+const (
+	LinkCmdGitBranch   = "git.branch"
+	LinkCmdGitCommit   = "git.commit"
+	LinkCmdGitMerge    = "git.merge"
+	LinkCmdGitResume   = "git.resume"
+	LinkCmdGitStatus   = "git.status"
+	LinkCmdGitTeardown = "git.teardown"
+	LinkCmdVerifyRun   = "verify.run"
+)
+
+// GitBranchPayload configures git.branch on ptm-link.
+type GitBranchPayload struct {
+	Agent        string `json:"agent,omitempty"`
+	RepoDir      string `json:"repo_dir,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+	Remote       string `json:"remote,omitempty"`
+	WorktreeDir  string `json:"worktree_dir,omitempty"`
+	Fetch        bool   `json:"fetch,omitempty"`
+	BindExisting bool   `json:"bind_existing,omitempty"`
+}
+
+// GitCommitPayload configures git.commit on ptm-link.
+type GitCommitPayload struct {
+	Agent       string   `json:"agent,omitempty"`
+	WorktreeDir string   `json:"worktree_dir,omitempty"`
+	Message     string   `json:"message,omitempty"`
+	TaskKey     string   `json:"task_key,omitempty"`
+	TaskTitle   string   `json:"task_title,omitempty"`
+	Files       []string `json:"files,omitempty"`
+}
+
+// GitMergePayload configures git.merge on ptm-link.
+type GitMergePayload struct {
+	Agent           string `json:"agent,omitempty"`
+	WorktreeDir     string `json:"worktree_dir,omitempty"`
+	Branch          string `json:"branch,omitempty"`
+	ParentBranch    string `json:"parent_branch,omitempty"`
+	Remote          string `json:"remote,omitempty"`
+	TaskKey         string `json:"task_key,omitempty"`
+	SkipVerify      bool   `json:"skip_verify,omitempty"`
+	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
+	KeepBranch      bool   `json:"keep_branch,omitempty"`
+	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
+	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+}
+
+// GitResumePayload configures git.resume on ptm-link.
+type GitResumePayload struct {
+	Agent           string `json:"agent,omitempty"`
+	WorktreeDir     string `json:"worktree_dir,omitempty"`
+	Branch          string `json:"branch,omitempty"`
+	ParentBranch    string `json:"parent_branch,omitempty"`
+	Remote          string `json:"remote,omitempty"`
+	TaskKey         string `json:"task_key,omitempty"`
+	Abort           bool   `json:"abort,omitempty"`
+	SkipVerify      bool   `json:"skip_verify,omitempty"`
+	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
+	KeepBranch      bool   `json:"keep_branch,omitempty"`
+	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
+	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+}
+
+// GitStatusPayload configures git.status on ptm-link.
+type GitStatusPayload struct {
+	Agent string `json:"agent,omitempty"`
+	Dir   string `json:"dir,omitempty"`
+}
+
+// GitTeardownPayload configures git.teardown on ptm-link.
+type GitTeardownPayload struct {
+	Agent           string `json:"agent,omitempty"`
+	RepoDir         string `json:"repo_dir,omitempty"`
+	Branch          string `json:"branch,omitempty"`
+	WorktreePath    string `json:"worktree_path,omitempty"`
+	KeepBranch      bool   `json:"keep_branch,omitempty"`
+	Force           bool   `json:"force,omitempty"`
+	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
+}
+
+// VerifyRunPayload configures verify.run on ptm-link.
+type VerifyRunPayload struct {
+	Agent     string   `json:"agent,omitempty"`
+	TaskKey   string   `json:"task_key,omitempty"`
+	Dir       string   `json:"dir,omitempty"`
+	Base      string   `json:"base,omitempty"`
+	Commands  []string `json:"commands,omitempty"`
+	FileRefs  []string `json:"file_refs,omitempty"`
+	Policy    string   `json:"policy,omitempty"`
+	KeepGoing bool     `json:"keep_going,omitempty"`
+	NoReport  bool     `json:"no_report,omitempty"`
 }

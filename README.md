@@ -138,6 +138,8 @@ The server hands out the programs in `link/` next to its database. `make publish
 | Antigravity | yes | in T3 Code, or by resuming a closed `agy` conversation | yes |
 | Codex | yes (untested) | in T3 Code (untested) | yes (untested) |
 
+An agent is on the team only while it has work: a claimed task, files it claimed, a merge turn, a dispatch run, an unanswered `needs_reply` question, or an unread message from the user. When its turn ends holding none of these it leaves, and its name is freed; its next prompt brings it back, as the same agent if the name is still free. Agents cannot message an agent that left. The team page lists sessions that finished in the last day under **Finished sessions**, and a message from the user there brings one back and wakes it. An agent without hooks that holds nothing leaves after 2 hours without a ptm call. When a T3 Code thread is archived or deleted, `ptm-link` ends its agent and puts its tasks back to `todo` with a comment.
+
 An edit is blocked when another agent has claimed the file, or has edited it in the same checkout. In separate worktrees the agent only gets a warning. Edits made by shell commands are not checked. If `ptm-link` or the server is down, agents carry on without it.
 
 #### Verifying a task without an LLM

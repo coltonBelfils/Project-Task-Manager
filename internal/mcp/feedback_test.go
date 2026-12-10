@@ -438,3 +438,20 @@ func TestServeExitsWhenContextCancelledOnIdleStdin(t *testing.T) {
 		t.Fatal("Serve did not return after context cancellation while stdin was idle")
 	}
 }
+
+// TestDoneSkipsFileCheckForAgentOnAnotherMachine: feedback #17. When the calling agent's
+// checkout is on another machine, the server's own copy of root_path is not that checkout,
+// so ptm_done must not report files as missing from it.
+func TestDoneSkipsFileCheckForAgentOnAnotherMachine(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	if _, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{Project: "FB", Name: "red", Machine: "MacBookPro", Worktree: "/Users/someone/Developer/Lowlight"}); err != nil {
+		t.Fatal(err)
+	}
+	task := addTask(t, srv, map[string]any{"title": "std/flag", "file_refs": []string{"std/flag/flag.ll", "SPECIFICATION.md"}})
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": task.Key, "agent": "red"}, nil)
+	var done writeReply
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "ok", "agent": "red"}, &done)
+	if len(done.Warnings) != 0 {
+		t.Fatalf("agent's checkout is not on this host; expected no missing-file warning, got %+v", done.Warnings)
+	}
+}

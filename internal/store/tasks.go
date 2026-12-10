@@ -1558,8 +1558,13 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			}
 			if name := AgentFrom(ctx); name != "" {
 				var wt string
-				if err := tx.QueryRowContext(ctx, `SELECT worktree FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?) AND left_at IS NULL`, tx.userID, name).Scan(&wt); err == nil && isLocalDir(wt) {
-					root = wt
+				if err := tx.QueryRowContext(ctx, `SELECT worktree FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?) AND left_at IS NULL`, tx.userID, name).Scan(&wt); err == nil && strings.TrimSpace(wt) != "" {
+					// The agent's checkout is the only folder that can answer. If this host cannot
+					// see it, root_path here is some other copy: skip the check (feedback #17).
+					root = ""
+					if isLocalDir(wt) {
+						root = wt
+					}
 				}
 			}
 			res.MissingFileRefs = missingFileRefs(root, t.FileRefs)

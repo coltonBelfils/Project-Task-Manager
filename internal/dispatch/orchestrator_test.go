@@ -151,7 +151,7 @@ func newEnv(t *testing.T, machines ...string) *env {
 		}
 	}
 	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, offline: map[string]bool{}},
-		now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+		now: time.Now().UTC()}
 	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
 		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}
 	return e

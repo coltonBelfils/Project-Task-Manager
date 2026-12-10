@@ -131,13 +131,14 @@ func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failur
 	if err != nil {
 		return run, err
 	}
-	switch run.Move {
+	stage := o.stage(ctx, run)
+	switch stage {
 	case model.MovePlanRetry, model.MoveJump, model.MoveLateral:
 		return o.move(ctx, run, t, f, settings)
 	}
 	switch Triage(f) {
 	case TriageFlaky:
-		if run.Move != model.MoveTriageRetry {
+		if stage != model.MoveTriageRetry {
 			return o.retry(ctx, run, t, model.MoveTriageRetry, false, "")
 		}
 	case TriageUnclear:
@@ -148,6 +149,19 @@ func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failur
 		return o.giveUp(ctx, run, f, o.history(ctx, t))
 	}
 	return o.consult(ctx, run, t, settings, f)
+}
+
+// stage is the escalation step a run belongs to: a failover or resumed run continues the
+// step of the run it took over from.
+func (o *Orchestrator) stage(ctx context.Context, run model.DispatchRun) string {
+	for i := 0; i < 20 && (run.Move == model.MoveFailover || run.Move == model.MoveResume) && run.FailoverFromRunID != nil; i++ {
+		prev, err := o.Store.Run(ctx, *run.FailoverFromRunID)
+		if err != nil {
+			break
+		}
+		run = prev
+	}
+	return run.Move
 }
 
 // finishFailed ends a failed worker run that escalation continues past.

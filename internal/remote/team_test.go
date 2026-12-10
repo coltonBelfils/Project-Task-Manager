@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"ptm/internal/db"
 	"ptm/internal/model"
@@ -215,4 +217,90 @@ func TestTeamVerifySpecAndReport(t *testing.T) {
 		t.Fatal("other user read the spec")
 	}
 	api(t, h, other, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":false}`, 404, nil)
+}
+
+func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	h := app.Handler()
+	var me model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	ctx := context.Background()
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "MG", Name: "Merge"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var a1, a2 model.Agent
+	api(t, h, tokA, "POST", "/v1/team/join", `{"project":"MG","session_key":"s1","machine":"mac"}`, 200, &a1)
+	api(t, h, tokA, "POST", "/v1/team/join", `{"project":"MG","session_key":"s2","machine":"mac"}`, 200, &a2)
+
+	// Empty agent validation.
+	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"branch":"release/v1"}`, 400, nil)
+	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a1.Name+`"}`, 400, nil)
+	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a1.Name+`","commit":"abc","gave_up":true}`, 400, nil)
+
+	// Non-main branch merge queue: a1 gets turn, a2 queues behind a1.
+	var r1, r2 model.MergeStartReply
+	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"agent":"`+a1.Name+`","branch":"release/v1"}`, 200, &r1)
+	if !r1.YourTurn || r1.Branch != "release/v1" || len(r1.Ahead) != 0 {
+		t.Fatalf("first merge-start = %+v", r1)
+	}
+	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"agent":"`+a2.Name+`","branch":"release/v1"}`, 200, &r2)
+	if r2.YourTurn || r2.Branch != "release/v1" || len(r2.Ahead) != 1 || r2.Ahead[0] != a1.Name {
+		t.Fatalf("second merge-start = %+v", r2)
+	}
+
+	// Default branch normalizes to main.
+	var def model.MergeStartReply
+	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"agent":"`+a2.Name+`"}`, 200, &def)
+	if !def.YourTurn || def.Branch != "main" {
+		t.Fatalf("default merge-start = %+v", def)
+	}
+	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a2.Name+`","gave_up":true}`, 200, nil)
+
+	// Completing a1's turn on release/v1 passes turn to a2.
+	tk1, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "MG", Title: "Land feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a1.Name+`","branch":"release/v1","commit":"deadbeef","task":"`+tk1.Key+`","files":["a.go"]}`, 200, nil)
+	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"agent":"`+a2.Name+`","branch":"release/v1"}`, 200, &r2)
+	if !r2.YourTurn {
+		t.Fatalf("expected a2 turn after a1 merge-done: %+v", r2)
+	}
+	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a2.Name+`","branch":"release/v1","gave_up":true}`, 200, nil)
+
+	// Task resolutions: deduplicates, ignores unknown keys, and truncates long resolutions to 600 runes.
+	longRes := strings.Repeat("é", 700)
+	if _, err := st.CompleteTask(ctx, "MG", tk1.Key, longRes, false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	tk2, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "MG", Title: "Second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CompleteTask(ctx, "MG", tk2.Key, "Fixed cache race", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	var resReply model.TaskResolutionsReply
+	api(t, h, tokA, "POST", "/v1/team/task-resolutions", `{"tasks":["`+tk1.Key+`","`+strings.ToLower(tk1.Key)+`","MG-9999","`+tk2.Key+`"]}`, 200, &resReply)
+	if len(resReply.Tasks) != 2 {
+		t.Fatalf("task-resolutions count = %d, want 2: %+v", len(resReply.Tasks), resReply.Tasks)
+	}
+	if resReply.Tasks[0].Key != tk1.Key || utf8.RuneCountInString(resReply.Tasks[0].Resolution) != maxTaskResolutionRunes || !strings.HasSuffix(resReply.Tasks[0].Resolution, "…") {
+		t.Fatalf("unexpected first resolution: %+v (runes=%d)", resReply.Tasks[0], utf8.RuneCountInString(resReply.Tasks[0].Resolution))
+	}
+	if resReply.Tasks[1].Key != tk2.Key || resReply.Tasks[1].Resolution != "Fixed cache race" {
+		t.Fatalf("unexpected second resolution: %+v", resReply.Tasks[1])
+	}
+
+	// User isolation: another user cannot merge-start/merge-done a1 or read MG task resolutions.
+	other := newUser(t, h, "other")
+	api(t, h, other, "POST", "/v1/team/merge-start", `{"agent":"`+a1.Name+`"}`, 404, nil)
+	api(t, h, other, "POST", "/v1/team/merge-done", `{"agent":"`+a1.Name+`","gave_up":true}`, 404, nil)
+	var otherRes model.TaskResolutionsReply
+	api(t, h, other, "POST", "/v1/team/task-resolutions", `{"tasks":["`+tk1.Key+`","`+tk2.Key+`"]}`, 200, &otherRes)
+	if len(otherRes.Tasks) != 0 {
+		t.Fatalf("other user saw tasks: %+v", otherRes.Tasks)
+	}
 }

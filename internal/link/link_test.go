@@ -742,3 +742,209 @@ func TestDaemonGitLifecycle(t *testing.T) {
 		t.Fatalf("expected session root reset to %q, got %q", wt.MainRoot, root)
 	}
 }
+
+func TestDaemonGitMergeLifecycle(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=Daemon Test",
+			"GIT_AUTHOR_EMAIL=daemon@example.com",
+			"GIT_COMMITTER_NAME=Daemon Test",
+			"GIT_COMMITTER_EMAIL=daemon@example.com",
+		)
+		var out, stderr bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("git %s: %v\nstderr: %s", strings.Join(args, " "), err, stderr.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+
+	w := newWorld(t)
+	if err := os.RemoveAll(filepath.Join(w.repo, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	run(t.TempDir(), "init", "--bare", bareDir)
+	run(w.repo, "init", "-b", "main")
+	run(w.repo, "config", "user.name", "Daemon Test")
+	run(w.repo, "config", "user.email", "daemon@example.com")
+	if err := os.WriteFile(filepath.Join(w.repo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(w.repo, "add", "README.md")
+	run(w.repo, "commit", "-m", "init")
+	run(w.repo, "remote", "add", "origin", bareDir)
+	run(w.repo, "push", "-u", "origin", "main")
+	run(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	run(w.repo, "fetch", "origin")
+
+	ctx := context.Background()
+	tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{
+		ProjectKey:      "TM",
+		Title:           "Daemon verify and merge",
+		FileRefs:        []string{"work.txt", "ready.txt"},
+		VerifyCmds:      []string{"test -f ready.txt"},
+		FileScopePolicy: model.FileScopeStrict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	if _, err := w.st.StartTask(ctx, "TM", tk.Key, false, model.OwnerAgent, a); err != nil {
+		t.Fatal(err)
+	}
+
+	wt, err := w.d.GitPrepareWorktree(ctx, a, linkgit.PrepareWorktreeOptions{
+		TaskKey: tk.Key,
+		Fetch:   true,
+	})
+	if err != nil {
+		t.Fatalf("GitPrepareWorktree: %v", err)
+	}
+
+	// First commit lacks ready.txt so verify gate halts before pushing.
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "work.txt"), []byte("step 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.d.GitCommit(ctx, a, linkgit.CommitOptions{
+		Files:     []string{"work.txt"},
+		TaskKey:   tk.Key,
+		TaskTitle: tk.Title,
+	}); err != nil {
+		t.Fatalf("GitCommit 1: %v", err)
+	}
+
+	failRes, err := w.d.GitMerge(ctx, a, linkgit.MergeOptions{TaskKey: tk.Key})
+	if err != nil {
+		t.Fatalf("GitMerge verify failure: %v", err)
+	}
+	if failRes.Status != linkgit.MergeStatusVerifyFailed || failRes.Pushed || failRes.Verify == nil || failRes.Verify.Passed {
+		t.Fatalf("expected verify_failed without push, got %+v", failRes)
+	}
+
+	// Add ready.txt, commit, and merge again — should verify, push, ff main, record merge_done, and tear down.
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "ready.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.d.GitCommit(ctx, a, linkgit.CommitOptions{
+		Files:     []string{"ready.txt"},
+		TaskKey:   tk.Key,
+		TaskTitle: tk.Title,
+	}); err != nil {
+		t.Fatalf("GitCommit 2: %v", err)
+	}
+
+	okRes, err := w.d.GitMerge(ctx, a, linkgit.MergeOptions{})
+	if err != nil {
+		t.Fatalf("GitMerge pass: %v", err)
+	}
+	if okRes.Status != linkgit.MergeStatusMerged || !okRes.Pushed || okRes.Teardown == nil || !okRes.Teardown.WorktreeRemoved {
+		t.Fatalf("unexpected GitMerge pass result: %+v", okRes)
+	}
+	if got := run(bareDir, "rev-parse", "refs/heads/main"); got != okRes.CommitSHA {
+		t.Fatalf("remote main = %s, want %s", got, okRes.CommitSHA)
+	}
+
+	detail, err := w.st.GetTask(ctx, "TM", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Telemetry == nil || detail.Telemetry.TotalVerifyAttempts != 2 || detail.Telemetry.VerifyPassed == nil || !*detail.Telemetry.VerifyPassed {
+		t.Fatalf("expected 2 verify attempts ending passed, got %+v", detail.Telemetry)
+	}
+
+	// Check merge_done broadcast event reached team messages.
+	msgs, err := w.st.TeamMessages(ctx, "TM", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMergeMsg := false
+	for _, m := range msgs {
+		if strings.Contains(m.Body, okRes.CommitSHA) && strings.Contains(m.Body, tk.Key) {
+			foundMergeMsg = true
+			break
+		}
+	}
+	if !foundMergeMsg {
+		t.Fatalf("expected merge_done event message mentioning %s and %s, got %+v", tk.Key, okRes.CommitSHA, msgs)
+	}
+
+	// Conflict -> TaskResolutions lookup -> GitResumeMerge end-to-end against remote.App.
+	prevTk, err := w.st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Peer task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.st.CompleteTask(ctx, "TM", prevTk.Key, "Updated shared line for peer", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	confTk, err := w.st.CreateTask(ctx, store.CreateTaskInput{
+		ProjectKey: "TM",
+		Title:      "Conflict task",
+		FileRefs:   []string{"README.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2, err := w.d.GitPrepareWorktree(ctx, a, linkgit.PrepareWorktreeOptions{
+		TaskKey: confTk.Key,
+		Fetch:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt2.WorktreePath, "README.md"), []byte("our README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.d.GitCommit(ctx, a, linkgit.CommitOptions{
+		Files:     []string{"README.md"},
+		TaskKey:   confTk.Key,
+		TaskTitle: confTk.Title,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	peer := filepath.Join(t.TempDir(), "peer")
+	run(t.TempDir(), "clone", bareDir, peer)
+	run(peer, "config", "user.name", "Peer")
+	run(peer, "config", "user.email", "peer@example.com")
+	if err := os.WriteFile(filepath.Join(peer, "README.md"), []byte("peer README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(peer, "add", "README.md")
+	run(peer, "commit", "-m", prevTk.Key+": peer readme update")
+	run(peer, "push", "origin", "main")
+
+	cRes, err := w.d.GitMerge(ctx, a, linkgit.MergeOptions{TaskKey: confTk.Key})
+	if err != nil {
+		t.Fatalf("GitMerge conflict: %v", err)
+	}
+	if cRes.Status != linkgit.MergeStatusConflict || cRes.Conflict == nil ||
+		len(cRes.Conflict.LandedCommits) == 0 || cRes.Conflict.LandedCommits[0].Resolution != "Updated shared line for peer" {
+		t.Fatalf("expected conflict packet with %s resolution, got %+v", prevTk.Key, cRes)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt2.WorktreePath, "README.md"), []byte("merged README\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rRes, err := w.d.GitResumeMerge(ctx, a, linkgit.ResumeMergeOptions{TaskKey: confTk.Key})
+	if err != nil {
+		t.Fatalf("GitResumeMerge: %v", err)
+	}
+	if rRes.Status != linkgit.MergeStatusMerged || !rRes.Pushed {
+		t.Fatalf("expected merged after resume, got %+v", rRes)
+	}
+	if got := run(bareDir, "rev-parse", "refs/heads/main"); got != rRes.CommitSHA {
+		t.Fatalf("remote main after resume = %s, want %s", got, rRes.CommitSHA)
+	}
+}

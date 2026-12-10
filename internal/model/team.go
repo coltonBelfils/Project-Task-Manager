@@ -224,3 +224,45 @@ type VerifyReport struct {
 	Task   string `json:"task"`
 	Passed bool   `json:"passed"`
 }
+
+// MergeStartRequest asks to acquire the merge turn for a branch (POST /v1/team/merge-start).
+type MergeStartRequest struct {
+	Agent  string `json:"agent"`
+	Branch string `json:"branch,omitempty"`
+}
+
+// MergeStartReply reports whether it is the agent's turn to merge into Branch.
+type MergeStartReply struct {
+	YourTurn bool     `json:"your_turn"`
+	Branch   string   `json:"branch"`
+	Ahead    []string `json:"ahead_of_you,omitempty"`
+	Expired  string   `json:"expired,omitempty"`
+}
+
+// MergeDoneRequest ends an agent's merge turn (POST /v1/team/merge-done).
+type MergeDoneRequest struct {
+	Agent  string   `json:"agent"`
+	Branch string   `json:"branch,omitempty"`
+	Commit string   `json:"commit,omitempty"`
+	Task   string   `json:"task,omitempty"`
+	Files  []string `json:"files,omitempty"`
+	GaveUp bool     `json:"gave_up,omitempty"`
+}
+
+// TaskResolutionsRequest asks for task titles and resolutions (POST /v1/team/task-resolutions).
+type TaskResolutionsRequest struct {
+	Tasks []string `json:"tasks"`
+}
+
+// TaskResolution summarizes one task for conflict-packet context.
+type TaskResolution struct {
+	Key        string `json:"key"`
+	Title      string `json:"title"`
+	Status     Status `json:"status"`
+	Resolution string `json:"resolution,omitempty"`
+}
+
+// TaskResolutionsReply returns the looked-up task resolutions.
+type TaskResolutionsReply struct {
+	Tasks []TaskResolution `json:"tasks"`
+}

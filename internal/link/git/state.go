@@ -88,11 +88,14 @@ func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
 		rec.WorktreePath = canonicalPath(rec.WorktreePath)
 	}
 
-	dir := branchRecordsDir(gitCommonDir)
+	return writeJSONAtomic(branchRecordsDir(gitCommonDir), branchRecordPath(gitCommonDir, rec.Branch), rec)
+}
+
+func writeJSONAtomic(dir, targetPath string, v any) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(rec, "", "  ")
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -121,7 +124,7 @@ func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, branchRecordPath(gitCommonDir, rec.Branch)); err != nil {
+	if err := os.Rename(tmpName, targetPath); err != nil {
 		return err
 	}
 	cleanup = false
@@ -214,4 +217,82 @@ func (e *Engine) ListBranchRecords(ctx context.Context, repoDir string) ([]Branc
 		return nil, err
 	}
 	return listBranchRecordsFromDir(info.GitCommonDir)
+}
+
+// MergeState stores pending conflict-pause metadata inside the shared git common directory
+// so ResumeMerge knows the parent branch, remote, task key, and turn state.
+type MergeState struct {
+	TaskKey      string `json:"task_key,omitempty"`
+	Branch       string `json:"branch"`
+	ParentBranch string `json:"parent_branch"`
+	Remote       string `json:"remote,omitempty"`
+	BaseCommit   string `json:"base_commit,omitempty"`
+	TargetCommit string `json:"target_commit,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	TurnHeld     bool   `json:"turn_held,omitempty"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+func mergeStatesDir(gitCommonDir string) string {
+	return filepath.Join(gitCommonDir, "ptm", "merges")
+}
+
+func mergeStatePath(gitCommonDir, branch string) string {
+	sum := sha256.Sum256([]byte(branch))
+	hash := hex.EncodeToString(sum[:6])
+	return filepath.Join(mergeStatesDir(gitCommonDir), sanitizePrefix(branch)+"-"+hash+".json")
+}
+
+func loadMergeState(gitCommonDir, branch string) (*MergeState, error) {
+	if strings.TrimSpace(branch) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(mergeStatePath(gitCommonDir, branch))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st MergeState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func saveMergeState(gitCommonDir string, st MergeState) error {
+	if strings.TrimSpace(st.Branch) == "" {
+		return newError(ErrValidation, "branch is required to save merge state", "")
+	}
+	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if st.WorktreePath != "" {
+		st.WorktreePath = canonicalPath(st.WorktreePath)
+	}
+	return writeJSONAtomic(mergeStatesDir(gitCommonDir), mergeStatePath(gitCommonDir, st.Branch), st)
+}
+
+func deleteMergeState(gitCommonDir, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	err := os.Remove(mergeStatePath(gitCommonDir, branch))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// GetMergeState returns persisted conflict-pause metadata for branch in the repository containing
+// repoDir, or (nil, nil) when none exists.
+func (e *Engine) GetMergeState(ctx context.Context, repoDir, branch string) (*MergeState, error) {
+	info, err := e.InspectRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return loadMergeState(info.GitCommonDir, strings.TrimSpace(branch))
 }

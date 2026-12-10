@@ -127,3 +127,23 @@ func (c Client) ReportVerify(ctx context.Context, task string, passed bool) (mod
 	err := c.call(ctx, "/v1/team/verify-report", 15*time.Second, model.VerifyReport{Task: task, Passed: passed}, &s)
 	return s, err
 }
+
+// MergeStart acquires or queues a merge turn for agent on branch.
+func (c Client) MergeStart(ctx context.Context, agent, branch string) (model.MergeStartReply, error) {
+	var r model.MergeStartReply
+	err := c.call(ctx, "/v1/team/merge-start", 15*time.Second, model.MergeStartRequest{Agent: agent, Branch: branch}, &r)
+	return r, err
+}
+
+// MergeDone releases or completes a merge turn for agent.
+func (c Client) MergeDone(ctx context.Context, req model.MergeDoneRequest) error {
+	var ok map[string]any
+	return c.call(ctx, "/v1/team/merge-done", 15*time.Second, req, &ok)
+}
+
+// TaskResolutions fetches task titles and resolutions for the given task keys.
+func (c Client) TaskResolutions(ctx context.Context, tasks []string) (model.TaskResolutionsReply, error) {
+	var r model.TaskResolutionsReply
+	err := c.call(ctx, "/v1/team/task-resolutions", 15*time.Second, model.TaskResolutionsRequest{Tasks: tasks}, &r)
+	return r, err
+}

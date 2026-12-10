@@ -25,10 +25,16 @@ const (
 	ErrBranchInUse      ErrorCode = "BRANCH_IN_USE"
 	ErrWorktreeMismatch ErrorCode = "WORKTREE_MISMATCH"
 	ErrWorktreeDirty    ErrorCode = "WORKTREE_DIRTY"
-	ErrUnmergedBranch   ErrorCode = "UNMERGED_BRANCH"
-	ErrMergeInProgress  ErrorCode = "MERGE_IN_PROGRESS"
-	ErrRemoteFailed     ErrorCode = "REMOTE_FAILED"
-	ErrGitCommand       ErrorCode = "GIT_COMMAND_FAILED"
+	ErrUnmergedBranch      ErrorCode = "UNMERGED_BRANCH"
+	ErrMergeInProgress     ErrorCode = "MERGE_IN_PROGRESS"
+	ErrParentCheckoutDirty ErrorCode = "PARENT_CHECKOUT_DIRTY"
+	ErrDivergedParent      ErrorCode = "DIVERGED_PARENT"
+	ErrConflict            ErrorCode = "MERGE_CONFLICT"
+	ErrNonFastForward      ErrorCode = "NON_FAST_FORWARD"
+	ErrPushRejected        ErrorCode = "PUSH_REJECTED"
+	ErrVerifyFailed        ErrorCode = "VERIFY_FAILED"
+	ErrRemoteFailed        ErrorCode = "REMOTE_FAILED"
+	ErrGitCommand          ErrorCode = "GIT_COMMAND_FAILED"
 )
 
 // SecretFinding describes one potential secret detected before staging or committing.

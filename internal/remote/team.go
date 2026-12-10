@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -64,6 +65,108 @@ func teamVerifySpec(ctx context.Context, st *store.Store, in model.VerifyRequest
 // teamVerifyReport records a ptm-link verification run in the task's telemetry.
 func teamVerifyReport(ctx context.Context, st *store.Store, in model.VerifyReport) (any, error) {
 	return st.RecordVerifyRun(ctx, "", strings.TrimSpace(in.Task), in.Passed)
+}
+
+func teamMergeStart(ctx context.Context, st *store.Store, in model.MergeStartRequest) (any, error) {
+	agent := strings.TrimSpace(in.Agent)
+	if agent == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "agent is required", "")
+	}
+	branch := strings.TrimSpace(in.Branch)
+	if branch == "" {
+		branch = "main"
+	}
+	ahead, expired, err := st.MergeStart(ctx, agent, branch)
+	if err != nil {
+		return nil, err
+	}
+	return model.MergeStartReply{
+		YourTurn: len(ahead) == 0,
+		Branch:   branch,
+		Ahead:    ahead,
+		Expired:  expired,
+	}, nil
+}
+
+func teamMergeDone(ctx context.Context, st *store.Store, in model.MergeDoneRequest) (any, error) {
+	agent := strings.TrimSpace(in.Agent)
+	if agent == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "agent is required", "")
+	}
+	commit := strings.TrimSpace(in.Commit)
+	if (commit == "") != in.GaveUp {
+		return nil, model.NewAppError(model.ErrCodeValidation, "pass commit if you merged, or gave_up: true if you did not", "")
+	}
+	if err := st.MergeDone(ctx, store.MergeDoneInput{
+		Agent:  agent,
+		Branch: strings.TrimSpace(in.Branch),
+		Commit: commit,
+		Task:   strings.TrimSpace(in.Task),
+		Files:  in.Files,
+	}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+const (
+	maxTaskResolutionKeys  = 20
+	maxTaskResolutionRunes = 600
+)
+
+func teamTaskResolutions(ctx context.Context, st *store.Store, in model.TaskResolutionsRequest) (any, error) {
+	seen := make(map[string]bool, len(in.Tasks))
+	var out []model.TaskResolution
+	for _, raw := range in.Tasks {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		norm := strings.ToUpper(key)
+		if seen[norm] {
+			continue
+		}
+		if len(seen) >= maxTaskResolutionKeys {
+			break
+		}
+		seen[norm] = true
+		d, err := st.GetTask(ctx, "", key)
+		if err != nil {
+			if isCode(err, model.ErrCodeNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		t := d.Task
+		out = append(out, model.TaskResolution{
+			Key:        t.Key,
+			Title:      t.Title,
+			Status:     t.Status,
+			Resolution: truncateRunes(t.Resolution, maxTaskResolutionRunes),
+		})
+	}
+	return model.TaskResolutionsReply{Tasks: out}, nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes-1 {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 func teamWake(ctx context.Context, st *store.Store, in model.WakeRequest) (any, error) {

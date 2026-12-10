@@ -18,6 +18,7 @@ import (
 	"time"
 
 	linkgit "ptm/internal/link/git"
+	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
 )
 
@@ -1234,22 +1235,216 @@ func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.Tea
 	}
 
 	if !res.UnmanagedSkipped && res.WorktreeRemoved {
-		if agent != "" {
-			d.ClearEditedFiles(agent, res.WorktreePath, nil)
-		}
-		var joinReq *model.JoinRequest
-		d.mu.Lock()
-		if s := d.sessionByAgentLocked(agent); s != nil && canonicalRoot(s.root) == canonicalRoot(res.WorktreePath) {
-			s.root = res.MainRoot
-			s.target.Dir = res.MainRoot
-			if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {
-				joinReq = &model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: res.MainRoot}
-			}
-		}
-		d.mu.Unlock()
-		if joinReq != nil {
-			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, *joinReq, &model.Agent{})
-		}
+		d.afterWorktreeRemoved(ctx, agent, res)
 	}
 	return res, nil
+}
+
+func (d *Daemon) prepareMergeOptions(
+	ctx context.Context,
+	agent string,
+	branch string,
+	skipVerify bool,
+	optAgent *string,
+	worktreeDir *string,
+	taskKey *string,
+	turnClient *linkgit.MergeTurnClient,
+	taskLookup *linkgit.TaskContextClient,
+	verifyFn *linkgit.VerifyFunc,
+) {
+	if strings.TrimSpace(*optAgent) == "" {
+		*optAgent = agent
+	}
+	d.mu.Lock()
+	if s := d.sessionByAgentLocked(agent); s != nil && *worktreeDir == "" {
+		if s.root != "" {
+			*worktreeDir = s.root
+		} else {
+			*worktreeDir = s.repo
+		}
+	}
+	d.mu.Unlock()
+
+	*taskKey = d.resolveTaskKeyForMerge(ctx, agent, *worktreeDir, branch, *taskKey)
+	if strings.TrimSpace(d.Client.Server) != "" {
+		if *turnClient == nil && strings.TrimSpace(*optAgent) != "" {
+			*turnClient = daemonTurnClient{client: d.Client}
+		}
+		if *taskLookup == nil {
+			*taskLookup = daemonTaskLookup{client: d.Client}
+		}
+		if !skipVerify && *verifyFn == nil {
+			tk := *taskKey
+			*verifyFn = func(vCtx context.Context, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
+				return d.verifyForMerge(vCtx, tk, dir, baseSHA)
+			}
+		}
+	}
+}
+
+// GitMerge merges agent's task branch into its recorded parent branch, runs verify,
+// non-force pushes with retry, fast-forwards parent, reports merge_done, and cleans up.
+func (d *Daemon) GitMerge(ctx context.Context, agent string, opts linkgit.MergeOptions) (*linkgit.MergeResult, error) {
+	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
+		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
+
+	res, err := d.gitEngine().Merge(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if res.Status == linkgit.MergeStatusMerged && res.Teardown != nil && !res.Teardown.UnmanagedSkipped && res.Teardown.WorktreeRemoved {
+		d.afterWorktreeRemoved(ctx, agent, res.Teardown)
+	}
+	return res, nil
+}
+
+// GitResumeMerge resolves/aborts a paused conflict merge and runs the rest of the merge pipeline.
+func (d *Daemon) GitResumeMerge(ctx context.Context, agent string, opts linkgit.ResumeMergeOptions) (*linkgit.MergeResult, error) {
+	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
+		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
+
+	res, err := d.gitEngine().ResumeMerge(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if res.Status == linkgit.MergeStatusMerged && res.Teardown != nil && !res.Teardown.UnmanagedSkipped && res.Teardown.WorktreeRemoved {
+		d.afterWorktreeRemoved(ctx, agent, res.Teardown)
+	}
+	return res, nil
+}
+
+func (d *Daemon) afterWorktreeRemoved(ctx context.Context, agent string, res *linkgit.TeardownResult) {
+	if res == nil {
+		return
+	}
+	if agent != "" {
+		d.ClearEditedFiles(agent, res.WorktreePath, nil)
+	}
+	var joinReq *model.JoinRequest
+	d.mu.Lock()
+	if s := d.sessionByAgentLocked(agent); s != nil && canonicalRoot(s.root) == canonicalRoot(res.WorktreePath) {
+		s.root = res.MainRoot
+		s.target.Dir = res.MainRoot
+		if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {
+			joinReq = &model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: res.MainRoot}
+		}
+	}
+	d.mu.Unlock()
+	if joinReq != nil {
+		_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, *joinReq, &model.Agent{})
+	}
+}
+
+func (d *Daemon) resolveTaskKeyForMerge(ctx context.Context, agent, worktreeDir, branch, explicit string) string {
+	if k := strings.TrimSpace(explicit); k != "" {
+		return k
+	}
+	d.mu.Lock()
+	for _, a := range d.agents {
+		if a.Name == agent && len(a.Tasks) == 1 {
+			d.mu.Unlock()
+			return a.Tasks[0].Key
+		}
+	}
+	d.mu.Unlock()
+
+	if strings.TrimSpace(worktreeDir) == "" {
+		return ""
+	}
+	eng := d.gitEngine()
+	if strings.TrimSpace(branch) != "" {
+		if rec, err := eng.GetBranchRecord(ctx, worktreeDir, branch); err == nil && rec != nil && rec.TaskKey != "" {
+			return rec.TaskKey
+		}
+	} else {
+		if rec, err := eng.FindBranchRecordByWorktree(ctx, worktreeDir, worktreeDir); err == nil && rec != nil && rec.TaskKey != "" {
+			return rec.TaskKey
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) verifyForMerge(ctx context.Context, taskKey, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
+	if strings.TrimSpace(taskKey) == "" || strings.TrimSpace(d.Client.Server) == "" {
+		return nil, nil
+	}
+	spec, err := d.Client.VerifySpec(ctx, taskKey)
+	if err != nil {
+		return nil, err
+	}
+	res := linkverify.Run(ctx, linkverify.Spec{
+		TaskKey:  spec.Key,
+		Dir:      dir,
+		Commands: spec.VerifyCmds,
+		FileRefs: spec.FileRefs,
+		Policy:   string(spec.FileScopePolicy),
+		Base:     baseSHA,
+	}, linkverify.ShellExec, d.gitEngine())
+	if res.Ran() {
+		_, _ = d.Client.ReportVerify(ctx, spec.Key, res.Passed)
+	}
+	out := &linkgit.VerifyOutcome{
+		Status:     res.Status,
+		Passed:     res.Passed,
+		Summary:    strings.TrimSpace(res.Text()),
+		OutOfScope: res.Scope.OutOfScope,
+		DurationMs: res.DurationMs,
+	}
+	for _, c := range res.Commands {
+		if c.Status != linkverify.StatusPassed && c.Status != linkverify.StatusSkipped {
+			out.FailedCmd = c.Cmd
+			out.Excerpt = c.Excerpt
+			break
+		}
+	}
+	return out, nil
+}
+
+type daemonTurnClient struct {
+	client Client
+}
+
+func (c daemonTurnClient) MergeStart(ctx context.Context, agent, branch string) (linkgit.MergeTurnResult, error) {
+	r, err := c.client.MergeStart(ctx, agent, branch)
+	if err != nil {
+		return linkgit.MergeTurnResult{}, err
+	}
+	return linkgit.MergeTurnResult{
+		YourTurn: r.YourTurn,
+		Branch:   r.Branch,
+		Ahead:    r.Ahead,
+		Expired:  r.Expired,
+	}, nil
+}
+
+func (c daemonTurnClient) MergeDone(ctx context.Context, info linkgit.MergeDoneInfo) error {
+	return c.client.MergeDone(ctx, model.MergeDoneRequest{
+		Agent:  info.Agent,
+		Branch: info.Branch,
+		Commit: info.Commit,
+		Task:   info.Task,
+		Files:  info.Files,
+		GaveUp: info.GaveUp,
+	})
+}
+
+type daemonTaskLookup struct {
+	client Client
+}
+
+func (l daemonTaskLookup) TaskResolutions(ctx context.Context, keys []string) (map[string]linkgit.TaskResolutionInfo, error) {
+	r, err := l.client.TaskResolutions(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]linkgit.TaskResolutionInfo, len(r.Tasks))
+	for _, t := range r.Tasks {
+		out[t.Key] = linkgit.TaskResolutionInfo{
+			Key:        t.Key,
+			Title:      t.Title,
+			Status:     string(t.Status),
+			Resolution: t.Resolution,
+		}
+	}
+	return out, nil
 }

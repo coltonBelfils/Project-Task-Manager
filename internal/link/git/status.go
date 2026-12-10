@@ -117,6 +117,11 @@ func isConflictCode(code string) bool {
 }
 
 func parseStatusPorcelainZ(out string) (staged, unstaged []FileChange, untracked, conflicted []string) {
+	staged, unstaged, untracked, conflicted, _ = parseStatusPorcelainZDetails(out)
+	return staged, unstaged, untracked, conflicted
+}
+
+func parseStatusPorcelainZDetails(out string) (staged, unstaged []FileChange, untracked, conflicted []string, conflictCodes map[string]string) {
 	tokens := strings.Split(out, "\x00")
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
@@ -139,6 +144,10 @@ func parseStatusPorcelainZ(out string) (staged, unstaged []FileChange, untracked
 
 		if isConflictCode(code) {
 			conflicted = append(conflicted, path)
+			if conflictCodes == nil {
+				conflictCodes = make(map[string]string)
+			}
+			conflictCodes[path] = code
 			continue
 		}
 		if code == "??" {
@@ -163,5 +172,5 @@ func parseStatusPorcelainZ(out string) (staged, unstaged []FileChange, untracked
 			unstaged = append(unstaged, FileChange{Path: path, OrigPath: unstagedOrig, Code: code})
 		}
 	}
-	return staged, unstaged, untracked, conflicted
+	return staged, unstaged, untracked, conflicted, conflictCodes
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -129,6 +130,8 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 	for _, r := range runs {
 		var err error
 		switch {
+		case liveOnMachine(r.State):
+			err = o.checkOffline(ctx, r)
 		case r.State == model.RunAwaitingApproval:
 			err = o.checkApproval(ctx, r)
 		case r.State == model.RunPausedRateLimit:
@@ -220,4 +223,152 @@ func (o *Orchestrator) handoff(ctx context.Context, run, prev model.DispatchRun)
 		") stopped before finishing (" + orDefault(prev.StatusNote, "interrupted") + "). Its work is committed on branch " +
 		run.TaskBranch + " in this worktree. Review what is there (git log and git diff against " + run.ParentBranch +
 		") and finish the task."
+}
+
+// Run states a launched worker can be in while its machine is away.
+func liveOnMachine(state string) bool {
+	switch state {
+	case model.RunLaunching, model.RunRunning, model.RunResolvingConflict, model.RunOrphaned:
+		return true
+	}
+	return false
+}
+
+// runnerStatus mirrors internal/link/runner.RunStatus.
+type runnerStatus struct {
+	State    string `json:"state"`
+	Error    string `json:"error"`
+	ResumeAt string `json:"resume_at"`
+}
+
+// Reconnected reconciles a machine's runs when its ptm-link connects again (spec §5.6):
+// runner.inspect each launched run; a run still going is kept (an orphaned one comes back),
+// a rate-limited one fails over, and a lost one is relaunched in place once, on the same
+// worktree with its committed WIP, before it goes to the user.
+func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
+	runs, err := o.Store.Runs(ctx, "", "", true)
+	if err != nil {
+		return err
+	}
+	var errs []string
+	for _, r := range runs {
+		if r.Machine != machine || !liveOnMachine(r.State) || r.ThreadID == "" {
+			continue
+		}
+		if err := o.reconcile(ctx, r); err != nil {
+			errs = append(errs, fmt.Sprintf("run %d: %v", r.ID, err))
+		}
+	}
+	if len(errs) > 0 {
+		return model.NewAppError(model.ErrCodeGeneral, "reconcile "+machine+": "+strings.Join(errs, "; "), "")
+	}
+	return nil
+}
+
+func (o *Orchestrator) reconcile(ctx context.Context, run model.DispatchRun) error {
+	var st runnerStatus
+	res, err := o.cmd(ctx, run, model.LinkCmdRunnerInspect, model.RunnerInspectPayload{Handle: handle(run)}, &st)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		if res.ErrorCode != model.ErrCodeNotFound {
+			return fmt.Errorf("inspect: %s", cmdError(res))
+		}
+		st.State = "missing"
+	}
+	switch st.State {
+	case "running", "idle", "launching":
+		if run.State == model.RunOrphaned {
+			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected")})
+		} else if run.StatusNote != "" && strings.HasPrefix(run.StatusNote, "machine offline") {
+			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("")})
+		}
+		return err
+	case "rate_limited":
+		_, err = o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited while the machine was away"), st.ResumeAt)
+		return err
+	}
+	// The worker is gone (missing, failed, cancelled, timed out): relaunch it once in place.
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return err
+	}
+	if run.State == model.RunOrphaned {
+		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning)}); err != nil {
+			return err
+		}
+	}
+	reason := "the worker " + orDefault(st.State, "vanished") + " while its machine was away"
+	if st.Error != "" {
+		reason += ": " + st.Error
+	}
+	if run.Role == model.RoleConsult {
+		_, err = o.fail(ctx, run, Failure{Trigger: TriggerLost, Reason: reason})
+		return err
+	}
+	if run.Move == model.MoveResume {
+		_, err = o.fail(ctx, run, Failure{Trigger: TriggerLost, Reason: reason + " (already relaunched once)"})
+		return err
+	}
+	_ = o.checkpoint(ctx, run, t, "WIP before relaunch")
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), StatusNote: ptr(reason)})
+	if err != nil {
+		return err
+	}
+	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine})
+	if err != nil {
+		return err
+	}
+	var c *Candidate
+	for i := range plan.Candidates {
+		if p := plan.Candidates[i].Profile; p.Provider == run.Provider && p.ModelSlug == run.Model && p.Effort == run.Effort {
+			c = &plan.Candidates[i]
+			break
+		}
+	}
+	if c == nil { // its model is not available now: the usual failover rules apply
+		_, err = o.failover(ctx, run, t)
+		return err
+	}
+	holder := o.holder(ctx, t, run)
+	o.finishFailed(ctx, run, reason+"; relaunched")
+	_, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder})
+	return err
+}
+
+// checkOffline marks runs on a machine that has been away past the grace period, and orphans
+// them past OrphanAfter. An orphan is never relaunched elsewhere: its worktree may hold
+// commits that exist only on that machine. Reconnected brings it back.
+func (o *Orchestrator) checkOffline(ctx context.Context, run model.DispatchRun) error {
+	if o.Online == nil || !liveOnMachine(run.State) || run.State == model.RunOrphaned {
+		return nil
+	}
+	online, since := o.Online(run.Machine)
+	if online {
+		return nil
+	}
+	grace, orphan := o.ReconnectGrace, o.OrphanAfter
+	if grace <= 0 {
+		grace = DefaultReconnectGrace
+	}
+	if orphan <= 0 {
+		orphan = DefaultOrphanAfter
+	}
+	away := o.now().Sub(since)
+	switch {
+	case away >= orphan:
+		note := fmt.Sprintf("orphaned: %s offline since %s; waiting for it to reconnect (its worktree may hold unpushed work)",
+			run.Machine, since.UTC().Format(time.RFC3339))
+		if _, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunOrphaned), StatusNote: &note}); err != nil {
+			return err
+		}
+		return o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d is orphaned: %s has been offline since %s. "+
+			"ptm waits for it to reconnect rather than redo the work elsewhere, since its worktree may hold unpushed commits.",
+			run.ID, run.Machine, since.UTC().Format(time.RFC3339)))
+	case away >= grace && !strings.HasPrefix(run.StatusNote, "machine offline"):
+		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("machine offline since " + since.UTC().Format(time.RFC3339))})
+		return err
+	}
+	return nil
 }

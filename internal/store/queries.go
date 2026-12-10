@@ -952,6 +952,18 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 				})
 			}
 
+			// 3b. Small-model-eligible leaf missing worker scaffolding.
+			if gaps := model.ReadinessGaps(t); len(gaps) > 0 {
+				issues = append(issues, model.LintIssue{
+					Severity: "info",
+					Code:     "NOT_WORKER_READY",
+					TaskKey:  t.Key,
+					Title:    t.Title,
+					Message:  fmt.Sprintf("%s leaf is not ready for a small worker model: missing %s", t.Difficulty, strings.Join(gaps, ", ")),
+					Hint:     fmt.Sprintf("Add %s to %s (ptm_update), or raise its difficulty if it needs a stronger model.", model.ReadinessHint(gaps), t.Key),
+				})
+			}
+
 			// 4. User decision/question missing details.
 			if t.OwnerRole == model.OwnerUser && (t.Kind == model.KindDecision || t.Kind == model.KindQuestion) && strings.TrimSpace(t.Description) == "" {
 				issues = append(issues, model.LintIssue{

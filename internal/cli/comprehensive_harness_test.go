@@ -331,8 +331,8 @@ func seedRichFixture(t *testing.T) (*cliTestEnv, richFixture) {
 	fx.OversizedLeaf = addTask("-p", "ALPHA", "Touch many subsystems at once", "--files", "a.go", "--files", "b.go", "--files", "c.go", "--files", "d.go", "--files", "e.go", "--files", "f.go", "--priority", "3")
 
 	// 8. Cross-project BETA tasks & archived ARCH task.
-	fx.BetaReadyLeaf = addTask("-p", "BETA", "Build runtime scheduler", "--priority", "1", "--difficulty", "easy", "--tag", "runtime")
-	fx.BetaCrossDepLeaf = addTask("-p", "BETA", "Integrate Alpha lexer", "--depends-on", fx.ReadyAgentLeaf, "--priority", "2", "--difficulty", "medium", "--tag", "runtime,cli")
+	fx.BetaReadyLeaf = addTask("-p", "BETA", "Build runtime scheduler", "--priority", "1", "--desc", "Small-model-ready fixture leaf.", "--files", "runtime/scheduler.go", "--verify-cmd", "go test ./runtime", "--difficulty", "easy", "--tag", "runtime")
+	fx.BetaCrossDepLeaf = addTask("-p", "BETA", "Integrate Alpha lexer", "--depends-on", fx.ReadyAgentLeaf, "--priority", "2", "--desc", "Small-model-ready fixture leaf.", "--files", "runtime/scheduler.go", "--verify-cmd", "go test ./runtime", "--difficulty", "medium", "--tag", "runtime,cli")
 
 	fx.ArchTask = addTask("-p", "ARCH", "Legacy migration note", "--priority", "3")
 	env.mustJSON("project", "archive", "ARCH")

@@ -396,14 +396,14 @@ func (s *Server) registerCoreWriteTools() {
 			if err != nil {
 				return nil, err
 			}
-			return withBundledDecisionWarnings(res, batchDecisionWarnings(m["tasks"], res))
+			return withBundledDecisionWarnings(res, append(batchDecisionWarnings(m["tasks"], res), batchReadinessWarnings(m["tasks"], res)...))
 		default:
 			if _, ok := m["chain"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
 			}
 			res, err := s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
 				"difficulty", "file_refs", "verify_cmds", "file_scope_policy", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
-			if err != nil || !isUserDecisionKind(rawString(m, "kind")) {
+			if err != nil {
 				return res, err
 			}
 			out, err := toMap(res)
@@ -411,10 +411,18 @@ func (s *Server) registerCoreWriteTools() {
 				return nil, err
 			}
 			key, _ := out["key"].(string)
-			if w := bundledDecisionWarning(key, rawString(m, "title"), rawString(m, "description")); w != "" {
-				return withBundledDecisionWarnings(out, []string{w})
+			var warnings []string
+			if isUserDecisionKind(rawString(m, "kind")) {
+				if w := bundledDecisionWarning(key, rawString(m, "title"), rawString(m, "description")); w != "" {
+					warnings = append(warnings, w)
+				}
+			} else {
+				warnings = singleReadinessWarnings(m, key)
 			}
-			return res, nil
+			if len(warnings) == 0 {
+				return res, nil
+			}
+			return withBundledDecisionWarnings(out, warnings)
 		}
 	})
 

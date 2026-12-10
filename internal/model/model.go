@@ -476,6 +476,8 @@ type CompactTask struct {
 	UnblocksCount  int            `json:"unblocks_count,omitempty"`
 	ChildrenTotal  int            `json:"children_total,omitempty"`
 	ChildrenDone   int            `json:"children_done,omitempty"`
+	// WorkerReady marks small-model-eligible leaves with full scaffolding (see WorkerReady).
+	WorkerReady bool `json:"worker_ready,omitempty"`
 }
 
 // CompactTaskOf converts a Task into its compact list form.
@@ -497,6 +499,7 @@ func CompactTaskOf(t Task) CompactTask {
 		UnblocksCount:  t.UnblocksCount,
 		ChildrenTotal:  t.ChildrenTotal,
 		ChildrenDone:   t.ChildrenDone,
+		WorkerReady:    WorkerReady(t),
 	}
 	for _, b := range t.BlockingDeps {
 		if b.Inherited && b.ViaKey != "" {

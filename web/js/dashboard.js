@@ -3,9 +3,10 @@ import { el, relTime } from './utils.js';
 
 export async function renderDashboard(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading dashboard...' }));
-  const [projects, activity] = await Promise.all([
+  const [projects, activity, efficiency] = await Promise.all([
     api.listProjects(),
     api.getActivity('', 20),
+    api.getEfficiency('').catch(() => null),
   ]);
   state.projects = projects;
 
@@ -46,6 +47,9 @@ export async function renderDashboard(container, state, cb) {
   }
   frag.append(grid);
 
+  frag.append(el('h3', { text: 'Execution Efficiency' }));
+  frag.append(renderEfficiency(efficiency));
+
   frag.append(el('h3', { text: 'Recent Activity' }));
   if (!activity.length) {
     frag.append(el('p', { class: 'muted', text: 'No activity recorded yet.' }));
@@ -74,4 +78,49 @@ export async function renderDashboard(container, state, cb) {
   }
 
   container.replaceChildren(frag);
+}
+
+const pct = (r) => (r == null ? '–' : `${Math.round(r * 100)}%`);
+const num = (n) => (n ? n.toLocaleString() : '–');
+
+function fmtDuration(ms) {
+  if (!ms) return '–';
+  const m = Math.round(ms / 60000);
+  if (m < 1) return `${Math.round(ms / 1000)}s`;
+  return m < 60 ? `${m}m` : `${(m / 60).toFixed(1)}h`;
+}
+
+// renderEfficiency shows task attempt telemetry by difficulty and provider/model
+// (the same report as ptm_audit include:["efficiency"]).
+function renderEfficiency(rep) {
+  if (!rep || !rep.attempts) {
+    return el('p', { class: 'muted', text: 'No execution telemetry recorded yet. It accrues as agents start and finish tasks.' });
+  }
+  const card = el('div', { class: 'card' });
+  card.append(el('div', { class: 'stat-row' }, [
+    el('span', { class: 'badge badge-neutral', text: `Attempts: ${rep.attempts} on ${rep.tasks} tasks` }),
+    el('span', { class: 'badge badge-done', text: `First-pass verify: ${pct(rep.first_pass_rate)} of ${rep.verified || 0}` }),
+    el('span', { class: 'badge badge-neutral', text: `Done rate: ${pct(rep.done_rate)}` }),
+    rep.retries ? el('span', { class: 'badge badge-wip', text: `Retries: ${rep.retries}` }) : null,
+    rep.escalated ? el('span', { class: 'badge badge-stale', text: `Escalations: ${rep.escalated}` }) : null,
+    el('span', { class: 'badge badge-neutral', text: `Tokens/done task: ${num(rep.tokens_per_done)}` }),
+  ]));
+  const head = ['Difficulty', 'Provider / model', 'Attempts', 'Tasks', 'First-pass', 'Done rate', 'Retries', 'Escalated', 'Tokens/done', 'Time'];
+  const table = el('table', { class: 'eff-table' }, [
+    el('thead', {}, [el('tr', {}, head.map((h) => el('th', { text: h })))]),
+    el('tbody', {}, rep.rows.map((r) => el('tr', {}, [
+      el('td', { text: r.difficulty || 'unset' }),
+      el('td', { class: 'mono', text: [r.provider, r.model].filter(Boolean).join(' / ') || 'unknown' }),
+      el('td', { text: String(r.attempts) }),
+      el('td', { text: String(r.tasks) }),
+      el('td', { text: r.verified ? `${pct(r.first_pass_rate)} (${r.verified})` : '–' }),
+      el('td', { text: pct(r.done_rate) }),
+      el('td', { text: num(r.retries) }),
+      el('td', { text: num(r.escalated) }),
+      el('td', { text: num(r.tokens_per_done) }),
+      el('td', { text: fmtDuration(r.duration_ms) }),
+    ]))),
+  ]);
+  card.append(el('div', { class: 'eff-scroll' }, [table]));
+  return card;
 }

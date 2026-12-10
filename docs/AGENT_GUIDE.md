@@ -66,7 +66,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 | `ptm_note` | Project memory that is not a task |
 | `ptm_delete` | Delete a task created by mistake (prefer `action: "cancel"` for dropped work). Refused with `CONFLICT` if open tasks depend on it; `force: true` deletes anyway and they lose that dependency. `removed_subtasks` lists subtasks deleted with it |
 | `ptm_project` | List, create, update, rename, merge, reset or delete projects |
-| `ptm_audit` | Health check: lint findings and recent activity |
+| `ptm_audit` | Health check: lint findings, recent activity, and the execution efficiency report |
 | `ptm_guide` | This guide; topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `team`, `feedback`, `setup` (put ptm into a repository), `all` |
 | `ptm_team` | Work alongside other agents: who is here, messages, file claims, the turn to merge. See the `team` topic |
 | `ptm_feedback` | Tell the ptm maintainers what would make ptm work better for you: `{category, summary, tool, suggestion}`. Stored apart from your projects; it never changes tasks |
@@ -165,7 +165,7 @@ Not guardrails but worth knowing: done refuses a task that is already done or ca
 
 **`ptm_team`** actions and parameters: `status` (default), `join` (`name`), `leave`, `send` (`message`, `to`, `task`, `needs_reply`), `read`, `wait` (`timeout_seconds`), `claim_files` (`files`), `release_files` (`files`; none means all), `merge_start` (`branch`), `merge_done` (`branch`, `task`, `commit`, `files`, or `gave_up`), `settings` (`git_flow`, `link_notice`), `ping`. All but `status`, `join`, `settings` and `ping` need `agent`, which every listed tool accepts.
 
-**Execution telemetry:** Task attempts are recorded automatically across lifecycle transitions (`ptm_start`, `action: "release"`, `take_over`, `block`, `cancel`, `ptm_done`) and enriched with harness-exposed model/token/duration deltas by `ptm-link` hooks when the agent holds a single claimed task. `ptm_done` and `ptm_update` also accept an optional `telemetry` object (`provider`, `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cached_tokens`, `verify_attempts`, `verify_passed`, `escalated`, `escalation_reason`; compact, privacy-safe metadata only). `ptm_show` (`brief` and `full`) returns the aggregated `telemetry` summary when attempts exist.
+**Execution telemetry:** Task attempts are recorded automatically across lifecycle transitions (`ptm_start`, `action: "release"`, `take_over`, `block`, `cancel`, `ptm_done`) and enriched with harness-exposed model/token/duration deltas by `ptm-link` hooks when the agent holds a single claimed task. `ptm_done` and `ptm_update` also accept an optional `telemetry` object (`provider`, `model`, `duration_ms`, `input_tokens`, `output_tokens`, `cached_tokens`, `verify_attempts`, `verify_passed`, `escalated`, `escalation_reason`; compact, privacy-safe metadata only). `ptm_show` (`brief` and `full`) returns the aggregated `telemetry` summary when attempts exist. `ptm_audit {include: ["efficiency"]}` (and the Web UI dashboard) aggregates attempts by task difficulty and provider/model: first-pass verification rate (attempts whose first verify run passed), done rate, retries, releases, escalations, tokens per finished task, and duration.
 
 **Resources:** `ptm://guide`, `ptm://projects`, `ptm://schema`, `ptm://project/{key}`, `ptm://task/{key}`.
 

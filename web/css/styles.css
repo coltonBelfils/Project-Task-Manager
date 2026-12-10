@@ -482,3 +482,10 @@ dialog::backdrop {
 .team-msg.from-user { border-left-color: var(--user-color); }
 .team-msg.from-agent { border-left-color: var(--wip-color); }
 .team-body { white-space: pre-wrap; }
+
+/* Execution efficiency table (dashboard) */
+.eff-scroll { overflow-x: auto; margin-top: 10px; }
+.eff-table { width: 100%; border-collapse: collapse; font-size: 0.9em; }
+.eff-table th, .eff-table td { padding: 5px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.eff-table th:nth-child(-n+2), .eff-table td:nth-child(-n+2) { text-align: left; }
+.eff-table th { color: var(--text-muted); font-weight: 600; }

@@ -127,6 +127,16 @@ func TestAuditAndProject(t *testing.T) {
 	if audit.Lint == nil || len(audit.Activity) == 0 {
 		t.Fatalf("audit: %+v", audit)
 	}
+	var eff struct {
+		Efficiency *model.EfficiencyReport `json:"efficiency"`
+		Lint       []model.LintIssue       `json:"lint"`
+	}
+	mustToolJSON(t, srv, "ptm_audit", map[string]any{"project": "FB", "include": []string{"efficiency"}}, &eff)
+	if eff.Efficiency == nil || eff.Efficiency.Rows == nil || eff.Lint != nil {
+		t.Fatalf("efficiency: %+v", eff)
+	}
+	mustToolJSON(t, srv, "ptm_audit", map[string]any{"all_projects": true, "include": []string{"efficiency"}}, &eff)
+	expectToolAppError(t, srv, "ptm_audit", map[string]any{"project": "FB", "include": []string{"bogus"}}, model.ErrCodeValidation)
 	var created model.Project
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "NEW", "name": "New"}, &created)
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "NEW", "description": "d"}, nil)

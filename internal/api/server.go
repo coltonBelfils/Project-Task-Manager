@@ -243,6 +243,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/stale", s.handleGlobalStale)
 	s.mux.HandleFunc("GET /api/v1/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
+	s.mux.HandleFunc("GET /api/v1/efficiency", s.handleEfficiency)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
 	// Agents working together in a project

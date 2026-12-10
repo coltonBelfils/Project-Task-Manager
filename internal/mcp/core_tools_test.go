@@ -136,6 +136,13 @@ func TestAuditAndProject(t *testing.T) {
 		t.Fatalf("efficiency: %+v", eff)
 	}
 	mustToolJSON(t, srv, "ptm_audit", map[string]any{"all_projects": true, "include": []string{"efficiency"}}, &eff)
+	var cost struct {
+		Cost *model.CostReport `json:"cost"`
+	}
+	mustToolJSON(t, srv, "ptm_audit", map[string]any{"project": "FB", "include": []string{"cost"}}, &cost)
+	if cost.Cost == nil || cost.Cost.Rows == nil || cost.Cost.Note == "" {
+		t.Fatalf("cost: %+v", cost)
+	}
 	expectToolAppError(t, srv, "ptm_audit", map[string]any{"project": "FB", "include": []string{"bogus"}}, model.ErrCodeValidation)
 	var created model.Project
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "NEW", "name": "New"}, &created)

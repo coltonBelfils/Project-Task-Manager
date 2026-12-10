@@ -244,6 +244,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
 	s.mux.HandleFunc("GET /api/v1/efficiency", s.handleEfficiency)
+	s.mux.HandleFunc("GET /api/v1/cost", s.handleCostReport)
 	s.mux.HandleFunc("GET /api/v1/model-prices", s.handleModelPrices)
 	s.mux.HandleFunc("PUT /api/v1/model-prices", s.handleSaveModelPrice)
 	s.mux.HandleFunc("DELETE /api/v1/model-prices", s.handleDeleteModelPrice)

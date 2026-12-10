@@ -79,6 +79,9 @@ func TestEveryRoute(t *testing.T) {
 		{"GET /api/v1/activity", "/api/v1/activity?project=RT", "", 200},
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=RT", "", 200},
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=NONE", "", 404},
+		{"GET /api/v1/cost", "/api/v1/cost?project=RT", "", 200},
+		{"GET /api/v1/cost", "/api/v1/cost", "", 200},
+		{"GET /api/v1/cost", "/api/v1/cost?project=NONE", "", 404},
 
 		{"PUT /api/v1/model-prices", "", `{"model":"m","input":1}`, 200},
 		{"GET /api/v1/model-prices", "", "", 200},

@@ -1,0 +1,681 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"ptm/internal/model"
+)
+
+// OpenAICompatRunner runs a worker against any OpenAI-compatible /chat/completions API
+// (PTM-307): the free cloud providers (Google AI Studio, Groq, OpenRouter, NVIDIA NIM,
+// Mistral, Cloudflare Workers AI, SambaNova, Z.ai, Cohere, OVHcloud) and local servers
+// (Ollama, llama.cpp, MLX; PTM-266). The model works through a bounded tool-calling loop
+// whose tools act only inside the run's worktree (see openai_tools.go), and ends the run by
+// calling finish.
+//
+// API keys stay on this machine: they are looked up by environment variable name at launch
+// and sent only to the provider preset's own base URL.
+type OpenAICompatRunner struct {
+	// Adapter is reported in Capabilities and handles (default AdapterOpenAICompat).
+	Adapter string
+	// Providers are the presets this runner may call, keyed by LaunchSpec.Provider.
+	Providers map[string]OpenAIProvider
+	// LookupKey finds an API key by environment variable name (default os.LookupEnv).
+	LookupKey func(envVar string) (string, bool)
+	// CommandGuard vets run_command argv (for example refusing destructive or deploy
+	// commands). When nil the model gets no run_command tool.
+	CommandGuard func(argv []string) error
+	Client       *http.Client
+	MaxTurns     int           // model requests per run (default 40)
+	MaxRetries   int           // retries of one request after a transient error (default 3)
+	MaxRetryWait time.Duration // longest Retry-After waited out in the run (default 30s)
+	RetryBase    time.Duration // first backoff for errors without Retry-After (default 1s)
+	// RequestTimeout bounds one HTTP request (default 5m).
+	RequestTimeout time.Duration
+	// CommandTimeout bounds one run_command (default 10m).
+	CommandTimeout time.Duration
+	// MaxToolOutput bounds the text one tool call returns to the model (default 16 KiB).
+	MaxToolOutput int
+
+	mu   sync.Mutex
+	runs map[string]*openaiRun
+	now  func() time.Time
+}
+
+// OpenAIProvider is one OpenAI-compatible endpoint.
+type OpenAIProvider struct {
+	Provider string `json:"provider"`
+	// BaseURL is the API root; the runner posts to BaseURL + "/chat/completions".
+	BaseURL string `json:"base_url"`
+	// KeyEnv names the environment variable holding the API key; "" means no key (local
+	// servers, anonymous endpoints). Only a keyless provider accepts a base_url option.
+	KeyEnv string `json:"key_env,omitempty"`
+	// Headers are sent with every request (for example OpenRouter's HTTP-Referer, X-Title).
+	Headers map[string]string `json:"headers,omitempty"`
+	Models  []string          `json:"models,omitempty"`
+}
+
+// LaunchSpec.Options this runner reads.
+const (
+	// OptMode "chat" sends Prompt once with no tools and reports the reply as the excerpt
+	// (probes, non-coding prompts). Default: the worker tool loop.
+	OptMode            = "mode"
+	OptBaseURL         = "base_url"
+	OptMaxTokens       = "max_tokens"
+	OptTemperature     = "temperature"
+	OptReasoningEffort = "reasoning_effort"
+	OptMaxTurns        = "max_turns"
+)
+
+// DefaultWorkerTimeout applies to runs whose LaunchSpec names no timeout.
+const DefaultWorkerTimeout = 30 * time.Minute
+
+const workerSystemPrompt = `You are a coding worker on one task, in a git worktree. Use the tools to read and change files; paths are relative to the worktree root. Change only what the task needs, and check your work. When you are done, call finish once with outcome "done" and a short report of what you changed and how you checked it. If you cannot complete the task, call finish with outcome "escalate" and say why. Do not stop without calling finish.`
+
+const finishNudge = "You have not called finish. Continue the task, or call finish with outcome done or escalate."
+
+type openaiRun struct {
+	cancel    context.CancelFunc
+	done      chan struct{}
+	mu        sync.Mutex
+	status    RunStatus
+	usage     model.UsageDelta
+	inbox     []string
+	cancelled bool
+	finished  time.Time
+}
+
+func (run *openaiRun) usageSnapshot() *model.UsageDelta {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.usage.Requests == 0 {
+		return nil
+	}
+	u := run.usage
+	return &u
+}
+
+// NewOpenAICompatRunner returns a runner for the given presets.
+func NewOpenAICompatRunner(providers map[string]OpenAIProvider) *OpenAICompatRunner {
+	return &OpenAICompatRunner{Providers: providers}
+}
+
+var _ Runner = (*OpenAICompatRunner)(nil)
+
+func (r *OpenAICompatRunner) adapter() string {
+	if r.Adapter != "" {
+		return r.Adapter
+	}
+	return AdapterOpenAICompat
+}
+
+func (r *OpenAICompatRunner) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *OpenAICompatRunner) key(p OpenAIProvider) (string, bool) {
+	if p.KeyEnv == "" {
+		return "", true
+	}
+	lookup := r.LookupKey
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	k, ok := lookup(p.KeyEnv)
+	k = strings.TrimSpace(k)
+	return k, ok && k != ""
+}
+
+func intOr(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func durOr(v, def time.Duration) time.Duration {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// Capabilities lists the providers whose keys are present. It makes no network calls.
+func (r *OpenAICompatRunner) Capabilities(context.Context) Capabilities {
+	c := Capabilities{
+		Adapter:        r.adapter(),
+		SupportsLaunch: true,
+		SupportsCancel: true,
+		CancelMode:     CancelHardKill,
+	}
+	names := make([]string, 0, len(r.Providers))
+	for name := range r.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := r.Providers[name]
+		if _, ok := r.key(p); !ok {
+			continue
+		}
+		c.Providers = append(c.Providers, ProviderOffering{Provider: name, Models: p.Models})
+	}
+	c.Available = len(c.Providers) > 0
+	return c
+}
+
+// callConfig is everything one run needs to talk to its provider.
+type callConfig struct {
+	provider string
+	url      string
+	key      string
+	headers  map[string]string
+	model    string
+	effort   string
+	extra    map[string]any
+}
+
+// Launch starts the run and returns at once; the run outlives ctx. Stop it with Cancel.
+func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle, error) {
+	p, ok := r.Providers[spec.Provider]
+	if !ok {
+		return Handle{}, fmt.Errorf("openai runner: unknown provider %q", spec.Provider)
+	}
+	if strings.TrimSpace(spec.Model) == "" {
+		return Handle{}, errors.New("openai runner: launch spec has no model")
+	}
+	if strings.TrimSpace(spec.Prompt) == "" {
+		return Handle{}, errors.New("openai runner: launch spec has no prompt")
+	}
+	key, ok := r.key(p)
+	if !ok {
+		return Handle{}, fmt.Errorf("openai runner: no API key for %s (set %s)", spec.Provider, p.KeyEnv)
+	}
+	base := p.BaseURL
+	if o := strings.TrimSpace(spec.Options[OptBaseURL]); o != "" {
+		// A key goes only to its preset's URL, so a bad dispatch cannot send it elsewhere.
+		if p.KeyEnv != "" {
+			return Handle{}, fmt.Errorf("openai runner: %s uses an API key, so its base URL cannot be overridden", spec.Provider)
+		}
+		base = o
+	}
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return Handle{}, fmt.Errorf("openai runner: provider %s has no http(s) base URL", spec.Provider)
+	}
+	cfg := callConfig{
+		provider: spec.Provider,
+		url:      strings.TrimRight(base, "/") + "/chat/completions",
+		key:      key,
+		headers:  p.Headers,
+		model:    spec.Model,
+		effort:   firstNonBlank(spec.Options[OptReasoningEffort], spec.Effort),
+		extra:    map[string]any{},
+	}
+	if v, err := strconv.Atoi(spec.Options[OptMaxTokens]); err == nil && v > 0 {
+		cfg.extra["max_tokens"] = v
+	}
+	if v, err := strconv.ParseFloat(spec.Options[OptTemperature], 64); err == nil {
+		cfg.extra["temperature"] = v
+	}
+	// Providers that do not know reasoning_effort reject it, so send it only when asked.
+	if v := strings.TrimSpace(spec.Options[OptReasoningEffort]); v != "" {
+		cfg.extra["reasoning_effort"] = v
+	}
+
+	chat := spec.Options[OptMode] == "chat"
+	var tools *worktreeTools
+	if !chat {
+		var err error
+		if tools, err = newWorktreeTools(spec.Dir(), r); err != nil {
+			return Handle{}, err
+		}
+	}
+	maxTurns := intOr(r.MaxTurns, 40)
+	if v, err := strconv.Atoi(spec.Options[OptMaxTurns]); err == nil && v > 0 && v < maxTurns {
+		maxTurns = v
+	}
+	timeout := DefaultWorkerTimeout
+	if spec.TimeoutSec > 0 {
+		timeout = time.Duration(spec.TimeoutSec) * time.Second
+	}
+
+	id := newOpenAIRunID(spec.RunID)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	run := &openaiRun{cancel: cancel, done: make(chan struct{})}
+	run.status.State = StateRunning
+	run.usage = model.UsageDelta{Provider: spec.Provider, Model: spec.Model, Effort: cfg.effort}
+	r.mu.Lock()
+	if r.runs == nil {
+		r.runs = map[string]*openaiRun{}
+	}
+	r.pruneLocked()
+	r.runs[id] = run
+	r.mu.Unlock()
+
+	go func() {
+		start := r.clock()
+		var st RunStatus
+		if chat {
+			st = r.chatOnce(ctx, run, cfg, spec.Prompt)
+		} else {
+			st = r.workerLoop(ctx, run, cfg, tools, spec.Prompt, maxTurns)
+		}
+		cancel()
+		run.mu.Lock()
+		switch {
+		case run.cancelled:
+			st = RunStatus{State: StateCancelled, Error: "cancelled", Excerpt: st.Excerpt}
+		case errors.Is(ctx.Err(), context.DeadlineExceeded) && st.State != StateSucceeded:
+			st = RunStatus{State: StateTimedOut, Error: fmt.Sprintf("timed out after %s", timeout), Excerpt: st.Excerpt}
+		}
+		st.Error = cfg.scrub(st.Error)
+		st.Excerpt = TailExcerpt(cfg.scrub(st.Excerpt), DefaultExcerptBytes)
+		st.DurationMS = r.clock().Sub(start).Milliseconds()
+		run.status = st
+		run.finished = r.clock()
+		run.mu.Unlock()
+		close(run.done)
+	}()
+	return Handle{Adapter: r.adapter(), ExternalID: id, WorktreePath: spec.WorktreePath, Branch: spec.TaskBranch, CancelMode: CancelHardKill}, nil
+}
+
+// scrub removes this run's key, and anything else that looks like a credential.
+func (c callConfig) scrub(s string) string {
+	if c.key != "" {
+		s = strings.ReplaceAll(s, c.key, "[redacted]")
+	}
+	return Redact(s)
+}
+
+// Inspect implements Runner. A rate-limited run has stopped: StateRateLimited (with
+// ResumeAt when known) tells the orchestrator to fail over or retry later. A handle this
+// process does not know (for example after a ptm-link restart) reports StateMissing.
+func (r *OpenAICompatRunner) Inspect(_ context.Context, h Handle) (RunStatus, error) {
+	run := r.lookup(h)
+	if run == nil {
+		return RunStatus{State: StateMissing}, nil
+	}
+	select {
+	case <-run.done:
+	default:
+		return RunStatus{State: StateRunning, ActiveRunID: h.ExternalID, Usage: run.usageSnapshot()}, nil
+	}
+	run.mu.Lock()
+	st := run.status
+	run.mu.Unlock()
+	st.Usage = run.usageSnapshot()
+	return st, nil
+}
+
+// Wait blocks until the run finishes or ctx ends, then returns its status.
+func (r *OpenAICompatRunner) Wait(ctx context.Context, h Handle) (RunStatus, error) {
+	run := r.lookup(h)
+	if run == nil {
+		return RunStatus{State: StateMissing}, ErrUnknownHandle
+	}
+	select {
+	case <-run.done:
+		return r.Inspect(ctx, h)
+	case <-ctx.Done():
+		return RunStatus{State: StateRunning, ActiveRunID: h.ExternalID}, ctx.Err()
+	}
+}
+
+// Deliver queues text as a user message; the model reads it before its next turn.
+func (r *OpenAICompatRunner) Deliver(_ context.Context, h Handle, text string) error {
+	run := r.lookup(h)
+	if run == nil {
+		return ErrUnknownHandle
+	}
+	select {
+	case <-run.done:
+		return errors.New("openai runner: the run has finished")
+	default:
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("openai runner: empty message")
+	}
+	run.mu.Lock()
+	run.inbox = append(run.inbox, text)
+	run.mu.Unlock()
+	return nil
+}
+
+// Cancel aborts the in-flight request and any running command, and waits (up to ctx) for
+// the run to stop. Cancelling a finished run is a no-op.
+func (r *OpenAICompatRunner) Cancel(ctx context.Context, h Handle) error {
+	run := r.lookup(h)
+	if run == nil {
+		return ErrUnknownHandle
+	}
+	select {
+	case <-run.done:
+		return nil
+	default:
+	}
+	run.mu.Lock()
+	run.cancelled = true
+	run.mu.Unlock()
+	run.cancel()
+	select {
+	case <-run.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *OpenAICompatRunner) lookup(h Handle) *openaiRun {
+	if h.Adapter != r.adapter() {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runs[h.ExternalID]
+}
+
+func (r *OpenAICompatRunner) pruneLocked() {
+	cutoff := r.clock().Add(-finishedRetention)
+	for id, run := range r.runs {
+		run.mu.Lock()
+		old := !run.finished.IsZero() && run.finished.Before(cutoff)
+		run.mu.Unlock()
+		if old {
+			delete(r.runs, id)
+		}
+	}
+}
+
+func newOpenAIRunID(runID int64) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	if runID > 0 {
+		return fmt.Sprintf("openai-%d-%s", runID, hex.EncodeToString(b[:]))
+	}
+	return "openai-" + hex.EncodeToString(b[:])
+}
+
+func firstNonBlank(vals ...string) string {
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ---- the loop ----
+
+type chatMessage struct {
+	Role       string     `json:"role"`
+	Content    *string    `json:"content"`
+	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func text(s string) *string { return &s }
+
+func (r *OpenAICompatRunner) chatOnce(ctx context.Context, run *openaiRun, cfg callConfig, prompt string) RunStatus {
+	msgs := []chatMessage{{Role: "user", Content: text(prompt)}}
+	reply, err := r.complete(ctx, run, cfg, msgs, nil)
+	if err != nil {
+		return errorStatus(err, r.clock())
+	}
+	if reply.content == "" {
+		return RunStatus{State: StateFailed, Error: "empty reply (finish_reason " + reply.finishReason + ")"}
+	}
+	return RunStatus{State: StateSucceeded, Excerpt: reply.content}
+}
+
+func (r *OpenAICompatRunner) workerLoop(ctx context.Context, run *openaiRun, cfg callConfig, tools *worktreeTools, prompt string, maxTurns int) RunStatus {
+	msgs := []chatMessage{
+		{Role: "system", Content: text(workerSystemPrompt)},
+		{Role: "user", Content: text(prompt)},
+	}
+	defs := tools.definitions()
+	nudges := 0
+	for turn := 0; turn < maxTurns; turn++ {
+		if ctx.Err() != nil {
+			return RunStatus{State: StateFailed, Error: ctx.Err().Error()}
+		}
+		run.mu.Lock()
+		for _, m := range run.inbox {
+			msgs = append(msgs, chatMessage{Role: "user", Content: text(m)})
+		}
+		run.inbox = nil
+		run.mu.Unlock()
+
+		reply, err := r.complete(ctx, run, cfg, msgs, defs)
+		if err != nil {
+			return errorStatus(err, r.clock())
+		}
+		am := chatMessage{Role: "assistant", ToolCalls: reply.toolCalls}
+		if reply.content != "" || len(reply.toolCalls) == 0 {
+			am.Content = text(reply.content)
+		}
+		msgs = append(msgs, am)
+		if len(reply.toolCalls) == 0 {
+			if nudges >= 2 {
+				return RunStatus{State: StateFailed, Error: "the model stopped without calling finish", Excerpt: reply.content}
+			}
+			nudges++
+			msgs = append(msgs, chatMessage{Role: "user", Content: text(finishNudge)})
+			continue
+		}
+		for _, tc := range reply.toolCalls {
+			out, fin := tools.call(ctx, tc.Function.Name, tc.Function.Arguments)
+			if fin != nil {
+				return fin.status(tools.changedFiles())
+			}
+			msgs = append(msgs, chatMessage{Role: "tool", ToolCallID: tc.ID, Content: text(cfg.scrub(out))})
+		}
+	}
+	return RunStatus{State: StateFailed, Error: fmt.Sprintf("the model did not finish within %d turns", maxTurns)}
+}
+
+// ---- one request ----
+
+type completion struct {
+	content      string
+	toolCalls    []toolCall
+	finishReason string
+}
+
+type chatResponse struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
+			Content   json.RawMessage `json:"content"`
+			ToolCalls []toolCall      `json:"tool_calls"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens        int64    `json:"prompt_tokens"`
+		CompletionTokens    int64    `json:"completion_tokens"`
+		PromptCacheHit      int64    `json:"prompt_cache_hit_tokens"`
+		Cost                *float64 `json:"cost"`
+		PromptTokensDetails *struct {
+			CachedTokens int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+	Error json.RawMessage `json:"error"`
+}
+
+const maxResponseBytes = 8 << 20
+
+// complete posts one chat request, retrying transient errors and short rate limits.
+func (r *OpenAICompatRunner) complete(ctx context.Context, run *openaiRun, cfg callConfig, msgs []chatMessage, tools []any) (completion, error) {
+	body := map[string]any{"model": cfg.model, "messages": msgs, "stream": false}
+	for k, v := range cfg.extra {
+		body[k] = v
+	}
+	if len(tools) > 0 {
+		body["tools"] = tools
+		body["tool_choice"] = "auto"
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return completion{}, err
+	}
+	backoff := durOr(r.RetryBase, time.Second)
+	maxRetries := intOr(r.MaxRetries, 3)
+	for attempt := 0; ; attempt++ {
+		c, apiErr := r.post(ctx, run, cfg, payload)
+		if apiErr == nil {
+			return c, nil
+		}
+		if ctx.Err() != nil {
+			return completion{}, ctx.Err()
+		}
+		wait, ok := apiErr.retryWait(backoff, durOr(r.MaxRetryWait, 30*time.Second))
+		if !ok || attempt >= maxRetries {
+			return completion{}, apiErr
+		}
+		backoff *= 2
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return completion{}, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+func (r *OpenAICompatRunner) post(ctx context.Context, run *openaiRun, cfg callConfig, payload []byte) (completion, *APIError) {
+	rctx, cancel := context.WithTimeout(ctx, durOr(r.RequestTimeout, 5*time.Minute))
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, cfg.url, bytes.NewReader(payload))
+	if err != nil {
+		return completion{}, &APIError{Category: "request_error", Message: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	for k, v := range cfg.headers {
+		req.Header.Set(k, v)
+	}
+	if cfg.key != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.key)
+	}
+	client := r.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return completion{}, &APIError{Category: "cancelled", Message: ctx.Err().Error()}
+		}
+		// Network errors and per-request timeouts are worth a retry.
+		return completion{}, &APIError{Category: "network_error", Message: cfg.scrub(err.Error()), Transient: true}
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return completion{}, &APIError{Status: resp.StatusCode, Category: "network_error", Message: cfg.scrub(err.Error()), Transient: true}
+	}
+	var cr chatResponse
+	jsonErr := json.Unmarshal(raw, &cr)
+	if resp.StatusCode/100 != 2 || (len(cr.Choices) == 0 && hasError(cr.Error)) {
+		return completion{}, classifyAPIError(resp.StatusCode, resp.Header, raw, r.clock(), cfg.scrub)
+	}
+	if jsonErr != nil || len(cr.Choices) == 0 {
+		return completion{}, &APIError{Status: resp.StatusCode, Category: "bad_response", Message: cfg.scrub(TailExcerpt(string(raw), 240)), Transient: true}
+	}
+	r.addUsage(run, cr)
+	ch := cr.Choices[0]
+	c := completion{content: contentText(ch.Message.Content), toolCalls: ch.Message.ToolCalls, finishReason: ch.FinishReason}
+	for i := range c.toolCalls {
+		if c.toolCalls[i].ID == "" {
+			c.toolCalls[i].ID = fmt.Sprintf("call_%d", i)
+		}
+		c.toolCalls[i].Type = "function"
+	}
+	return c, nil
+}
+
+func (r *OpenAICompatRunner) addUsage(run *openaiRun, cr chatResponse) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	run.usage.Requests++
+	if cr.Model != "" {
+		run.usage.Model = cr.Model
+	}
+	u := cr.Usage
+	if u == nil {
+		return
+	}
+	cached := u.PromptCacheHit
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > cached {
+		cached = u.PromptTokensDetails.CachedTokens
+	}
+	in := u.PromptTokens - cached
+	if in < 0 {
+		in = 0
+	}
+	run.usage.InputTokens += in
+	run.usage.CachedTokens += cached
+	run.usage.OutputTokens += u.CompletionTokens
+	if u.Cost != nil {
+		total := *u.Cost
+		if run.usage.CostUSD != nil {
+			total += *run.usage.CostUSD
+		}
+		run.usage.CostUSD = &total
+	}
+}
+
+// contentText reads message content given as a string, null, or an array of text parts.
+func contentText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+func hasError(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "{}"
+}

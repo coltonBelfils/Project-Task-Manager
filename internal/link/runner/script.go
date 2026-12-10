@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -37,6 +38,9 @@ type ScriptSpec struct {
 	Shell string
 	// Env is added on top of the current environment.
 	Env map[string]string
+	// ScrubEnv drops inherited variables whose names look like credentials (*KEY, *TOKEN,
+	// *SECRET, *PASSWORD) before Env is added, for commands chosen by a model.
+	ScrubEnv bool
 	// Timeout of 0 means no limit beyond ctx.
 	Timeout      time.Duration
 	TailBytes    int // default DefaultTailBytes
@@ -90,6 +94,9 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 	}
 	cmd.Dir = s.Dir
 	cmd.Env = os.Environ()
+	if s.ScrubEnv {
+		cmd.Env = scrubEnv(cmd.Env)
+	}
 	for k, v := range s.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -152,6 +159,21 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 		res.Excerpt = tail
 	}
 	return finish()
+}
+
+var secretEnvName = regexp.MustCompile(`(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$`)
+
+// scrubEnv removes KEY=value entries whose names look like credentials.
+func scrubEnv(env []string) []string {
+	out := env[:0:0]
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if secretEnvName.MatchString(name) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func failureNote(r ScriptResult, timeout time.Duration) string {

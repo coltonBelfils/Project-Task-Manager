@@ -13,6 +13,8 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+
+	"ptm/internal/model"
 )
 
 // Adapter names reported in Capabilities.Adapter and Handle.Adapter.
@@ -24,6 +26,8 @@ const (
 	AdapterCodexCLI  = "codex_cli"
 	AdapterLocalLLM  = "local_llm"
 	AdapterPTMNative = "ptm_native"
+	// AdapterOpenAICompat is OpenAICompatRunner: any OpenAI-compatible /chat/completions API.
+	AdapterOpenAICompat = "openai_compat"
 )
 
 // Cancel modes. A hard kill stops the work itself; a soft hook stop marks the run cancelled
@@ -121,6 +125,11 @@ type RunStatus struct {
 	Error       string `json:"error,omitempty"`   // sanitized
 	Excerpt     string `json:"excerpt,omitempty"` // sanitized output tail (failure) or one-line summary (success)
 	DurationMS  int64  `json:"duration_ms,omitempty"`
+	// ResumeAt is when a rate-limited provider expects to accept work again (UTC RFC3339),
+	// if it said.
+	ResumeAt string `json:"resume_at,omitempty"`
+	// Usage is the run's token usage, for adapters that can count it exactly.
+	Usage *model.UsageDelta `json:"usage,omitempty"`
 }
 
 // Terminal reports whether the run has finished and will not change state again.

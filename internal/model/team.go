@@ -196,6 +196,7 @@ type TeamEvent struct {
 	ResumeAt        string          `json:"resume_at,omitempty"`
 	ClearStatusNote bool            `json:"clear_status_note,omitempty"`
 	Telemetry       *TelemetryDelta `json:"telemetry,omitempty"`
+	Usage           []UsageDelta    `json:"usage,omitempty"`
 	Quiet           bool            `json:"quiet,omitempty"` // not activity by the agent itself
 }
 

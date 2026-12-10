@@ -331,6 +331,9 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 	if err := validateTelemetryDelta(ev.Telemetry); err != nil {
 		return model.Agent{}, err
 	}
+	if err := validateUsage(ev.Usage); err != nil {
+		return model.Agent{}, err
+	}
 	modelIn := cleanModel(ev.Model)
 	if modelIn == "" && ev.Telemetry != nil {
 		modelIn = cleanModel(ev.Telemetry.Model)
@@ -399,7 +402,22 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		if err != nil {
 			return err
 		}
-		return applyAgentTelemetryDeltaTx(ctx, tx, out, modelIn, ev.Telemetry, now)
+		delta, mod := ev.Telemetry, modelIn
+		if len(ev.Usage) > 0 {
+			sum, err := recordUsageTx(ctx, tx, out, ev.Usage, now)
+			if err != nil {
+				return err
+			}
+			// Usage read from the agent's records replaces the hook payload's token counts.
+			if delta != nil {
+				sum.DurationMs = delta.DurationMs
+			}
+			delta = sum
+			if mod == "" {
+				mod = sum.Model
+			}
+		}
+		return applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now)
 	})
 	return out, err
 }

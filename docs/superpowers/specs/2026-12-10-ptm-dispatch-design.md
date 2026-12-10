@@ -316,7 +316,7 @@ All dispatch state lives in `ptm.db` (new SQLite migration following `013_agent_
 | `machine_capabilities` | `(owner_id, machine)` PK, `os`, `arch`, `adapters_json`, `providers_json`, `repos_json` (`root_path` -> local checkout paths + default branch), `max_concurrency`, `dispatch_enabled`, `updated_at` | Live inventory reported on connect and periodic probe by `ptm-link`, informing router placement without hard-coding machine setups. |
 | `model_profiles` | `id`, `owner_id`, `project_id` (nullable global default), `band` (`1`..`9`), `provider`, `model_slug`, `effort`, `options_json`, `locality` (`cloud`\|`local`), `priority`, `cost_weight`, `capabilities_json`, `machine_filter`, `enabled`, `updated_at` | Declarative user/default capability registry placing provider/model/effort candidates on the capability ladder (ready for local models in `PTM-266`). |
 | `provider_health` | `(owner_id, provider, scope)` PK (`scope`: `global` or machine), `state` (`healthy`\|`rate_limited`\|`degraded`), `status_note`, `cooldown_until`, `consecutive_failures`, `updated_at` | Cross-run provider cooldown tracker fed by `internal/link/failure.go` rate-limit hooks and runner errors so new dispatches automatically route around throttled providers. |
-| `dispatch_settings` | `project_id` PK, `mode` (`manual`\|`supervised`\|`auto`), `preferred_adapter`, `dispatch_paused`, `max_parallel_runs`, `soft_parallel_runs`, `max_verify_retries`, `max_escalations`, `max_failovers`, `autonomy_policy_json`, `daily_budget_usd`, `approve_from_band` (default `7`), `consult_band` (default `6`) | Per-project autonomy boundaries, concurrency guardrails, and adapter selection. |
+| `dispatch_settings` | `project_id` PK, `mode` (`manual`\|`supervised`\|`auto`), `preferred_adapter`, `dispatch_paused`, `max_parallel_runs`, `soft_parallel_runs`, `max_verify_retries`, `max_escalations`, `max_failovers`, `autonomy_policy_json`, `daily_budget_usd`, `approve_from_expense` (default `5`), `consult_band` (default `6`) | Per-project autonomy boundaries, concurrency guardrails, and adapter selection. |
 
 ### 5.4 Model Capability Registry, Execution Mode Selection & Router
 
@@ -339,9 +339,25 @@ Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 
 - Sonnet and Opus are also seeded through Antigravity in the same bands (at low/medium/high), drawing on Antigravity's separate partner-model quota.
 - Claude Fable is excluded (not in the user's plan), as are Claude `max`/`ultracode`. Codex is not seeded (not installed); Antigravity Orchestrator is not a default candidate because it re-plans what `ptm` already planned (research: notes 27–28).
 - **Quota pools** (`model.QuotaPool`) key `provider_health` cooldowns: `claude`, `antigravity:gemini`, `antigravity:partner`, `codex`. A Gemini rate limit does not stop Claude-through-Antigravity.
-- **Approval line:** `dispatch_settings.approve_from_band` (default `7`). The store forces a run at or above it to `R3`, so it must start `awaiting_approval` behind a `for:user` task.
+- **Approval line:** bands rank **quality** only and no longer decide approval; the expense ladder below does. (Until `PTM-334` lands, the code still uses `dispatch_settings.approve_from_band`, default `7`.)
 - `cost_weight` is the list output price per million tokens scaled by effort (low 0.5, medium 1, high 1.5, xhigh 2.5): a relative quota-burn estimate, not a bill.
-- **Recalibration (`PTM-320`):** band placements are continuously re-evaluated from observed outcomes (telemetry `PTM-251`); moves into or out of the approval bands need the user.
+- **Recalibration (`PTM-320`):** band placements are continuously re-evaluated from observed outcomes (telemetry `PTM-251`); bands no longer gate approval, so band moves are quality placements only.
+
+#### Expense ladder (user decision, 2026-12-10; `PTM-334`, `PTM-330`–`PTM-333`)
+
+Each profile also has an expense tier, independent of its band. **Only tier E5 needs the user's approval** (`dispatch_settings.approve_from_expense`, default `5`, `6` = never); the store forces such a run to `R3`. A profile with no tier asks. Seeds (L/M/H/XH = effort):
+
+| Tier | Models |
+|---|---|
+| free | free-provider presets (below E1) |
+| E1 | haiku, all levels |
+| E2 | hydrogen L, M; sonnet L; neon L |
+| E3 | hydrogen H; sonnet M, H; opus L; neon M; carbon L |
+| E4 | hydrogen XH; sonnet XH; opus M; neon H; carbon M |
+| E5 | opus H, XH; neon XH; carbon H |
+
+- Seeds come from list output price scaled by effort. Observed cost per attempt (`PTM-330` tokens, `PTM-331` money), compared within task difficulty, replaces that estimate once there is enough data (`PTM-332`).
+- Tier changes apply automatically with an audit trail, **except one that would stop a model needing approval, which waits for the user's OK**.
 
 *(When launching via `T3Runner`, the adapter maps the logical provider to T3's provider instance id (`claude` → `claudeAgent`) and effort to that provider's option: `effort` (Claude), `thought_level` (Antigravity), `reasoningEffort` (Codex).)*
 
@@ -439,7 +455,7 @@ Also reachable from any active state:
   2. **Triage without a model:** environment or flaky failures retry on the same band; an unclear spec goes to the user (`ptm_ask`) or task refinement; a too-large task is split; only a capability gap continues.
   3. **Consult:** one bounded, read-only run at `dispatch_settings.consult_band` (default `6`) receives the task, diff and failure evidence and returns a diagnosis, a fix plan and a recommended band.
   4. **Retry once on the original band** with that plan (same model by default; another company's model if the failure looks model-specific), on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree). Stop the earlier worker cleanly and increment escalation telemetry (`PTM-251`).
-  5. **Move** if the retry fails: jump to the recommended band, or go lateral. Capped at `max_escalations` per task. Bands at or above `approve_from_band` need the user's approval first.
+  5. **Move** if the retry fails: jump to the recommended band, or go lateral. Capped at `max_escalations` per task. Candidates at or above `approve_from_expense` need the user's approval first.
   6. If the run still fails or hits ambiguity, stop automated retries and call `ptm_ask` (`for: user`) with the exact failure summary so the user decides the next move.
 
 - **Lateral moves (`PTM-318` amendment, 2026-12-10):** retry on a different model in the same band or ±1, especially a comparable one from another company (e.g. Opus ↔ Neon, Sonnet ↔ Hydrogen).
@@ -465,7 +481,7 @@ Autonomy is implemented as a discrete configurable policy engine (`internal/disp
 | **R0** | **Autonomous, silent** | Read-only repo/status inspections, `verify_cmds` & `test`/`vet` runs, task worktree/branch setup, scoped file edits, checkpoint commits, capability probes | Always autonomous |
 | **R1** | **Autonomous with live visibility** | Single-leaf dispatch (band `0`–`6`), tested merge to recorded `parent_branch`, **non-force `git push`**, worktree cleanup, same-band rate-limit failover | Configurable up/down per project |
 | **R2** | **Soft configurable gate** (UI preview / countdown or confirm in `supervised` mode) | Escalating a task (consult and retry below the approval line), parallel batch `> soft_parallel_runs` (default `3`), dispatching a leaf without `verify_cmds`, out-of-scope file warnings when `file_scope_policy` allows override | Configurable (`auto` proceeds with log; `supervised` confirms) |
-| **R3** | **Hard `for: user` gate** (`ptm_ask` blocking the run; requires `ptm_resolve {by_user: true}`) | **Deploys** (`make deploy`, `make install`, `aws-deploy`, production rollout — required for now, revisable later), **destructive ops** (`git push --force`, `git reset --hard`, branch/DB/outside-worktree file deletions, `ptm_delete {force: true}`), **high-cost runs** (`> max_parallel_runs` default `5`, exceeding `daily_budget_usd`, or any run at or above `approve_from_band`, default band `7`) | Destructive ops locked >= `R3` in code; deploys & cost caps configurable later |
+| **R3** | **Hard `for: user` gate** (`ptm_ask` blocking the run; requires `ptm_resolve {by_user: true}`) | **Deploys** (`make deploy`, `make install`, `aws-deploy`, production rollout — required for now, revisable later), **destructive ops** (`git push --force`, `git reset --hard`, branch/DB/outside-worktree file deletions, `ptm_delete {force: true}`), **high-cost runs** (`> max_parallel_runs` default `5`, exceeding `daily_budget_usd`, or any run at or above `approve_from_expense`, default tier `E5`) | Destructive ops locked >= `R3` in code; deploys & cost caps configurable later |
 
 - **Enforcement:** `internal/link/git` and `ScriptRunner` explicitly reject destructive flags/subcommands unless linked to an explicit verified `R3` `approval_task_id` resolved with `by_user = true` in SQLite. Agent-to-agent messages can never resolve an `R3` task (`GUARDRAIL_USER_TASK`).
 

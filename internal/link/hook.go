@@ -34,21 +34,22 @@ type FileRef struct {
 
 // Request is what a hook tells the running ptm-link.
 type Request struct {
-	Event    string    `json:"event"`
-	Provider string    `json:"provider"`
-	Project  string    `json:"project"`
-	Session  string    `json:"session"`
-	Thread   string    `json:"thread,omitempty"`
-	T3Home   string    `json:"t3_home,omitempty"`
-	Root     string    `json:"root"`
-	Repo     string    `json:"repo,omitempty"` // the main checkout, when Root is a linked worktree
-	Subagent bool      `json:"subagent,omitempty"`
-	Files       []FileRef        `json:"files,omitempty"`
-	PID         int              `json:"pid,omitempty"` // the hook's own process
-	StatusNote  string           `json:"status_note,omitempty"`
-	RateLimited bool             `json:"rate_limited,omitempty"`
-	ResumeAt    string           `json:"resume_at,omitempty"`
-	Telemetry   *HookTelemetry   `json:"telemetry,omitempty"`
+	Event       string         `json:"event"`
+	Provider    string         `json:"provider"`
+	Project     string         `json:"project"`
+	Session     string         `json:"session"`
+	Thread      string         `json:"thread,omitempty"`
+	T3Home      string         `json:"t3_home,omitempty"`
+	Root        string         `json:"root"`
+	Repo        string         `json:"repo,omitempty"` // the main checkout, when Root is a linked worktree
+	Subagent    bool           `json:"subagent,omitempty"`
+	Files       []FileRef      `json:"files,omitempty"`
+	PID         int            `json:"pid,omitempty"` // the hook's own process
+	StatusNote  string         `json:"status_note,omitempty"`
+	RateLimited bool           `json:"rate_limited,omitempty"`
+	ResumeAt    string         `json:"resume_at,omitempty"`
+	Telemetry   *HookTelemetry `json:"telemetry,omitempty"`
+	Transcript  string         `json:"transcript,omitempty"` // the agent's local session record
 }
 
 // HookTelemetry holds sanitized model and token/duration metrics extracted from a hook payload.
@@ -80,6 +81,7 @@ type hookInput struct {
 	ErrorType    string          `json:"error_type"`
 	ErrorMessage string          `json:"error_message"`
 	ErrorDetails json.RawMessage `json:"error_details"`
+	Transcript   string          `json:"transcript_path"`
 
 	AgyEvent   string   `json:"hookEventName"`
 	AgySession string   `json:"conversationId"`
@@ -150,6 +152,7 @@ func parseHookAt(provider, project string, raw []byte, now time.Time) (req Reque
 		}
 	}
 	req.Telemetry = extractHookTelemetry(raw)
+	req.Transcript = in.Transcript
 	return req, event, req.Event != "" && req.Session != ""
 }
 

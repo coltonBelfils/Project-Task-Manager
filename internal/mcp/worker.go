@@ -15,9 +15,6 @@ import (
 // model sees; it is not a security boundary, since the same token opens the full server.
 const workerInstructions = "You are working on one task. Call ptm_task to read it, do it, then call ptm_finish once and stop."
 
-// workerEvidenceBytes caps the failure output ptm_finish keeps.
-const workerEvidenceBytes = 4096
-
 func (s *Server) registerWorkerTools() {
 	s.registerTool(Tool{
 		Name:        "ptm_task",
@@ -141,27 +138,8 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 		}
 		reply["next"] = "The harness will verify and complete the task. Stop now."
 	default:
-		body := "[worker escalate] " + in.Report
-		if in.Evidence != "" {
-			// Redact before clipping, so a cut cannot leave half a credential unmatched.
-			evidence := store.Redact(in.Evidence)
-			if len(evidence) > workerEvidenceBytes {
-				evidence = strings.ToValidUTF8(evidence[:workerEvidenceBytes], "")
-			}
-			body += "\n\n" + evidence
-		}
-		if err := comment(body); err != nil {
+		if _, err := s.store.EscalateTask(ctx, t.ProjectKey, t.Key, store.EscalationInput{Reason: in.Report, Output: in.Evidence}, s.opts.ActorRole, agent); err != nil {
 			return nil, err
-		}
-		escalated := true
-		if _, err := s.store.RecordTaskTelemetry(ctx, t.ProjectKey, t.Key, model.TelemetryInput{Escalated: &escalated, EscalationReason: in.Report}); err != nil {
-			return nil, err
-		}
-		// A dispatched run keeps its claim: the orchestrator decides the next move.
-		if !dispatched {
-			if _, err := s.store.ReleaseTask(ctx, t.ProjectKey, t.Key, in.Report, s.opts.ActorRole, agent); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return reply, nil

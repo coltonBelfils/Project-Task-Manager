@@ -790,6 +790,45 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 	})
 }
 
+type claimHolder struct {
+	agentID         sql.NullInt64
+	name, claimedAt string
+}
+
+// releasableClaimTx returns who holds an in_progress task, refusing a caller that may not give
+// it up: only the holding agent (or an unnamed one for an unnamed claim) and the user may.
+func releasableClaimTx(ctx context.Context, tx *Tx, t model.Task, actorRole model.OwnerRole) (claimHolder, error) {
+	var c claimHolder
+	if err := guardUserOwned(t, actorRole, "released"); err != nil {
+		return c, err
+	}
+	if t.Status != model.StatusInProgress {
+		return c, model.NewAppError(model.ErrCodeValidation,
+			fmt.Sprintf("%s is not in progress (status: %s), so there is nothing to release", t.Key, t.Status), "")
+	}
+	err := tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&c.agentID, &c.name, &c.claimedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, nil
+	} else if err != nil {
+		return c, err
+	}
+	if actorRole == model.OwnerUser {
+		return c, nil
+	}
+	me := AgentFrom(ctx)
+	switch {
+	case c.name == "user":
+		return c, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s was started by the user", t.Key), "Only the user can release it.")
+	case c.agentID.Valid && !strings.EqualFold(c.name, me):
+		hint := fmt.Sprintf(`Only %s or the user can release it.`, c.name)
+		if me == "" {
+			hint += fmt.Sprintf(" If you are %s, pass agent: %q.", c.name, c.name)
+		}
+		return c, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is held by agent %s", t.Key, c.name), hint)
+	}
+	return c, nil
+}
+
 // ReleaseTask hands an in_progress task back to todo for whoever started it: the agent that
 // holds it (named by the context, or an unnamed agent for an unnamed claim) or the user.
 // An agent cannot release a task another agent or the user holds. reason goes to the activity log.
@@ -801,33 +840,12 @@ func (s *Store) ReleaseTask(ctx context.Context, project, ref, reason string, ac
 		if err != nil {
 			return err
 		}
-		if err := guardUserOwned(t, actorRole, "released"); err != nil {
+		claim, err := releasableClaimTx(ctx, tx, t, actorRole)
+		if err != nil {
 			return err
 		}
-		if t.Status != model.StatusInProgress {
-			return model.NewAppError(model.ErrCodeValidation,
-				fmt.Sprintf("%s is not in progress (status: %s), so there is nothing to release", t.Key, t.Status), "")
-		}
-		var holderID sql.NullInt64
-		var holder, claimedAt string
-		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder, &claimedAt)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		held := err == nil
+		holderID, holder, claimedAt := claim.agentID, claim.name, claim.claimedAt
 		me := AgentFrom(ctx)
-		if held && actorRole != model.OwnerUser {
-			switch {
-			case holder == "user":
-				return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s was started by the user", t.Key), "Only the user can release it.")
-			case holderID.Valid && !strings.EqualFold(holder, me):
-				hint := fmt.Sprintf(`Only %s or the user can release it.`, holder)
-				if me == "" {
-					hint += fmt.Sprintf(" If you are %s, pass agent: %q.", holder, holder)
-				}
-				return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is held by agent %s", t.Key, holder), hint)
-			}
-		}
 		// The task_claims_release trigger drops the claim (and the holder's files with its last one).
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?`, now, t.ID); err != nil {

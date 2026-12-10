@@ -129,6 +129,11 @@ type coreUpdateItem struct {
 	Comment           string          `json:"comment"`
 	ToProject         string          `json:"to_project"`
 	StaleWhen         []staleWhenItem `json:"stale_when"`
+	Evidence          *struct {
+		Command string   `json:"command"`
+		Output  string   `json:"output"`
+		Files   []string `json:"files"`
+	} `json:"evidence"`
 }
 
 func (it coreUpdateItem) hasFieldEdits() bool {
@@ -154,8 +159,13 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action":             strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "rollup"),
-		"reason":             strProp("Reason for block, cancel or release."),
+		"action": strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), escalate (you cannot finish it and a stronger model should: needs reason; optional evidence and a harder difficulty), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
+		"reason": strProp("Reason for block, cancel, release or escalate."),
+		"evidence": objSchema(map[string]any{
+			"command": strProp("The failing command."),
+			"output":  strProp("Its output; the first 4 KiB are kept."),
+			"files":   strArrayProp("Files outside file_refs that the task needs."),
+		}),
 		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
 		"wait_target":        strProp("With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run."),
 		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
@@ -192,9 +202,12 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		return "", nil, err
 	}
 	switch it.Action {
-	case "", "block", "unblock", "cancel", "reopen", "release", "rollup":
+	case "", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup":
 	default:
-		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel, reopen, release or rollup.")
+		return "", nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", it.Action), "Use block, unblock, cancel, reopen, release, escalate or rollup.")
+	}
+	if it.Evidence != nil && it.Action != "escalate" {
+		return "", nil, model.NewAppError(model.ErrCodeValidation, `evidence only applies to action "escalate"`, "")
 	}
 	did := false
 	var warnings []string
@@ -212,6 +225,23 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		did = true
 	case "release":
 		if _, err := s.store.ReleaseTask(ctx, projKey, key, it.Reason, role, name); err != nil {
+			return "", nil, err
+		}
+		did = true
+	case "escalate":
+		in := store.EscalationInput{Reason: it.Reason}
+		if it.Difficulty != nil {
+			d, err := model.NormalizeDifficulty(*it.Difficulty)
+			if err != nil {
+				return "", nil, model.NewAppError(model.ErrCodeValidation, err.Error(), "")
+			}
+			// Applied by EscalateTask, after the attempt has recorded the old difficulty.
+			in.Difficulty, it.Difficulty = d, nil
+		}
+		if e := it.Evidence; e != nil {
+			in.Command, in.Output, in.Files = e.Command, e.Output, e.Files
+		}
+		if _, err := s.store.EscalateTask(ctx, projKey, key, in, role, name); err != nil {
 			return "", nil, err
 		}
 		did = true

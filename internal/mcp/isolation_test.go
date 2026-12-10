@@ -287,7 +287,7 @@ var textProps = map[string]bool{
 	"root_path": true, "key": true, "question": true, "context": true, "comment": true, "flag_stale": true,
 	"summary": true, "details": true, "suggestion": true, "example": true,
 	"message": true, "branch": true, "parent_branch": true, "worktree": true, "commit": true,
-	"provider": true, "model": true, "escalation_reason": true, "effort": true,
+	"provider": true, "model": true, "escalation_reason": true, "effort": true, "command": true, "output": true,
 }
 
 // genValue builds a value for one schema property. i varies task references across calls.

@@ -503,6 +503,11 @@ func logActivityTx(ctx context.Context, tx *Tx, projectID int64, taskID *int64, 
 	if taskID != nil {
 		tid = *taskID
 	}
+	// An agent acting under its team name is the actor, not the connection's generic name
+	// (feedback #16: every agent on the Pi logged as "local").
+	if name := AgentFrom(ctx); name != "" && actorRole == string(model.OwnerAgent) {
+		actorName = name
+	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO activity_log(project_id, task_id, user_id, actor_role, actor_name, action, payload_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)

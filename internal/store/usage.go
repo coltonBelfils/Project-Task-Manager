@@ -48,7 +48,7 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 		if prov == "" {
 			prov = cleanProvider(a.Provider)
 		}
-		mod, effort := cleanModel(u.Model), clipRunes(strings.ToLower(cleanStatusNote(u.Effort)), 16)
+		mod, effort := cleanModel(u.Model), cleanEffort(u.Effort)
 		res, err := tx.ExecContext(ctx, `UPDATE model_usage SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
 			cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?, requests = requests + ?, updated_at = ?
 			WHERE project_id = ? AND task_id IS ? AND agent_name = ? AND day = ? AND provider = ? AND model = ? AND effort = ?`,
@@ -106,4 +106,9 @@ func modelUsageTx(ctx context.Context, tx *Tx, projectID int64) ([]model.UsageDe
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// cleanEffort normalizes a reasoning-effort label (low, medium, high, xhigh, ...).
+func cleanEffort(s string) string {
+	return clipRunes(strings.ToLower(cleanStatusNote(s)), 16)
 }

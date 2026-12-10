@@ -33,6 +33,7 @@ func TestMCPTelemetryLifecycleShowAndTeam(t *testing.T) {
 		"telemetry": map[string]any{
 			"provider":        "claude",
 			"model":           "claude-sonnet-4-6",
+			"effort":          "High",
 			"verify_attempts": 2,
 			"verify_passed":   false,
 		},
@@ -57,12 +58,13 @@ func TestMCPTelemetryLifecycleShowAndTeam(t *testing.T) {
 		"agent":      agName,
 		"resolution": "verified and done",
 		"telemetry": map[string]any{
-			"duration_ms":     12500,
-			"input_tokens":    4000,
-			"output_tokens":   1200,
-			"cached_tokens":   2500,
-			"verify_attempts": 3,
-			"verify_passed":   true,
+			"duration_ms":        12500,
+			"input_tokens":       4000,
+			"output_tokens":      1200,
+			"cached_tokens":      2500,
+			"cache_write_tokens": 700,
+			"verify_attempts":    3,
+			"verify_passed":      true,
 		},
 	}, nil)
 
@@ -70,7 +72,7 @@ func TestMCPTelemetryLifecycleShowAndTeam(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": tk.Key}, &brief)
 	if brief.Telemetry == nil || brief.Telemetry.AttemptCount != 1 || brief.Telemetry.TotalDurationMs != 12500 ||
 		brief.Telemetry.TotalInputTokens != 4000 || brief.Telemetry.TotalOutputTokens != 1200 ||
-		brief.Telemetry.TotalCachedTokens != 2500 || brief.Telemetry.TotalVerifyAttempts != 3 ||
+		brief.Telemetry.TotalCachedTokens != 2500 || brief.Telemetry.TotalCacheWrite != 700 || brief.Telemetry.TotalVerifyAttempts != 3 ||
 		brief.Telemetry.VerifyPassed == nil || !*brief.Telemetry.VerifyPassed ||
 		brief.Telemetry.LatestProvider != "claude" || brief.Telemetry.LatestModel != "claude-sonnet-4-6" ||
 		brief.Telemetry.LatestOutcome != model.AttemptDone {
@@ -83,6 +85,15 @@ func TestMCPTelemetryLifecycleShowAndTeam(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": tk.Key, "detail": "full"}, &full)
 	if full.Context.Telemetry == nil || full.Context.Telemetry.TotalInputTokens != 4000 || full.Context.Telemetry.LatestModel != "claude-sonnet-4-6" {
 		t.Fatalf("unexpected full ptm_show telemetry: %+v", full.Context.Telemetry)
+	}
+	// PTM-343: effort is stored (normalized) on the attempt, and negative cache writes are refused.
+	attempts, err := srv.store.ListProjectAttempts(t.Context(), "FB", false, 0)
+	if err != nil || len(attempts) != 1 || attempts[0].Effort != "high" || attempts[0].CacheWriteTokens != 700 {
+		t.Fatalf("attempt effort/cache writes: %+v %v", attempts, err)
+	}
+	if env, ctr := callTool(t, srv, 2, "ptm_update", map[string]any{"project": "FB", "task": tk.Key, "agent": agName,
+		"telemetry": map[string]any{"cache_write_tokens": -1}}); env.Error == nil && !ctr.IsError {
+		t.Fatal("negative cache_write_tokens accepted")
 	}
 }
 

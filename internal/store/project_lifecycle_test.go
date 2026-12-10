@@ -156,3 +156,77 @@ func TestMoveTaskToProjectAndMerge(t *testing.T) {
 		t.Fatalf("merged child: %+v", d)
 	}
 }
+
+// PTM-340: usage and dispatch runs follow their task to another project, and a project merge
+// folds task-less usage into the destination without leaving two rows for one slot.
+func TestMoveCarriesUsageAndDispatchRuns(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	moved := add(t, s, ctx, CreateTaskInput{Title: "moved"})
+	projectID := func(key string) (id int64) {
+		t.Helper()
+		if err := s.db.QueryRowContext(ctx, `SELECT id FROM projects WHERE key = ?`, key).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	rv, dst := projectID("RV"), projectID("DST")
+	usage := func(project int64, task any, agentName string, out int) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO model_usage(project_id, task_id, agent_name, day, provider, model, effort,
+			output_tokens, requests, updated_at) VALUES (?, ?, ?, '2026-12-10', 'claude', 'claude-sonnet-5-5', 'medium', ?, 1, '2026-12-10T00:00:00Z')`,
+			project, task, agentName, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage(rv, moved.ID, "heron", 100)
+	usage(rv, nil, "heron", 10) // same slot as dst's below
+	usage(dst, nil, "heron", 5)
+	usage(rv, nil, "otter", 7) // a slot dst does not have
+	run, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "RV", TaskKey: moved.Key, ExecutionMode: model.ExecScript})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.MoveTaskToProject(ctx, "", moved.Key, "DST", "", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	var got int64
+	if err := s.db.QueryRowContext(ctx, `SELECT project_id FROM model_usage WHERE task_id = ?`, moved.ID).Scan(&got); err != nil || got != dst {
+		t.Fatalf("task usage project %d (want %d) %v", got, dst, err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT project_id FROM dispatch_runs WHERE id = ?`, run.ID).Scan(&got); err != nil || got != dst {
+		t.Fatalf("dispatch run project %d (want %d) %v", got, dst, err)
+	}
+	var left int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_usage WHERE project_id = ? AND task_id IS NULL`, rv).Scan(&left); err != nil || left != 2 {
+		t.Fatalf("task-less usage left in RV: %d %v", left, err)
+	}
+
+	if _, err := s.MergeProject(ctx, "RV", "DST", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	type slot struct {
+		agent string
+		out   int
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT agent_name, output_tokens FROM model_usage WHERE project_id = ? AND task_id IS NULL ORDER BY agent_name`, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var slots []slot
+	for rows.Next() {
+		var x slot
+		if err := rows.Scan(&x.agent, &x.out); err != nil {
+			t.Fatal(err)
+		}
+		slots = append(slots, x)
+	}
+	if len(slots) != 2 || slots[0] != (slot{"heron", 15}) || slots[1] != (slot{"otter", 7}) {
+		t.Fatalf("merged task-less usage %+v", slots)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_usage WHERE project_id = ?`, rv).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("usage left in RV after merge: %d %v", left, err)
+	}
+}

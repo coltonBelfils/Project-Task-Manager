@@ -60,6 +60,7 @@ func validateTelemetryInput(in *model.TelemetryInput) error {
 		{"input_tokens", in.InputTokens},
 		{"output_tokens", in.OutputTokens},
 		{"cached_tokens", in.CachedTokens},
+		{"cache_write_tokens", in.CacheWriteTokens},
 	} {
 		if c.ptr != nil {
 			if err := validateNonNegativeInt64(c.name, *c.ptr); err != nil {
@@ -85,6 +86,7 @@ func validateTelemetryDelta(in *model.TelemetryDelta) error {
 		{"input_tokens", in.InputTokens},
 		{"output_tokens", in.OutputTokens},
 		{"cached_tokens", in.CachedTokens},
+		{"cache_write_tokens", in.CacheWriteTokens},
 	} {
 		if err := validateNonNegativeInt64(c.name, c.val); err != nil {
 			return err
@@ -477,6 +479,7 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 		inProv := cleanProvider(in.Provider)
 		inMod := cleanModel(in.Model)
 		inReason := cleanEscalationReason(in.EscalationReason)
+		inEffort := cleanEffort(in.Effort)
 
 		cur, err := scanTaskAttempt(tx.QueryRowContext(ctx, `
 			SELECT `+taskAttemptSelectCols+`
@@ -516,6 +519,11 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 			if in.CachedTokens != nil {
 				cachedTok = *in.CachedTokens
 			}
+			cacheWrite := cur.CacheWriteTokens
+			if in.CacheWriteTokens != nil {
+				cacheWrite = *in.CacheWriteTokens
+			}
+			effort := nonEmptyOr(inEffort, cur.Effort)
 			verifyAtt := cur.VerifyAttempts
 			if in.VerifyAttempts != nil {
 				verifyAtt = *in.VerifyAttempts
@@ -557,13 +565,15 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 				    input_tokens = ?,
 				    output_tokens = ?,
 				    cached_tokens = ?,
+				    cache_write_tokens = ?,
+				    effort = ?,
 				    verify_attempts = ?,
 				    verify_passed = ?,
 				    escalated = ?,
 				    escalation_reason = ?,
 				    updated_at = ?
 				WHERE id = ?
-			`, agID, agName, prov, mod, outcome, dur, inTok, outTok, cachedTok, verifyAtt, verifyPassedVal, boolToInt(escalated), reason, now, cur.ID); err != nil {
+			`, agID, agName, prov, mod, outcome, dur, inTok, outTok, cachedTok, cacheWrite, effort, verifyAtt, verifyPassedVal, boolToInt(escalated), reason, now, cur.ID); err != nil {
 				return err
 			}
 			outID = cur.ID
@@ -589,7 +599,10 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 			agID, agName, agProv, agMod := agentMeta(ag)
 			prov := nonEmptyOr(inProv, agProv)
 			mod := nonEmptyOr(inMod, agMod)
-			var dur, inTok, outTok, cachedTok int64
+			var dur, inTok, outTok, cachedTok, cacheWrite int64
+			if in.CacheWriteTokens != nil {
+				cacheWrite = *in.CacheWriteTokens
+			}
 			if in.DurationMs != nil {
 				dur = *in.DurationMs
 			}
@@ -620,13 +633,13 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 				INSERT INTO task_attempts(
 					task_id, project_id, attempt_num, agent_id, agent_name, provider, model,
 					task_difficulty, outcome, started_at, ended_at, duration_ms,
-					input_tokens, output_tokens, cached_tokens,
+					input_tokens, output_tokens, cached_tokens, cache_write_tokens, effort,
 					verify_attempts, verify_passed, escalated, escalation_reason,
 					created_at, updated_at
-				) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, t.ID, t.ProjectID, agID, agName, prov, mod,
 				string(t.Difficulty), outcome, now, endedAt, dur,
-				inTok, outTok, cachedTok, verifyAtt, verifyPassedVal, boolToInt(escalated), inReason,
+				inTok, outTok, cachedTok, cacheWrite, inEffort, verifyAtt, verifyPassedVal, boolToInt(escalated), inReason,
 				now, now)
 			if err != nil {
 				return err

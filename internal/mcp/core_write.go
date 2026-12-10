@@ -159,8 +159,8 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action":             strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), escalate (you cannot finish it and a stronger model should: needs reason; optional evidence and a harder difficulty), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
-		"reason":             strProp("Reason for block, cancel, release or escalate."),
+		"action": strProp("Status change: block (needs reason or wait_kind+wait_target; optional review_after date), unblock, cancel (optional reason, flag_dependents), reopen, release (hand a task you started back to todo, unclaimed; optional reason), escalate (you cannot finish it and a stronger model should: needs reason; optional evidence and a harder difficulty), rollup (summarize a done parent's subtasks into its resolution and hide them from default listings).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
+		"reason": strProp("Reason for block, cancel, release or escalate."),
 		"evidence": objSchema(map[string]any{
 			"command": strProp("The failing command."),
 			"output":  strProp("Its output; the first 4 KiB are kept."),

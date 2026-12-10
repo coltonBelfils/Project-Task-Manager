@@ -64,16 +64,16 @@ func (e *Engine) getenv(key string) string {
 }
 
 var strippedGitEnv = map[string]bool{
-	"GIT_DIR":                         true,
-	"GIT_WORK_TREE":                   true,
-	"GIT_INDEX_FILE":                  true,
-	"GIT_COMMON_DIR":                  true,
-	"GIT_OBJECT_DIRECTORY":            true,
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
-	"GIT_TERMINAL_PROMPT":             true,
-	"GIT_PAGER":                       true,
-	"GIT_EDITOR":                      true,
-	"LC_ALL":                          true,
+	"GIT_TERMINAL_PROMPT":              true,
+	"GIT_PAGER":                        true,
+	"GIT_EDITOR":                       true,
+	"LC_ALL":                           true,
 }
 
 func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, extraEnv []string, args ...string) (stdout, stderr string, err error) {

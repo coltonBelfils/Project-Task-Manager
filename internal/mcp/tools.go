@@ -118,16 +118,18 @@ func intPtr(v int) *int { return &v }
 
 func telemetryProp() map[string]any {
 	return objSchema(map[string]any{
-		"provider":          strProp("Provider/harness name (e.g. claude, codex, antigravity)."),
-		"model":             strProp("Model identifier."),
-		"duration_ms":       intProp("Execution duration in milliseconds.", intPtr(0), nil),
-		"input_tokens":      intProp("Input tokens used.", intPtr(0), nil),
-		"output_tokens":     intProp("Output tokens generated.", intPtr(0), nil),
-		"cached_tokens":     intProp("Cached input tokens read.", intPtr(0), nil),
-		"verify_attempts":   intProp("Verification command runs attempted.", intPtr(0), nil),
-		"verify_passed":     boolProp("Whether verification passed."),
-		"escalated":         boolProp("Whether this attempt was escalated."),
-		"escalation_reason": strProp("Brief reason for escalation."),
+		"provider":           strProp("Provider/harness name (e.g. claude, codex, antigravity)."),
+		"model":              strProp("Model identifier."),
+		"duration_ms":        intProp("Execution duration in milliseconds.", intPtr(0), nil),
+		"input_tokens":       intProp("Input tokens used.", intPtr(0), nil),
+		"output_tokens":      intProp("Output tokens generated.", intPtr(0), nil),
+		"cached_tokens":      intProp("Cached input tokens read.", intPtr(0), nil),
+		"cache_write_tokens": intProp("Input tokens written to the prompt cache.", intPtr(0), nil),
+		"effort":             strProp("Reasoning effort level the model ran at (e.g. low, medium, high)."),
+		"verify_attempts":    intProp("Verification command runs attempted.", intPtr(0), nil),
+		"verify_passed":      boolProp("Whether verification passed."),
+		"escalated":          boolProp("Whether this attempt was escalated."),
+		"escalation_reason":  strProp("Brief reason for escalation."),
 	})
 }
 
@@ -178,9 +180,9 @@ func nonNilTaskRefs(refs []model.TaskRef) []model.TaskRef {
 }
 
 var (
-	kindEnums       = []string{"task", "decision", "question", "bug", "chore", "epic"}
-	statusEnums     = []string{"todo", "in_progress", "blocked", "done", "cancelled"}
-	ownerEnums      = []string{"agent", "user"}
+	kindEnums            = []string{"task", "decision", "question", "bug", "chore", "epic"}
+	statusEnums          = []string{"todo", "in_progress", "blocked", "done", "cancelled"}
+	ownerEnums           = []string{"agent", "user"}
 	diffEnums            = []string{"trivial", "easy", "medium", "hard", "expert"}
 	diffFilterEnums      = []string{"trivial", "easy", "medium", "hard", "expert", "none"}
 	fileScopeEnums       = []string{"off", "warn", "strict"}

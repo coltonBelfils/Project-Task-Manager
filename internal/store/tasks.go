@@ -23,45 +23,45 @@ type InlineRefInput struct {
 
 // CreateTaskInput defines inputs for creating a task.
 type CreateTaskInput struct {
-	ProjectKey                string           `json:"project_key"`
-	ParentRef                 string           `json:"parent,omitempty"`
-	Title                     string           `json:"title"`
-	Description               string           `json:"description,omitempty"`
-	AcceptanceCriteria        string           `json:"acceptance_criteria,omitempty"`
-	Kind                      model.Kind       `json:"kind,omitempty"`
-	OwnerRole                 model.OwnerRole  `json:"owner_role,omitempty"`
-	Priority                  *model.Priority  `json:"priority,omitempty"`
+	ProjectKey                string                `json:"project_key"`
+	ParentRef                 string                `json:"parent,omitempty"`
+	Title                     string                `json:"title"`
+	Description               string                `json:"description,omitempty"`
+	AcceptanceCriteria        string                `json:"acceptance_criteria,omitempty"`
+	Kind                      model.Kind            `json:"kind,omitempty"`
+	OwnerRole                 model.OwnerRole       `json:"owner_role,omitempty"`
+	Priority                  *model.Priority       `json:"priority,omitempty"`
 	Difficulty                model.Difficulty      `json:"difficulty,omitempty"`
 	FileRefs                  []string              `json:"file_refs,omitempty"`
 	VerifyCmds                []string              `json:"verify_cmds,omitempty"`
 	FileScopePolicy           model.FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Tags                      []string              `json:"tags,omitempty"`
-	DependsOn                 []string         `json:"depends_on,omitempty"`
-	Refs                      []InlineRefInput `json:"refs,omitempty"`
-	SortOrder                 *float64         `json:"sort_order,omitempty"`
-	DisableAutoDiscoveredFrom bool             `json:"-"`
-	ActorRole                 model.OwnerRole  `json:"-"`
-	ActorName                 string           `json:"-"`
+	DependsOn                 []string              `json:"depends_on,omitempty"`
+	Refs                      []InlineRefInput      `json:"refs,omitempty"`
+	SortOrder                 *float64              `json:"sort_order,omitempty"`
+	DisableAutoDiscoveredFrom bool                  `json:"-"`
+	ActorRole                 model.OwnerRole       `json:"-"`
+	ActorName                 string                `json:"-"`
 }
 
 // UpdateTaskInput defines partial updates for an existing task.
 type UpdateTaskInput struct {
-	Title              *string           `json:"title,omitempty"`
-	Description        *string           `json:"description,omitempty"`
-	AcceptanceCriteria *string           `json:"acceptance_criteria,omitempty"`
-	Kind               *model.Kind       `json:"kind,omitempty"`
-	OwnerRole          *model.OwnerRole  `json:"owner_role,omitempty"`
-	Priority           *model.Priority   `json:"priority,omitempty"`
+	Title              *string                `json:"title,omitempty"`
+	Description        *string                `json:"description,omitempty"`
+	AcceptanceCriteria *string                `json:"acceptance_criteria,omitempty"`
+	Kind               *model.Kind            `json:"kind,omitempty"`
+	OwnerRole          *model.OwnerRole       `json:"owner_role,omitempty"`
+	Priority           *model.Priority        `json:"priority,omitempty"`
 	Difficulty         *model.Difficulty      `json:"difficulty,omitempty"`
 	FileRefs           *[]string              `json:"file_refs,omitempty"`
 	VerifyCmds         *[]string              `json:"verify_cmds,omitempty"`
 	FileScopePolicy    *model.FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Tags               *[]string              `json:"tags,omitempty"`
-	Refs               []InlineRefInput  `json:"refs,omitempty"`
-	Resolution         *string           `json:"resolution,omitempty"`
-	SortOrder          *float64          `json:"sort_order,omitempty"`
-	ClearUpdate        bool              `json:"clear_update,omitempty"`
-	ExpectedVersion    *int64            `json:"expected_version,omitempty"`
+	Refs               []InlineRefInput       `json:"refs,omitempty"`
+	Resolution         *string                `json:"resolution,omitempty"`
+	SortOrder          *float64               `json:"sort_order,omitempty"`
+	ClearUpdate        bool                   `json:"clear_update,omitempty"`
+	ExpectedVersion    *int64                 `json:"expected_version,omitempty"`
 	// ReviewAfter sets (YYYY-MM-DD) or clears ("") the review date of a blocked task.
 	ReviewAfter *string         `json:"review_after,omitempty"`
 	ActorRole   model.OwnerRole `json:"-"`
@@ -70,22 +70,22 @@ type UpdateTaskInput struct {
 
 // BatchTaskItem defines one task inside BatchCreateTasksInput, supporting symbolic @tmp_id references.
 type BatchTaskItem struct {
-	TmpID              string           `json:"tmp_id,omitempty"`
-	ParentRef          string           `json:"parent,omitempty"`
-	Title              string           `json:"title"`
-	Description        string           `json:"description,omitempty"`
-	AcceptanceCriteria string           `json:"acceptance_criteria,omitempty"`
-	Kind               model.Kind       `json:"kind,omitempty"`
-	OwnerRole          model.OwnerRole  `json:"owner_role,omitempty"`
-	Priority           *model.Priority  `json:"priority,omitempty"`
+	TmpID              string                `json:"tmp_id,omitempty"`
+	ParentRef          string                `json:"parent,omitempty"`
+	Title              string                `json:"title"`
+	Description        string                `json:"description,omitempty"`
+	AcceptanceCriteria string                `json:"acceptance_criteria,omitempty"`
+	Kind               model.Kind            `json:"kind,omitempty"`
+	OwnerRole          model.OwnerRole       `json:"owner_role,omitempty"`
+	Priority           *model.Priority       `json:"priority,omitempty"`
 	Difficulty         model.Difficulty      `json:"difficulty,omitempty"`
 	FileRefs           []string              `json:"file_refs,omitempty"`
 	VerifyCmds         []string              `json:"verify_cmds,omitempty"`
 	FileScopePolicy    model.FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Tags               []string              `json:"tags,omitempty"`
-	DependsOn          []string         `json:"depends_on,omitempty"`
-	Refs               []InlineRefInput `json:"refs,omitempty"`
-	SortOrder          *float64         `json:"sort_order,omitempty"`
+	DependsOn          []string              `json:"depends_on,omitempty"`
+	Refs               []InlineRefInput      `json:"refs,omitempty"`
+	SortOrder          *float64              `json:"sort_order,omitempty"`
 }
 
 // BatchCreateTasksInput defines inputs for atomic batch graph creation.
@@ -104,21 +104,21 @@ type BatchCreateResult struct {
 
 // SplitSubtaskInput defines one subtask for SplitTaskRich; JSON accepts either a string title or a rich object.
 type SplitSubtaskInput struct {
-	TmpID              string           `json:"tmp_id,omitempty"`
-	Title              string           `json:"title"`
-	Description        string           `json:"description,omitempty"`
-	AcceptanceCriteria string           `json:"acceptance_criteria,omitempty"`
-	Kind               model.Kind       `json:"kind,omitempty"`
-	OwnerRole          model.OwnerRole  `json:"owner_role,omitempty"`
-	Priority           *model.Priority  `json:"priority,omitempty"`
-	Difficulty         model.Difficulty `json:"difficulty,omitempty"`
+	TmpID              string                `json:"tmp_id,omitempty"`
+	Title              string                `json:"title"`
+	Description        string                `json:"description,omitempty"`
+	AcceptanceCriteria string                `json:"acceptance_criteria,omitempty"`
+	Kind               model.Kind            `json:"kind,omitempty"`
+	OwnerRole          model.OwnerRole       `json:"owner_role,omitempty"`
+	Priority           *model.Priority       `json:"priority,omitempty"`
+	Difficulty         model.Difficulty      `json:"difficulty,omitempty"`
 	DifficultySet      bool                  `json:"-"`
 	FileRefs           []string              `json:"file_refs,omitempty"`
 	VerifyCmds         []string              `json:"verify_cmds,omitempty"`
 	FileScopePolicy    model.FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Tags               []string              `json:"tags,omitempty"`
-	DependsOn          []string         `json:"depends_on,omitempty"`
-	Refs               []InlineRefInput `json:"refs,omitempty"`
+	DependsOn          []string              `json:"depends_on,omitempty"`
+	Refs               []InlineRefInput      `json:"refs,omitempty"`
 }
 
 // UnmarshalJSON accepts either a plain JSON string (subtask title) or a rich subtask object.

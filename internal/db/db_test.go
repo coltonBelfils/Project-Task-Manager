@@ -1113,3 +1113,85 @@ func TestMigration017ModelLadder(t *testing.T) {
 		}
 	}
 }
+
+// TestMigration018ModelUsage upgrades a v17 database with an attempt in it (PTM-341).
+func TestMigration018ModelUsage(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	upgPath := filepath.Join(t.TempDir(), "upgrade18.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 17); err != nil {
+		t.Fatalf("migrateTo(17): %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', '` + now + `', '` + now + `')`,
+		`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'UPG-1', 'Existing', '` + now + `', '` + now + `')`,
+		`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (2, 1, 2, 'UPG-2', 'Doomed', '` + now + `', '` + now + `')`,
+		`INSERT INTO task_attempts(id, task_id, project_id, attempt_num, model, output_tokens, started_at, created_at, updated_at) VALUES (1, 1, 1, 1, 'm', 42, '` + now + `', '` + now + `', '` + now + `')`,
+	} {
+		if _, err := rawConn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 18): %v", err)
+	}
+	defer conn.Close()
+	var fk int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fk); err != nil || fk != 0 {
+		t.Fatalf("foreign_key_check after v18: %d %v", fk, err)
+	}
+	// The existing attempt keeps its data and gets the new columns' defaults.
+	var effort string
+	var out, cacheWrite int
+	if err := conn.QueryRow(`SELECT effort, output_tokens, cache_write_tokens FROM task_attempts WHERE id = 1`).Scan(&effort, &out, &cacheWrite); err != nil ||
+		effort != "" || out != 42 || cacheWrite != 0 {
+		t.Fatalf("attempt after v18: %q %d %d %v", effort, out, cacheWrite, err)
+	}
+
+	usage := func(task string) string {
+		return `INSERT INTO model_usage(project_id, task_id, day, model, output_tokens, updated_at) VALUES (1, ` + task + `, '2026-12-10', 'm', 5, '` + now + `')`
+	}
+	for _, q := range []string{usage("NULL"), usage("1"), usage("2")} {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	bad := []string{
+		`UPDATE task_attempts SET cache_write_tokens = -1 WHERE id = 1`,
+		`INSERT INTO model_usage(project_id, day, input_tokens, updated_at) VALUES (1, 'd', -1, '` + now + `')`,
+		`INSERT INTO model_usage(project_id, day, cache_write_tokens, updated_at) VALUES (1, 'd', -1, '` + now + `')`,
+		`INSERT INTO model_usage(project_id, day, requests, updated_at) VALUES (1, 'd', -1, '` + now + `')`,
+		`INSERT INTO model_usage(project_id, day, updated_at) VALUES (99, 'd', '` + now + `')`,
+	}
+	for _, q := range bad {
+		if _, err := conn.Exec(q); err == nil {
+			t.Fatalf("expected constraint failure: %s", q)
+		}
+	}
+
+	// Deleting a task keeps its usage (task_id SET NULL); deleting the project removes it all.
+	if _, err := conn.Exec(`DELETE FROM tasks WHERE id = 2`); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM model_usage WHERE task_id IS NULL`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("task-less usage after task delete: %d %v", n, err)
+	}
+	if _, err := conn.Exec(`DELETE FROM projects WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM model_usage`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("usage after project delete: %d %v", n, err)
+	}
+}

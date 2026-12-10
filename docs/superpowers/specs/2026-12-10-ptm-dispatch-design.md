@@ -479,7 +479,7 @@ Also reachable from any active state:
 
 #### As built (`PTM-297`, 2026-12-10)
 
-The orchestrator is `internal/dispatch` (`orchestrator.go`, `escalation.go`, `recovery.go`), and `store.Orchestration` is its store. It is event driven: `Dispatch`, `WorkerFinished`, `RateLimited`, `Reconnected` and `Tick`. Wiring those events into the Pi is `PTM-370`.
+The orchestrator is `internal/dispatch` (`orchestrator.go`, `escalation.go`, `recovery.go`), and `store.Orchestration` is its store. It is event driven: `Dispatch`, `WorkerFinished`, `RateLimited`, `Reconnected` and `Tick`. The server wires those events in (`PTM-370`, below).
 
 - **Run roles and moves (migration 024).**
   - `dispatch_runs.role` is `worker` or `consult`.
@@ -490,6 +490,20 @@ The orchestrator is `internal/dispatch` (`orchestrator.go`, `escalation.go`, `re
 - **Consult.** A consult is read-only and does not claim the task. Its report ends with a JSON object: `{"diagnosis", "plan", "band", "lateral", "model_specific"}`. A consult that fails or escalates leads straight to the move, without advice.
 - **Max failovers.** Reaching `max_failovers` fails the run behind a `for:user` ask instead of pausing it. Pausing (`paused_rate_limit`) is only for "every candidate is cooling", and `Tick` resumes it.
 - **Orphans.** An orphaned run is never moved to another machine; `Reconnected` brings it back. A lost thread is relaunched in place once, then the user is asked.
+
+#### Driven by the server (`PTM-370`, 2026-12-10)
+
+`internal/remote/orchestrator.go` drives the orchestrator from the `ptm mcp --http` server. That process serves both `/mcp` and the ptm-link team stream, so worker calls, ptm-link hooks and `RunLinkCommand` all land in one place. `ptm serve` (the web UI) drives nothing; what it writes, such as a resolved approval, reaches the orchestrator through the database on the next tick.
+
+- **Orchestrator.** One is built per user and per event: `store.Orchestration` over `store.ForUser`, `RunLinkCommand` as its `Link`, `mcp.WorkerPacket` of the task's dossier as its `Packet`. `Online` comes from the open ptm-link streams. A machine that has not connected since the server started counts as gone since the start.
+- **Events.**
+  - A dispatched worker's `ptm_finish` calls `WorkerFinished`, through `mcp.Options.WorkerFinished`.
+  - A `rate_limited` team event for a dispatched agent (ptm-link's failure hooks) calls `RateLimited` with its note and `resume_at`.
+  - An `idle` team event (the turn ended) for a running, launched run with no `ptm_finish` in that turn calls `WorkerFinished` with outcome `done`. Verification is independent, so the verify commands and file scope decide whether the work lands, not the worker's say-so. A worker that stopped early is caught only as far as those checks catch it; the run then goes back to it with the failure.
+  - A machine's first ptm-link stream opening calls `Reconnected`.
+  - `App.RunDispatch` ticks every `Config.DispatchTick` (15 s by default) and runs `Tick` for each user with an active run.
+- **Concurrency.** Events run in the background, so the hook or tool call that reported them returns at once. Events for one run are handled one at a time. `Tick` and `Reconnected` run one at a time per user, and a tick that finds one already running is skipped.
+- **Starting runs.** `App.Dispatch(ctx, user, dispatch.Request)` is the entry point for the dispatch API (`PTM-298`).
 
 ### 5.7 Configurable Risk-Gradient Autonomy (`PTM-264` + Amendment)
 

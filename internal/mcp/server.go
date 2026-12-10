@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"ptm/docs"
+	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -76,6 +77,10 @@ type Options struct {
 	// from the task key.
 	WorkerTask  string
 	WorkerAgent string
+	// WorkerFinished, when set, hands a dispatched worker's ptm_finish to the dispatch
+	// orchestrator, which verifies, merges and completes the task (remote.App). It must return
+	// at once. nil: the report is only left as a comment on the task.
+	WorkerFinished func(runID int64, rep dispatch.Report)
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)

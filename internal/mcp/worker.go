@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -141,6 +142,13 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 		if _, err := s.store.EscalateTask(ctx, t.ProjectKey, t.Key, store.EscalationInput{Reason: in.Report, Output: in.Evidence}, s.opts.ActorRole, agent); err != nil {
 			return nil, err
 		}
+	}
+	if dispatched && s.opts.WorkerFinished != nil {
+		rep := dispatch.Report{Outcome: dispatch.OutcomeDone, Summary: in.Report}
+		if in.Outcome == "escalate" {
+			rep = dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: in.Report, Evidence: in.Evidence}
+		}
+		s.opts.WorkerFinished(runs[0].ID, rep)
 	}
 	return reply, nil
 }

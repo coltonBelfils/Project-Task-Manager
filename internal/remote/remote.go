@@ -23,6 +23,7 @@ import (
 
 	"ptm/internal/config"
 	"ptm/internal/db"
+	"ptm/internal/dispatch"
 	"ptm/internal/feedback"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
@@ -60,6 +61,12 @@ type Config struct {
 	LinkDir string
 	// Logger receives one line per request and non-fatal errors; nil disables logging.
 	Logger *log.Logger
+	// DispatchTick is how often RunDispatch advances waiting dispatch runs (default
+	// DefaultDispatchTick). ReconnectGrace and OrphanAfter tune when runs on a machine whose
+	// ptm-link went away are marked offline and orphaned (dispatch defaults when zero).
+	DispatchTick   time.Duration
+	ReconnectGrace time.Duration
+	OrphanAfter    time.Duration
 }
 
 // App is the HTTP application. It owns the database connection and reopens it when the file
@@ -87,6 +94,8 @@ type App struct {
 	// builds caches the hashes of the published ptm-link programs.
 	buildsMu sync.Mutex
 	builds   map[string]cachedBuild
+	// dispatch drives the dispatch orchestrator (orchestrator.go).
+	dispatch dispatcher
 }
 
 // SplitList splits a comma- or whitespace-separated list, dropping empty entries.
@@ -161,6 +170,7 @@ func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap)
 
 // Close closes the database connections.
 func (a *App) Close() error {
+	a.stopDispatch()
 	a.feedbackMu.Lock()
 	if a.feedback != nil {
 		_ = a.feedback.Close()
@@ -248,7 +258,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
 	mux.Handle("GET /v1/team/stream", a.guard(true, a.serveTeamStream))
 	mux.Handle("POST /v1/team/join", a.guard(false, teamCall(a, teamJoin)))
-	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, teamEvent)))
+	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, a.teamEvent)))
 	mux.Handle("POST /v1/team/wake", a.guard(false, teamCall(a, teamWake)))
 	mux.Handle("POST /v1/team/verify-spec", a.guard(false, teamCall(a, teamVerifySpec)))
 	mux.Handle("POST /v1/team/verify-report", a.guard(false, teamCall(a, teamVerifyReport)))
@@ -371,6 +381,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec+30) * time.Second))
 		return a.RunLinkCommand(callCtx, user.ID, machine, cmd)
 	}
+	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})

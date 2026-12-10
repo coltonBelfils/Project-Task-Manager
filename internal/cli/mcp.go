@@ -133,6 +133,8 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				fmt.Fprintln(a.ErrOut, "ptm mcp: warning: no active API tokens yet, so every request will be rejected; create one with `ptm token create`")
 			}
 			fmt.Fprintf(a.ErrOut, "ptm MCP server listening on http://%s/mcp (%s, db %s)\n", displayAddr(ln.Addr()), authNote, dbPath)
+			// This server also serves the ptm-link stream, so it drives dispatch runs.
+			go app.RunDispatch(ctx)
 			return remote.Serve(ctx, ln, app.Handler())
 		},
 	}

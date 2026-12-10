@@ -55,8 +55,16 @@ func teamJoin(ctx context.Context, st *store.Store, in model.JoinRequest) (any, 
 	return a, nil
 }
 
-func teamEvent(ctx context.Context, st *store.Store, in model.TeamEvent) (any, error) {
-	return st.ReportAgent(ctx, in)
+// teamEvent records what ptm-link reports about an agent, and passes a dispatched session's
+// rate limit or turn end to the orchestrator.
+func (a *App) teamEvent(ctx context.Context, st *store.Store, in model.TeamEvent) (any, error) {
+	ag, err := st.ReportAgent(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	in.Agent = ag.Name
+	a.agentEvent(ctx, principal(ctx).ID, st, in)
+	return ag, nil
 }
 
 // teamVerifySpec hands ptm-link a task's verify_cmds, file_refs and file_scope_policy.
@@ -377,13 +385,16 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 func (a *App) linkOpen(user int64, machine string, addrs []string, outdated bool) func() {
 	a.linksMu.Lock()
 	defer a.linksMu.Unlock()
+	machine = strings.TrimSpace(machine)
+	if machine != "" && a.linkMachines[linkMachine{user, machine}] == 0 {
+		defer a.linkChanged(user, machine, true) // the first stream from machine: reconcile its runs
+	}
 	if a.links == nil {
 		a.links = map[linkAddr]*linkCount{}
 	}
 	if a.linkMachines == nil {
 		a.linkMachines = map[linkMachine]int{}
 	}
-	machine = strings.TrimSpace(machine)
 	if machine != "" {
 		a.linkMachines[linkMachine{user, machine}]++
 	}
@@ -404,6 +415,7 @@ func (a *App) linkOpen(user int64, machine string, addrs []string, outdated bool
 			mk := linkMachine{user, machine}
 			if a.linkMachines[mk] <= 1 {
 				delete(a.linkMachines, mk)
+				defer a.linkChanged(user, machine, false)
 			} else {
 				a.linkMachines[mk]--
 			}

@@ -24,6 +24,7 @@
 - **Several agents at once**: agents in one project have names, real task claims, and messages (`ptm_team`).
   - `ptm_start` refuses a task another agent holds and lists agents working in the same files.
   - An agent that started a task it should not finish now hands it back with `ptm_update {task, action: "release", reason}` (`ptm release <id> --agent NAME`): it returns to `todo`, unclaimed.
+  - An agent that cannot finish a task and needs a stronger model uses `ptm_update {task, action: "escalate", reason, evidence?, difficulty?}`: the reason and failure evidence are saved on the task, the escalation is counted, the team is told, and the task returns to `todo` (a dispatched run keeps its claim).
   - Messages arrive with ptm replies. With [`ptm-link`](#ptm-link-team-messages-on-your-machine) they also arrive between an agent's steps, wake idle agents, and surface provider token/rate-limit interruptions (`rate_limited` with best-effort `resume_at`) so peers know why an agent stopped and wakes pause until reset.
   - The Web UI's Agent Team page shows who is doing what, every message, and whose turn it is to merge. You can write to agents there, pause waking, and release tasks.
   - A per-project git workflow (on by default, with an opt-out toggle) gives each agent its own worktree and branch, and one merge turn at a time; with `ptm-link`, `ptm_team` runs `git_branch`, `git_commit`, `git_merge`, and `git_resume` programmatically against the task's recorded parent branch.
@@ -100,7 +101,7 @@ claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authoriz
 For a small model doing one leaf task, the server can serve just that task: `POST /mcp?worker=PTM-12&agent=cedar` over HTTP, or `ptm mcp --worker PTM-12` over stdio (agent name from `$PTM_WORKER_AGENT` or `--actor-name`; without one it is `worker-<key>`). The connection lists two tools, with no notes list, planning tools or team docs:
 
 - `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag, and the stop instruction.
-- `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, either outcome is recorded as a comment and the task stays claimed for the harness. Otherwise `done` completes the task, and `escalate` records the reason and returns it to `todo`.
+- `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, the task stays claimed for the harness and `done` is recorded as a comment. Otherwise `done` completes the task and `escalate` returns it to `todo`. `escalate` does what `ptm_update {action: "escalate"}` does, with `evidence` as the failing output.
 
 Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.
 

@@ -162,6 +162,10 @@ var hookSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
 	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
 	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{22,}`),
+	regexp.MustCompile(`xox[abeprs]-[0-9A-Za-z-]{10,}`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 }
 

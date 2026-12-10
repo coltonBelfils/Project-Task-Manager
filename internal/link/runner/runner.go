@@ -159,6 +159,9 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
 	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
 	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{22,}`),
+	regexp.MustCompile(`xox[abeprs]-[0-9A-Za-z-]{10,}`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 	regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY))\s*[=:]\s*\S+`),
 }

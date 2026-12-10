@@ -465,12 +465,19 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []m
 	for _, id := range append(anc, desc...) {
 		skip[id] = true
 	}
+	// Tasks planned after this one was started already know about the work (feedback #18:
+	// an agent's own ptm_add from the same turn was listed). No start event: no cutoff.
+	var startedAt string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(created_at), '') FROM activity_log WHERE task_id = ? AND action = 'task_started'`, t.ID).Scan(&startedAt); err != nil {
+		return nil, nil, nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, key, title, status, owner_role, kind, priority, difficulty, file_refs
 		FROM tasks
 		WHERE project_id = ? AND status IN ('todo', 'in_progress', 'blocked')
 		  AND needs_update = 0 AND file_refs != '[]'
-		ORDER BY task_num`, t.ProjectID)
+		  AND (? = '' OR created_at <= ?)
+		ORDER BY task_num`, t.ProjectID, startedAt, startedAt)
 	if err != nil {
 		return nil, nil, nil, err
 	}

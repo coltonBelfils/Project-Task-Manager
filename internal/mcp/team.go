@@ -876,17 +876,17 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 
 	default: // git_merge, git_resume
 		var mr struct {
-			Status         string          `json:"status"`
-			WorktreePath   string          `json:"worktree_path"`
-			Branch         string          `json:"branch"`
-			ParentBranch   string          `json:"parent_branch"`
-			CommitSHA      string          `json:"commit_sha"`
-			ShortSHA       string          `json:"short_sha"`
-			Files          []string        `json:"files"`
-			Pushed         bool            `json:"pushed"`
-			AheadOfYou     []string        `json:"ahead_of_you"`
-			Conflict       json.RawMessage `json:"conflict"`
-			Verify         *struct {
+			Status       string          `json:"status"`
+			WorktreePath string          `json:"worktree_path"`
+			Branch       string          `json:"branch"`
+			ParentBranch string          `json:"parent_branch"`
+			CommitSHA    string          `json:"commit_sha"`
+			ShortSHA     string          `json:"short_sha"`
+			Files        []string        `json:"files"`
+			Pushed       bool            `json:"pushed"`
+			AheadOfYou   []string        `json:"ahead_of_you"`
+			Conflict     json.RawMessage `json:"conflict"`
+			Verify       *struct {
 				Status  string `json:"status"`
 				Passed  bool   `json:"passed"`
 				Summary string `json:"summary"`

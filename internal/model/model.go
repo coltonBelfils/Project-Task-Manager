@@ -345,49 +345,49 @@ type ProjectSummary struct {
 
 // Task is the core atomic or composite work item.
 type Task struct {
-	ID                   int64       `json:"id"`
-	ProjectID            int64       `json:"project_id"`
-	ProjectKey           string      `json:"project_key,omitempty"`
-	TaskNum              int64       `json:"task_num"`
-	Key                  string      `json:"key"`
-	ParentID             *int64      `json:"parent_id,omitempty"`
-	ParentKey            string      `json:"parent_key,omitempty"`
-	Title                string      `json:"title"`
-	Description          string      `json:"description"`
-	AcceptanceCriteria   string      `json:"acceptance_criteria"`
-	Kind                 Kind        `json:"kind"`
-	Status               Status      `json:"status"`
-	OwnerRole            OwnerRole   `json:"owner_role"`
-	Priority             Priority    `json:"priority"`
+	ID                   int64           `json:"id"`
+	ProjectID            int64           `json:"project_id"`
+	ProjectKey           string          `json:"project_key,omitempty"`
+	TaskNum              int64           `json:"task_num"`
+	Key                  string          `json:"key"`
+	ParentID             *int64          `json:"parent_id,omitempty"`
+	ParentKey            string          `json:"parent_key,omitempty"`
+	Title                string          `json:"title"`
+	Description          string          `json:"description"`
+	AcceptanceCriteria   string          `json:"acceptance_criteria"`
+	Kind                 Kind            `json:"kind"`
+	Status               Status          `json:"status"`
+	OwnerRole            OwnerRole       `json:"owner_role"`
+	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`
 	FileRefs             []string        `json:"file_refs"`
 	VerifyCmds           []string        `json:"verify_cmds,omitempty"`
 	FileScopePolicy      FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Resolution           string          `json:"resolution"`
-	BlockedReason        string      `json:"blocked_reason"`
-	ReviewAfter          string      `json:"review_after,omitempty"`
-	WaitKind             WaitKind    `json:"wait_kind,omitempty"`
-	WaitTarget           string      `json:"wait_target,omitempty"`
-	NeedsUpdate          bool        `json:"needs_update"`
-	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
-	NeedsUpdateOriginID  *int64      `json:"needs_update_origin_id,omitempty"`
-	NeedsUpdateOriginKey string      `json:"needs_update_origin_key,omitempty"`
-	NeedsUpdateReason    string      `json:"needs_update_reason,omitempty"`
-	NeedsUpdateAt        string      `json:"needs_update_at,omitempty"`
-	RolledUpIntoID       *int64      `json:"rolled_up_into_id,omitempty"`
-	RolledUpIntoKey      string      `json:"rolled_up_into_key,omitempty"`
-	SortOrder            float64     `json:"sort_order"`
-	Version              int64       `json:"version"`
-	CreatedAt            string      `json:"created_at"`
-	UpdatedAt            string      `json:"updated_at"`
-	CompletedAt          string      `json:"completed_at,omitempty"`
+	BlockedReason        string          `json:"blocked_reason"`
+	ReviewAfter          string          `json:"review_after,omitempty"`
+	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
+	WaitTarget           string          `json:"wait_target,omitempty"`
+	NeedsUpdate          bool            `json:"needs_update"`
+	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
+	NeedsUpdateOriginID  *int64          `json:"needs_update_origin_id,omitempty"`
+	NeedsUpdateOriginKey string          `json:"needs_update_origin_key,omitempty"`
+	NeedsUpdateReason    string          `json:"needs_update_reason,omitempty"`
+	NeedsUpdateAt        string          `json:"needs_update_at,omitempty"`
+	RolledUpIntoID       *int64          `json:"rolled_up_into_id,omitempty"`
+	RolledUpIntoKey      string          `json:"rolled_up_into_key,omitempty"`
+	SortOrder            float64         `json:"sort_order"`
+	Version              int64           `json:"version"`
+	CreatedAt            string          `json:"created_at"`
+	UpdatedAt            string          `json:"updated_at"`
+	CompletedAt          string          `json:"completed_at,omitempty"`
 
 	// Computed fields populated on read queries.
-	Tags           []string       `json:"tags,omitempty"`
-	IsLeaf         bool           `json:"is_leaf"`
-	ChildrenTotal  int            `json:"children_total"`
-	ChildrenDone   int            `json:"children_done"`
-	ChildrenOpen   int            `json:"children_open"`
+	Tags              []string       `json:"tags,omitempty"`
+	IsLeaf            bool           `json:"is_leaf"`
+	ChildrenTotal     int            `json:"children_total"`
+	ChildrenDone      int            `json:"children_done"`
+	ChildrenOpen      int            `json:"children_open"`
 	EffectiveState    EffectiveState `json:"effective_state"`
 	ClaimedBy         string         `json:"claimed_by,omitempty"`
 	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
@@ -459,23 +459,23 @@ func CompactTree(nodes []*TaskNode) []*CompactTaskNode {
 
 // CompactTask is a lightweight list representation of a Task without long text fields.
 type CompactTask struct {
-	Key            string         `json:"key"`
-	Title          string         `json:"title"`
-	Kind           Kind           `json:"kind"`
-	Status         Status         `json:"status"`
+	Key               string         `json:"key"`
+	Title             string         `json:"title"`
+	Kind              Kind           `json:"kind"`
+	Status            Status         `json:"status"`
 	EffectiveState    EffectiveState `json:"effective_state"`
 	ClaimedBy         string         `json:"claimed_by,omitempty"`
 	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
 	OwnerRole         OwnerRole      `json:"owner_role"`
-	Priority       Priority       `json:"priority"`
-	Difficulty     Difficulty     `json:"difficulty,omitempty"`
-	ParentKey      string         `json:"parent_key,omitempty"`
-	BlockedBy      []string       `json:"blocked_by,omitempty"`
-	ReviewAfter    string         `json:"review_after,omitempty"`
-	NeedsUpdate    bool           `json:"needs_update,omitempty"`
-	UnblocksCount  int            `json:"unblocks_count,omitempty"`
-	ChildrenTotal  int            `json:"children_total,omitempty"`
-	ChildrenDone   int            `json:"children_done,omitempty"`
+	Priority          Priority       `json:"priority"`
+	Difficulty        Difficulty     `json:"difficulty,omitempty"`
+	ParentKey         string         `json:"parent_key,omitempty"`
+	BlockedBy         []string       `json:"blocked_by,omitempty"`
+	ReviewAfter       string         `json:"review_after,omitempty"`
+	NeedsUpdate       bool           `json:"needs_update,omitempty"`
+	UnblocksCount     int            `json:"unblocks_count,omitempty"`
+	ChildrenTotal     int            `json:"children_total,omitempty"`
+	ChildrenDone      int            `json:"children_done,omitempty"`
 	// WorkerReady marks small-model-eligible leaves with full scaffolding (see WorkerReady).
 	WorkerReady bool `json:"worker_ready,omitempty"`
 }
@@ -483,23 +483,23 @@ type CompactTask struct {
 // CompactTaskOf converts a Task into its compact list form.
 func CompactTaskOf(t Task) CompactTask {
 	c := CompactTask{
-		Key:            t.Key,
-		Title:          t.Title,
-		Kind:           t.Kind,
-		Status:         t.Status,
+		Key:               t.Key,
+		Title:             t.Title,
+		Kind:              t.Kind,
+		Status:            t.Status,
 		EffectiveState:    t.EffectiveState,
 		ClaimedBy:         t.ClaimedBy,
 		ClaimedLastActive: t.ClaimedLastActive,
 		OwnerRole:         t.OwnerRole,
-		Priority:       t.Priority,
-		Difficulty:     t.Difficulty,
-		ParentKey:      t.ParentKey,
-		ReviewAfter:    t.ReviewAfter,
-		NeedsUpdate:    t.NeedsUpdate,
-		UnblocksCount:  t.UnblocksCount,
-		ChildrenTotal:  t.ChildrenTotal,
-		ChildrenDone:   t.ChildrenDone,
-		WorkerReady:    WorkerReady(t),
+		Priority:          t.Priority,
+		Difficulty:        t.Difficulty,
+		ParentKey:         t.ParentKey,
+		ReviewAfter:       t.ReviewAfter,
+		NeedsUpdate:       t.NeedsUpdate,
+		UnblocksCount:     t.UnblocksCount,
+		ChildrenTotal:     t.ChildrenTotal,
+		ChildrenDone:      t.ChildrenDone,
+		WorkerReady:       WorkerReady(t),
 	}
 	for _, b := range t.BlockingDeps {
 		if b.Inherited && b.ViaKey != "" {

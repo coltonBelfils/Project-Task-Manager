@@ -58,9 +58,9 @@ func TestMCPTelemetryLifecycleShowAndTeam(t *testing.T) {
 		"agent":      agName,
 		"resolution": "verified and done",
 		"telemetry": map[string]any{
-			"duration_ms":     12500,
-			"input_tokens":    4000,
-			"output_tokens":   1200,
+			"duration_ms":        12500,
+			"input_tokens":       4000,
+			"output_tokens":      1200,
 			"cached_tokens":      2500,
 			"cache_write_tokens": 700,
 			"verify_attempts":    3,

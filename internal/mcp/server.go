@@ -292,7 +292,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 			ID:      id,
 			Result: map[string]any{
 				"protocolVersion": negotiated,
-				"capabilities": s.capabilities(),
+				"capabilities":    s.capabilities(),
 				"serverInfo": map[string]any{
 					"name":    "ptm",
 					"version": s.opts.Version,
@@ -606,14 +606,14 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 	case "ptm://schema":
 		schema := map[string]any{
 			"enums": map[string]any{
-				"kind":          model.ValidKinds,
-				"status":        model.ValidStatuses,
-				"owner_role":    []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
-				"priority":      []int{0, 1, 2, 3},
+				"kind":              model.ValidKinds,
+				"status":            model.ValidStatuses,
+				"owner_role":        []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
+				"priority":          []int{0, 1, 2, 3},
 				"difficulty":        model.ValidDifficulties,
 				"file_scope_policy": model.ValidFileScopePolicies,
 				"relation_type":     model.ValidRelationTypes,
-				"stale_source":  []model.StaleSource{model.StaleDirect, model.StalePropagated},
+				"stale_source":      []model.StaleSource{model.StaleDirect, model.StalePropagated},
 			},
 			"error_codes": []string{
 				model.ErrCodeGeneral,

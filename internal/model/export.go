@@ -26,37 +26,37 @@ type ExportProjectMeta struct {
 
 // ExportTask captures one task using stable task keys instead of database IDs.
 type ExportTask struct {
-	Key                  string      `json:"key"`
-	TaskNum              int64       `json:"task_num"`
-	ParentKey            string      `json:"parent_key,omitempty"`
-	Title                string      `json:"title"`
-	Description          string      `json:"description,omitempty"`
-	AcceptanceCriteria   string      `json:"acceptance_criteria,omitempty"`
-	Kind                 Kind        `json:"kind"`
-	Status               Status      `json:"status"`
-	OwnerRole            OwnerRole   `json:"owner_role"`
-	Priority             Priority    `json:"priority"`
+	Key                  string          `json:"key"`
+	TaskNum              int64           `json:"task_num"`
+	ParentKey            string          `json:"parent_key,omitempty"`
+	Title                string          `json:"title"`
+	Description          string          `json:"description,omitempty"`
+	AcceptanceCriteria   string          `json:"acceptance_criteria,omitempty"`
+	Kind                 Kind            `json:"kind"`
+	Status               Status          `json:"status"`
+	OwnerRole            OwnerRole       `json:"owner_role"`
+	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`
 	FileRefs             []string        `json:"file_refs,omitempty"`
 	VerifyCmds           []string        `json:"verify_cmds,omitempty"`
 	FileScopePolicy      FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Resolution           string          `json:"resolution,omitempty"`
-	BlockedReason        string      `json:"blocked_reason,omitempty"`
-	ReviewAfter          string      `json:"review_after,omitempty"`
-	WaitKind             WaitKind    `json:"wait_kind,omitempty"`
-	WaitTarget           string      `json:"wait_target,omitempty"`
-	NeedsUpdate          bool        `json:"needs_update,omitempty"`
-	NeedsUpdateSource    StaleSource `json:"needs_update_source,omitempty"`
-	NeedsUpdateOriginKey string      `json:"needs_update_origin_key,omitempty"`
-	NeedsUpdateReason    string      `json:"needs_update_reason,omitempty"`
-	NeedsUpdateAt        string      `json:"needs_update_at,omitempty"`
-	RolledUpIntoKey      string      `json:"rolled_up_into_key,omitempty"`
-	SortOrder            float64     `json:"sort_order"`
-	Version              int64       `json:"version"`
-	CreatedAt            string      `json:"created_at"`
-	UpdatedAt            string      `json:"updated_at"`
-	CompletedAt          string      `json:"completed_at,omitempty"`
-	Tags                 []string    `json:"tags,omitempty"`
+	BlockedReason        string          `json:"blocked_reason,omitempty"`
+	ReviewAfter          string          `json:"review_after,omitempty"`
+	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
+	WaitTarget           string          `json:"wait_target,omitempty"`
+	NeedsUpdate          bool            `json:"needs_update,omitempty"`
+	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
+	NeedsUpdateOriginKey string          `json:"needs_update_origin_key,omitempty"`
+	NeedsUpdateReason    string          `json:"needs_update_reason,omitempty"`
+	NeedsUpdateAt        string          `json:"needs_update_at,omitempty"`
+	RolledUpIntoKey      string          `json:"rolled_up_into_key,omitempty"`
+	SortOrder            float64         `json:"sort_order"`
+	Version              int64           `json:"version"`
+	CreatedAt            string          `json:"created_at"`
+	UpdatedAt            string          `json:"updated_at"`
+	CompletedAt          string          `json:"completed_at,omitempty"`
+	Tags                 []string        `json:"tags,omitempty"`
 }
 
 // ExportDependency captures a blocking dependency edge (Task depends on DependsOn).

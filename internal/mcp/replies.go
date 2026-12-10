@@ -376,18 +376,18 @@ type compactProject struct {
 }
 
 type shapedContext struct {
-	Project         compactProject           `json:"project"`
-	Task            model.Task               `json:"task"`
-	Ancestors       []model.TaskRef          `json:"ancestors"`
-	Children        []model.Task             `json:"children"`
-	OwnDependencies []model.TaskRef          `json:"own_dependencies"`
-	InheritedDeps   []model.TaskRef          `json:"inherited_dependencies"`
-	Unblocks        []model.TaskRef          `json:"unblocks"`
-	References      []model.Reference        `json:"references"`
-	ReferencedBy    []model.Reference        `json:"referenced_by"`
-	Comments        []model.Comment          `json:"comments"`
-	StaleWhen       []model.InvalidationRule `json:"stale_when,omitempty"`
-	MakesStale      []model.InvalidationRule `json:"makes_stale,omitempty"`
+	Project         compactProject              `json:"project"`
+	Task            model.Task                  `json:"task"`
+	Ancestors       []model.TaskRef             `json:"ancestors"`
+	Children        []model.Task                `json:"children"`
+	OwnDependencies []model.TaskRef             `json:"own_dependencies"`
+	InheritedDeps   []model.TaskRef             `json:"inherited_dependencies"`
+	Unblocks        []model.TaskRef             `json:"unblocks"`
+	References      []model.Reference           `json:"references"`
+	ReferencedBy    []model.Reference           `json:"referenced_by"`
+	Comments        []model.Comment             `json:"comments"`
+	StaleWhen       []model.InvalidationRule    `json:"stale_when,omitempty"`
+	MakesStale      []model.InvalidationRule    `json:"makes_stale,omitempty"`
 	Notes           []model.Note                `json:"notes,omitempty"`
 	NoteTitles      []string                    `json:"note_titles,omitempty"`
 	Telemetry       *model.TaskTelemetrySummary `json:"telemetry,omitempty"`

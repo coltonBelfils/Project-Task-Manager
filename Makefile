@@ -70,6 +70,7 @@ test-cover:
 	go tool cover -func=coverage.out
 
 vet:
+	@unformatted="$$(gofmt -l ./cmd ./internal)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
 
 install: build

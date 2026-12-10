@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 20 {
-		t.Fatalf("expected 20 migrations applied, got %d", count)
+	if count != 21 {
+		t.Fatalf("expected 21 migrations applied, got %d", count)
 	}
 }
 
@@ -1106,6 +1106,8 @@ func TestMigration017ModelLadder(t *testing.T) {
 		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, band, created_at, updated_at) VALUES (1, 1, 1, 10, '` + now + `', '` + now + `')`,
 		`UPDATE dispatch_settings SET approve_from_expense = 0`,
 		`UPDATE dispatch_settings SET consult_band = 10`,
+		`UPDATE dispatch_settings SET allow_training_free_tiers = 2`,
+		`UPDATE model_profiles SET trains_on_data = 2`,
 	}
 	for _, q := range bad {
 		if _, err := conn.Exec(q); err == nil {

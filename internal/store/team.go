@@ -121,12 +121,31 @@ func RateLimitBlocksWake(a model.Agent, now time.Time) bool {
 	return now.Before(t)
 }
 
+// statusSecretPatterns match credentials. Kept in step with runner.secretPatterns and
+// link.hookSecretPatterns. sk- also covers OpenRouter's sk-or- keys.
 var statusSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
 	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
+	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
+	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
+	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 }
+
+// containsSecret reports whether s holds something that looks like a credential.
+func containsSecret(s string) bool {
+	for _, pat := range statusSecretPatterns {
+		if pat.MatchString(s) {
+			return true
+		}
+	}
+	return apiKeyAssignment.MatchString(s)
+}
+
+// apiKeyAssignment matches NAME_API_KEY=value style assignments and JSON keys such as
+// "api_key": "...", so a key pasted into profile options is caught even without a known prefix.
+var apiKeyAssignment = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|authorization)"?\s*[=:]\s*"?[^"\s,}]{8,}`)
 
 func cleanStatusNote(s string) string {
 	s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)

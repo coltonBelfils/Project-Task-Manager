@@ -1,0 +1,918 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"ptm/internal/model"
+)
+
+// The orchestrator drives dispatch_runs through the lifecycle of spec §5.5–5.6
+// (docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md): gate, route, pre-claim, launch,
+// then, from the harness side, checkpoint commit, zero-token verify, merge into the recorded
+// parent branch and ptm_done. It is event driven and keeps its state in dispatch_runs, so any
+// Pi process can drive a run: Dispatch starts one, WorkerFinished and RateLimited report what a
+// worker did, Reconnected reconciles a machine's runs, and Tick advances runs that wait on time
+// or on the user (approvals, merge turns, cooldowns, orphans).
+
+// Store is what the orchestrator reads and writes. store.Orchestration implements it.
+type Store interface {
+	Task(ctx context.Context, project, key string) (model.Task, error)
+	ProjectRoot(ctx context.Context, project string) (string, error)
+	Settings(ctx context.Context, project string) (model.DispatchSettings, error)
+	Profiles(ctx context.Context, project string) ([]model.ModelProfile, error)
+	Health(ctx context.Context) ([]model.ProviderHealth, error)
+	Machines(ctx context.Context) ([]model.MachineCapabilities, error)
+	Agents(ctx context.Context, project string) ([]model.Agent, error)
+	// Runs lists runs newest first; project "" means all the user's projects.
+	Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error)
+	Run(ctx context.Context, id int64) (model.DispatchRun, error)
+	CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error)
+	UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error)
+	// Claim joins agent (no session yet) and starts task as it.
+	Claim(ctx context.Context, project, task, agent, machine string) error
+	// Release hands task back to todo if agent holds it, and removes agent from the team.
+	Release(ctx context.Context, project, task, agent, reason string) error
+	Complete(ctx context.Context, project, task, agent, resolution string) error
+	// Ask creates a for:user decision that Blocks wait on and returns its key.
+	Ask(ctx context.Context, project string, q Question) (string, error)
+	Comment(ctx context.Context, project, task, body string) error
+	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
+	CoolPool(ctx context.Context, pool, note, resumeAt string) error
+}
+
+// Question is a for:user decision the orchestrator raises.
+type Question struct {
+	Title   string
+	Context string
+	Options []string
+	Blocks  []string
+}
+
+// Link runs one command on a ptm-link machine and waits for its result (remote.App.RunLinkCommand).
+type Link interface {
+	Run(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error)
+}
+
+// LinkFunc adapts a function to Link.
+type LinkFunc func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error)
+
+func (f LinkFunc) Run(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+	return f(ctx, machine, cmd)
+}
+
+// Orchestrator timing defaults (spec "Calls to Check" 5).
+const (
+	DefaultReconnectGrace = 90 * time.Second
+	DefaultOrphanAfter    = 10 * time.Minute
+	// MaxDeliverBytes caps failure excerpts and conflict packets sent back to a worker.
+	MaxDeliverBytes = 4096
+)
+
+// Orchestrator drives dispatch runs for one user.
+type Orchestrator struct {
+	Store Store
+	Link  Link
+	// Packet builds the worker's launch prompt (mcp.WorkerPacket of the task's dossier).
+	Packet func(ctx context.Context, project, task string) (string, error)
+	// Now defaults to time.Now.
+	Now func() time.Time
+	// Online reports whether a machine's ptm-link is connected and, if not, since when it has
+	// been gone. nil means every machine is online.
+	Online func(machine string) (online bool, since time.Time)
+	// ReconnectGrace and OrphanAfter default to DefaultReconnectGrace and DefaultOrphanAfter.
+	ReconnectGrace time.Duration
+	OrphanAfter    time.Duration
+}
+
+// Request asks for one task to be dispatched.
+type Request struct {
+	Project string
+	Task    string
+	// ParentBranch is where the work merges; default the machine checkout's default branch.
+	ParentBranch string
+	// Script runs this argv as a zero-token script (band 0) instead of a model.
+	Script []string
+}
+
+// Report is what a worker run ended with: its ptm_finish (done or escalate) or its turn ending.
+type Report struct {
+	Outcome  string // "done" (default) or "escalate"
+	Summary  string // the worker's report
+	Reason   string // why it escalated
+	Evidence string // failing command output etc., for escalation
+}
+
+// Report outcomes.
+const (
+	OutcomeDone     = "done"
+	OutcomeEscalate = "escalate"
+)
+
+// Failure triggers (spec §5.6 capability escalation).
+const (
+	TriggerWorker = "worker_escalated"
+	TriggerVerify = "verify_exhausted"
+	TriggerScope  = "scope_rejected"
+	TriggerLaunch = "launch_failed"
+	TriggerMerge  = "merge_failed"
+	TriggerLost   = "run_lost"
+)
+
+// Failure is why a run could not finish.
+type Failure struct {
+	Trigger  string
+	Reason   string
+	Evidence string
+}
+
+// Error codes recorded on runs.
+const (
+	ErrCodeMergeQueued = "MERGE_QUEUED"
+)
+
+func (o *Orchestrator) now() time.Time {
+	if o.Now != nil {
+		return o.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// Dispatch routes and starts one task. A run that needs the user's approval is created
+// awaiting_approval behind a for:user decision; Tick launches it once the user resolves it.
+func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.DispatchRun, error) {
+	t, err := o.Store.Task(ctx, req.Project, req.Task)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	if settings.DispatchPaused {
+		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, "dispatch is paused for "+t.ProjectKey, "Unpause it in the project's dispatch settings.")
+	}
+	switch t.Status {
+	case model.StatusDone, model.StatusCancelled:
+		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is %s", t.Key, t.Status), "")
+	case model.StatusInProgress:
+		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is already in progress", t.Key), "Wait for it, or release it first.")
+	}
+	if active, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, true); err != nil {
+		return model.DispatchRun{}, err
+	} else if len(active) > 0 {
+		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s already has dispatch run %d (%s)", t.Key, active[0].ID, active[0].State), "")
+	}
+	plan, err := o.route(ctx, t, routeOpts{script: len(req.Script) > 0})
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	if plan.Deferred {
+		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("cannot dispatch %s now (%s): %s", t.Key, plan.DeferCode, plan.DeferReason), "")
+	}
+	return o.start(ctx, t, plan, plan.Candidates[0], startOpts{parentBranch: req.ParentBranch, script: req.Script})
+}
+
+// routeOpts narrows a routing decision.
+type routeOpts struct {
+	script  bool
+	band    int // exact band (Select's Band)
+	minBand int
+	exclude []Exclusion
+	machine string // keep to this machine (same worktree)
+}
+
+func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
+	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude}
+	var err error
+	if in.ProjectRoot, err = o.Store.ProjectRoot(ctx, t.ProjectKey); err != nil {
+		return Plan{}, err
+	}
+	if in.Settings, err = o.Store.Settings(ctx, t.ProjectKey); err != nil {
+		return Plan{}, err
+	}
+	if in.Profiles, err = o.Store.Profiles(ctx, t.ProjectKey); err != nil {
+		return Plan{}, err
+	}
+	if in.Health, err = o.Store.Health(ctx); err != nil {
+		return Plan{}, err
+	}
+	if in.Machines, err = o.Store.Machines(ctx); err != nil {
+		return Plan{}, err
+	}
+	if ro.machine != "" {
+		ms := in.Machines[:0:0]
+		for _, m := range in.Machines {
+			if m.Machine == ro.machine {
+				ms = append(ms, m)
+			}
+		}
+		in.Machines = ms
+	}
+	if in.Agents, err = o.Store.Agents(ctx, t.ProjectKey); err != nil {
+		return Plan{}, err
+	}
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, "", true)
+	if err != nil {
+		return Plan{}, err
+	}
+	for _, r := range runs {
+		files := []string(nil)
+		if r.TaskKey != t.Key {
+			if rt, err := o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+				files = rt.FileRefs
+			}
+		}
+		in.ActiveRuns = append(in.ActiveRuns, ActiveRun{RunID: r.ID, TaskKey: r.TaskKey, Machine: r.Machine, Files: files})
+	}
+	return Select(in), nil
+}
+
+// startOpts says how a new run relates to the work before it.
+type startOpts struct {
+	prev         *model.DispatchRun // the run this one follows (retry, move, failover, consult)
+	role, move   string
+	failover     bool
+	parentBranch string
+	script       []string
+}
+
+// start creates a run for candidate c and launches it, or parks it awaiting the user's approval.
+func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Candidate, so startOpts) (model.DispatchRun, error) {
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	policy, err := NewPolicy(settings)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	act := Action{Class: ClassDispatchLeaf}
+	switch {
+	case plan.ExecutionMode == model.ExecScript:
+		act = Action{Class: ClassScript, Command: so.script}
+	case model.IsEscalationMove(so.move):
+		act.Class = ClassEscalateStrong
+	case so.move == model.MoveFailover:
+		act.Class = ClassFailover
+	case len(t.VerifyCmds) == 0 && so.role != model.RoleConsult:
+		act.Class = ClassDispatchUnverified
+	}
+	active, err := o.Store.Runs(ctx, t.ProjectKey, "", true)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	act.ParallelRuns = 1
+	for _, r := range active {
+		if r.TaskKey != t.Key {
+			act.ParallelRuns++
+		}
+	}
+	d := policy.Evaluate(act)
+	risk := d.Level
+	gated := c.NeedsApproval || d.Gate == GateUserApproval || (d.Gate == GateConfirm && settings.Mode == model.DispatchSupervised)
+	if c.NeedsApproval || d.Gate == GateUserApproval {
+		risk = model.RiskR3
+	}
+
+	all, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	agent := agentName(t.Key, len(all)+1)
+	in := model.NewDispatchRun{
+		ProjectKey: t.ProjectKey, TaskKey: t.Key, ExecutionMode: plan.ExecutionMode, Machine: c.Machine, Adapter: c.Adapter,
+		Provider: c.Profile.Provider, Model: c.Profile.ModelSlug, Effort: c.Profile.Effort, Band: ptr(plan.Band),
+		Options: c.Profile.Options, AgentName: agent, RiskLevel: risk, Role: so.role, Move: so.move,
+	}
+	if so.prev != nil {
+		id := so.prev.ID
+		if so.failover {
+			in.FailoverFromRunID = &id
+		} else {
+			in.ParentRunID = &id
+		}
+		in.ParentBranch, in.TaskBranch = so.prev.ParentBranch, so.prev.TaskBranch
+	} else {
+		in.ParentBranch = so.parentBranch
+		in.TaskBranch = strings.ToLower(t.Key)
+	}
+	if in.ParentBranch == "" {
+		in.ParentBranch = o.defaultBranch(ctx, t.ProjectKey, c.Machine)
+	}
+	if len(so.script) > 0 {
+		opts, _ := json.Marshal(map[string]any{"command": so.script})
+		in.Options = opts
+	}
+	if gated {
+		in.State = model.RunAwaitingApproval
+		run, err := o.Store.CreateRun(ctx, in)
+		if err != nil {
+			return model.DispatchRun{}, err
+		}
+		key, err := o.Store.Ask(ctx, t.ProjectKey, approvalQuestion(t, run, d))
+		if err != nil {
+			return run, err
+		}
+		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
+			StatusNote: ptr("waiting for the user's approval (" + key + ")")})
+	}
+	if so.role != model.RoleConsult {
+		if err := o.Store.Claim(ctx, t.ProjectKey, t.Key, agent, c.Machine); err != nil {
+			return model.DispatchRun{}, err
+		}
+	}
+	run, err := o.Store.CreateRun(ctx, in)
+	if err != nil {
+		if so.role != model.RoleConsult {
+			_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
+		}
+		return model.DispatchRun{}, err
+	}
+	return o.launch(ctx, run, t, so.prev)
+}
+
+func agentName(taskKey string, attempt int) string {
+	name := fmt.Sprintf("d-%s-%d", strings.ToLower(taskKey), attempt)
+	if len(name) > 24 {
+		name = name[len(name)-24:]
+		name = strings.TrimLeft(name, "-")
+	}
+	return name
+}
+
+func approvalQuestion(t model.Task, run model.DispatchRun, d Decision) Question {
+	what := fmt.Sprintf("%s/%s (%s effort, band %d) on %s", run.Provider, run.Model, orDefault(run.Effort, "default"), run.Band, run.Machine)
+	if run.ExecutionMode == model.ExecScript {
+		what = "a script on " + run.Machine
+	}
+	why := "it uses an expensive model (expense tier at or above the approval line, or unknown)"
+	if run.RiskLevel != model.RiskR3 || d.Gate == GateUserApproval {
+		why = d.Reason
+	}
+	return Question{
+		Title:   fmt.Sprintf("Approve dispatching %s to %s?", t.Key, orDefault(run.Model, "a script")),
+		Context: fmt.Sprintf("Dispatch run %d for %s (%s) would run %s. It needs your approval because %s.\nResolve this to launch it; cancel it to drop the run.", run.ID, t.Key, t.Title, what, why),
+		Options: []string{"Approve: resolve this decision", "Reject: cancel this decision"},
+		Blocks:  []string{t.Key},
+	}
+}
+
+func orDefault(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
+}
+
+// defaultBranch is the default branch of the machine's checkout of project, or "main".
+func (o *Orchestrator) defaultBranch(ctx context.Context, project, machine string) string {
+	if repo := o.machineRepo(ctx, project, machine); repo.DefaultBranch != "" {
+		return repo.DefaultBranch
+	}
+	return "main"
+}
+
+// machineRepo finds the machine's checkout of project.
+func (o *Orchestrator) machineRepo(ctx context.Context, project, machine string) model.MachineRepo {
+	machines, err := o.Store.Machines(ctx)
+	if err != nil {
+		return model.MachineRepo{}
+	}
+	root, _ := o.Store.ProjectRoot(ctx, project)
+	for _, m := range machines {
+		if m.Machine != machine {
+			continue
+		}
+		var repos []model.MachineRepo
+		_ = json.Unmarshal(m.Repos, &repos)
+		for _, r := range repos {
+			if r.ProjectKey == project || (root != "" && filepath.Clean(r.RootPath) == filepath.Clean(root)) {
+				return r
+			}
+		}
+	}
+	return model.MachineRepo{}
+}
+
+// launch prepares the worktree (git.branch), sends runner.launch with the worker packet and
+// records the handle. A consult runs read-only in the same worktree as the run it diagnoses.
+func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t model.Task, prev *model.DispatchRun) (model.DispatchRun, error) {
+	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunLaunching), StatusNote: ptr("")})
+	if err != nil {
+		return run, err
+	}
+	repo := o.machineRepo(ctx, t.ProjectKey, run.Machine)
+	worktree := ""
+	if prev != nil && prev.Machine == run.Machine {
+		worktree = prev.WorktreePath
+	}
+	script := run.ExecutionMode == model.ExecScript
+	if worktree == "" && !script {
+		var wt struct {
+			WorktreePath string `json:"worktree_path"`
+			Branch       string `json:"branch"`
+		}
+		res, err := o.cmd(ctx, run, model.LinkCmdGitBranch, model.GitBranchPayload{Agent: run.AgentName, RepoDir: repo.RootPath,
+			TaskKey: t.Key, Branch: run.TaskBranch, ParentBranch: run.ParentBranch}, &wt)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not prepare the task worktree: " + err.Error()})
+		}
+		if !res.OK {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not prepare the task worktree: " + cmdError(res)})
+		}
+		worktree = wt.WorktreePath
+		if wt.Branch != "" {
+			run.TaskBranch = wt.Branch
+		}
+	}
+	prompt, err := o.prompt(ctx, run, t)
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not build the worker packet: " + err.Error()})
+	}
+	payload := model.RunnerLaunchPayload{
+		Adapter: run.Adapter, Agent: run.AgentName, RunID: run.ID, ProjectKey: t.ProjectKey, TaskKey: t.Key, Title: t.Title,
+		RepoPath: repo.RootPath, WorktreePath: worktree, ParentBranch: run.ParentBranch, TaskBranch: run.TaskBranch,
+		Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
+	}
+	if script {
+		var opts struct {
+			Command []string `json:"command"`
+		}
+		_ = json.Unmarshal(run.Options, &opts)
+		payload.Command, payload.Options, payload.Prompt = opts.Command, nil, ""
+	}
+	if run.RiskLevel == model.RiskR3 && run.ApprovalTaskKey != "" {
+		payload.ApprovedR3 = true
+	}
+	if run.Role == model.RoleConsult {
+		payload.Agent = "" // a consult is not the task's worker; nothing binds to the claim
+	}
+	var h model.RunnerHandle
+	res, err := o.cmd(ctx, run, model.LinkCmdRunnerLaunch, payload, &h)
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: err.Error()})
+	}
+	if !res.OK {
+		if IsRateLimitError(res.ErrorCode, res.Error) {
+			return o.RateLimited(ctx, run.ID, res.Error, "")
+		}
+		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: cmdError(res)})
+	}
+	patch := model.DispatchRunPatch{State: ptr(model.RunRunning), ThreadID: &h.ExternalID, TaskBranch: &run.TaskBranch,
+		StatusNote: ptr("")}
+	if h.ThreadURL != "" {
+		patch.ThreadURL = &h.ThreadURL
+	}
+	if h.WorktreePath != "" {
+		worktree = h.WorktreePath
+	}
+	if worktree != "" {
+		patch.WorktreePath = &worktree
+	}
+	if h.Branch != "" {
+		patch.TaskBranch = &h.Branch
+	}
+	return o.Store.UpdateRun(ctx, run.ID, patch)
+}
+
+func stringOptions(raw json.RawMessage) map[string]string {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil || len(m) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range m {
+		switch x := v.(type) {
+		case string:
+			out[k] = x
+		case nil:
+		default:
+			b, _ := json.Marshal(x)
+			out[k] = string(b)
+		}
+	}
+	return out
+}
+
+// prompt is the worker packet plus whatever this run must know about the runs before it.
+func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t model.Task) (string, error) {
+	base := ""
+	if o.Packet != nil {
+		p, err := o.Packet(ctx, t.ProjectKey, t.Key)
+		if err != nil {
+			return "", err
+		}
+		base = p
+	}
+	brief, err := o.brief(ctx, run, t)
+	if err != nil {
+		return "", err
+	}
+	if brief == "" {
+		return base, nil
+	}
+	if base == "" {
+		return brief, nil
+	}
+	return base + "\n\n" + brief, nil
+}
+
+// handle rebuilds the runner handle of a launched run.
+func handle(run model.DispatchRun) model.RunnerHandle {
+	h := model.RunnerHandle{Adapter: run.Adapter, ExternalID: run.ThreadID, ThreadURL: run.ThreadURL,
+		WorktreePath: run.WorktreePath, Branch: run.TaskBranch}
+	if run.Adapter == "t3" && run.ThreadID != "" {
+		h.SessionKey = "t3:" + run.ThreadID
+	}
+	return h
+}
+
+// cmd runs one link command for run on its machine and decodes a successful result into out.
+func (o *Orchestrator) cmd(ctx context.Context, run model.DispatchRun, kind string, payload, out any) (model.LinkCommandResult, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return model.LinkCommandResult{}, err
+	}
+	res, err := o.Link.Run(ctx, run.Machine, model.LinkCommand{Kind: kind, ProjectKey: run.ProjectKey, TaskKey: run.TaskKey,
+		RunID: run.ID, Payload: raw})
+	if err != nil {
+		return res, err
+	}
+	if res.OK && out != nil && len(res.Result) > 0 {
+		if err := json.Unmarshal(res.Result, out); err != nil {
+			return res, fmt.Errorf("%s result: %w", kind, err)
+		}
+	}
+	return res, nil
+}
+
+func cmdError(res model.LinkCommandResult) string {
+	msg := strings.TrimSpace(res.Error)
+	if res.ErrorCode != "" {
+		msg = res.ErrorCode + ": " + msg
+	}
+	if msg == "" {
+		msg = "failed (" + orDefault(res.Status, "no status") + ")"
+	}
+	return msg
+}
+
+// deliver sends text to the run's worker (runner.deliver), clipped to MaxDeliverBytes.
+func (o *Orchestrator) deliver(ctx context.Context, run model.DispatchRun, text string) error {
+	if len(text) > MaxDeliverBytes {
+		text = text[:MaxDeliverBytes-len("\n…[truncated]")] + "\n…[truncated]"
+	}
+	res, err := o.cmd(ctx, run, model.LinkCmdRunnerDeliver, model.RunnerDeliverPayload{Handle: handle(run), Text: text}, nil)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return errors.New(cmdError(res))
+	}
+	return nil
+}
+
+// WorkerFinished advances a run whose worker ended its turn or called ptm_finish.
+func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Report) (model.DispatchRun, error) {
+	run, err := o.Store.Run(ctx, runID)
+	if err != nil || model.RunStateTerminal(run.State) {
+		return run, err
+	}
+	if run.Role == model.RoleConsult {
+		return o.consultFinished(ctx, run, rep)
+	}
+	if rep.Outcome == OutcomeEscalate {
+		return o.fail(ctx, run, Failure{Trigger: TriggerWorker, Reason: orDefault(rep.Reason, rep.Summary), Evidence: rep.Evidence})
+	}
+	switch run.State {
+	case model.RunRunning, model.RunLaunching:
+	case model.RunResolvingConflict:
+		return o.resumeMerge(ctx, run, rep)
+	default:
+		return run, nil // already verifying or merging: a duplicate report
+	}
+	if rep.Summary != "" {
+		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{Summary: &rep.Summary}); err != nil {
+			return run, err
+		}
+	}
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return run, err
+	}
+	if run.ExecutionMode == model.ExecScript {
+		return o.succeed(ctx, run, t, "script run "+fmt.Sprint(run.ID)+" passed: "+rep.Summary)
+	}
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), ExpectState: run.State})
+	if err != nil {
+		return run, err
+	}
+	if err := o.checkpoint(ctx, run, t, "checkpoint"); err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "checkpoint commit failed: " + err.Error()})
+	}
+	v, err := o.verify(ctx, run, t)
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "verification could not run: " + err.Error()})
+	}
+	if !v.passed() {
+		return o.verifyFailed(ctx, run, v.text(), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
+	}
+	return o.merge(ctx, run, t)
+}
+
+// checkpoint commits the worktree's changes; nothing to commit is fine.
+func (o *Orchestrator) checkpoint(ctx context.Context, run model.DispatchRun, t model.Task, why string) error {
+	if run.WorktreePath == "" {
+		return nil
+	}
+	// The engine never adds blindly: commit exactly the paths the worktree has changed. It still
+	// refuses secrets.
+	var st struct {
+		Staged, Unstaged []struct {
+			Path     string `json:"path"`
+			OrigPath string `json:"orig_path"`
+		}
+		Untracked, Conflicted []string
+	}
+	res, err := o.cmd(ctx, run, model.LinkCmdGitStatus, model.GitStatusPayload{Agent: run.AgentName, Dir: run.WorktreePath}, &st)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return errors.New(cmdError(res))
+	}
+	seen := map[string]bool{}
+	var files []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+	for _, c := range append(st.Staged, st.Unstaged...) {
+		add(c.Path)
+		add(c.OrigPath) // a rename's old path
+	}
+	for _, p := range append(st.Untracked, st.Conflicted...) {
+		add(p)
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	res, err = o.cmd(ctx, run, model.LinkCmdGitCommit, model.GitCommitPayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+		TaskKey: t.Key, TaskTitle: t.Title, Files: files, Message: fmt.Sprintf("%s: %s (dispatch run %d)", t.Key, why, run.ID)}, nil)
+	if err != nil {
+		return err
+	}
+	if !res.OK && res.ErrorCode != "NOTHING_TO_COMMIT" {
+		return errors.New(cmdError(res))
+	}
+	return nil
+}
+
+// verifyResult mirrors internal/link/verify.Result.
+type verifyResult struct {
+	Status   string `json:"status"`
+	Passed   bool   `json:"passed"`
+	Commands []struct {
+		Cmd      string `json:"cmd"`
+		Status   string `json:"status"`
+		ExitCode int    `json:"exit_code"`
+		Excerpt  string `json:"excerpt"`
+	} `json:"commands"`
+	Scope struct {
+		Policy     string   `json:"policy"`
+		Status     string   `json:"status"`
+		Reason     string   `json:"reason"`
+		OutOfScope []string `json:"out_of_scope"`
+	} `json:"scope"`
+}
+
+func (v verifyResult) passed() bool { return v.Passed || v.Status == "no_checks" }
+
+func (v verifyResult) text() string {
+	var b strings.Builder
+	for _, c := range v.Commands {
+		if c.Status == "passed" {
+			continue
+		}
+		fmt.Fprintf(&b, "$ %s  (exit %d, %s)\n%s\n", c.Cmd, c.ExitCode, c.Status, strings.TrimSpace(c.Excerpt))
+	}
+	if v.Scope.Status == "failed" || v.Scope.Status == "warned" {
+		fmt.Fprintf(&b, "File scope %s (policy %s): %s %s\n", v.Scope.Status, v.Scope.Policy, v.Scope.Reason, strings.Join(v.Scope.OutOfScope, ", "))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (o *Orchestrator) verify(ctx context.Context, run model.DispatchRun, t model.Task) (verifyResult, error) {
+	var v verifyResult
+	res, err := o.cmd(ctx, run, model.LinkCmdVerifyRun, model.VerifyRunPayload{Agent: run.AgentName, TaskKey: t.Key, Dir: run.WorktreePath,
+		Commands: t.VerifyCmds, FileRefs: t.FileRefs, Policy: string(t.FileScopePolicy)}, &v)
+	if err != nil {
+		return v, err
+	}
+	if !res.OK {
+		return v, errors.New(cmdError(res))
+	}
+	return v, nil
+}
+
+// verifyFailed sends the failure back to the worker while retries remain, else escalates.
+func (o *Orchestrator) verifyFailed(ctx context.Context, run model.DispatchRun, excerpt string, scopeRejected bool, outOfScope string) (model.DispatchRun, error) {
+	attempts := run.VerifyAttempts + 1
+	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{VerifyAttempts: &attempts})
+	if err != nil {
+		return run, err
+	}
+	if scopeRejected {
+		return o.fail(ctx, run, Failure{Trigger: TriggerScope, Reason: "edited files outside the task's file_refs under a strict policy: " + outOfScope, Evidence: excerpt})
+	}
+	settings, err := o.Store.Settings(ctx, run.ProjectKey)
+	if err != nil {
+		return run, err
+	}
+	if attempts > settings.MaxVerifyRetries {
+		return o.fail(ctx, run, Failure{Trigger: TriggerVerify, Reason: fmt.Sprintf("verification failed %d times", attempts), Evidence: excerpt})
+	}
+	msg := fmt.Sprintf("ptm verification failed (attempt %d of %d). Fix this in the same worktree, then finish again; do not merge or mark the task done yourself.\n\n%s",
+		attempts, settings.MaxVerifyRetries+1, excerpt)
+	if err := o.deliver(ctx, run, msg); err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerVerify, Reason: "could not deliver the verify failure: " + err.Error(), Evidence: excerpt})
+	}
+	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning),
+		StatusNote: ptr(fmt.Sprintf("verify failed (%d/%d), sent back to the worker", attempts, settings.MaxVerifyRetries+1))})
+}
+
+// mergeResult mirrors internal/link/git.MergeResult.
+type mergeResult struct {
+	Status    string `json:"status"`
+	CommitSHA string `json:"commit_sha"`
+	ShortSHA  string `json:"short_sha"`
+	Pushed    bool   `json:"pushed"`
+	Conflict  *struct {
+		Summary string `json:"summary"`
+		Files   []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	} `json:"conflict"`
+	Verify *struct {
+		Status     string   `json:"status"`
+		Summary    string   `json:"summary"`
+		FailedCmd  string   `json:"failed_cmd"`
+		Excerpt    string   `json:"excerpt"`
+		OutOfScope []string `json:"out_of_scope"`
+	} `json:"verify"`
+	CleanupWarning string `json:"cleanup_warning"`
+}
+
+// Merge statuses from internal/link/git.
+const (
+	mergeMerged       = "merged"
+	mergeQueued       = "queued"
+	mergeConflict     = "conflict"
+	mergeVerifyFailed = "verify_failed"
+)
+
+func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ErrorCode: ptr("")})
+	if err != nil {
+		return run, err
+	}
+	var m mergeResult
+	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key}, &m)
+	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, rep Report) (model.DispatchRun, error) {
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return run, err
+	}
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectState: model.RunResolvingConflict})
+	if err != nil {
+		return run, err
+	}
+	var m mergeResult
+	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key}, &m)
+	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m mergeResult, err error) (model.DispatchRun, error) {
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: err.Error()})
+	}
+	if !res.OK {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: cmdError(res)})
+	}
+	switch m.Status {
+	case mergeMerged:
+		note := fmt.Sprintf("merged %s into %s", orDefault(m.ShortSHA, m.CommitSHA), run.ParentBranch)
+		if m.Pushed {
+			note += " and pushed"
+		}
+		if m.CleanupWarning != "" {
+			note += " (cleanup: " + m.CleanupWarning + ")"
+		}
+		return o.succeed(ctx, run, t, note)
+	case mergeQueued:
+		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
+			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch)})
+	case mergeConflict:
+		var text strings.Builder
+		text.WriteString("Merging " + run.ParentBranch + " into your branch hit conflicts. Resolve them in the worktree, keeping both sides' intent, then finish again; ptm resumes the merge.\n\n")
+		if m.Conflict != nil {
+			text.WriteString(m.Conflict.Summary)
+			for _, f := range m.Conflict.Files {
+				text.WriteString("\n- " + f.Path)
+			}
+		}
+		if run.Band <= 2 {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge conflict on a small-model band", Evidence: text.String()})
+		}
+		run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunResolvingConflict),
+			StatusNote: ptr("merge conflict sent to the worker")})
+		if err != nil {
+			return run, err
+		}
+		if err := o.deliver(ctx, run, text.String()); err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not deliver the conflict packet: " + err.Error(), Evidence: text.String()})
+		}
+		return run, nil
+	case mergeVerifyFailed:
+		ex := ""
+		scope := ""
+		if m.Verify != nil {
+			ex = strings.TrimSpace(fmt.Sprintf("$ %s\n%s\n%s", m.Verify.FailedCmd, m.Verify.Excerpt, m.Verify.Summary))
+			scope = strings.Join(m.Verify.OutOfScope, ", ")
+		}
+		run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning)})
+		if err != nil {
+			return run, err
+		}
+		return o.verifyFailed(ctx, run, "after merging "+run.ParentBranch+":\n"+ex, false, scope)
+	}
+	return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge ended " + orDefault(m.Status, "without a status")})
+}
+
+// succeed finishes a run and its task.
+func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
+	resolution := strings.TrimSpace(run.Summary)
+	if resolution == "" {
+		resolution = "Done by dispatch run " + fmt.Sprint(run.ID) + "."
+	}
+	resolution += fmt.Sprintf("\n\nDispatched: %s/%s %s, band %d on %s; verified by ptm-link; %s.",
+		orDefault(run.Provider, "script"), orDefault(run.Model, "-"), run.Effort, run.Band, run.Machine, note)
+	if err := o.Store.Complete(ctx, t.ProjectKey, t.Key, run.AgentName, resolution); err != nil {
+		return run, fmt.Errorf("complete %s: %w", t.Key, err)
+	}
+	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
+	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr("")})
+}
+
+// giveUp stops automated work on the task: the run fails, the task goes back to todo, and the
+// user decides what happens next.
+func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Failure, history string) (model.DispatchRun, error) {
+	summary := fmt.Sprintf("%s: %s", f.Trigger, f.Reason)
+	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed), ErrorCode: ptr(strings.ToUpper(f.Trigger)),
+		StatusNote: &summary})
+	if err != nil {
+		return run, err
+	}
+	if run.Role != model.RoleConsult {
+		_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, run.AgentName, "dispatch stopped: "+f.Trigger)
+	}
+	ctxText := fmt.Sprintf("Automated work on %s stopped. Run %d (%s/%s %s, band %d on %s) ended with %s.\n\nReason: %s",
+		run.TaskKey, run.ID, run.Provider, run.Model, run.Effort, run.Band, run.Machine, f.Trigger, f.Reason)
+	if f.Evidence != "" {
+		ev := f.Evidence
+		if len(ev) > 2000 {
+			ev = ev[:2000] + "\n…[truncated]"
+		}
+		ctxText += "\n\nEvidence:\n" + ev
+	}
+	if history != "" {
+		ctxText += "\n\nWhat was tried:\n" + history
+	}
+	if run.WorktreePath != "" {
+		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
+	}
+	if _, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
+		Context: ctxText,
+		Options: []string{"Refine or split the task, then dispatch it again", "Dispatch it at a stronger band", "Take it over by hand", "Drop it"},
+		Blocks:  []string{run.TaskKey},
+	}); err != nil {
+		return run, err
+	}
+	return run, nil
+}

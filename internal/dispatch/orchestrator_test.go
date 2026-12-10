@@ -1,0 +1,405 @@
+package dispatch_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"ptm/internal/db"
+	"ptm/internal/dispatch"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// fakeLink plays ptm-link and its runners: it answers each command kind from scripted queues
+// and records what it was asked to do.
+type fakeLink struct {
+	mu        sync.Mutex
+	cmds      []model.LinkCommand
+	verify    []string // queued verify.run outcomes: pass, fail, scope
+	merge     []string // queued git.merge / git.resume statuses
+	launchErr map[string]string
+	inspect   map[string]string // thread id -> runner state
+	delivered []string
+	launched  []model.RunnerLaunchPayload
+	cancelled []string
+	offline   map[string]bool
+}
+
+func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cmds = append(f.cmds, cmd)
+	if f.offline[machine] {
+		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeConflict, "ptm-link is not connected on "+machine, "")
+	}
+	ok := func(v any) (model.LinkCommandResult, error) {
+		raw, _ := json.Marshal(v)
+		return model.LinkCommandResult{CommandID: cmd.ID, OK: true, Status: model.CommandSucceeded, Result: raw}, nil
+	}
+	pop := func(q *[]string, def string) string {
+		if len(*q) == 0 {
+			return def
+		}
+		v := (*q)[0]
+		*q = (*q)[1:]
+		return v
+	}
+	switch cmd.Kind {
+	case model.LinkCmdGitBranch:
+		var p model.GitBranchPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		return ok(map[string]any{"worktree_path": "/wt/" + p.Branch, "branch": p.Branch, "parent_branch": p.ParentBranch})
+	case model.LinkCmdGitStatus:
+		return ok(map[string]any{"untracked": []string{"a.go"}})
+	case model.LinkCmdGitCommit:
+		return ok(map[string]any{"commit_sha": "abc"})
+	case model.LinkCmdVerifyRun:
+		switch pop(&f.verify, "pass") {
+		case "fail":
+			return ok(map[string]any{"status": "failed", "passed": false, "commands": []map[string]any{
+				{"cmd": "go test ./...", "status": "failed", "exit_code": 1, "excerpt": "--- FAIL: TestThing"}}})
+		case "scope":
+			return ok(map[string]any{"status": "failed", "passed": false, "scope": map[string]any{
+				"policy": "strict", "status": "failed", "out_of_scope": []string{"secret/other.go"}}})
+		}
+		return ok(map[string]any{"status": "passed", "passed": true})
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume:
+		st := pop(&f.merge, "merged")
+		out := map[string]any{"status": st, "short_sha": "f00d", "pushed": true}
+		if st == "conflict" {
+			out["conflict"] = map[string]any{"summary": "1 file conflicts", "files": []map[string]any{{"path": "a.go"}}}
+		}
+		return ok(out)
+	case model.LinkCmdRunnerLaunch:
+		var p model.RunnerLaunchPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		f.launched = append(f.launched, p)
+		if msg := f.launchErr[p.Model]; msg != "" {
+			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: msg}, nil
+		}
+		id := fmt.Sprintf("th-%d", p.RunID)
+		return ok(model.RunnerHandle{Adapter: p.Adapter, ExternalID: id, SessionKey: "t3:" + id, ThreadURL: "https://t3/" + id,
+			WorktreePath: p.WorktreePath, Branch: p.TaskBranch})
+	case model.LinkCmdRunnerDeliver:
+		var p model.RunnerDeliverPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		f.delivered = append(f.delivered, p.Handle.ExternalID+": "+p.Text)
+		return ok(model.RunnerDeliverResult{Delivered: true})
+	case model.LinkCmdRunnerInspect:
+		var p model.RunnerInspectPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		st := f.inspect[p.Handle.ExternalID]
+		if st == "" {
+			st = "running"
+		}
+		return ok(map[string]any{"state": st})
+	case model.LinkCmdRunnerCancel:
+		var p model.RunnerCancelPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		f.cancelled = append(f.cancelled, p.Handle.ExternalID)
+		return ok(model.RunnerCancelResult{Cancelled: true})
+	}
+	return model.LinkCommandResult{CommandID: cmd.ID, Error: "unsupported " + cmd.Kind, ErrorCode: "UNSUPPORTED_COMMAND"}, nil
+}
+
+func (f *fakeLink) kinds() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.cmds {
+		out = append(out, c.Kind)
+	}
+	return out
+}
+
+type env struct {
+	t    *testing.T
+	ctx  context.Context
+	st   *store.Store
+	link *fakeLink
+	o    *dispatch.Orchestrator
+	now  time.Time
+}
+
+func newEnv(t *testing.T, machines ...string) *env {
+	t.Helper()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.NewLocal(conn)
+	ctx := context.Background()
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(machines) == 0 {
+		machines = []string{"mac"}
+	}
+	for _, m := range machines {
+		if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: m, MaxConcurrency: 4, DispatchEnabled: true,
+			Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop",
+				"providers":[{"provider":"claude"},{"provider":"antigravity"}]},{"adapter":"script","available":true,"supports_launch":true,"cancel_mode":"hard_kill"}]`),
+			Repos: json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, offline: map[string]bool{}},
+		now: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
+		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}
+	return e
+}
+
+func (e *env) task(title string, difficulty model.Difficulty) model.Task {
+	e.t.Helper()
+	tk, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, Difficulty: difficulty,
+		AcceptanceCriteria: "go test ./... passes for the thing", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tk
+}
+
+func (e *env) settings(p model.DispatchSettingsPatch) {
+	e.t.Helper()
+	if _, err := e.st.UpdateDispatchSettings(e.ctx, "DSP", p); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) taskState(key string) model.Task {
+	e.t.Helper()
+	d, err := e.st.GetTask(e.ctx, "DSP", key)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return d.Task
+}
+
+func (e *env) runs(key string) []model.DispatchRun {
+	e.t.Helper()
+	rs, err := e.st.ListDispatchRuns(e.ctx, store.DispatchRunFilter{ProjectKey: "DSP", TaskKey: key})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	// oldest first reads better in tests
+	for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
+		rs[i], rs[j] = rs[j], rs[i]
+	}
+	return rs
+}
+
+func (e *env) userTasks() []model.Task {
+	e.t.Helper()
+	ts, err := e.st.ListTasks(e.ctx, store.ListTasksFilter{ProjectKey: "DSP", OwnerRole: ptr(model.OwnerUser)})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return ts
+}
+
+func (e *env) dispatch(key string) model.DispatchRun {
+	e.t.Helper()
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: key})
+	if err != nil {
+		e.t.Fatalf("dispatch %s: %v", key, err)
+	}
+	return r
+}
+
+func (e *env) finished(r model.DispatchRun, rep dispatch.Report) model.DispatchRun {
+	e.t.Helper()
+	out, err := e.o.WorkerFinished(e.ctx, r.ID, rep)
+	if err != nil {
+		e.t.Fatalf("worker finished run %d: %v", r.ID, err)
+	}
+	return out
+}
+
+func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Do the thing", model.DifficultyMedium)
+	r := e.dispatch(tk.Key)
+	if r.State != model.RunRunning || r.Band != 4 || r.Provider != "claude" || r.Model != "claude-sonnet-5-5" ||
+		r.ParentBranch != "main" || r.TaskBranch != strings.ToLower(tk.Key) || r.WorktreePath != "/wt/"+strings.ToLower(tk.Key) ||
+		r.ThreadID == "" || r.AgentName == "" {
+		t.Fatalf("launched run: %+v", r)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusInProgress || got.ClaimedBy != r.AgentName {
+		t.Fatalf("task after launch: status=%s claimed_by=%s", got.Status, got.ClaimedBy)
+	}
+	if p := e.link.launched[0]; p.Prompt != "PACKET "+tk.Key || p.WorktreePath == "" || p.Agent != r.AgentName || p.Effort != "medium" {
+		t.Fatalf("launch payload: %+v", p)
+	}
+	r = e.finished(r, dispatch.Report{Summary: "Implemented the thing in a.go."})
+	if r.State != model.RunSucceeded {
+		t.Fatalf("run after finish: %+v", r)
+	}
+	got := e.taskState(tk.Key)
+	if got.Status != model.StatusDone || !strings.Contains(got.Resolution, "Implemented the thing") || !strings.Contains(got.Resolution, "merged f00d into main") {
+		t.Fatalf("task after merge: %s %q", got.Status, got.Resolution)
+	}
+	want := []string{"git.branch", "runner.launch", "git.status", "git.commit", "verify.run", "git.merge"}
+	if k := e.link.kinds(); strings.Join(k, ",") != strings.Join(want, ",") {
+		t.Fatalf("commands %v, want %v", k, want)
+	}
+	if as, _ := e.st.ListAgents(e.ctx, "DSP"); len(as) != 0 {
+		t.Fatalf("the run's agent should have left: %+v", as)
+	}
+}
+
+func TestDispatchIntoNonMainParentBranch(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Feature work", model.DifficultyMedium)
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key, ParentBranch: "release-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.finished(r, dispatch.Report{Summary: "done"})
+	var merge model.GitMergePayload
+	for _, c := range e.link.cmds {
+		if c.Kind == model.LinkCmdGitMerge {
+			_ = json.Unmarshal(c.Payload, &merge)
+		}
+		if c.Kind == model.LinkCmdGitBranch {
+			var b model.GitBranchPayload
+			_ = json.Unmarshal(c.Payload, &b)
+			if b.ParentBranch != "release-2" {
+				t.Fatalf("git.branch parent: %+v", b)
+			}
+		}
+	}
+	if merge.ParentBranch != "release-2" || merge.Branch != strings.ToLower(tk.Key) {
+		t.Fatalf("git.merge payload: %+v", merge)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusDone || !strings.Contains(got.Resolution, "into release-2") {
+		t.Fatalf("task: %s %q", got.Status, got.Resolution)
+	}
+}
+
+func TestVerifyFailureIsDeliveredThenRetried(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Flaky", model.DifficultyMedium)
+	e.link.verify = []string{"fail", "pass"}
+	r := e.dispatch(tk.Key)
+	r = e.finished(r, dispatch.Report{Summary: "first try"})
+	if r.State != model.RunRunning || r.VerifyAttempts != 1 {
+		t.Fatalf("after failed verify: %+v", r)
+	}
+	if len(e.link.delivered) != 1 || !strings.Contains(e.link.delivered[0], "--- FAIL: TestThing") || !strings.Contains(e.link.delivered[0], "attempt 1 of 3") {
+		t.Fatalf("delivered: %q", e.link.delivered)
+	}
+	r = e.finished(r, dispatch.Report{Summary: "fixed"})
+	if r.State != model.RunSucceeded || e.taskState(tk.Key).Status != model.StatusDone {
+		t.Fatalf("after retry: %+v", r)
+	}
+}
+
+func TestApprovalGatesExpensiveRuns(t *testing.T) {
+	e := newEnv(t)
+	e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(3)}) // band 4 sonnet medium is E3
+	tk := e.task("Costly", model.DifficultyMedium)
+	r := e.dispatch(tk.Key)
+	if r.State != model.RunAwaitingApproval || r.RiskLevel != model.RiskR3 || r.ApprovalTaskKey == "" || len(e.link.launched) != 0 {
+		t.Fatalf("gated run: %+v launched=%d", r, len(e.link.launched))
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusTodo {
+		t.Fatalf("a gated task must not be claimed: %s", got.Status)
+	}
+	// An agent cannot approve it, and nothing launches until the user does.
+	if _, err := e.o.Approved(e.ctx, r.ID); err == nil {
+		t.Fatal("launched without the user's approval")
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.link.launched) != 0 {
+		t.Fatal("tick launched an unapproved run")
+	}
+	if _, err := e.st.CompleteTask(e.ctx, "DSP", r.ApprovalTaskKey, "approved", true, false, false, model.OwnerUser, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = e.st.GetDispatchRun(e.ctx, r.ID)
+	if r.State != model.RunRunning || len(e.link.launched) != 1 || !e.link.launched[0].ApprovedR3 {
+		t.Fatalf("approved run: %+v", r)
+	}
+}
+
+func TestRejectedApprovalCancelsTheRun(t *testing.T) {
+	e := newEnv(t)
+	e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(3)})
+	tk := e.task("Costly", model.DifficultyMedium)
+	r := e.dispatch(tk.Key)
+	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "no", false, model.OwnerUser, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ = e.st.GetDispatchRun(e.ctx, r.ID); r.State != model.RunCancelled || len(e.link.launched) != 0 {
+		t.Fatalf("rejected run: %+v", r)
+	}
+}
+
+func TestMergeConflictGoesBackToTheWorker(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Conflicting", model.DifficultyMedium)
+	e.link.merge = []string{"conflict", "merged"}
+	r := e.dispatch(tk.Key)
+	r = e.finished(r, dispatch.Report{Summary: "done"})
+	if r.State != model.RunResolvingConflict || len(e.link.delivered) != 1 || !strings.Contains(e.link.delivered[0], "a.go") {
+		t.Fatalf("conflict: %+v delivered=%q", r, e.link.delivered)
+	}
+	r = e.finished(r, dispatch.Report{Summary: "resolved"})
+	if r.State != model.RunSucceeded {
+		t.Fatalf("after resume: %+v", r)
+	}
+	if k := e.link.kinds(); k[len(k)-1] != model.LinkCmdGitResume {
+		t.Fatalf("expected git.resume last: %v", k)
+	}
+}
+
+func TestQueuedMergeRetriesOnTick(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Busy main", model.DifficultyMedium)
+	e.link.merge = []string{"queued", "merged"}
+	r := e.dispatch(tk.Key)
+	r = e.finished(r, dispatch.Report{Summary: "done"})
+	if r.State != model.RunMerging || r.ErrorCode != dispatch.ErrCodeMergeQueued {
+		t.Fatalf("queued merge: %+v", r)
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ = e.st.GetDispatchRun(e.ctx, r.ID); r.State != model.RunSucceeded {
+		t.Fatalf("after tick: %+v", r)
+	}
+}
+
+func TestScriptRunCompletesWithoutAModel(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Regenerate", model.DifficultyTrivial)
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key, Script: []string{"make", "generate"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.ExecutionMode != model.ExecScript || r.Band != 0 || r.Adapter != "script" || len(e.link.launched) != 1 ||
+		strings.Join(e.link.launched[0].Command, " ") != "make generate" || e.link.launched[0].Prompt != "" {
+		t.Fatalf("script run: %+v launched=%+v", r, e.link.launched)
+	}
+	if r = e.finished(r, dispatch.Report{Summary: "exit 0"}); r.State != model.RunSucceeded || e.taskState(tk.Key).Status != model.StatusDone {
+		t.Fatalf("script finished: %+v", r)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

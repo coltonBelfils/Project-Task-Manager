@@ -1,0 +1,143 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"ptm/internal/dispatch"
+	"ptm/internal/model"
+)
+
+// Orchestration adapts a user's Store to dispatch.Store, the narrow view the dispatch
+// orchestrator (PTM-297) needs. Agent-side writes act as the run's pre-claimed agent.
+type Orchestration struct{ S *Store }
+
+var _ dispatch.Store = Orchestration{}
+
+func (o Orchestration) Task(ctx context.Context, project, key string) (model.Task, error) {
+	d, err := o.S.GetTask(ctx, project, key)
+	return d.Task, err
+}
+
+func (o Orchestration) ProjectRoot(ctx context.Context, project string) (string, error) {
+	p, err := o.S.GetProject(ctx, project)
+	return p.RootPath, err
+}
+
+func (o Orchestration) Settings(ctx context.Context, project string) (model.DispatchSettings, error) {
+	return o.S.GetDispatchSettings(ctx, project)
+}
+
+func (o Orchestration) Profiles(ctx context.Context, project string) ([]model.ModelProfile, error) {
+	return o.S.ListModelProfiles(ctx, ModelProfileFilter{ProjectKey: project})
+}
+
+func (o Orchestration) Health(ctx context.Context) ([]model.ProviderHealth, error) {
+	return o.S.ListProviderHealth(ctx)
+}
+
+func (o Orchestration) Machines(ctx context.Context) ([]model.MachineCapabilities, error) {
+	return o.S.ListMachineCapabilities(ctx)
+}
+
+func (o Orchestration) Agents(ctx context.Context, project string) ([]model.Agent, error) {
+	return o.S.ListAgents(ctx, project)
+}
+
+func (o Orchestration) Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error) {
+	return o.S.ListDispatchRuns(ctx, DispatchRunFilter{ProjectKey: project, TaskKey: task, ActiveOnly: activeOnly, Limit: 1000})
+}
+
+func (o Orchestration) Run(ctx context.Context, id int64) (model.DispatchRun, error) {
+	return o.S.GetDispatchRun(ctx, id)
+}
+
+func (o Orchestration) CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error) {
+	return o.S.CreateDispatchRun(ctx, in)
+}
+
+func (o Orchestration) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
+	return o.S.UpdateDispatchRun(ctx, id, p)
+}
+
+// Claim joins agent to the project's team without a session (the launched session binds to it
+// later) and starts the task as that agent.
+func (o Orchestration) Claim(ctx context.Context, project, task, agent, machine string) error {
+	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
+		return fmt.Errorf("join %s: %w", agent, err)
+	}
+	if _, err := o.S.StartTask(WithAgent(ctx, agent), project, task, true, model.OwnerAgent, agent); err != nil {
+		_ = o.S.LeaveTeam(ctx, agent)
+		return fmt.Errorf("start %s as %s: %w", task, agent, err)
+	}
+	return nil
+}
+
+// Release hands the task back to todo (if agent still holds it) and removes agent from the team.
+func (o Orchestration) Release(ctx context.Context, project, task, agent, reason string) error {
+	if agent == "" {
+		return nil
+	}
+	if task != "" {
+		if d, err := o.S.GetTask(ctx, project, task); err == nil && d.Status == model.StatusInProgress &&
+			strings.EqualFold(d.ClaimedBy, agent) {
+			if _, err := o.S.ReleaseTask(WithAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
+				return err
+			}
+		}
+	}
+	if err := o.S.LeaveTeam(ctx, agent); err != nil && !orchNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (o Orchestration) Complete(ctx context.Context, project, task, agent, resolution string) error {
+	_, err := o.S.CompleteTask(WithAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
+	return err
+}
+
+// Ask creates a for:user decision that the given tasks wait on, as ptm_ask does.
+func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Question) (string, error) {
+	var desc strings.Builder
+	desc.WriteString(strings.TrimSpace(q.Context))
+	if len(q.Options) > 0 {
+		desc.WriteString("\n\nOptions:")
+		for i, opt := range q.Options {
+			fmt.Fprintf(&desc, "\n%d) %s", i+1, opt)
+		}
+	}
+	var key string
+	err := o.S.RunInTx(ctx, func(ctx context.Context) error {
+		t, err := o.S.CreateTask(ctx, CreateTaskInput{ProjectKey: project, Title: q.Title, Description: desc.String(),
+			Kind: model.KindDecision, OwnerRole: model.OwnerUser, ActorRole: model.OwnerAgent, ActorName: "ptm-dispatch"})
+		if err != nil {
+			return err
+		}
+		key = t.Key
+		for _, b := range q.Blocks {
+			if _, _, err := o.S.AddDependency(ctx, project, b, t.Key, model.OwnerAgent, "ptm-dispatch"); err != nil {
+				return fmt.Errorf("blocks %s: %w", b, err)
+			}
+		}
+		return nil
+	})
+	return key, err
+}
+
+func (o Orchestration) Comment(ctx context.Context, project, task, body string) error {
+	_, err := o.S.AddComment(ctx, project, task, body, model.OwnerAgent, "ptm-dispatch")
+	return err
+}
+
+func (o Orchestration) CoolPool(ctx context.Context, pool, note, resumeAt string) error {
+	_, err := o.S.ReportProviderRateLimited(ctx, pool, model.ProviderScopeGlobal, note, resumeAt)
+	return err
+}
+
+func orchNotFound(err error) bool {
+	var ae *model.AppError
+	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound
+}

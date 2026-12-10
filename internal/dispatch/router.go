@@ -46,6 +46,9 @@ type RouteInput struct {
 	Script bool
 	// MinBand is the escalation floor or the band a consult recommended; it only raises the band.
 	MinBand int
+	// Band, when 1..9, is used as is, skipping difficulty, readiness and MinBand: for a consult
+	// at consult_band and for lateral moves, which pick their band themselves (PTM-297).
+	Band int
 	// Exclude drops candidates, for failover and lateral moves (PTM-318).
 	Exclude []Exclusion
 	// Approval reports whether a candidate needs the user's approval. nil uses
@@ -140,6 +143,11 @@ func Select(in RouteInput) Plan {
 	}
 
 	plan.ExecutionMode = model.ExecSingleAgent
+	if model.ValidBand(in.Band, false) {
+		plan.Band = in.Band
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("band %d requested", in.Band))
+		return in.candidates(&plan)
+	}
 	plan.Band = DifficultyBand(in.Task.Difficulty)
 	diff := string(in.Task.Difficulty)
 	if diff == "" {
@@ -160,7 +168,11 @@ func Select(in RouteInput) Plan {
 		plan.Reasons = append(plan.Reasons, fmt.Sprintf("escalation floor: raised from band %d to %d", plan.Band, in.MinBand))
 		plan.Band = in.MinBand
 	}
+	return in.candidates(&plan)
+}
 
+// candidates fills in the plan's candidates in plan.Band, or defers it.
+func (in RouteInput) candidates(plan *Plan) Plan {
 	// Every enabled profile in the band, minus exclusions, ignoring cooldowns.
 	all := in.excluded(BandCandidates(in.Profiles, plan.Band, nil, in.Headroom))
 	if len(all) == 0 {
@@ -179,7 +191,7 @@ func Select(in RouteInput) Plan {
 		return plan.deferWith(DeferAllCooling, fmt.Sprintf("every band %d candidate's quota pool is cooling down", plan.Band))
 	}
 
-	machines := in.eligibleMachines(&plan)
+	machines := in.eligibleMachines(plan)
 	preferred := in.Settings.PreferredAdapter
 	if preferred == "" {
 		preferred = runner.AdapterT3
@@ -201,7 +213,7 @@ func Select(in RouteInput) Plan {
 	if len(plan.Candidates) == 0 {
 		return plan.deferWith(DeferNoMachine, fmt.Sprintf("no online machine with this project's checkout and free capacity offers a band %d model", plan.Band))
 	}
-	return in.finish(&plan)
+	return in.finish(plan)
 }
 
 // finish applies the overlap deferral and the approval check.

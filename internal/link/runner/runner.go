@@ -85,6 +85,7 @@ type LaunchSpec struct {
 	TaskBranch   string            `json:"task_branch"`
 	Provider     string            `json:"provider"`
 	Model        string            `json:"model"`
+	Effort       string            `json:"effort,omitempty"` // model.Effort*; the adapter maps it to the provider's option
 	Options      map[string]string `json:"options,omitempty"`
 	Prompt       string            `json:"prompt"`            // compact worker packet (PTM-255)
 	Command      []string          `json:"command,omitempty"` // argv for ScriptRunner; never run through a shell

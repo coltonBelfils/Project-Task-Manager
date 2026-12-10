@@ -31,9 +31,9 @@ What the user decided:
 
 - **Zero-token deterministic execution first:** Run scripts, verification commands (`PTM-250`), diff-scope checks, and git lifecycle (`PTM-271`/`PTM-273`) directly in `ptm-link` without waking an LLM.
 - **Live-visible T3 dispatch behind a swappable `Runner` contract:** Start and steer T3 threads via `t3` CLI today while keeping the orchestrator independent of T3.
-- **Provider-agnostic tier routing:** Map task `difficulty` (`trivial`/`easy`/`medium`/`hard`/`expert`), readiness (`PTM-254`), and historical telemetry (`PTM-251`) onto abstract capability tiers (`zero`, `fast`, `standard`, `strong`) resolved dynamically against available providers/models.
+- **Provider-agnostic tier routing:** Map task `difficulty` (`trivial`/`easy`/`medium`/`hard`/`expert`), readiness (`PTM-254`), and historical telemetry (`PTM-251`) onto a 9-band capability ladder of provider/model/effort candidates (band `0` = script), resolved dynamically against available providers, models and quota (§5.4, amended by `PTM-319`).
 - **Automatic rate-limit failover without losing work:** Capture a safe WIP checkpoint commit on the task branch and hand off cleanly to another healthy provider or pause until `resume_at`.
-- **Bounded escalation on failure (`PTM-256`):** Capture exact failing verify excerpts and escalate `fast -> standard -> strong` once rather than burning tokens looping.
+- **Bounded escalation on failure (`PTM-256`, `PTM-318`):** Capture exact failing verify excerpts, triage the failure, consult a band-6 model for a diagnosis and plan, retry on the original band, then jump to the recommended band, rather than burning tokens looping or climbing one rung at a time.
 - **Configurable risk-gradient autonomy (`R0`–`R3`) enforced in code:** Guarantee destructive/deploy/high-cost invariants in `ptm` and `ptm-link` rather than relying on agent prompt compliance.
 - **Harness-driven verification and completion:** Mark dispatched tasks `done` only after deterministic verification (`PTM-250`) and merge (`PTM-273`) succeed.
 - **No MCP `tools/list` bloat:** The MCP surface may evolve when a change earns its token cost (PTM-300), but this design adds no dispatch tools to it in Phase 1, so agents pay no extra tool-definition token tax for dispatch.
@@ -148,7 +148,7 @@ On the Pi, `ptm-web.service` (REST API / Web UI / SSE) and `ptm-mcp.service` (MC
 
 - **`PTM-243` (Token overhead & compact dossiers):** Compact dossier mode (`PTM-246`) and token budget tests (`PTM-244`) keep launched prompt contexts and MCP schemas tiny.
 - **`PTM-248` (`PTM-249`, `PTM-250`, `PTM-251`, `PTM-252`):** Tasks supply `verify_cmds` and `file_scope_policy` (`PTM-249`); `ptm-link` executes verification and diff-scope checks deterministically (`PTM-250`); every dispatch attempt records `PTM-251` telemetry (provider, model, duration, tokens, verify attempts, escalations), which feeds back into router scoring.
-- **`PTM-253` (`PTM-254`, `PTM-255`, `PTM-256`):** Readiness linting (`PTM-254`) gates whether a leaf can route to `fast` models; `PTM-255` builds the self-contained worker packet and narrow MCP profile for dispatched leaves; `PTM-256` (`ptm_update {action: "escalate"}`) provides the clean worker-initiated escalation signal consumed by the orchestrator.
+- **`PTM-253` (`PTM-254`, `PTM-255`, `PTM-256`):** Readiness linting (`PTM-254`) gates whether a leaf can route to bands 1–2; `PTM-255` builds the self-contained worker packet and narrow MCP profile for dispatched leaves; `PTM-256` (`ptm_update {action: "escalate"}`) provides the clean worker-initiated escalation signal consumed by the orchestrator.
 - **`PTM-270` (`PTM-271`, `PTM-272`, `PTM-273`):** `PTM-272` and this design share one unified Pi-to-`ptm-link` `link_commands` queue and stream command protocol; `PTM-271` provides branch/worktree/checkpoint commits anchored on the recorded *parent branch*; `PTM-273` executes the full merge, conflict-packet assembly, verify gate, fast-forward, non-force push, and worktree cleanup pipeline.
 - **`PTM-275` (`PTM-276`, `PTM-277`):** `ptm-link`'s harness scanner detects installed CLIs, T3 availability, and MCP configuration health so the Pi knows which machines and providers can accept dispatch before launching.
 
@@ -311,44 +311,54 @@ All dispatch state lives in `ptm.db` (new SQLite migration following `013_agent_
 
 | Table | Key Columns | Purpose |
 |---|---|---|
-| `dispatch_runs` | `id`, `owner_id`, `project_id`, `task_id`, `parent_run_id`, `failover_from_run_id`, `attempt_num`, `execution_mode` (`script`\|`single_agent`\|`multi_agent`), `machine`, `adapter`, `provider`, `model`, `model_tier` (`zero`\|`fast`\|`standard`\|`strong`), `options_json`, `parent_branch`, `task_branch`, `worktree_path`, `thread_id`, `thread_url`, `agent_name`, `state`, `risk_level` (`R0`..`R3`), `approval_task_id` (FK `tasks.id`), `verify_attempts`, `status_note`, `summary`, `error_code`, `created_at`, `started_at`, `finished_at` | Durable lifecycle of every dispatched attempt, parent/failover chain, git branch provenance, and UI inspection link. |
+| `dispatch_runs` | `id`, `owner_id`, `project_id`, `task_id`, `parent_run_id`, `failover_from_run_id`, `attempt_num`, `execution_mode` (`script`\|`single_agent`\|`multi_agent`), `machine`, `adapter`, `provider`, `model`, `band` (`0` script, `1`..`9`), `effort`, `options_json`, `parent_branch`, `task_branch`, `worktree_path`, `thread_id`, `thread_url`, `agent_name`, `state`, `risk_level` (`R0`..`R3`), `approval_task_id` (FK `tasks.id`), `verify_attempts`, `status_note`, `summary`, `error_code`, `created_at`, `started_at`, `finished_at` | Durable lifecycle of every dispatched attempt, parent/failover chain, git branch provenance, and UI inspection link. |
 | `link_commands` | `id` (TEXT PK), `owner_id`, `machine`, `run_id`, `kind`, `payload_json`, `timeout_sec`, `status` (`queued`\|`dispatched`\|`succeeded`\|`failed`\|`timed_out`\|`cancelled`), `result_json`, `error`, `created_at`, `dispatched_at`, `finished_at` | Persistent cross-process queue (`ptm-web` <-> `ptm-mcp` <-> `ptm-link`) shared by `PTM-272` git ops, `PTM-250` verification, and dispatch runners. |
 | `machine_capabilities` | `(owner_id, machine)` PK, `os`, `arch`, `adapters_json`, `providers_json`, `repos_json` (`root_path` -> local checkout paths + default branch), `max_concurrency`, `dispatch_enabled`, `updated_at` | Live inventory reported on connect and periodic probe by `ptm-link`, informing router placement without hard-coding machine setups. |
-| `model_profiles` | `id`, `owner_id`, `project_id` (nullable global default), `tier` (`fast`\|`standard`\|`strong`), `provider`, `model_slug`, `options_json`, `locality` (`cloud`\|`local`), `priority`, `cost_weight`, `capabilities_json`, `machine_filter`, `enabled`, `updated_at` | Declarative user/default capability registry mapping logical tiers to provider-specific model IDs (ready for local models in `PTM-266`). |
+| `model_profiles` | `id`, `owner_id`, `project_id` (nullable global default), `band` (`1`..`9`), `provider`, `model_slug`, `effort`, `options_json`, `locality` (`cloud`\|`local`), `priority`, `cost_weight`, `capabilities_json`, `machine_filter`, `enabled`, `updated_at` | Declarative user/default capability registry placing provider/model/effort candidates on the capability ladder (ready for local models in `PTM-266`). |
 | `provider_health` | `(owner_id, provider, scope)` PK (`scope`: `global` or machine), `state` (`healthy`\|`rate_limited`\|`degraded`), `status_note`, `cooldown_until`, `consecutive_failures`, `updated_at` | Cross-run provider cooldown tracker fed by `internal/link/failure.go` rate-limit hooks and runner errors so new dispatches automatically route around throttled providers. |
-| `dispatch_settings` | `project_id` PK, `mode` (`manual`\|`supervised`\|`auto`), `preferred_adapter`, `dispatch_paused`, `max_parallel_runs`, `soft_parallel_runs`, `max_verify_retries`, `max_escalations`, `max_failovers`, `autonomy_policy_json`, `daily_budget_usd` | Per-project autonomy boundaries, concurrency guardrails, and adapter selection. |
+| `dispatch_settings` | `project_id` PK, `mode` (`manual`\|`supervised`\|`auto`), `preferred_adapter`, `dispatch_paused`, `max_parallel_runs`, `soft_parallel_runs`, `max_verify_retries`, `max_escalations`, `max_failovers`, `autonomy_policy_json`, `daily_budget_usd`, `approve_from_band` (default `7`), `consult_band` (default `6`) | Per-project autonomy boundaries, concurrency guardrails, and adapter selection. |
 
 ### 5.4 Model Capability Registry, Execution Mode Selection & Router
 
-Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 provider IDs and standalone CLIs). Therefore **Go code routes exclusively over abstract capability tiers**, while `model_profiles` holds the concrete provider/slug/options mappings (seeded with sensible defaults and editable via API/Web UI without recompiling `ptm`).
+Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 provider IDs and standalone CLIs). Therefore **Go code routes over an abstract capability ladder**, while `model_profiles` holds the concrete provider/slug/effort placements (seeded with defaults and editable via API/Web UI without recompiling `ptm`).
 
-| Logical Tier | Intended Tasks | Initial Cloud Examples (Configurable in `model_profiles`) |
-|---|---|---|
-| `zero` | Deterministic verify, builds, lints, git lifecycle, repeated recipes | `ScriptRunner` (`0` LLM tokens) |
-| `fast` | Ready `trivial` / `easy` leaves with `file_refs` + `verify_cmds` | Claude Haiku / Sonnet-low, Gemini Flash / Flash-Lite / Carbon-low, Codex mini |
-| `standard` | `medium` leaves, leaves missing `difficulty`, 1st escalation from `fast` | Claude Sonnet, Gemini Neon/Hydrogen-medium, Codex standard |
-| `strong` | `hard` / `expert` tasks, decomposition, complex merge conflicts, escalated leaves | Claude Opus, Gemini Pro / Neon-high, Codex high |
+**Capability ladder (`PTM-315`, approved in `PTM-319`, superseding the `fast`/`standard`/`strong` tiers).** A profile is one provider/model/effort candidate placed in a band from `1` (cheapest useful agent) to `9` (strongest); band `0` is `ScriptRunner` with no model. Candidates in one band are **equal choices** across providers: the router orders them by `priority` (all seeds share one), then by **quota headroom** of their quota pool (more first), then `cost_weight`. Every model is seeded at every effort level it offers. Seeded ladder (Claude via Claude Code | Gemini via Antigravity):
 
-*(Note: when launching via `T3Runner`, `model_profiles` maps `(provider, model_slug, options_json)` to T3's `providerInstanceId` and `--model`/`--option` values discovered by `ptm-link` from the local T3 manifest/CLI rather than guessing.)*
+| Band | Claude | Gemini | Approval |
+|---|---|---|---|
+| 1 | haiku low, medium | – | |
+| 2 | haiku high, xhigh | hydrogen low | |
+| 3 | sonnet low | hydrogen medium | |
+| 4 | sonnet medium | hydrogen high | |
+| 5 | sonnet high, opus low | hydrogen xhigh, neon low | |
+| 6 | sonnet xhigh, opus medium | neon medium | |
+| 7 | opus high | neon high | user approves first |
+| 8 | opus xhigh | neon xhigh, carbon low, medium | user approves first |
+| 9 | – | carbon high | user approves first |
+
+- Sonnet and Opus are also seeded through Antigravity in the same bands (at low/medium/high), drawing on Antigravity's separate partner-model quota.
+- Claude Fable is excluded (not in the user's plan), as are Claude `max`/`ultracode`. Codex is not seeded (not installed); Antigravity Orchestrator is not a default candidate because it re-plans what `ptm` already planned (research: notes 27–28).
+- **Quota pools** (`model.QuotaPool`) key `provider_health` cooldowns: `claude`, `antigravity:gemini`, `antigravity:partner`, `codex`. A Gemini rate limit does not stop Claude-through-Antigravity.
+- **Approval line:** `dispatch_settings.approve_from_band` (default `7`). The store forces a run at or above it to `R3`, so it must start `awaiting_approval` behind a `for:user` task.
+- `cost_weight` is the list output price per million tokens scaled by effort (low 0.5, medium 1, high 1.5, xhigh 2.5): a relative quota-burn estimate, not a bill.
+- **Recalibration (`PTM-320`):** band placements are continuously re-evaluated from observed outcomes (telemetry `PTM-251`); moves into or out of the approval bands need the user.
+
+*(When launching via `T3Runner`, the adapter maps the logical provider to T3's provider instance id (`claude` → `claudeAgent`) and effort to that provider's option: `effort` (Claude), `thought_level` (Antigravity), `reasoningEffort` (Codex).)*
 
 #### `Router.Select(task)` Decision Pipeline
 
-1. **Deterministic script check (`zero` tier):** If the task or recipe specifies an executable `script` mode (no code authoring required — e.g., build/test/lint/chore script), route directly to `ScriptRunner` (`execution_mode = "script"`). Zero LLM tokens spent.
-2. **Base tier from difficulty & escalation state:**
-   - `trivial` / `easy` -> `fast`
-   - `medium` or unset `difficulty` -> `standard`
-   - `hard` / `expert` -> `strong`
-   - Prior escalation on this task bumps the floor up one tier (`fast -> standard -> strong`).
-3. **Readiness gate (`PTM-254`):** If a candidate `fast` leaf lacks concrete `file_refs` or machine-checkable verification (`verify_cmds` and non-empty `acceptance_criteria`), bump to `standard` (or hold for planning/enrichment if `supervised` readiness enforcement is enabled) so small models are never sent in blind.
-4. **Candidate filtering:** Select enabled `model_profiles` matching `tier` (or `project_id` overrides) paired with online `machine_capabilities` where:
+1. **Deterministic script check (band `0`):** If the task or recipe specifies an executable `script` mode (no code authoring required — e.g., build/test/lint/chore script), route directly to `ScriptRunner` (`execution_mode = "script"`). Zero LLM tokens spent.
+2. **Starting band from difficulty, telemetry & escalation state:** default `trivial` -> 1, `easy` -> 2, `medium` or unset -> 4, `hard` -> 5, `expert` -> 6, adjusted by historical first-pass rates once enough samples exist. A prior escalation sets the floor to the band the consult recommended.
+3. **Readiness gate (`PTM-254`):** If a candidate leaf for bands 1–2 lacks concrete `file_refs` or machine-checkable verification (`verify_cmds` and non-empty `acceptance_criteria`), raise it to band 4 (or hold for planning/enrichment if `supervised` readiness enforcement is enabled) so small models are never sent in blind.
+4. **Candidate filtering:** Select enabled `model_profiles` in the band (`dispatch.BandCandidates`; a `project_id` override hides the global profile for the same provider/model/effort) paired with online `machine_capabilities` where:
    - `dispatch_enabled == true`,
    - the machine holds a local checkout matching `project.RootPath`,
    - running jobs on that machine `< max_concurrency`,
-   - `provider_health` for that provider is `healthy` (or `cooldown_until <= now`), and
+   - `provider_health` for the candidate's quota pool is `healthy` (or `cooldown_until <= now`), and
    - the requested `adapter` (`preferred_adapter`, default `t3`) reports that provider/model available.
 5. **Deterministic ranking:** Score valid `(machine, profile)` candidates by:
-   1. Explicit `model_profiles.priority` (user preference first, cloud-fast before local unless configured otherwise),
-   2. Historical first-pass verification rate from `PTM-251` telemetry (`difficulty x model_tier x provider`, weighted only once `sample_count >= 5` so cold starts follow user priority),
+   1. Explicit `model_profiles.priority` (seeds share one, so providers are equals),
+   2. Quota headroom of the candidate's pool (more remaining first),
    3. Cost weight (lower `cost_weight` breaks ties),
    4. Machine load balance (fewest active runs).
 6. **File-overlap deferral (parallel safety):** Before launching multiple leaves concurrently, run `store.Overlaps` against all active agents and `running` `dispatch_runs`. If a candidate leaf's `file_refs` overlap an active run's `file_refs` or edited files, defer it in `queued` (rather than racing to a guaranteed merge conflict) until the active run merges.
@@ -370,7 +380,7 @@ Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 
     ├──(rate_limited hook / err)──► failing_over ─┼──(all cooled)──► paused_rate_limit
     │                                             │                        │
     ├──(worker calls escalate)────────────────────┼──► escalating ─────────┘
-    │                                             │    (new run at tier+1)
+    │                                             │    (consult, then retry/jump)
     ▼ (worker turn finishes / submits)            │
  verifying (PTM-250: zero-token cmds + diff scope)│
     ├──(fail, retries left)───────────────────────┘
@@ -378,7 +388,7 @@ Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 
     │
     ▼ (verify pass)
  merging (PTM-273: turn -> fetch -> merge parent_branch -> verify -> ff -> non-force push -> cleanup)
-    ├──(real git conflict)────────► resolving_conflict ──► running (or escalate if fast)
+    ├──(real git conflict)────────► resolving_conflict ──► running (or escalate if band ≤ 2)
     ├──(verify on merged fails)───► running (retry / escalate)
     ▼ (merge + non-force push + cleanup pass)
  succeeded ──► record PTM-251 telemetry ──► ptm_done(task)
@@ -402,7 +412,7 @@ Also reachable from any active state:
    - runs `PTM-250` `verify_cmds` and `file_scope_policy` diff checks in the worktree (`0` LLM tokens),
    - if verification fails and `verify_attempts < max_verify_retries` (default `2`), builds a compact `<= 4 KiB` failure excerpt and delivers it back via `Runner.Deliver` to fix in place,
    - if verification passes, triggers `PTM-273` (`merge_start` -> fetch `parent_branch` -> merge `parent_branch` into `task_branch` -> re-run verification on merged result -> fast-forward `parent_branch` -> non-force `git push` -> `merge_done` -> worktree/branch teardown).
-3. If `PTM-273` hits a real merge conflict, it builds the compact conflict packet (conflicting hunks + `ptm` resolutions of commits landed since branch base) and delivers it to the running worker (or escalates to `standard`/`strong` if the worker was `fast`).
+3. If `PTM-273` hits a real merge conflict, it builds the compact conflict packet (conflicting hunks + `ptm` resolutions of commits landed since branch base) and delivers it to the running worker (or escalates if the worker was on band 1–2).
 4. Only after `merge_done` succeeds does the Pi record `PTM-251` telemetry and transition the task to `done` (clearing the claim and triggering `possibly_stale` checks).
 
 ### 5.6 Escalation, Rate-Limit Failover & Crash Recovery
@@ -414,7 +424,7 @@ Also reachable from any active state:
 3. **Preserve WIP before switching:** `ptm-link` runs `PTM-271` to create a safe checkpoint commit on `task_branch` (`wip(<KEY>): checkpoint before rate-limit failover`). Zero code changes are lost.
 4. **Reroute or pause:**
    - The orchestrator releases/transfers the claim and re-runs `Router.Select` excluding the cooled provider.
-   - If a healthy fallback provider is available (same tier, same `task_branch`, same `worktree_path`) and `failovers < max_failovers` (default `2`), it creates a successor `dispatch_run` (`failover_from_run_id`) and launches a new worker thread on that **existing worktree/branch** with a compact handoff summary (`git diff --stat <parent_branch>..HEAD` + remaining steps).
+   - If a healthy fallback provider is available (same band, same `task_branch`, same `worktree_path`) and `failovers < max_failovers` (default `2`), it creates a successor `dispatch_run` (`failover_from_run_id`) and launches a new worker thread on that **existing worktree/branch** with a compact handoff summary (`git diff --stat <parent_branch>..HEAD` + remaining steps).
    - If *all* eligible providers are in cooldown, the run transitions to `paused_rate_limit` showing the earliest `resume_at` countdown in the Web UI; an automatic timer/ticker wakes and resumes once `now >= resume_at`.
    - If `failovers >= max_failovers`, pause and notify the user to prevent cross-provider thrashing.
 
@@ -426,8 +436,11 @@ Also reachable from any active state:
   3. Out-of-scope file modifications trigger an unrecoverable `file_scope_policy: "strict"` rejection.
 - **Behavior:**
   1. Checkpoint WIP commits and attach exact structured evidence (failing verify command, sanitized stderr excerpt, out-of-scope paths, worker escalation reason).
-  2. Stop the lower-tier worker cleanly, increment escalation telemetry (`PTM-251`), and re-dispatch on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree) at `tier + 1` (`fast -> standard` or `standard -> strong`), capped at `max_escalations = 1` per task.
-  3. If a `strong`-tier run still fails or hits ambiguity, stop automated retries and call `ptm_ask` (`for: user`) with the exact failure summary so the user decides the next move.
+  2. **Triage without a model:** environment or flaky failures retry on the same band; an unclear spec goes to the user (`ptm_ask`) or task refinement; a too-large task is split; only a capability gap continues.
+  3. **Consult:** one bounded, read-only run at `dispatch_settings.consult_band` (default `6`) receives the task, diff and failure evidence and returns a diagnosis, a fix plan and a recommended band.
+  4. **Retry on the original band** with that plan, on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree). Stop the earlier worker cleanly and increment escalation telemetry (`PTM-251`).
+  5. **Jump** to the recommended band if the retry fails, capped at `max_escalations` per task. Bands at or above `approve_from_band` need the user's approval first.
+  6. If the run still fails or hits ambiguity, stop automated retries and call `ptm_ask` (`for: user`) with the exact failure summary so the user decides the next move.
 
 #### Crash & Offline Recovery (`ptm-link` or T3 Service Restart)
 
@@ -444,9 +457,9 @@ Autonomy is implemented as a discrete configurable policy engine (`internal/disp
 | Level | Policy Semantics | Default Action Classes (`PTM-264` + 2026-12-09 Amendment) | Hard Safety Floor? |
 |---|---|---|---|
 | **R0** | **Autonomous, silent** | Read-only repo/status inspections, `verify_cmds` & `test`/`vet` runs, task worktree/branch setup, scoped file edits, checkpoint commits, capability probes | Always autonomous |
-| **R1** | **Autonomous with live visibility** | Single-leaf dispatch (`script`, `fast`, `standard`), tested merge to recorded `parent_branch`, **non-force `git push`**, worktree cleanup, same-tier rate-limit failover | Configurable up/down per project |
-| **R2** | **Soft configurable gate** (UI preview / countdown or confirm in `supervised` mode) | Escalating a task to `strong` tier, parallel batch `> soft_parallel_runs` (default `3`), dispatching a leaf without `verify_cmds`, out-of-scope file warnings when `file_scope_policy` allows override | Configurable (`auto` proceeds with log; `supervised` confirms) |
-| **R3** | **Hard `for: user` gate** (`ptm_ask` blocking the run; requires `ptm_resolve {by_user: true}`) | **Deploys** (`make deploy`, `make install`, `aws-deploy`, production rollout — required for now, revisable later), **destructive ops** (`git push --force`, `git reset --hard`, branch/DB/outside-worktree file deletions, `ptm_delete {force: true}`), **high-cost runs** (`> max_parallel_runs` default `5`, or exceeding `daily_budget_usd`) | Destructive ops locked >= `R3` in code; deploys & cost caps configurable later |
+| **R1** | **Autonomous with live visibility** | Single-leaf dispatch (band `0`–`6`), tested merge to recorded `parent_branch`, **non-force `git push`**, worktree cleanup, same-band rate-limit failover | Configurable up/down per project |
+| **R2** | **Soft configurable gate** (UI preview / countdown or confirm in `supervised` mode) | Escalating a task (consult and retry below the approval line), parallel batch `> soft_parallel_runs` (default `3`), dispatching a leaf without `verify_cmds`, out-of-scope file warnings when `file_scope_policy` allows override | Configurable (`auto` proceeds with log; `supervised` confirms) |
+| **R3** | **Hard `for: user` gate** (`ptm_ask` blocking the run; requires `ptm_resolve {by_user: true}`) | **Deploys** (`make deploy`, `make install`, `aws-deploy`, production rollout — required for now, revisable later), **destructive ops** (`git push --force`, `git reset --hard`, branch/DB/outside-worktree file deletions, `ptm_delete {force: true}`), **high-cost runs** (`> max_parallel_runs` default `5`, exceeding `daily_budget_usd`, or any run at or above `approve_from_band`, default band `7`) | Destructive ops locked >= `R3` in code; deploys & cost caps configurable later |
 
 - **Enforcement:** `internal/link/git` and `ScriptRunner` explicitly reject destructive flags/subcommands unless linked to an explicit verified `R3` `approval_task_id` resolved with `by_user = true` in SQLite. Agent-to-agent messages can never resolve an `R3` task (`GUARDRAIL_USER_TASK`).
 
@@ -455,7 +468,7 @@ Autonomy is implemented as a discrete configurable policy engine (`internal/disp
 #### Project Dispatch Modes
 
 - **`manual` (default):** Nothing runs automatically. The user clicks **Dispatch** in the Web UI (or runs `ptm dispatch run <KEY>` / future `PTM-259` intent command). Safe default matching existing projects.
-- **`supervised`:** `ptm` proposes an execution plan (ready queue + chosen `script`/`fast`/`standard`/`strong` route + risk tier) and pauses at `R2`/`R3` confirmations before launching.
+- **`supervised`:** `ptm` proposes an execution plan (ready queue + chosen script or band/provider/model/effort route + risk level) and pauses at `R2`/`R3` confirmations before launching.
 - **`auto`:** Automatically dispatches unblocked, overlap-free ready leaves up to `max_parallel_runs` for `R0`/`R1` work, pausing only when an `R2` (if configured) or `R3` (`for: user`) gate is reached.
 - **Global kill-switch:** `dispatch_paused` stops new launches immediately and transitions queued items to paused without dropping running state.
 
@@ -463,11 +476,11 @@ Autonomy is implemented as a discrete configurable policy engine (`internal/disp
 
 Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract consumed identically by the Web UI (`web/`), CLI (`ptm dispatch`), future T3 thin chat interface (`PTM-259`), and future native platform apps (`PTM-267`):
 
-- `GET  /api/v1/projects/{key}/dispatch/plan` — Dry-run routing preview: ready tasks, chosen execution mode (`script`/`agent`), tier, target provider/model/machine, risk level (`R0`–`R3`), and overlap warnings.
+- `GET  /api/v1/projects/{key}/dispatch/plan` — Dry-run routing preview: ready tasks, chosen execution mode (`script`/`agent`), band, target provider/model/machine, risk level (`R0`–`R3`), and overlap warnings.
 - `POST /api/v1/projects/{key}/dispatch/runs` — Enqueue and dispatch one task or an explicit batch (subject to risk policy).
 - `GET  /api/v1/projects/{key}/dispatch/runs` — List active and recent `dispatch_runs` (with T3 thread links, branch, provider/model, verify attempts, and status notes).
 - `GET/PATCH /api/v1/projects/{key}/dispatch/settings` — Read/update `dispatch_settings` (mode, adapter, caps, autonomy policy overrides; user-only via `actorGuard`).
-- `POST /api/v1/dispatch/runs/{id}/{pause,resume,redirect,cancel,retry}` — Live human controls (user-only): cancel run, retry failed verify, redirect to a different tier/provider, or pause/resume queue.
+- `POST /api/v1/dispatch/runs/{id}/{pause,resume,redirect,cancel,retry}` — Live human controls (user-only): cancel run, retry failed verify, redirect to a different band/provider, or pause/resume queue.
 - `GET  /api/v1/dispatch/machines` — Online `machine_capabilities` reported by `ptm-link`.
 - `GET/PUT/DELETE /api/v1/dispatch/models` — Manage `model_profiles` and inspect `provider_health` cooldowns.
 - **Live SSE stream:** Reuse existing `GET /api/v1/events` SSE broadcaster (`internal/api/sse.go`) to push `dispatch_run_*`, `provider_health_*`, and `link_command_*` events in real time.
@@ -493,7 +506,7 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
 
    | Deterministic Code (`0` LLM tokens) | LLM Reasoning (Paid Tokens) |
    |---|---|
-   | Routing selection, difficulty -> tier mapping, provider cooldown checks | Writing code & tests inside the scoped task worktree |
+   | Routing selection, difficulty -> band mapping, provider cooldown checks | Writing code & tests inside the scoped task worktree |
    | Readiness lint (`PTM-254`) & file-overlap scheduling (`store.Overlaps`) | Interpreting ambiguous specs or diagnosing genuine test failures |
    | Worktree creation, scoped staging, secret rejection, checkpoint commits (`PTM-271`) | Resolving semantic git merge conflicts from a compact conflict packet |
    | Running `verify_cmds`, truncating passing logs, checking diff vs. `file_refs` (`PTM-250`) | Calling `escalate` (`PTM-256`) when a task is out of scope or unexpectedly hard |

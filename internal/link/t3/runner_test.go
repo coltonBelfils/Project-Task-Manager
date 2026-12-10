@@ -59,8 +59,8 @@ func TestLaunchPassesPromptOnStdinAndBindsHandle(t *testing.T) {
 
 	h, err := r.Launch(context.Background(), runner.LaunchSpec{
 		ProjectKey: "PTM", TaskKey: "PTM-7", Title: "Add  the\nthing", RepoPath: "/repo",
-		ParentBranch: "release/1", TaskBranch: "ptm-7", Provider: "claudeAgent", Model: "claude-haiku-5-5",
-		Options: map[string]string{"effort": "low", "a": "1"}, Prompt: "SECRET-PACKET do the task",
+		ParentBranch: "release/1", TaskBranch: "ptm-7", Provider: "claude", Model: "claude-haiku-5-5",
+		Effort: "low", Options: map[string]string{"a": "1"}, Prompt: "SECRET-PACKET do the task",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +120,7 @@ func TestLaunchValidationAndErrors(t *testing.T) {
 		"no prompt":       {RepoPath: "/r", Prompt: "  "},
 		"model only":      {RepoPath: "/r", Prompt: "x", Model: "m"},
 		"options no pair": {RepoPath: "/r", Prompt: "x", Options: map[string]string{"effort": "low"}},
+		"effort no pair":  {RepoPath: "/r", Prompt: "x", Effort: "high"},
 		"branch no base":  {RepoPath: "/r", Prompt: "x", TaskBranch: "b"},
 	} {
 		if _, err := r.Launch(ctx, spec); err == nil {
@@ -268,5 +269,30 @@ func TestLaunchTitle(t *testing.T) {
 	}
 	if got := launchTitle(runner.LaunchSpec{Title: long}); len([]rune(got)) != 80 {
 		t.Errorf("long title = %d runes", len([]rune(got)))
+	}
+}
+
+func TestProviderAndEffortMapping(t *testing.T) {
+	for provider, want := range map[string][2]string{
+		"claude":      {"claudeAgent", "effort"},
+		"antigravity": {"antigravity", "thought_level"},
+		"codex":       {"codex", "reasoningEffort"},
+		"myInstance":  {"myInstance", "effort"},
+	} {
+		if got := [2]string{InstanceID(provider), EffortOption(provider)}; got != want {
+			t.Errorf("%s: got %v, want %v", provider, got, want)
+		}
+	}
+
+	r, dir := newRunner(t)
+	put(t, dir, "thread-start.json", `{"threadId":"th-1","projectId":"p-1","runId":"run-9"}`)
+	put(t, dir, "thread-show.json", showRunning)
+	if _, err := r.Launch(context.Background(), runner.LaunchSpec{RepoPath: "/repo", Prompt: "x",
+		Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "xhigh"}); err != nil {
+		t.Fatal(err)
+	}
+	start := strings.SplitN(calls(t, dir), "\n", 2)[0]
+	if !strings.Contains(start, "[--provider] [antigravity] [--model] [gemini-4-hydrogen] [--option] [thought_level=xhigh]") {
+		t.Fatalf("start argv: %s", start)
 	}
 }

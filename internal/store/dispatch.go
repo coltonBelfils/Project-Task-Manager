@@ -50,16 +50,6 @@ func jsonArray(name string, raw json.RawMessage) (string, error) {
 	return string(b), nil
 }
 
-func validTier(t string, allowZero bool) bool {
-	switch t {
-	case model.TierFast, model.TierStandard, model.TierStrong:
-		return true
-	case model.TierZero:
-		return allowZero
-	}
-	return false
-}
-
 func validRisk(r string) bool {
 	return r == model.RiskR0 || r == model.RiskR1 || r == model.RiskR2 || r == model.RiskR3
 }
@@ -90,10 +80,10 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	var paused int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, updated_at
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_band, consult_band, updated_at
 		FROM dispatch_settings WHERE project_id = ? AND owner_id = ?`, p.ID, tx.userID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
-		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.UpdatedAt)
+		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromBand, &ds.ConsultBand, &ds.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ds, nil
 	}
@@ -143,16 +133,19 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			in   *int
 			dst  *int
 			min  int
+			max  int
 		}{
-			{"max_parallel_runs", patch.MaxParallelRuns, &ds.MaxParallelRuns, 1},
-			{"soft_parallel_runs", patch.SoftParallelRuns, &ds.SoftParallelRuns, 1},
-			{"max_verify_retries", patch.MaxVerifyRetries, &ds.MaxVerifyRetries, 0},
-			{"max_escalations", patch.MaxEscalations, &ds.MaxEscalations, 0},
-			{"max_failovers", patch.MaxFailovers, &ds.MaxFailovers, 0},
+			{"max_parallel_runs", patch.MaxParallelRuns, &ds.MaxParallelRuns, 1, 100},
+			{"soft_parallel_runs", patch.SoftParallelRuns, &ds.SoftParallelRuns, 1, 100},
+			{"max_verify_retries", patch.MaxVerifyRetries, &ds.MaxVerifyRetries, 0, 100},
+			{"max_escalations", patch.MaxEscalations, &ds.MaxEscalations, 0, 100},
+			{"max_failovers", patch.MaxFailovers, &ds.MaxFailovers, 0, 100},
+			{"approve_from_band", patch.ApproveFromBand, &ds.ApproveFromBand, model.BandMin, model.BandMax + 1},
+			{"consult_band", patch.ConsultBand, &ds.ConsultBand, model.BandMin, model.BandMax},
 		} {
 			if f.in != nil {
-				if *f.in < f.min || *f.in > 100 {
-					return validationErr(fmt.Sprintf("%s must be between %d and 100", f.name, f.min))
+				if *f.in < f.min || *f.in > f.max {
+					return validationErr(fmt.Sprintf("%s must be between %d and %d", f.name, f.min, f.max))
 				}
 				*f.dst = *f.in
 			}
@@ -179,15 +172,16 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 		now := nowUTC()
 		_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_band, consult_band, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
 			max_escalations=excluded.max_escalations, max_failovers=excluded.max_failovers,
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
+			approve_from_band=excluded.approve_from_band, consult_band=excluded.consult_band,
 			updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
 			p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-			ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, now)
+			ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromBand, ds.ConsultBand, now)
 		if err != nil {
 			return err
 		}
@@ -215,13 +209,51 @@ func validateAutonomyPolicy(raw json.RawMessage) error {
 // ---------------------------------------------------------------------------------------------
 // model_profiles
 
-// DefaultModelProfiles are the seeded cloud tiers (PTM-263: cloud small/fast first). They are
-// data, not routing logic: the user edits, disables or adds profiles (other providers, local
-// models in PTM-266) through the registry without recompiling ptm.
-var DefaultModelProfiles = []model.ModelProfile{
-	{Tier: model.TierFast, Provider: "claude", ModelSlug: "claude-haiku-5-5", Priority: 10, CostWeight: 1},
-	{Tier: model.TierStandard, Provider: "claude", ModelSlug: "claude-sonnet-5-5", Priority: 10, CostWeight: 3},
-	{Tier: model.TierStrong, Provider: "claude", ModelSlug: "claude-opus-5-5", Priority: 10, CostWeight: 5},
+// DefaultModelProfiles is the seeded capability ladder approved in PTM-319: every model the
+// user has, at every effort level it offers, placed in a band. Claude and Gemini candidates in
+// a band share one priority so neither is preferred; the router picks by quota headroom, then
+// cost_weight. Sonnet and Opus are also seeded through Antigravity, whose partner-model quota
+// is separate from Claude Code's. cost_weight is the list output price per million tokens
+// scaled by effort (low 0.5, medium 1, high 1.5, xhigh 2.5): a relative quota-burn estimate,
+// not a bill. They are data, not routing logic: the user edits, disables or adds profiles
+// without recompiling ptm, and PTM-320 recalibrates bands from observed outcomes.
+var DefaultModelProfiles = defaultLadder()
+
+func defaultLadder() []model.ModelProfile {
+	const (
+		haiku    = "claude-haiku-5-5"
+		sonnet   = "claude-sonnet-5-5"
+		opus     = "claude-opus-5-5"
+		hydrogen = "gemini-4-hydrogen"
+		neon     = "gemini-4-neon"
+		carbon   = "gemini-4-carbon"
+	)
+	outPrice := map[string]float64{haiku: 0.5, sonnet: 10, opus: 20, hydrogen: 7.5, neon: 15, carbon: 20}
+	effortScale := map[string]float64{model.EffortLow: 0.5, model.EffortMedium: 1, model.EffortHigh: 1.5, model.EffortXHigh: 2.5}
+	type slot struct {
+		band            int
+		provider, model string
+		effort          string
+	}
+	L, M, H, X := model.EffortLow, model.EffortMedium, model.EffortHigh, model.EffortXHigh
+	const cl, ag = "claude", "antigravity"
+	slots := []slot{
+		{1, cl, haiku, L}, {1, cl, haiku, M},
+		{2, cl, haiku, H}, {2, cl, haiku, X}, {2, ag, hydrogen, L},
+		{3, cl, sonnet, L}, {3, ag, sonnet, L}, {3, ag, hydrogen, M},
+		{4, cl, sonnet, M}, {4, ag, sonnet, M}, {4, ag, hydrogen, H},
+		{5, cl, sonnet, H}, {5, ag, sonnet, H}, {5, cl, opus, L}, {5, ag, opus, L}, {5, ag, hydrogen, X}, {5, ag, neon, L},
+		{6, cl, sonnet, X}, {6, cl, opus, M}, {6, ag, opus, M}, {6, ag, neon, M},
+		{7, cl, opus, H}, {7, ag, opus, H}, {7, ag, neon, H},
+		{8, cl, opus, X}, {8, ag, neon, X}, {8, ag, carbon, L}, {8, ag, carbon, M},
+		{9, ag, carbon, H},
+	}
+	out := make([]model.ModelProfile, 0, len(slots))
+	for _, s := range slots {
+		out = append(out, model.ModelProfile{Band: s.band, Provider: s.provider, ModelSlug: s.model, Effort: s.effort,
+			Priority: 10, CostWeight: outPrice[s.model] * effortScale[s.effort]})
+	}
+	return out
 }
 
 // EnsureDefaultModelProfiles seeds DefaultModelProfiles for the user. Idempotent: a seeded
@@ -233,24 +265,24 @@ func (s *Store) EnsureDefaultModelProfiles(ctx context.Context) error {
 func seedModelProfilesTx(ctx context.Context, tx *Tx) error {
 	now := nowUTC()
 	for _, p := range DefaultModelProfiles {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO model_profiles(owner_id, project_id, tier, provider, model_slug,
-			options_json, locality, priority, cost_weight, capabilities_json, enabled, source, created_at, updated_at)
-			VALUES (?, NULL, ?, ?, ?, '{}', 'cloud', ?, ?, '{}', 1, 'default', ?, ?)`,
-			tx.userID, p.Tier, p.Provider, p.ModelSlug, p.Priority, p.CostWeight, now, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO model_profiles(owner_id, project_id, band, provider, model_slug,
+			effort, options_json, locality, priority, cost_weight, capabilities_json, enabled, source, created_at, updated_at)
+			VALUES (?, NULL, ?, ?, ?, ?, '{}', 'cloud', ?, ?, '{}', 1, 'default', ?, ?)`,
+			tx.userID, p.Band, p.Provider, p.ModelSlug, p.Effort, p.Priority, p.CostWeight, now, now); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-const modelProfileCols = `mp.id, COALESCE(p.key, ''), mp.tier, mp.provider, mp.model_slug, mp.options_json, mp.locality,
+const modelProfileCols = `mp.id, COALESCE(p.key, ''), mp.band, mp.provider, mp.model_slug, mp.effort, mp.options_json, mp.locality,
 	mp.priority, mp.cost_weight, mp.capabilities_json, mp.machine_filter, mp.enabled, mp.source, mp.created_at, mp.updated_at`
 
 func scanModelProfile(r rowScanner) (model.ModelProfile, error) {
 	var m model.ModelProfile
 	var opts, caps string
 	var enabled int
-	err := r.Scan(&m.ID, &m.ProjectKey, &m.Tier, &m.Provider, &m.ModelSlug, &opts, &m.Locality,
+	err := r.Scan(&m.ID, &m.ProjectKey, &m.Band, &m.Provider, &m.ModelSlug, &m.Effort, &opts, &m.Locality,
 		&m.Priority, &m.CostWeight, &caps, &m.MachineFilter, &enabled, &m.Source, &m.CreatedAt, &m.UpdatedAt)
 	m.Options, m.Capabilities, m.Enabled = json.RawMessage(opts), json.RawMessage(caps), enabled != 0
 	return m, err
@@ -259,12 +291,13 @@ func scanModelProfile(r rowScanner) (model.ModelProfile, error) {
 // ModelProfileFilter narrows ListModelProfiles.
 type ModelProfileFilter struct {
 	ProjectKey  string // "" = global profiles only; otherwise the project's plus global ones
-	Tier        string
+	Band        int    // 0 = all bands
 	EnabledOnly bool
 }
 
-// ListModelProfiles returns profiles in routing order (project overrides first, then
-// priority, then cost). It seeds the defaults on first use.
+// ListModelProfiles returns profiles in ladder order (band, then project overrides, priority
+// and cost). It seeds the defaults the user does not have yet, so a new default ladder rung
+// appears without bringing back a default the user deleted (that row stays, disabled).
 func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]model.ModelProfile, error) {
 	var out []model.ModelProfile
 	err := s.withTx(ctx, func(tx *Tx) error {
@@ -272,7 +305,7 @@ func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles WHERE owner_id = ? AND source = 'default'`, tx.userID).Scan(&n); err != nil {
 			return err
 		}
-		if n == 0 {
+		if n < len(DefaultModelProfiles) {
 			if err := seedModelProfilesTx(ctx, tx); err != nil {
 				return err
 			}
@@ -290,17 +323,17 @@ func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]
 		} else {
 			q += ` AND mp.project_id IS NULL`
 		}
-		if f.Tier != "" {
-			if !validTier(f.Tier, false) {
-				return validationErr("tier must be fast, standard or strong")
+		if f.Band != 0 {
+			if !model.ValidBand(f.Band, false) {
+				return validationErr("band must be between 1 and 9")
 			}
-			q += ` AND mp.tier = ?`
-			args = append(args, f.Tier)
+			q += ` AND mp.band = ?`
+			args = append(args, f.Band)
 		}
 		if f.EnabledOnly {
 			q += ` AND mp.enabled = 1`
 		}
-		q += ` ORDER BY mp.project_id IS NULL, mp.priority, mp.cost_weight, mp.id`
+		q += ` ORDER BY mp.band, mp.project_id IS NULL, mp.priority, mp.cost_weight, mp.id`
 		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {
 			return err
@@ -322,9 +355,13 @@ func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]
 func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (model.ModelProfile, error) {
 	var out model.ModelProfile
 	err := s.withTx(ctx, func(tx *Tx) error {
-		m.Tier, m.Provider, m.ModelSlug = strings.TrimSpace(m.Tier), strings.ToLower(cleanName(m.Provider, 64)), cleanName(m.ModelSlug, 128)
-		if !validTier(m.Tier, false) {
-			return validationErr("tier must be fast, standard or strong")
+		m.Provider, m.ModelSlug = strings.ToLower(cleanName(m.Provider, 64)), cleanName(m.ModelSlug, 128)
+		m.Effort = strings.ToLower(strings.TrimSpace(m.Effort))
+		if !model.ValidBand(m.Band, false) {
+			return validationErr("band must be between 1 and 9")
+		}
+		if !model.ValidEffort(m.Effort) {
+			return validationErr("effort must be low, medium, high, xhigh, max or empty (provider default)")
 		}
 		if m.Provider == "" || m.ModelSlug == "" {
 			return validationErr("provider and model_slug are required")
@@ -357,23 +394,23 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 		now := nowUTC()
 		id := m.ID
 		if id == 0 {
-			res, err := tx.ExecContext(ctx, `INSERT INTO model_profiles(owner_id, project_id, tier, provider, model_slug, options_json,
+			res, err := tx.ExecContext(ctx, `INSERT INTO model_profiles(owner_id, project_id, band, provider, model_slug, effort, options_json,
 				locality, priority, cost_weight, capabilities_json, machine_filter, enabled, source, created_at, updated_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'user', ?, ?)`,
-				tx.userID, projectID, m.Tier, m.Provider, m.ModelSlug, opts, m.Locality, m.Priority, m.CostWeight, caps,
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'user', ?, ?)`,
+				tx.userID, projectID, m.Band, m.Provider, m.ModelSlug, m.Effort, opts, m.Locality, m.Priority, m.CostWeight, caps,
 				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, now)
 			if err != nil {
 				if strings.Contains(err.Error(), "UNIQUE") {
-					return model.NewAppError(model.ErrCodeConflict, "a profile for this tier, provider and model already exists", "Update it by id instead.")
+					return model.NewAppError(model.ErrCodeConflict, "a profile for this provider, model and effort already exists", "Update it by id instead.")
 				}
 				return err
 			}
 			id, _ = res.LastInsertId()
 		} else {
-			res, err := tx.ExecContext(ctx, `UPDATE model_profiles SET project_id=?, tier=?, provider=?, model_slug=?, options_json=?,
+			res, err := tx.ExecContext(ctx, `UPDATE model_profiles SET project_id=?, band=?, provider=?, model_slug=?, effort=?, options_json=?,
 				locality=?, priority=?, cost_weight=?, capabilities_json=?, machine_filter=?, enabled=?, updated_at=?
 				WHERE id = ? AND owner_id = ?`,
-				projectID, m.Tier, m.Provider, m.ModelSlug, opts, m.Locality, m.Priority, m.CostWeight, caps,
+				projectID, m.Band, m.Provider, m.ModelSlug, m.Effort, opts, m.Locality, m.Priority, m.CostWeight, caps,
 				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, id, tx.userID)
 			if err != nil {
 				return err
@@ -615,7 +652,7 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 // dispatch_runs
 
 const dispatchRunCols = `r.id, p.key, t.key, r.task_id, r.parent_run_id, r.failover_from_run_id, r.attempt_num, r.execution_mode,
-	r.machine, r.adapter, r.provider, r.model, r.model_tier, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
+	r.machine, r.adapter, r.provider, r.model, r.band, r.effort, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
 	r.thread_id, r.thread_url, r.agent_name, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
 	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at`
 
@@ -627,7 +664,7 @@ func scanDispatchRun(row rowScanner) (model.DispatchRun, error) {
 	var parent, failover sql.NullInt64
 	var opts string
 	err := row.Scan(&r.ID, &r.ProjectKey, &r.TaskKey, &r.TaskID, &parent, &failover, &r.AttemptNum, &r.ExecutionMode,
-		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.ModelTier, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
+		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.Band, &r.Effort, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
 		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
 		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
 	if parent.Valid {
@@ -675,14 +712,22 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		default:
 			return validationErr("execution_mode must be script, single_agent or multi_agent")
 		}
-		if in.ModelTier == "" {
-			in.ModelTier = model.TierStandard
-			if in.ExecutionMode == model.ExecScript {
-				in.ModelTier = model.TierZero
-			}
+		band := model.DefaultRunBand
+		if in.ExecutionMode == model.ExecScript {
+			band = model.BandScript
 		}
-		if !validTier(in.ModelTier, true) {
-			return validationErr("model_tier must be zero, fast, standard or strong")
+		if in.Band != nil {
+			band = *in.Band
+		}
+		if !model.ValidBand(band, true) {
+			return validationErr("band must be 0 (script) or between 1 and 9")
+		}
+		if (band == model.BandScript) != (in.ExecutionMode == model.ExecScript) {
+			return validationErr("band 0 is for script runs, and script runs use band 0")
+		}
+		effort := strings.ToLower(strings.TrimSpace(in.Effort))
+		if !model.ValidEffort(effort) {
+			return validationErr("effort must be low, medium, high, xhigh, max or empty")
 		}
 		if in.RiskLevel == "" {
 			in.RiskLevel = model.RiskR1
@@ -690,11 +735,30 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		if !validRisk(in.RiskLevel) {
 			return validationErr("risk_level must be R0, R1, R2 or R3")
 		}
+		// Strong bands are a high-cost action the user approves first (PTM-319): the run is R3
+		// whatever the caller asked for.
+		p, err := resolveProjectTx(ctx, tx, in.ProjectKey)
+		if err != nil {
+			return err
+		}
+		ds, err := getDispatchSettingsTx(ctx, tx, p)
+		if err != nil {
+			return err
+		}
+		strongBand := band >= ds.ApproveFromBand
+		if strongBand {
+			in.RiskLevel = model.RiskR3
+		}
 		if in.State == "" {
 			in.State = model.RunQueued
 		}
 		if in.State != model.RunQueued && in.State != model.RunAwaitingApproval {
 			return validationErr("a new run starts queued or awaiting_approval")
+		}
+		if strongBand && in.State != model.RunAwaitingApproval {
+			return model.NewAppError(model.ErrCodeGuardrailUserTask,
+				fmt.Sprintf("band %d needs the user's approval (bands %d and above)", band, ds.ApproveFromBand),
+				"Create it with state awaiting_approval and link a for:user approval task, or route to a lower band.")
 		}
 		if in.RiskLevel == model.RiskR3 && in.State != model.RunAwaitingApproval {
 			return model.NewAppError(model.ErrCodeGuardrailUserTask, "an R3 run must start awaiting_approval", "Create it with state awaiting_approval and link a for:user approval task.")
@@ -717,10 +781,10 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		}
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `INSERT INTO dispatch_runs(owner_id, project_id, task_id, parent_run_id, failover_from_run_id,
-			attempt_num, execution_mode, machine, adapter, provider, model, model_tier, options_json, parent_branch, task_branch,
-			agent_name, state, risk_level, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			attempt_num, execution_mode, machine, adapter, provider, model, band, effort, options_json, parent_branch, task_branch,
+			agent_name, state, risk_level, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
-			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), in.ModelTier, opts,
+			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
 			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.State, in.RiskLevel, now, now)
 		if err != nil {
 			return err

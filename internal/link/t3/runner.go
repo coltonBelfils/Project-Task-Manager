@@ -139,13 +139,36 @@ func (r *Runner) show(ctx context.Context, threadID string) (threadView, error) 
 	return v, nil
 }
 
+// InstanceID maps ptm's logical provider to t3's provider instance id. T3 calls the Claude
+// Code provider claudeAgent; antigravity and codex keep their names. Unknown providers pass
+// through, so a user-added instance id still works.
+func InstanceID(provider string) string {
+	if provider == "claude" {
+		return "claudeAgent"
+	}
+	return provider
+}
+
+// EffortOption is the t3 --option id that carries reasoning effort for a provider:
+// effort (Claude), thought_level (Antigravity), reasoningEffort (Codex).
+func EffortOption(provider string) string {
+	switch provider {
+	case "antigravity":
+		return "thought_level"
+	case "codex":
+		return "reasoningEffort"
+	}
+	return "effort"
+}
+
 // Launch starts a thread with the prompt on stdin (never on the command line, so packets
 // cannot hit ARG_MAX or show in ps), then reads it back to bind the handle.
 //
 // With spec.WorktreePath set the thread runs in that existing worktree (failover, retry);
 // otherwise, with spec.ParentBranch set, t3 creates a worktree from the parent branch on
-// spec.TaskBranch. spec.Provider is passed as t3's provider instance id. spec.Env and
-// spec.Command do not apply: T3 runs the agent in its own service.
+// spec.TaskBranch. spec.Provider is ptm's logical provider, mapped to t3's provider instance
+// id (InstanceID), and spec.Effort becomes that provider's effort option (EffortOption).
+// spec.Env and spec.Command do not apply: T3 runs the agent in its own service.
 func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Handle, error) {
 	project := spec.RepoPath
 	if spec.WorktreePath != "" {
@@ -158,21 +181,28 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		return runner.Handle{}, errors.New("t3 runner: launch spec has no prompt")
 	case (spec.Provider == "") != (spec.Model == ""):
 		return runner.Handle{}, errors.New("t3 runner: provider and model go together")
-	case len(spec.Options) > 0 && spec.Provider == "":
+	case (len(spec.Options) > 0 || spec.Effort != "") && spec.Provider == "":
 		return runner.Handle{}, errors.New("t3 runner: model options need a provider and model")
 	case spec.TaskBranch != "" && spec.ParentBranch == "" && spec.WorktreePath == "":
 		return runner.Handle{}, errors.New("t3 runner: a task branch needs its parent branch")
 	}
 	args := []string{"thread", "start", project, "-", "--title", launchTitle(spec), "--json"}
 	if spec.Provider != "" {
-		args = append(args, "--provider", spec.Provider, "--model", spec.Model)
-		keys := make([]string, 0, len(spec.Options))
-		for k := range spec.Options {
+		args = append(args, "--provider", InstanceID(spec.Provider), "--model", spec.Model)
+		opts := make(map[string]string, len(spec.Options)+1)
+		for k, v := range spec.Options {
+			opts[k] = v
+		}
+		if spec.Effort != "" {
+			opts[EffortOption(spec.Provider)] = spec.Effort
+		}
+		keys := make([]string, 0, len(opts))
+		for k := range opts {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			args = append(args, "--option", k+"="+spec.Options[k])
+			args = append(args, "--option", k+"="+opts[k])
 		}
 	}
 	if spec.WorktreePath == "" && spec.ParentBranch != "" {

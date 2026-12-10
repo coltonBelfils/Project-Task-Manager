@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Dispatch modes (dispatch_settings.mode). manual is the safe default: nothing runs unless the
 // user starts it.
@@ -10,13 +13,61 @@ const (
 	DispatchAuto       = "auto"
 )
 
-// Logical capability tiers. Go code routes over tiers; model_profiles maps them to slugs.
+// Capability ladder (PTM-319). A band orders provider/model/effort candidates by capability:
+// band 1 is the cheapest useful agent, band 9 the strongest. Candidates in one band are equal
+// choices; the router picks among them by quota headroom. Band 0 is a script run with no
+// model. model_profiles places each provider/model/effort in a band, and PTM-320
+// recalibrates placements from observed outcomes.
 const (
-	TierZero     = "zero"
-	TierFast     = "fast"
-	TierStandard = "standard"
-	TierStrong   = "strong"
+	BandScript = 0
+	BandMin    = 1
+	BandMax    = 9
+
+	// DefaultApproveFromBand: runs at this band or above need the user's approval (R3).
+	DefaultApproveFromBand = 7
+	// DefaultConsultBand is where a failed run's diagnosis consult goes (PTM-318).
+	DefaultConsultBand = 6
+	// DefaultRunBand is used when a run names no band.
+	DefaultRunBand = 4
 )
+
+// ValidBand reports whether b is a model band (1..9), or also the script band 0.
+func ValidBand(b int, allowScript bool) bool {
+	return (b >= BandMin && b <= BandMax) || (allowScript && b == BandScript)
+}
+
+// Reasoning effort levels. Adapters translate them to each provider's option
+// (Claude effort, Antigravity thought_level, Codex reasoningEffort). "" means the
+// provider's default.
+const (
+	EffortLow    = "low"
+	EffortMedium = "medium"
+	EffortHigh   = "high"
+	EffortXHigh  = "xhigh"
+	EffortMax    = "max"
+)
+
+// ValidEffort reports whether e is a known effort level or "".
+func ValidEffort(e string) bool {
+	switch e {
+	case "", EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax:
+		return true
+	}
+	return false
+}
+
+// QuotaPool names the usage limit a provider/model draws on, which is the key for
+// provider_health cooldowns. Antigravity meters Gemini models and partner (Claude, GPT)
+// models separately, so a Gemini rate limit does not stop Claude-through-Antigravity.
+func QuotaPool(provider, modelSlug string) string {
+	if provider == "antigravity" {
+		if strings.HasPrefix(modelSlug, "claude-") || strings.HasPrefix(modelSlug, "gpt-") {
+			return "antigravity:partner"
+		}
+		return "antigravity:gemini"
+	}
+	return provider
+}
 
 // Execution modes of a dispatch run.
 const (
@@ -101,6 +152,8 @@ type DispatchSettings struct {
 	MaxFailovers     int             `json:"max_failovers"`
 	AutonomyPolicy   json.RawMessage `json:"autonomy_policy,omitempty"` // {"action_class": "R0".."R3"}
 	DailyBudgetUSD   float64         `json:"daily_budget_usd"`
+	ApproveFromBand  int             `json:"approve_from_band"` // runs at this band or above need approval; 10 = never
+	ConsultBand      int             `json:"consult_band"`      // band of the failure-diagnosis consult
 	UpdatedAt        string          `json:"updated_at,omitempty"`
 	Default          bool            `json:"default,omitempty"` // no row stored yet
 }
@@ -117,6 +170,8 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 		MaxEscalations:   1,
 		MaxFailovers:     2,
 		AutonomyPolicy:   json.RawMessage(`{}`),
+		ApproveFromBand:  DefaultApproveFromBand,
+		ConsultBand:      DefaultConsultBand,
 		Default:          true,
 	}
 }
@@ -133,15 +188,20 @@ type DispatchSettingsPatch struct {
 	MaxFailovers     *int             `json:"max_failovers,omitempty"`
 	AutonomyPolicy   *json.RawMessage `json:"autonomy_policy,omitempty"`
 	DailyBudgetUSD   *float64         `json:"daily_budget_usd,omitempty"`
+	ApproveFromBand  *int             `json:"approve_from_band,omitempty"`
+	ConsultBand      *int             `json:"consult_band,omitempty"`
 }
 
-// ModelProfile maps a logical tier to a concrete provider model.
+// ModelProfile places one provider/model/effort candidate on the capability ladder.
+// Provider is the logical provider (claude, antigravity, codex); runner adapters map it to
+// their own ids (T3 calls claude "claudeAgent").
 type ModelProfile struct {
 	ID            int64           `json:"id"`
 	ProjectKey    string          `json:"project_key,omitempty"` // "" = global default
-	Tier          string          `json:"tier"`
+	Band          int             `json:"band"`
 	Provider      string          `json:"provider"`
 	ModelSlug     string          `json:"model_slug"`
+	Effort        string          `json:"effort,omitempty"`
 	Options       json.RawMessage `json:"options,omitempty"`
 	Locality      string          `json:"locality"`
 	Priority      int             `json:"priority"`
@@ -192,7 +252,8 @@ type DispatchRun struct {
 	Adapter           string          `json:"adapter,omitempty"`
 	Provider          string          `json:"provider,omitempty"`
 	Model             string          `json:"model,omitempty"`
-	ModelTier         string          `json:"model_tier"`
+	Band              int             `json:"band"`
+	Effort            string          `json:"effort,omitempty"`
 	Options           json.RawMessage `json:"options,omitempty"`
 	ParentBranch      string          `json:"parent_branch,omitempty"`
 	TaskBranch        string          `json:"task_branch,omitempty"`
@@ -224,7 +285,8 @@ type NewDispatchRun struct {
 	Adapter           string          `json:"adapter,omitempty"`
 	Provider          string          `json:"provider,omitempty"`
 	Model             string          `json:"model,omitempty"`
-	ModelTier         string          `json:"model_tier,omitempty"`
+	Band              *int            `json:"band,omitempty"` // nil = DefaultRunBand (BandScript for scripts)
+	Effort            string          `json:"effort,omitempty"`
 	Options           json.RawMessage `json:"options,omitempty"`
 	ParentBranch      string          `json:"parent_branch,omitempty"`
 	TaskBranch        string          `json:"task_branch,omitempty"`

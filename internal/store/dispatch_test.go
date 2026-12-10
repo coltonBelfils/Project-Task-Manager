@@ -82,13 +82,26 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	if len(all) != len(DefaultModelProfiles) {
 		t.Fatalf("seeded %d profiles, want %d", len(all), len(DefaultModelProfiles))
 	}
-	fast, _ := s.ListModelProfiles(ctx, ModelProfileFilter{Tier: model.TierFast, EnabledOnly: true})
-	if len(fast) != 1 || fast[0].Source != "default" || fast[0].Locality != "cloud" {
-		t.Fatalf("fast = %+v", fast)
+	fast, _ := s.ListModelProfiles(ctx, ModelProfileFilter{Band: 1, EnabledOnly: true})
+	if len(fast) != 2 || fast[0].Source != "default" || fast[0].Locality != "cloud" || fast[0].Effort == "" {
+		t.Fatalf("band 1 = %+v", fast)
+	}
+	// The ladder lists bands in order, and every band 1..9 has a candidate.
+	bands := map[int]bool{}
+	for i, p := range all {
+		if i > 0 && p.Band < all[i-1].Band {
+			t.Fatalf("not in band order at %d: %+v", i, p)
+		}
+		bands[p.Band] = true
+	}
+	for b := model.BandMin; b <= model.BandMax; b++ {
+		if !bands[b] {
+			t.Fatalf("band %d has no default profile", b)
+		}
 	}
 
 	// A project override sorts before the global default.
-	local, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Tier: model.TierFast, Provider: "Ollama",
+	local, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Band: 1, Provider: "Ollama",
 		ModelSlug: "qwen3-coder", Locality: "local", Priority: 50, Enabled: true, Options: json.RawMessage(`{"num_ctx":32768}`)})
 	if err != nil {
 		t.Fatal(err)
@@ -96,11 +109,11 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	if local.Provider != "ollama" || local.ProjectKey != "DSP" || local.Source != "user" {
 		t.Fatalf("saved = %+v", local)
 	}
-	fast, _ = s.ListModelProfiles(ctx, ModelProfileFilter{ProjectKey: "DSP", Tier: model.TierFast})
-	if len(fast) != 2 || fast[0].ID != local.ID {
+	fast, _ = s.ListModelProfiles(ctx, ModelProfileFilter{ProjectKey: "DSP", Band: 1})
+	if len(fast) != 3 || fast[0].ID != local.ID {
 		t.Fatalf("project order = %+v", fast)
 	}
-	if _, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Tier: model.TierFast, Provider: "ollama", ModelSlug: "qwen3-coder"}); appCode(err) != model.ErrCodeConflict {
+	if _, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Band: 2, Provider: "ollama", ModelSlug: "qwen3-coder"}); appCode(err) != model.ErrCodeConflict {
 		t.Fatalf("duplicate: %v", err)
 	}
 	local.Priority = 5
@@ -109,10 +122,12 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 		t.Fatalf("update: %+v %v", upd, err)
 	}
 	for _, bad := range []model.ModelProfile{
-		{Tier: "zero", Provider: "x", ModelSlug: "y"},
-		{Tier: model.TierFast, ModelSlug: "y"},
-		{Tier: model.TierFast, Provider: "x", ModelSlug: "y", Locality: "moon"},
-		{Tier: model.TierFast, Provider: "x", ModelSlug: "y", Options: json.RawMessage(`"no"`)},
+		{Band: 0, Provider: "x", ModelSlug: "y"},
+		{Band: 10, Provider: "x", ModelSlug: "y"},
+		{Band: 1, ModelSlug: "y"},
+		{Band: 1, Provider: "x", ModelSlug: "y", Effort: "turbo"},
+		{Band: 1, Provider: "x", ModelSlug: "y", Locality: "moon"},
+		{Band: 1, Provider: "x", ModelSlug: "y", Options: json.RawMessage(`"no"`)},
 	} {
 		if _, err := s.SaveModelProfile(ctx, bad); appCode(err) != model.ErrCodeValidation {
 			t.Fatalf("%+v: %v", bad, err)
@@ -227,12 +242,12 @@ func TestDispatchRunLifecycle(t *testing.T) {
 	_, task := dispatchFixture(t, s)
 
 	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "Claude",
-		Model: "claude-haiku-5-5", ModelTier: model.TierFast, ParentBranch: "main", TaskBranch: "dsp-1", Adapter: "t3"})
+		Model: "claude-haiku-5-5", Band: ptr(1), Effort: "Low", ParentBranch: "main", TaskBranch: "dsp-1", Adapter: "t3"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.State != model.RunQueued || r.AttemptNum != 1 || r.RiskLevel != model.RiskR1 || r.ExecutionMode != model.ExecSingleAgent ||
-		r.Provider != "claude" || r.TaskKey != task.Key || r.ProjectKey != "DSP" || string(r.Options) != "{}" {
+		r.Provider != "claude" || r.Band != 1 || r.Effort != "low" || r.TaskKey != task.Key || r.ProjectKey != "DSP" || string(r.Options) != "{}" {
 		t.Fatalf("run = %+v", r)
 	}
 
@@ -266,7 +281,7 @@ func TestDispatchRunLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r2.AttemptNum != 2 || r2.FailoverFromRunID == nil || *r2.FailoverFromRunID != r.ID || r2.ModelTier != model.TierZero {
+	if r2.AttemptNum != 2 || r2.FailoverFromRunID == nil || *r2.FailoverFromRunID != r.ID || r2.Band != model.BandScript {
 		t.Fatalf("successor = %+v", r2)
 	}
 	active, _ := s.ListDispatchRuns(ctx, DispatchRunFilter{ProjectKey: "DSP", ActiveOnly: true})
@@ -278,7 +293,10 @@ func TestDispatchRunLifecycle(t *testing.T) {
 		t.Fatalf("all = %+v", all)
 	}
 	for _, bad := range []model.NewDispatchRun{
-		{ProjectKey: "DSP", TaskKey: task.Key, ModelTier: "huge"},
+		{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(12)},
+		{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(0)},
+		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript, Band: ptr(3)},
+		{ProjectKey: "DSP", TaskKey: task.Key, Effort: "turbo"},
 		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: "swarm"},
 		{ProjectKey: "DSP", TaskKey: task.Key, RiskLevel: "R7"},
 		{ProjectKey: "DSP", TaskKey: task.Key, State: model.RunRunning},
@@ -441,7 +459,7 @@ func TestDispatchOwnerIsolation(t *testing.T) {
 	if err := bob.DeleteModelProfile(ctx, profiles[0].ID); appCode(err) != model.ErrCodeNotFound {
 		t.Fatalf("bob deleted alice's profile: %v", err)
 	}
-	if _, err := bob.SaveModelProfile(ctx, model.ModelProfile{ID: profiles[0].ID, Tier: model.TierFast, Provider: "x", ModelSlug: "y"}); appCode(err) != model.ErrCodeNotFound {
+	if _, err := bob.SaveModelProfile(ctx, model.ModelProfile{ID: profiles[0].ID, Band: 1, Provider: "x", ModelSlug: "y"}); appCode(err) != model.ErrCodeNotFound {
 		t.Fatalf("bob edited alice's profile: %v", err)
 	}
 	if _, err := bob.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{Mode: ptr(model.DispatchAuto)}); appCode(err) != model.ErrCodeNotFound {
@@ -450,5 +468,72 @@ func TestDispatchOwnerIsolation(t *testing.T) {
 	// Bob gets his own seeded profiles.
 	if mine, _ := bob.ListModelProfiles(ctx, ModelProfileFilter{}); len(mine) != len(DefaultModelProfiles) || mine[0].ID == profiles[0].ID {
 		t.Fatalf("bob profiles = %+v", mine)
+	}
+}
+
+func TestStrongBandRunsNeedApproval(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+
+	ds, err := s.GetDispatchSettings(ctx, "DSP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds.ApproveFromBand != 7 || ds.ConsultBand != 6 {
+		t.Fatalf("defaults = %+v", ds)
+	}
+	// Band 6 runs without approval; band 7 is forced to R3 and must wait for the user.
+	if r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(6)}); err != nil || r.RiskLevel != model.RiskR1 {
+		t.Fatalf("band 6: %+v %v", r, err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(7), RiskLevel: model.RiskR0}); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("band 7 queued: %v", err)
+	}
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(9), State: model.RunAwaitingApproval})
+	if err != nil || r.RiskLevel != model.RiskR3 || r.Band != 9 {
+		t.Fatalf("band 9 awaiting: %+v %v", r, err)
+	}
+
+	// The user can move the line; out-of-range values are refused.
+	if ds, err = s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ApproveFromBand: ptr(5), ConsultBand: ptr(4)}); err != nil ||
+		ds.ApproveFromBand != 5 || ds.ConsultBand != 4 {
+		t.Fatalf("patch: %+v %v", ds, err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(5)}); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("band 5 after lowering: %v", err)
+	}
+	for _, bad := range []model.DispatchSettingsPatch{{ApproveFromBand: ptr(0)}, {ApproveFromBand: ptr(11)}, {ConsultBand: ptr(10)}} {
+		if _, err := s.UpdateDispatchSettings(ctx, "DSP", bad); appCode(err) != model.ErrCodeValidation {
+			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+}
+
+func TestDefaultLadderMatchesApprovedBands(t *testing.T) {
+	// PTM-319: Claude and Gemini share a priority; Fable is excluded; Carbon has no xhigh.
+	want := map[string]int{
+		"claude/claude-haiku-5-5/low": 1, "claude/claude-haiku-5-5/xhigh": 2, "antigravity/gemini-4-hydrogen/low": 2,
+		"claude/claude-sonnet-5-5/medium": 4, "antigravity/gemini-4-neon/medium": 6, "claude/claude-opus-5-5/medium": 6,
+		"claude/claude-opus-5-5/high": 7, "antigravity/gemini-4-neon/xhigh": 8, "antigravity/gemini-4-carbon/high": 9,
+	}
+	got := map[string]int{}
+	for _, p := range DefaultModelProfiles {
+		if p.Priority != 10 || p.CostWeight <= 0 || !model.ValidEffort(p.Effort) || p.Effort == "" {
+			t.Fatalf("profile %+v", p)
+		}
+		if strings.Contains(p.ModelSlug, "fable") || (strings.Contains(p.ModelSlug, "carbon") && p.Effort == model.EffortXHigh) {
+			t.Fatalf("unexpected profile %+v", p)
+		}
+		k := p.Provider + "/" + p.ModelSlug + "/" + p.Effort
+		if _, dup := got[k]; dup {
+			t.Fatalf("duplicate %s", k)
+		}
+		got[k] = p.Band
+	}
+	for k, b := range want {
+		if got[k] != b {
+			t.Fatalf("%s in band %d, want %d", k, got[k], b)
+		}
 	}
 }

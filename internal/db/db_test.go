@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 16 {
-		t.Fatalf("expected 16 migrations applied, got %d", count)
+	if count != 17 {
+		t.Fatalf("expected 17 migrations applied, got %d", count)
 	}
 }
 
@@ -960,11 +960,18 @@ func TestMigration016Dispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	conn, err := Open(upgPath)
+	// Stop at 16: migration 17 reshapes model_profiles and dispatch_runs (TestMigration017ModelLadder).
+	conn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
 	if err != nil {
-		t.Fatalf("Open (apply migration 16): %v", err)
+		t.Fatalf("sql.Open: %v", err)
 	}
 	defer conn.Close()
+	if err := applyPragmas(conn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(conn, 16); err != nil {
+		t.Fatalf("migrateTo(16): %v", err)
+	}
 	var fk int
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fk); err != nil || fk != 0 {
 		t.Fatalf("foreign_key_check after v16: %d %v", fk, err)
@@ -1022,5 +1029,87 @@ func TestMigration016Dispatch(t *testing.T) {
 	conn.QueryRow(`SELECT run_id FROM link_commands WHERE id = 'cmd_1'`).Scan(&runID)
 	if runs != 0 || runID.Valid {
 		t.Fatalf("cascade: runs=%d run_id=%v", runs, runID)
+	}
+}
+
+func TestMigration017ModelLadder(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	upgPath := filepath.Join(t.TempDir(), "upgrade17.db")
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+		t.Fatalf("applyPragmas: %v", err)
+	}
+	if err := migrateTo(rawConn, 16); err != nil {
+		t.Fatalf("migrateTo(16): %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', '` + now + `', '` + now + `')`,
+		`INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (1, 1, 1, 'UPG-1', 'Existing', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_settings(project_id, owner_id, updated_at) VALUES (1, 1, '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, tier, provider, model_slug, source, created_at, updated_at) VALUES (1, 'fast', 'claude', 'seeded', 'default', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, tier, provider, model_slug, created_at, updated_at) VALUES (1, 'strong', 'ollama', 'mine', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(id, owner_id, project_id, task_id, model_tier, created_at, updated_at) VALUES (1, 1, 1, 1, 'zero', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(id, owner_id, project_id, task_id, model_tier, created_at, updated_at) VALUES (2, 1, 1, 1, 'fast', '` + now + `', '` + now + `')`,
+		`INSERT INTO link_commands(id, owner_id, machine, run_id, kind, created_at) VALUES ('cmd_1', 1, 'mac', 2, 'script.run', '` + now + `')`,
+	} {
+		if _, err := rawConn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := Open(upgPath)
+	if err != nil {
+		t.Fatalf("Open (apply migration 17): %v", err)
+	}
+	defer conn.Close()
+	var fk int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&fk); err != nil || fk != 0 {
+		t.Fatalf("foreign_key_check after v17: %d %v", fk, err)
+	}
+	// Old tier seeds are dropped (reseeded as the ladder); user profiles keep a mapped band.
+	var n, band int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM model_profiles WHERE source = 'default'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("default profiles left: %d %v", n, err)
+	}
+	if err := conn.QueryRow(`SELECT band FROM model_profiles WHERE model_slug = 'mine'`).Scan(&band); err != nil || band != 7 {
+		t.Fatalf("user profile band %d %v", band, err)
+	}
+	for id, want := range map[int]int{1: 0, 2: 1} {
+		if err := conn.QueryRow(`SELECT band FROM dispatch_runs WHERE id = ?`, id).Scan(&band); err != nil || band != want {
+			t.Fatalf("run %d band %d %v", id, band, err)
+		}
+	}
+	var approve, consult int
+	if err := conn.QueryRow(`SELECT approve_from_band, consult_band FROM dispatch_settings WHERE project_id = 1`).Scan(&approve, &consult); err != nil || approve != 7 || consult != 6 {
+		t.Fatalf("settings %d %d %v", approve, consult, err)
+	}
+
+	ok := []string{
+		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 2, 'claude', 'h', 'high', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 2, 'claude', 'h', 'xhigh', '` + now + `', '` + now + `')`,
+	}
+	for _, q := range ok {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	bad := []string{
+		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 3, 'claude', 'h', 'high', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, created_at, updated_at) VALUES (1, 10, 'x', 'y', '` + now + `', '` + now + `')`,
+		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 1, 'x', 'y', 'turbo', '` + now + `', '` + now + `')`,
+		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, band, created_at, updated_at) VALUES (1, 1, 1, 10, '` + now + `', '` + now + `')`,
+		`UPDATE dispatch_settings SET approve_from_band = 0`,
+		`UPDATE dispatch_settings SET consult_band = 10`,
+	}
+	for _, q := range bad {
+		if _, err := conn.Exec(q); err == nil {
+			t.Fatalf("expected constraint failure: %s", q)
+		}
 	}
 }

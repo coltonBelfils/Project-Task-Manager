@@ -1,0 +1,181 @@
+package verify
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"ptm/internal/link/git"
+)
+
+func TestOutOfScope(t *testing.T) {
+	refs := []string{
+		"internal/link/",                       // directory with slash
+		"internal/remote",                      // directory without slash
+		"internal/mcp/core_write.go:serveDone", // symbol suffix
+		"docs/AGENT_GUIDE.md#L10",              // anchor
+		"./README.md",                          // leading ./
+		"web/*.js",                             // glob
+		"cmd/**",                               // recursive glob
+		"store.Overlaps",                       // symbol only: matches nothing
+		"",
+	}
+	paths := []string{
+		"internal/link/verify/verify.go",
+		"internal/remote/team.go",
+		"internal/remoteX/x.go",
+		"internal/mcp/core_write.go",
+		"internal/mcp/tools.go",
+		"docs/AGENT_GUIDE.md",
+		"README.md",
+		"web/app.js",
+		"web/sub/app.js",
+		"cmd/ptm-link/main.go",
+	}
+	got := OutOfScope(paths, refs)
+	want := []string{"internal/remoteX/x.go", "internal/mcp/tools.go", "web/sub/app.js"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("OutOfScope = %v, want %v", got, want)
+	}
+	if hasPathRefs([]string{"", "  "}) {
+		t.Fatal("blank refs name no path")
+	}
+}
+
+func TestEffectivePolicy(t *testing.T) {
+	for in, want := range map[string]string{"": PolicyWarn, "warn": PolicyWarn, "STRICT": PolicyStrict, "off": PolicyOff, "bogus": PolicyWarn} {
+		if got := EffectivePolicy(in); got != want {
+			t.Errorf("EffectivePolicy(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+type fakeDiffer struct {
+	paths []string
+	err   error
+}
+
+func (f fakeDiffer) ChangedSince(context.Context, string, string) (*git.ChangedFiles, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &git.ChangedFiles{Base: "abc", Paths: f.paths}, nil
+}
+
+// fakeExec passes commands starting with "ok", fails "fail", times out "slow".
+func fakeExec(calls *[]string) Exec {
+	return func(_ context.Context, dir, cmd string, _ map[string]string, timeout time.Duration) Outcome {
+		*calls = append(*calls, cmd)
+		switch {
+		case strings.HasPrefix(cmd, "ok"):
+			return Outcome{DurationMs: 5, Excerpt: "ok  \tptm/x\t0.1s\nmore"}
+		case strings.HasPrefix(cmd, "slow"):
+			return Outcome{ExitCode: -1, TimedOut: true, DurationMs: timeout.Milliseconds(), Excerpt: "still running"}
+		case strings.HasPrefix(cmd, "broken"):
+			return Outcome{ExitCode: -1, Err: "exec: not found"}
+		}
+		return Outcome{ExitCode: 2, DurationMs: 7, Excerpt: "--- FAIL: TestX\nx_test.go:9: boom\n"}
+	}
+}
+
+func TestRunPassesAndSummarizes(t *testing.T) {
+	var calls []string
+	r := Run(context.Background(), Spec{TaskKey: "PTM-1", Commands: []string{"ok vet", " ", "ok test"}, FileRefs: []string{"a/"}, Policy: "strict"},
+		fakeExec(&calls), fakeDiffer{paths: []string{"a/x.go"}})
+	if !r.Passed || r.Status != StatusPassed || len(r.Commands) != 2 || len(calls) != 2 {
+		t.Fatalf("result = %+v, calls %v", r, calls)
+	}
+	if r.Commands[0].Summary != "ok  \tptm/x\t0.1s" || r.Commands[0].Excerpt != "" {
+		t.Fatalf("passing command should keep one summary line only: %+v", r.Commands[0])
+	}
+	if r.Scope.Status != StatusPassed || r.Scope.Changed != 1 {
+		t.Fatalf("scope = %+v", r.Scope)
+	}
+	text := r.Text()
+	if !strings.Contains(text, "PTM-1 verify: PASSED (2/2") || strings.Contains(text, "more") {
+		t.Fatalf("text:\n%s", text)
+	}
+}
+
+func TestRunStopsAtFirstFailure(t *testing.T) {
+	var calls []string
+	r := Run(context.Background(), Spec{Commands: []string{"ok vet", "fail test", "ok after"}}, fakeExec(&calls), nil)
+	if r.Passed || r.Status != StatusFailed {
+		t.Fatalf("should fail: %+v", r)
+	}
+	if len(calls) != 2 || r.Commands[2].Status != StatusSkipped {
+		t.Fatalf("later commands should be skipped: calls %v, %+v", calls, r.Commands)
+	}
+	if c := r.Commands[1]; c.Status != StatusFailed || c.ExitCode != 2 || !strings.Contains(c.Excerpt, "boom") {
+		t.Fatalf("failing command = %+v", c)
+	}
+	if r.Scope.Status != StatusSkipped {
+		t.Fatalf("scope with no refs should be skipped: %+v", r.Scope)
+	}
+	text := r.Text()
+	for _, want := range []string{"FAILED (1/3", "FAIL  fail test: failed (exit 2)", "    x_test.go:9: boom", "skip  ok after"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("text lacks %q:\n%s", want, text)
+		}
+	}
+
+	calls = nil
+	r = Run(context.Background(), Spec{Commands: []string{"fail a", "slow b", "broken c", "ok d"}, KeepGoing: true, CmdTimeout: time.Second}, fakeExec(&calls), nil)
+	if len(calls) != 4 {
+		t.Fatalf("keep going should run every command: %v", calls)
+	}
+	if r.Commands[1].Status != StatusTimedOut || r.Commands[2].Status != StatusError || r.Commands[2].Excerpt != "exec: not found" || r.Commands[3].Status != StatusPassed {
+		t.Fatalf("statuses = %+v", r.Commands)
+	}
+}
+
+func TestRunScopePolicies(t *testing.T) {
+	differ := fakeDiffer{paths: []string{"a/x.go", "b/y.go"}}
+	spec := Spec{FileRefs: []string{"a/"}}
+	r := Run(context.Background(), spec, nil, differ)
+	if !r.Passed || r.Scope.Status != StatusWarned || r.Scope.Policy != PolicyWarn || !reflect.DeepEqual(r.Scope.OutOfScope, []string{"b/y.go"}) {
+		t.Fatalf("unset policy warns without failing: %+v", r)
+	}
+	if !strings.Contains(r.Text(), "scope (warn) warning: 1 of 2 changed files are outside file_refs:\n    b/y.go") {
+		t.Fatalf("text:\n%s", r.Text())
+	}
+	spec.Policy = PolicyStrict
+	if r = Run(context.Background(), spec, nil, differ); r.Passed || r.Scope.Status != StatusFailed {
+		t.Fatalf("strict fails: %+v", r)
+	}
+	spec.Policy = PolicyOff
+	if r = Run(context.Background(), spec, nil, differ); r.Status != StatusNoChecks || r.Ran() {
+		t.Fatalf("policy off with no commands checks nothing: %+v", r)
+	}
+	if r = Run(context.Background(), Spec{FileRefs: []string{"a/"}}, nil, fakeDiffer{err: errors.New("not a git repository\nmore")}); r.Passed || r.Scope.Status != StatusError || r.Scope.Reason != "not a git repository" {
+		t.Fatalf("diff error fails: %+v", r)
+	}
+
+	many := make([]string, 60)
+	for i := range many {
+		many[i] = "z/" + string(rune('a'+i%26)) + strings.Repeat("x", i)
+	}
+	r = Run(context.Background(), Spec{FileRefs: []string{"a/"}, Policy: PolicyStrict}, nil, fakeDiffer{paths: many})
+	if r.Scope.OutCount != 60 || len(r.Scope.OutOfScope) != maxOutOfScope || !strings.Contains(r.Text(), "and 10 more") {
+		t.Fatalf("long lists are capped: count %d listed %d", r.Scope.OutCount, len(r.Scope.OutOfScope))
+	}
+}
+
+func TestRunOverallTimeout(t *testing.T) {
+	var seen []time.Duration
+	exec := func(ctx context.Context, _, _ string, _ map[string]string, timeout time.Duration) Outcome {
+		seen = append(seen, timeout)
+		<-ctx.Done()
+		return Outcome{ExitCode: -1, TimedOut: true}
+	}
+	r := Run(context.Background(), Spec{Commands: []string{"a", "b"}, Timeout: 50 * time.Millisecond, CmdTimeout: time.Hour, KeepGoing: true}, exec, nil)
+	if len(seen) != 1 || seen[0] > 50*time.Millisecond {
+		t.Fatalf("each command's timeout is capped by the run's: %v", seen)
+	}
+	if r.Commands[1].Status != StatusTimedOut || r.Passed {
+		t.Fatalf("commands after the deadline time out without running: %+v", r.Commands)
+	}
+}

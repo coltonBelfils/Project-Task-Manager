@@ -179,3 +179,40 @@ func TestTeamStreamEndsWithTheToken(t *testing.T) {
 		t.Fatal("the stream outlived its token")
 	}
 }
+
+func TestTeamVerifySpecAndReport(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	h := app.Handler()
+	var me model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	ctx := context.Background()
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "VF", Name: "Verify"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "VF", Title: "Check it", FileRefs: []string{"a/"},
+		VerifyCmds: []string{"make test"}, FileScopePolicy: model.FileScopeStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var spec model.VerifySpec
+	api(t, h, tokA, "POST", "/v1/team/verify-spec", `{"task":"`+tk.Key+`"}`, 200, &spec)
+	if spec.Key != tk.Key || spec.Title != "Check it" || len(spec.VerifyCmds) != 1 || spec.VerifyCmds[0] != "make test" ||
+		spec.FileScopePolicy != model.FileScopeStrict || len(spec.FileRefs) != 1 {
+		t.Fatalf("spec = %+v", spec)
+	}
+
+	var sum model.TaskTelemetrySummary
+	api(t, h, tokA, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":true}`, 200, &sum)
+	if sum.TotalVerifyAttempts != 1 || sum.VerifyPassed == nil || !*sum.VerifyPassed {
+		t.Fatalf("summary = %+v", sum)
+	}
+
+	// Another user cannot see or report on the task.
+	other := newUser(t, h, "other")
+	if env := api(t, h, other, "POST", "/v1/team/verify-spec", `{"task":"`+tk.Key+`"}`, 404, nil); env.OK {
+		t.Fatal("other user read the spec")
+	}
+	api(t, h, other, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":false}`, 404, nil)
+}

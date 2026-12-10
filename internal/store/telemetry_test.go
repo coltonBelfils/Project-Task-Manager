@@ -513,3 +513,43 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 		t.Fatalf("expected 0 attempts left in RV after MergeProject, got %+v err=%v", rvRemaining, err)
 	}
 }
+
+func TestRecordVerifyRun(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Verify me"})
+
+	// No attempt yet: one is recorded.
+	sum, err := s.RecordVerifyRun(ctx, "RV", tk.Key, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum == nil || sum.AttemptCount != 1 || sum.TotalVerifyAttempts != 1 || sum.VerifyPassed == nil || *sum.VerifyPassed {
+		t.Fatalf("first run: %+v", sum)
+	}
+
+	// Later runs add to the current attempt.
+	if _, err := s.StartTask(ctx, "RV", tk.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordVerifyRun(ctx, "RV", tk.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err = s.RecordVerifyRun(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := s.ListTaskAttempts(ctx, "RV", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := attempts[len(attempts)-1]
+	if cur.Outcome != model.AttemptInProgress || cur.VerifyAttempts != 2 || cur.VerifyPassed == nil || !*cur.VerifyPassed {
+		t.Fatalf("open attempt: %+v (all %+v)", cur, attempts)
+	}
+	if sum.TotalVerifyAttempts != 3 || !*sum.VerifyPassed {
+		t.Fatalf("summary: %+v", sum)
+	}
+
+	if _, err := s.RecordVerifyRun(ctx, "RV", "RV-999", true); err == nil {
+		t.Fatal("unknown task should fail")
+	}
+}

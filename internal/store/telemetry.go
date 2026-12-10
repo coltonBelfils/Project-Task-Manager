@@ -725,3 +725,40 @@ func (s *Store) ListProjectAttempts(ctx context.Context, projectKey string, allP
 	})
 	return out, err
 }
+
+// RecordVerifyRun counts one harness verification run (ptm-link verify) on the task's current
+// attempt: the open one, else the latest. It adds 1 to verify_attempts and sets verify_passed.
+// With no attempt yet it records one, as RecordTaskTelemetry does.
+func (s *Store) RecordVerifyRun(ctx context.Context, projectKey, ref string, passed bool) (*model.TaskTelemetrySummary, error) {
+	updated := false
+	err := s.withTx(ctx, func(tx *Tx) error {
+		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_attempts
+			SET verify_attempts = verify_attempts + 1, verify_passed = ?, updated_at = ?
+			WHERE id = (
+				SELECT id FROM task_attempts WHERE task_id = ?
+				ORDER BY (ended_at IS NULL) DESC, attempt_num DESC LIMIT 1
+			)
+		`, boolToInt(passed), nowUTC(), t.ID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		updated = n > 0
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		one := 1
+		if _, err := s.RecordTaskTelemetry(ctx, projectKey, ref, model.TelemetryInput{VerifyAttempts: &one, VerifyPassed: &passed}); err != nil {
+			return nil, err
+		}
+	}
+	return s.GetTaskTelemetrySummary(ctx, projectKey, ref)
+}

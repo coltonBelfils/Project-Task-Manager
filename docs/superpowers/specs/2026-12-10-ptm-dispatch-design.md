@@ -33,7 +33,7 @@ What the user decided:
 - **Live-visible T3 dispatch behind a swappable `Runner` contract:** Start and steer T3 threads via `t3` CLI today while keeping the orchestrator independent of T3.
 - **Provider-agnostic tier routing:** Map task `difficulty` (`trivial`/`easy`/`medium`/`hard`/`expert`), readiness (`PTM-254`), and historical telemetry (`PTM-251`) onto a 9-band capability ladder of provider/model/effort candidates (band `0` = script), resolved dynamically against available providers, models and quota (§5.4, amended by `PTM-319`).
 - **Automatic rate-limit failover without losing work:** Capture a safe WIP checkpoint commit on the task branch and hand off cleanly to another healthy provider or pause until `resume_at`.
-- **Bounded escalation on failure (`PTM-256`, `PTM-318`):** Capture exact failing verify excerpts, triage the failure, consult a band-6 model for a diagnosis and plan, retry on the original band, then jump to the recommended band, rather than burning tokens looping or climbing one rung at a time.
+- **Bounded escalation on failure (`PTM-256`, `PTM-318`):** Capture exact failing verify excerpts, triage the failure, consult a band-6 model for a diagnosis and plan, retry on the original band, then jump to the recommended band or move laterally to another company's model, rather than burning tokens looping or climbing one rung at a time.
 - **Configurable risk-gradient autonomy (`R0`–`R3`) enforced in code:** Guarantee destructive/deploy/high-cost invariants in `ptm` and `ptm-link` rather than relying on agent prompt compliance.
 - **Harness-driven verification and completion:** Mark dispatched tasks `done` only after deterministic verification (`PTM-250`) and merge (`PTM-273`) succeed.
 - **No MCP `tools/list` bloat:** The MCP surface may evolve when a change earns its token cost (PTM-300), but this design adds no dispatch tools to it in Phase 1, so agents pay no extra tool-definition token tax for dispatch.
@@ -380,11 +380,11 @@ Model slugs change quickly across Anthropic, Google, and OpenAI (and between T3 
     ├──(rate_limited hook / err)──► failing_over ─┼──(all cooled)──► paused_rate_limit
     │                                             │                        │
     ├──(worker calls escalate)────────────────────┼──► escalating ─────────┘
-    │                                             │    (consult, then retry/jump)
+    │                                             │    (consult, retry, jump/lateral)
     ▼ (worker turn finishes / submits)            │
  verifying (PTM-250: zero-token cmds + diff scope)│
     ├──(fail, retries left)───────────────────────┘
-    ├──(fail, retries exhausted)──► escalating ──(at strong)──► failed (ptm_ask user)
+    ├──(fail, retries exhausted)──► escalating ──(moves spent)─► failed (ptm_ask user)
     │
     ▼ (verify pass)
  merging (PTM-273: turn -> fetch -> merge parent_branch -> verify -> ff -> non-force push -> cleanup)
@@ -438,9 +438,15 @@ Also reachable from any active state:
   1. Checkpoint WIP commits and attach exact structured evidence (failing verify command, sanitized stderr excerpt, out-of-scope paths, worker escalation reason).
   2. **Triage without a model:** environment or flaky failures retry on the same band; an unclear spec goes to the user (`ptm_ask`) or task refinement; a too-large task is split; only a capability gap continues.
   3. **Consult:** one bounded, read-only run at `dispatch_settings.consult_band` (default `6`) receives the task, diff and failure evidence and returns a diagnosis, a fix plan and a recommended band.
-  4. **Retry on the original band** with that plan, on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree). Stop the earlier worker cleanly and increment escalation telemetry (`PTM-251`).
-  5. **Jump** to the recommended band if the retry fails, capped at `max_escalations` per task. Bands at or above `approve_from_band` need the user's approval first.
+  4. **Retry once on the original band** with that plan (same model by default; another company's model if the failure looks model-specific), on the **same branch/worktree** (unless the diff was strictly out-of-scope and policy requires a clean branch reset within the task worktree). Stop the earlier worker cleanly and increment escalation telemetry (`PTM-251`).
+  5. **Move** if the retry fails: jump to the recommended band, or go lateral. Capped at `max_escalations` per task. Bands at or above `approve_from_band` need the user's approval first.
   6. If the run still fails or hits ambiguity, stop automated retries and call `ptm_ask` (`for: user`) with the exact failure summary so the user decides the next move.
+
+- **Lateral moves (`PTM-318` amendment, 2026-12-10):** retry on a different model in the same band or ±1, especially a comparable one from another company (e.g. Opus ↔ Neon, Sonnet ↔ Hydrogen).
+  - Use them when the failure looks model-specific (same wrong approach repeated, a loop, a refusal) rather than a capability gap. The consult returns this alongside the recommended band, and itself prefers a different company from the failed worker.
+  - "Company" is the model's maker (from the model slug), not the logical provider or quota pool, since Antigravity also serves Claude models. With no other company available, use the best remaining candidate in the band.
+  - Rate-limit failover is separate: quota-triggered, bounded by `max_failovers`, and not counted as an escalation.
+  - Each retry or move is a run with `parent_run_id`, so `PTM-320` can compare lateral and vertical outcomes.
 
 #### Crash & Offline Recovery (`ptm-link` or T3 Service Restart)
 
@@ -512,7 +518,7 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
    | Running `verify_cmds`, truncating passing logs, checking diff vs. `file_refs` (`PTM-250`) | Calling `escalate` (`PTM-256`) when a task is out of scope or unexpectedly hard |
    | Risk policy evaluation (`R0`–`R3`), fast-forward merge, non-force push, cleanup (`PTM-273`) | Authoring new tasks / decompositions (handled by planner/user) |
 
-3. **Small-model readiness:** `Router.Select` enforces `PTM-254` readiness (explicit `file_refs` + executable `verify_cmds`/criteria) before routing to `fast` tiers, uses `PTM-255` narrow task packets, captures compact failure excerpts automatically on stop, and offers bounded 1-step escalation (`fast -> standard -> strong`) via `PTM-256`.
+3. **Small-model readiness:** `Router.Select` enforces `PTM-254` readiness (explicit `file_refs` + executable `verify_cmds`/criteria) before routing to bands 1–2, uses `PTM-255` narrow task packets, captures compact failure excerpts automatically on stop, and offers bounded escalation (§5.6) via `PTM-256`.
 4. **Independent verification:** Dispatched workers never self-certify completion. `ptm-link` runs `PTM-250` `verify_cmds` and `file_scope_policy` diff checks in the task worktree *and* re-verifies the merged result in `PTM-273` before the Pi marks the task `done`.
 5. **Proportionality:** Deterministic chores (`script` mode) bypass T3 thread creation and worktrees entirely. Single `easy` leaves spawn one `fast`-tier T3 thread without multi-agent overhead; parallel fan-out, soft gates (`R2`), and hard approval gates (`R3`) activate only when concurrency, risk, or cost warrant them.
 6. **Cross-harness portability:** Orchestration, routing, policy, and UI speak only to `Runner` handles and abstract tiers (`fast`/`standard`/`strong`). `T3Runner` is isolated in `internal/link/t3`; swapping in `ClaudeCLIRunner`, `AgyCLIRunner`, `LocalModelRunner` (`PTM-266`), or `PTMNativeRunner` (`PTM-259`/`PTM-267`) requires no changes to routing, state machine, or verification.
@@ -548,7 +554,7 @@ All automated tests run against temporary SQLite databases (`t.TempDir()`) and t
   - Multi-user isolation: user A cannot read/cancel/dispatch to user B's runs or `ptm-link` machines.
 - **Integration tests (fake `Runner` + temporary bare git remote):**
   - Happy path: `queued -> launching -> running -> verifying -> merging -> succeeded` merging cleanly into both `main` and a non-`main` `parent_branch`.
-  - Verify retry -> capability escalation (`fast -> standard`) preserving WIP commits.
+  - Verify retry -> capability escalation (consult, retry, jump or lateral move) preserving WIP commits.
   - Rate-limit failover: `StopFailure` hook -> WIP checkpoint commit -> re-route to backup provider on same branch/worktree -> resume.
   - All-providers-cooled -> `paused_rate_limit` -> automatic resume after `resume_at`.
   - `ptm-link` disconnect/reconnect reconciliation within `90s` grace vs. `10m` orphan handling.
@@ -566,7 +572,7 @@ Approved by the user on 2026-12-10 (PTM-300), with the clarifications to calls 3
 2. **Unified command channel shared with `PTM-272`:** Dispatch, verification (`PTM-250`), and programmatic git (`PTM-272`) share one SQLite-backed `link_commands` queue delivered over `/v1/team/stream`, bridging `ptm-web` and `ptm-mcp` with zero inter-process RPC.
 3. **`T3Runner.Cancel` honest boundary:** Because `t3@0.1.15` has no CLI `cancel`/`interrupt` command, `T3Runner.Cancel` uses `soft_hook_stop` (marking the run cancelled, rejecting merge, and denying further tool edits via `ptm-link` hooks) plus a direct UI thread link until `t3` adds native cancel or launchers move to `ptm`'s own runner. *PTM-300:* adding native cancel to T3 Code ourselves is acceptable if soft-stop proves insufficient; keep it behind the `Runner` adapter so `ptm` never depends on T3 beyond `internal/link/t3`.
 4. **No MCP prompt bloat:** Phase 1 adds no dispatch tools to MCP `tools/list`; dispatch operations go through the shared REST/SSE API, Web UI, and `ptm dispatch` CLI to protect `PTM-244` token budgets. *PTM-300:* the MCP interface is not frozen and may change as needed, as long as it does not become bloated.
-5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic tier escalation per task, `2` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
+5. **Initial numeric guardrails:** Soft parallel cap `3` (`R2`), hard parallel cap `5` (`R3`), `2` verify retries before escalation, `1` automatic escalation move (jump or lateral) per task, `2` rate-limit failovers per task, `90s` reconnect grace period, and `10m` orphan threshold.
 6. **Harness-driven completion:** Dispatched runs transition a task to `done` only after `PTM-250` verification and `PTM-273` merge into `parent_branch` succeed.
 
 ---

@@ -66,6 +66,9 @@ type Options struct {
 	// LinkInstall is the command that installs ptm-link from this server. When set, ptm_next
 	// tells agents on a computer that has never run ptm-link how to get it (see addLinkNotice).
 	LinkInstall string
+	// SeenNotes remembers which notes each agent was already shown in full. nil: NewServer
+	// makes one (enough for a long-lived stdio server); an HTTP host shares one across requests.
+	SeenNotes *SeenNotes
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
@@ -97,6 +100,9 @@ func NewServer(st *store.Store, opts Options) *Server {
 	}
 	if strings.TrimSpace(opts.Version) == "" {
 		opts.Version = "1.0.0"
+	}
+	if opts.SeenNotes == nil {
+		opts.SeenNotes = NewSeenNotes()
 	}
 	s := &Server{
 		store: st,

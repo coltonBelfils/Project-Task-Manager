@@ -93,6 +93,9 @@ func SplitList(raw string) []string {
 
 // New validates cfg and opens the database.
 func New(cfg Config) (*App, error) {
+	if cfg.MCP.SeenNotes == nil {
+		cfg.MCP.SeenNotes = mcp.NewSeenNotes()
+	}
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return nil, errors.New("remote: DBPath is required")
 	}

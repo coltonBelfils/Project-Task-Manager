@@ -392,7 +392,9 @@ type shapedContext struct {
 	NoteTitles      []string                 `json:"note_titles,omitempty"`
 }
 
-func shapeContext(d model.ContextDossier, includeNotes bool) shapedContext {
+// shapeContext trims a dossier for the reply. Notes come in full when includeNotes, except
+// those the calling agent was already shown in full this session (seer), which come as titles.
+func shapeContext(d model.ContextDossier, includeNotes bool, seer noteSeer) shapedContext {
 	out := shapedContext{
 		Project:         compactProject{Key: d.Project.Key, Name: d.Project.Name},
 		Task:            d.Task,
@@ -407,18 +409,33 @@ func shapeContext(d model.ContextDossier, includeNotes bool) shapedContext {
 		StaleWhen:       d.StaleWhen,
 		MakesStale:      d.MakesStale,
 	}
-	if includeNotes {
-		out.Notes = d.Notes
-		return out
-	}
 	for _, n := range d.Notes {
+		if includeNotes && !seer.seen(n) {
+			out.Notes = append(out.Notes, n)
+			continue
+		}
 		label := fmt.Sprintf("#%d %s", n.ID, n.Title)
 		if n.Pinned {
 			label += " (pinned)"
 		}
+		if includeNotes {
+			label += " (shown earlier this session)"
+		}
 		out.NoteTitles = append(out.NoteTitles, label)
 	}
+	seer.markShown(out.Notes)
 	return out
+}
+
+// nextNotes returns the pinned notes in a ptm_next reply.
+func nextNotes(v any) []model.Note {
+	switch r := v.(type) {
+	case compactNext:
+		return r.Notes
+	case model.NextReport:
+		return r.Notes
+	}
+	return nil
 }
 
 func stripNextNotes(v any) any {

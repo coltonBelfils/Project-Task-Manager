@@ -151,6 +151,8 @@ func (s *Server) registerCoreReadTools() {
 		}
 		if _, ok := m["include_notes"]; ok && !rawBool(m, "include_notes") {
 			next = stripNextNotes(next)
+		} else {
+			s.noteSeer(ctx).markShown(nextNotes(next))
 		}
 		if !rawBool(m, "all_projects") {
 			if project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd")); project != "" {
@@ -201,7 +203,7 @@ func (s *Server) registerCoreReadTools() {
 			}
 			out = map[string]any{"context": dossier}
 			if d, ok := dossier.(model.ContextDossier); ok {
-				out["context"] = shapeContext(d, includeNotes)
+				out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
 				switch d.Task.EffectiveState {
 				case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
 				default:

@@ -561,7 +561,7 @@ func (s *Server) registerCoreWriteTools() {
 			includeNotes = rawBool(m, "include_notes")
 		}
 		if d, ok := dossier.(model.ContextDossier); ok {
-			out["context"] = shapeContext(d, includeNotes)
+			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
 		} else {
 			out["context"] = dossier
 		}

@@ -267,7 +267,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 						ev.ResumeAt = s.resumeAt.UTC().Format(time.RFC3339)
 					}
 				}
-				d.report(ctx, ev)
+				d.report(ctx, s, ev)
 			}
 		}
 		// An agent the server no longer knows (it finished its work, or left) joins again at its
@@ -385,7 +385,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	joining := s.joining
 	d.mu.Unlock()
 	if req.Event != evFail && name != "" && (modelChanged != "" || telDelta != nil) {
-		d.report(ctx, model.TeamEvent{Agent: name, Model: modelChanged, Telemetry: telDelta, Quiet: true})
+		d.report(ctx, s, model.TeamEvent{Agent: name, Model: modelChanged, Telemetry: telDelta, Quiet: true})
 	}
 	if (req.Event == evStart || req.Event == evPrompt) && !joined && joining != nil {
 		select {
@@ -434,7 +434,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 		name := s.name
 		d.mu.Unlock()
 		if name != "" {
-			d.report(ctx, model.TeamEvent{
+			d.report(ctx, s, model.TeamEvent{
 				Agent:      name,
 				State:      state,
 				Model:      modelChanged,
@@ -494,7 +494,7 @@ func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
 		}
 		d.mu.Unlock()
 		if name != "" {
-			d.report(ctx, model.TeamEvent{Agent: name, Usage: usage, Quiet: true})
+			d.report(ctx, s, model.TeamEvent{Agent: name, Usage: usage, Quiet: true})
 		}
 	}
 	read()
@@ -620,7 +620,7 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	}
 	d.mu.Unlock()
 	if flushEv != nil {
-		d.report(ctx, *flushEv)
+		d.report(ctx, s, *flushEv)
 	}
 	close(done)
 	if err == nil && conn != nil && a.ThreadURL == "" {
@@ -733,12 +733,17 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 		}
 		d.mu.Unlock()
 		if ev.ReadTo > 0 {
-			d.report(ctx, ev)
+			d.report(ctx, s, ev)
 		}
 	}
 }
 
-func (d *Daemon) report(ctx context.Context, ev model.TeamEvent) {
+// report sends ev for session s. It carries the session's key, so an event the hook sent under
+// a stray name that a bind has since retired still reaches the agent bound to the session.
+func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
+	if ev.SessionKey == "" && s != nil {
+		ev.SessionKey = s.key
+	}
 	go func() {
 		for try := range 3 {
 			var a model.Agent
@@ -748,7 +753,7 @@ func (d *Daemon) report(ctx context.Context, ev model.TeamEvent) {
 					d.mu.Lock()
 					for _, s := range d.sessions {
 						switch {
-						case s.name != ev.Agent:
+						case s.name != ev.Agent && (a.Name == "" || s.name != a.Name):
 						case a.Dormant && s.state == ev.State:
 							s.dormantLocked() // its turn ended with no work left: it left the team
 						case s.state == ev.State:
@@ -789,7 +794,7 @@ func (d *Daemon) setState(ctx context.Context, s *session, state string) {
 	name := s.name
 	d.mu.Unlock()
 	if tell {
-		d.report(ctx, model.TeamEvent{Agent: name, State: state})
+		d.report(ctx, s, model.TeamEvent{Agent: name, State: state})
 	}
 }
 
@@ -885,7 +890,7 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 		}
 		ev := model.TeamEvent{Agent: s.name, State: model.AgentBusy, Edited: f.Path}
 		if f.Root == s.root {
-			d.report(ctx, ev)
+			d.report(ctx, s, ev)
 			continue
 		}
 		// The agent moved to another worktree.
@@ -893,7 +898,7 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 		in := model.JoinRequest{Project: s.project, SessionKey: s.key, Worktree: f.Root}
 		go func() {
 			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &model.Agent{})
-			d.report(ctx, ev)
+			d.report(ctx, s, ev)
 		}()
 	}
 	s.state = model.AgentBusy
@@ -1041,7 +1046,7 @@ func (d *Daemon) gone(ctx context.Context, s *session, why error) {
 	d.mu.Unlock()
 	if name != "" {
 		d.Logf("%s ended: %v", name, why)
-		d.report(ctx, model.TeamEvent{Agent: name, Gone: why.Error(), Quiet: true})
+		d.report(ctx, s, model.TeamEvent{Agent: name, Gone: why.Error(), Quiet: true})
 	}
 }
 
@@ -1077,7 +1082,7 @@ func (d *Daemon) wake(ctx context.Context, s *session) {
 	}
 	d.mu.Unlock()
 	if wakeErr != "" && name != "" {
-		d.report(ctx, model.TeamEvent{Agent: name, WakeError: wakeErr, Quiet: true})
+		d.report(ctx, s, model.TeamEvent{Agent: name, WakeError: wakeErr, Quiet: true})
 	}
 }
 

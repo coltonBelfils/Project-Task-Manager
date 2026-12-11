@@ -423,6 +423,17 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 	err := s.withTx(ctx, func(tx *Tx) error {
 		a, err := agentByNameTx(ctx, tx, ev.Agent)
 		var app *model.AppError
+		if key := strings.TrimSpace(ev.SessionKey); key != "" && errors.As(err, &app) && app.Code == model.ErrCodeNotFound {
+			// The session's first hook joined it under a stray name that a bind has since retired
+			// (PTM-414): the event belongs to the agent the session is bound to now.
+			if b, berr := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+				WHERE a.owner_id = ? AND a.session_key = ? AND a.left_at IS NULL`, tx.userID, key)); berr == nil {
+				a, err = b, nil
+				ev.ReadTo = 0 // the stray's read position says nothing about the bound agent's inbox
+			} else if !errors.Is(berr, sql.ErrNoRows) {
+				return berr
+			}
+		}
 		if errors.As(err, &app) && app.Code == model.ErrCodeNotFound && ev.State == model.AgentBusy && !ev.Quiet {
 			// An agent that finished its work is working again: bring it back if its name is free.
 			if b, rerr := reviveAgentTx(ctx, tx, model.AgentBusy, `LOWER(a.name) = LOWER(?)`, strings.TrimSpace(ev.Agent)); rerr != nil {

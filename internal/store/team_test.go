@@ -712,6 +712,40 @@ func TestBindAgentSession(t *testing.T) {
 	}
 }
 
+// PTM-414: a hook event sent under a stray name in the moment after a bind retired it reaches
+// the agent the session is now bound to, instead of a 404.
+func TestReportAgentAfterBindFallsBackToSession(t *testing.T) {
+	s, ctx := setupProject(t)
+	stray, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:th9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "fern"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BindAgentSession(ctx, model.BindSessionRequest{Agent: "fern", SessionKey: "t3:th9"}); err != nil {
+		t.Fatal(err)
+	}
+	ev := model.TeamEvent{Agent: stray.Name, State: model.AgentRateLimited, StatusNote: "rate_limit",
+		ResumeAt: "2026-12-11T07:00:00Z", Quiet: true}
+	// Without the session key the stray is simply gone.
+	if _, err := s.ReportAgent(ctx, ev); appCode(err) != model.ErrCodeNotFound {
+		t.Fatalf("no session key: %v", err)
+	}
+	ev.SessionKey = "t3:th9"
+	a, err := s.ReportAgent(ctx, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Name != "fern" || a.State != model.AgentRateLimited || a.StatusNote != "rate_limit" || a.ResumeAt == "" {
+		t.Fatalf("event reached %+v", a)
+	}
+	// A session with no live agent still gets not-found.
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "ghost", SessionKey: "t3:none", Quiet: true}); appCode(err) != model.ErrCodeNotFound {
+		t.Fatalf("unknown session: %v", err)
+	}
+}
+
 func agentByNameTxForTest(ctx context.Context, s *Store, name string) (model.Agent, error) {
 	var a model.Agent
 	err := s.withReadTx(ctx, func(tx *Tx) error {

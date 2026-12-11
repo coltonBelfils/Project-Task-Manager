@@ -592,6 +592,40 @@ func TestRateLimitHookPausesWakeAndRecovers(t *testing.T) {
 	})
 }
 
+// TestEventRightAfterBindReachesBoundAgent: PTM-414. A launched thread's first hook joins a
+// stray agent; the bind then retires it. A StopFailure the session sends under the stray name
+// before ptm-link has seen the bind still rate-limits the bound agent instead of a lost 404.
+func TestEventRightAfterBindReachesBoundAgent(t *testing.T) {
+	w := newWorld(t)
+	w.claude("one", "SessionStart", "")
+	stray := w.name("one")
+	ctx := context.Background()
+	if _, err := w.st.JoinTeam(ctx, model.JoinRequest{Project: "TM", Name: "fern"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.st.BindAgentSession(ctx, model.BindSessionRequest{Agent: "fern", SessionKey: "t3:one"}); err != nil {
+		t.Fatal(err)
+	}
+	w.d.mu.Lock()
+	still := w.d.sessions["t3:one"].name
+	w.d.mu.Unlock()
+	if still != stray {
+		t.Skipf("ptm-link saw the bind before the hook (%s); nothing to test", still)
+	}
+	w.claude("one", "StopFailure", `,"error":"rate_limit","error_details":"resets in 20 minutes"`)
+	// It must land on its own, not through the re-report after ptm-link's next agents update
+	// (every teamAgents) renames the session.
+	for end := time.Now().Add(1200 * time.Millisecond); ; time.Sleep(20 * time.Millisecond) {
+		ag, err := w.st.GetAgent(ctx, "fern")
+		if err == nil && ag.State == model.AgentRateLimited && strings.Contains(ag.StatusNote, "rate_limit") {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the StopFailure sent as %s did not reach fern: %+v %v", stray, ag, err)
+		}
+	}
+}
+
 // TestBroadcastsWaitForSomethingAddressed: feedback #19. A plain broadcast is not injected on
 // its own after a step; it comes along, in order, with the next direct message.
 func TestBroadcastsWaitForSomethingAddressed(t *testing.T) {

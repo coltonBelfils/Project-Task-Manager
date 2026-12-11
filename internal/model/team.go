@@ -207,6 +207,9 @@ type TeamEvent struct {
 	Telemetry       *TelemetryDelta `json:"telemetry,omitempty"`
 	Usage           []UsageDelta    `json:"usage,omitempty"`
 	Quiet           bool            `json:"quiet,omitempty"` // not activity by the agent itself
+	// SessionKey is the reporting session's key. When Agent has left the team (a stray name a
+	// bind retired), the event goes to the live agent that session is now bound to.
+	SessionKey string `json:"session_key,omitempty"`
 }
 
 // WakeRequest asks whether a message from FromRole (agent, user or ptm) may wake an agent.

@@ -67,7 +67,8 @@ func ValidEffort(e string) bool {
 }
 
 // PerModelQuotaProviders meter each model separately (cooldown_scope per_model): a 429 on one
-// Groq model leaves the provider's other models usable. Every other provider shares one limit
+// Groq model leaves the provider's other models usable. Groq's limits are organization-wide
+// (shared by every key and user of the org) but still independent per model, so per_model holds. Every other provider shares one limit
 // across its models (per_org). Seeded quota envelopes say the same in cooldown_scope.
 var PerModelQuotaProviders = map[string]bool{"groq": true, "ovh": true, "zai": true}
 

@@ -810,3 +810,18 @@ func TestDispatchExplorationSettingsAndRuns(t *testing.T) {
 		t.Fatalf("run = %+v, %v", got, err)
 	}
 }
+
+// PTM-431: the seeded Groq free profile carries Groq's 2026-12-14 limits.
+func TestSeededGroqQuota(t *testing.T) {
+	for _, p := range DefaultFreeProfiles {
+		if p.Provider != "groq" {
+			continue
+		}
+		q, ok := model.QuotaOf(p.Capabilities)
+		if !ok || q.RPM != 10 || q.RPD != 100 || q.TPM != 8000 || q.TPD != 200000 || q.CooldownScope != model.CooldownPerModel {
+			t.Fatalf("groq %s quota = %+v (ok %v)", p.ModelSlug, q, ok)
+		}
+		return
+	}
+	t.Fatal("no seeded groq profile")
+}

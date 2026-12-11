@@ -295,7 +295,9 @@ func freeLadder() []model.ModelProfile {
 	zai := model.QuotaEnvelope{Reset: utc, CooldownScope: per}
 	slots := []slot{
 		// Band 1: small models, about Haiku at low effort.
-		{1, "groq", "openai/gpt-oss-20b", model.QuotaEnvelope{RPM: 30, RPD: 1000, TPM: 8000, TPD: 200000, Reset: utc, CooldownScope: per}, false},
+		// Groq: 10 RPM and 100 RPD per model from 2026-12-14 (was 30/1000; PTM-431), token caps
+		// unchanged. Limits are per organization and independent per model, hence per_model.
+		{1, "groq", "openai/gpt-oss-20b", model.QuotaEnvelope{RPM: 10, RPD: 100, TPM: 8000, TPD: 200000, Reset: utc, CooldownScope: per}, false},
 		{1, "nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", nvidia, false},
 		{1, "zai", "glm-4.5-flash", zai, false},
 		// OpenRouter's free router picks a varying :free model. rpd is 50, or 1000 once the

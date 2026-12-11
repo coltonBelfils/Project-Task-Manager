@@ -24,7 +24,7 @@ var Presets = map[string]Preset{
 	"gemini": {Provider: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", KeyEnv: "GEMINI_API_KEY",
 		TrainsOnData: true, Note: "Google AI Studio free tier may use data for training"},
 	"groq": {Provider: "groq", BaseURL: "https://api.groq.com/openai/v1", KeyEnv: "GROQ_API_KEY",
-		Note: "8K TPM cap per model on the free tier"},
+		Note: "free tier per model: 10 RPM, 100 RPD, 8K TPM (from 2026-12-14)"},
 	"openrouter": {Provider: "openrouter", BaseURL: "https://openrouter.ai/api/v1", KeyEnv: "OPENROUTER_API_KEY",
 		TrainsOnData: true, Note: ":free models route to hosts that may train; set account privacy / ZDR to narrow them"},
 	"nvidia": {Provider: "nvidia", BaseURL: "https://integrate.api.nvidia.com/v1", KeyEnv: "NVIDIA_API_KEY",

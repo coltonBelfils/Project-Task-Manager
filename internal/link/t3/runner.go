@@ -32,6 +32,11 @@ type Runner struct {
 	LaunchTimeout time.Duration
 	// CallTimeout bounds show and send. Default 30s.
 	CallTimeout time.Duration
+	// SettingsPath is T3's settings.json, read for the provider instances it can launch;
+	// "" derives it from BaseDir, $T3CODE_HOME or ~/.t3.
+	SettingsPath string
+	// LookPath finds a provider driver's CLI (claude, agy, codex); nil uses exec.LookPath.
+	LookPath func(string) (string, error)
 }
 
 var _ runner.Runner = (*Runner)(nil)
@@ -85,7 +90,8 @@ func (r *Runner) callTimeout() time.Duration {
 	return 30 * time.Second
 }
 
-// Capabilities probes `t3 status --json`. It never launches anything.
+// Capabilities probes `t3 status --json` and lists the providers T3 can launch here
+// (providers). It never launches anything.
 func (r *Runner) Capabilities(ctx context.Context) runner.Capabilities {
 	c := runner.Capabilities{
 		Adapter:          runner.AdapterT3,
@@ -107,6 +113,9 @@ func (r *Runner) Capabilities(ctx context.Context) runner.Capabilities {
 	}
 	if json.Unmarshal(out, &st) == nil {
 		c.Available, c.Version = st.Service.Installed, st.Service.InstalledVersion
+	}
+	if c.Available {
+		c.Providers = r.providers()
 	}
 	return c
 }

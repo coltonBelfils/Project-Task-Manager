@@ -202,7 +202,12 @@ func run(args []string) error {
 			d.UsageState = filepath.Join(home, ".config", "ptm", "link-usage.json")
 		}
 		if bin := find("t3"); bin != "" {
-			d.Runners = map[string]runner.Runner{runner.AdapterT3: &t3.Runner{Bin: bin, BaseDir: os.Getenv("T3CODE_HOME")}}
+			d.Runners = map[string]runner.Runner{runner.AdapterT3: &t3.Runner{Bin: bin, BaseDir: os.Getenv("T3CODE_HOME"), LookPath: func(name string) (string, error) {
+				if p := find(name); p != "" {
+					return p, nil
+				}
+				return "", exec.ErrNotFound
+			}}}
 		}
 		if off, why := link.NoDispatch(); off {
 			d.NoDispatch = true

@@ -46,7 +46,8 @@ func calls(t *testing.T, dir string) string {
 
 func newRunner(t *testing.T) (*Runner, string) {
 	bin, dir := fakeT3(t)
-	return &Runner{Bin: bin, Cancels: runner.NewCancelRegistry(filepath.Join(t.TempDir(), "cancelled.json"))}, dir
+	return &Runner{Bin: bin, Cancels: runner.NewCancelRegistry(filepath.Join(t.TempDir(), "cancelled.json")),
+		SettingsPath: filepath.Join(dir, "settings.json"), LookPath: func(string) (string, error) { return "/bin/x", nil }}, dir
 }
 
 const showRunning = `{"thread":{"threadId":"th-1","link":"https://t3.example/t/th-1","status":"running","activeRunId":"run-9",
@@ -294,5 +295,56 @@ func TestProviderAndEffortMapping(t *testing.T) {
 	start := strings.SplitN(calls(t, dir), "\n", 2)[0]
 	if !strings.Contains(start, "[--provider] [antigravity] [--model] [gemini-4-hydrogen] [--option] [thought_level=xhigh]") {
 		t.Fatalf("start argv: %s", start)
+	}
+}
+
+func TestCapabilitiesListsT3Providers(t *testing.T) {
+	r, dir := newRunner(t)
+	put(t, dir, "status.json", `{"service":{"supported":true,"installed":true,"installedVersion":"0.1.15"}}`)
+	put(t, dir, "settings.json", `{"providerInstances":{
+		"claudeAgent":{"driver":"claudeAgent"},
+		"codex":{"driver":"codex"},
+		"antigravity":{"driver":"antigravity","enabled":true},
+		"claudeWork":{"driver":"claudeAgent","enabled":false},
+		"custom":{"driver":"somethingNew"}}}`)
+	installed := map[string]bool{"claude": true, "agy": true} // codex is configured but not installed
+	r.LookPath = func(name string) (string, error) {
+		if installed[name] {
+			return "/usr/bin/" + name, nil
+		}
+		return "", errors.New("not found")
+	}
+	got := func() string {
+		var names []string
+		for _, p := range r.Capabilities(context.Background()).Providers {
+			if len(p.Models) != 0 {
+				t.Fatalf("T3 offers any model of a provider: %+v", p)
+			}
+			names = append(names, p.Provider)
+		}
+		return strings.Join(names, ",")
+	}
+	if g := got(); g != "antigravity,claude,custom" {
+		t.Fatalf("providers = %s", g)
+	}
+
+	// Without settings.json: T3's built-in instances whose CLI is installed.
+	put(t, dir, "settings.json", "not json")
+	if g := got(); g != "antigravity,claude" {
+		t.Fatalf("fallback providers = %s", g)
+	}
+
+	// T3 itself unavailable: nothing to offer.
+	put(t, dir, "status.err", "no service")
+	if g := got(); g != "" {
+		t.Fatalf("unavailable t3 offers %s", g)
+	}
+}
+
+func TestLogicalProviderInvertsInstanceID(t *testing.T) {
+	for _, p := range []string{"claude", "antigravity", "codex", "mine"} {
+		if got := LogicalProvider(InstanceID(p)); got != p {
+			t.Fatalf("%s -> %s -> %s", p, InstanceID(p), got)
+		}
 	}
 }

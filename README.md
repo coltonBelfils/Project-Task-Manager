@@ -150,7 +150,7 @@ An edit is blocked when another agent has claimed the file, or has edited it in 
 
 `ptm-link verify KEY` checks a task's work in the current checkout (`--dir` for another) and spends no LLM tokens:
 
-- It runs the task's `verify_cmds` in order with `sh -c`, each in its own process group with a time limit (`--cmd-timeout`, default 10m; `--timeout` for the whole run, default 30m), and stops at the first failure unless `--keep-going`.
+- It runs the task's `verify_cmds` in order with `sh -c`, each in its own process group with a time limit and an allowlisted environment (`PATH`, locale, `TMPDIR`, compiler and Go/Rust toolchain settings; `HOME` is a fresh temporary directory, Go and Rust caches stay pointed at the real ones; nothing named like a key, token or secret, and no `PTM_*`) (`--cmd-timeout`, default 10m; `--timeout` for the whole run, default 30m), and stops at the first failure unless `--keep-going`.
 - It lists the files the checkout changed (commits since the branch left its parent branch, from the ptm-link worktree record or the default branch, or `--base REF`, plus staged, unstaged and untracked files) and compares them with the task's `file_refs` (paths, directories, globs; `:symbol` and `#anchor` suffixes are ignored). Under `file_scope_policy` `warn` (or unset) files outside them are listed; under `strict` they fail the run; `off` skips the check.
 - It prints a compact report: one line per passing command, a redacted output excerpt (at most 4 KiB) for a failing one, and the out-of-scope files. `--json` prints it as JSON.
 - It records the run as one verify attempt (`verify_attempts`, `verify_passed`) in the task's telemetry (`--no-report` skips this) and exits with status 1 when a check fails.

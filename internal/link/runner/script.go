@@ -41,6 +41,11 @@ type ScriptSpec struct {
 	// ScrubEnv drops inherited variables whose names look like credentials (*KEY, *TOKEN,
 	// *SECRET, *PASSWORD) before Env is added, for commands chosen by a model.
 	ScrubEnv bool
+	// CleanEnv starts from an allowlisted environment instead of the current one (see
+	// CleanEnv in env.go): HOME is a fresh temporary directory removed after the run, and
+	// build caches stay pointed at the real ones. Env is still added on top. Use it for
+	// code a model wrote, such as a task's verify_cmds.
+	CleanEnv bool
 	// Timeout of 0 means no limit beyond ctx.
 	Timeout      time.Duration
 	TailBytes    int // default DefaultTailBytes
@@ -94,7 +99,16 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 	}
 	cmd.Dir = s.Dir
 	cmd.Env = os.Environ()
-	if s.ScrubEnv {
+	if s.CleanEnv {
+		home, err := os.MkdirTemp("", "ptm-verify-home-")
+		if err != nil {
+			res.Err = TailExcerpt("temporary HOME: "+err.Error(), 240)
+			res.Excerpt = res.Err
+			return finish()
+		}
+		defer os.RemoveAll(home)
+		cmd.Env = CleanEnv(cmd.Env, home)
+	} else if s.ScrubEnv {
 		cmd.Env = scrubEnv(cmd.Env)
 	}
 	for k, v := range s.Env {

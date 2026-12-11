@@ -3,6 +3,9 @@ package verify
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -202,5 +205,33 @@ func TestShellExecWithRealCommands(t *testing.T) {
 	r = Run(context.Background(), Spec{Dir: dir, Timeout: 200 * time.Millisecond, Commands: []string{"sleep 5"}}, ShellExec, nil)
 	if r.Commands[0].Status != StatusTimedOut {
 		t.Fatalf("deadline: %+v", r.Commands[0])
+	}
+}
+
+// ShellExec runs model-written code: the daemon's secrets must not reach it, while a Go
+// module's tests still build and pass with the real toolchain and caches.
+func TestShellExecScrubsSecretsButGoTestWorks(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not on PATH")
+	}
+	t.Setenv("PTM_TOKEN", "ptm-secret-token-value")
+	t.Setenv("MISTRAL_API_KEY", "mistral-secret-key-value")
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":         "module sample\n\ngo 1.21\n",
+		"sample.go":      "package sample\n\nfunc Add(a, b int) int { return a + b }\n",
+		"sample_test.go": "package sample\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o := ShellExec(context.Background(), dir, `env | grep -E 'ptm-secret|mistral-secret|^PTM_|_API_KEY=' && exit 1; go test ./... && go env GOCACHE`, nil, 5*time.Minute)
+	if o.ExitCode != 0 {
+		t.Fatalf("scrubbed go test failed: %+v", o)
+	}
+	if real, _ := os.UserCacheDir(); os.Getenv("GOCACHE") == "" && real != "" && !strings.Contains(o.Excerpt, real) {
+		t.Errorf("GOCACHE not pinned to the real cache %s: %q", real, o.Excerpt)
 	}
 }

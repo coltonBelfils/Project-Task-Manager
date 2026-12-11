@@ -135,6 +135,7 @@ const (
 	TriggerMerge  = "merge_failed"
 	TriggerLost   = "run_lost"
 	TriggerScript = "script_failed"
+	TriggerReview = "review_rejected"
 )
 
 // Failure is why a run could not finish.
@@ -147,6 +148,10 @@ type Failure struct {
 // Error codes recorded on runs.
 const (
 	ErrCodeMergeQueued = "MERGE_QUEUED"
+	// ErrCodeAwaitingReview marks a verifying run that passed its checks but whose task has no
+	// verify_cmds: nothing tested the change, so it waits for the user to review the diff
+	// (ApprovalTaskKey) before it merges (PTM-420).
+	ErrCodeAwaitingReview = "AWAITING_REVIEW"
 )
 
 func (o *Orchestrator) now() time.Time {
@@ -729,7 +734,98 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 	if !v.passed() {
 		return o.verifyFailed(ctx, run, v.text(), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
 	}
+	if needsReview(t) {
+		return o.awaitReview(ctx, run, t)
+	}
 	return o.merge(ctx, run, t)
+}
+
+// needsReview reports whether a worker's change must be reviewed before it merges: its task has
+// no verify_cmds, so verification checked only the file scope and nothing ran the change.
+func needsReview(t model.Task) bool {
+	for _, c := range t.VerifyCmds {
+		if strings.TrimSpace(c) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// reviewTitle is the title of the decision awaitReview raises for a run.
+func reviewTitle(run model.DispatchRun) string {
+	return fmt.Sprintf("Review run %d's change to %s before it merges?", run.ID, run.TaskKey)
+}
+
+// awaitReview parks a checked-in, scope-verified run whose task has no verify_cmds behind a
+// for:user review of its diff. The run stays verifying with ErrCodeAwaitingReview; Tick merges
+// it once the user resolves the review and stops it if they cancel the review.
+func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Dispatch run %d (%s/%s %s, band %d on %s) finished %s (%s), and it passed the file-scope check. "+
+		"The task has no verify_cmds, so nothing tested the change: ptm will not merge it until you review the diff.\n\n",
+		run.ID, orDefault(run.Provider, "-"), orDefault(run.Model, "-"), orDefault(run.Effort, "default"), run.Band, run.Machine, t.Key, t.Title)
+	fmt.Fprintf(&b, "The change is committed on branch %s", run.TaskBranch)
+	if run.WorktreePath != "" {
+		fmt.Fprintf(&b, " (worktree %s on %s)", run.WorktreePath, run.Machine)
+	}
+	fmt.Fprintf(&b, ". Review it with: git diff %s...%s", run.ParentBranch, run.TaskBranch)
+	if run.ThreadURL != "" {
+		fmt.Fprintf(&b, "\nWorker thread: %s", run.ThreadURL)
+	}
+	if s := strings.TrimSpace(run.Summary); s != "" {
+		if len(s) > 2000 {
+			s = s[:2000] + "\n…[truncated]"
+		}
+		b.WriteString("\n\nThe worker's report:\n" + s)
+	}
+	if ac := strings.TrimSpace(t.AcceptanceCriteria); ac != "" {
+		b.WriteString("\n\nAcceptance criteria:\n" + ac)
+	}
+	b.WriteString("\n\nResolve this to merge the change into " + run.ParentBranch + " and complete " + t.Key +
+		"; cancel it to stop the run, keep the branch, and decide what happens next.")
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   reviewTitle(run),
+		Context: b.String(),
+		Options: []string{"Approve: resolve this decision to merge", "Reject: cancel this decision"},
+		Blocks:  []string{t.Key},
+	})
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not ask for a review: " + err.Error()})
+	}
+	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeAwaitingReview), ApprovalTaskKey: &key,
+		StatusNote: ptr("checks passed; no verify_cmds, so waiting for the user's review of the diff (" + key + ")")})
+}
+
+// checkReview merges a run awaiting review once the user resolved the review, and stops it if
+// they cancelled it: the task goes back to todo and the user decides what happens next.
+func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) error {
+	if run.ApprovalTaskKey == "" {
+		return nil
+	}
+	rv, err := o.Store.Task(ctx, run.ProjectKey, run.ApprovalTaskKey)
+	if err != nil {
+		return err
+	}
+	switch rv.Status {
+	case model.StatusDone:
+		if rv.OwnerRole != model.OwnerUser {
+			return nil
+		}
+		t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+		if err != nil {
+			return err
+		}
+		_, err = o.merge(ctx, run, t)
+		return err
+	case model.StatusCancelled:
+		reason := "the user rejected the change in review (" + rv.Key + " cancelled)"
+		if r := strings.TrimSpace(rv.Resolution); r != "" {
+			reason += ": " + r
+		}
+		_, err := o.giveUp(ctx, run, Failure{Trigger: TriggerReview, Reason: reason}, "")
+		return err
+	}
+	return nil
 }
 
 // checkpoint commits the worktree's changes; nothing to commit is fine.

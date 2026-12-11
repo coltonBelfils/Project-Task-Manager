@@ -290,6 +290,8 @@ export async function renderDispatchView(container, state, cb) {
   const live = runs.filter((r) => !TERMINAL.has(r.state));
   const finished = runs.filter((r) => TERMINAL.has(r.state));
   const needsYou = live.filter((r) => r.state === 'awaiting_approval');
+  // PTM-420: a run on a task without verify_cmds waits for the user's review before it merges.
+  const inReview = live.filter((r) => r.error_code === 'AWAITING_REVIEW');
 
   container.replaceChildren(
     ds.dispatch_paused ? el('div', { class: 'card' }, [el('strong', { text: 'Dispatch is paused for this project: nothing new launches.' })]) : null,
@@ -297,6 +299,11 @@ export async function renderDispatchView(container, state, cb) {
       el('strong', { text: `${needsYou.length} run(s) wait for your approval. ` }),
       'Resolve the approval decision to launch, or cancel it to drop the run: ',
       ...needsYou.map((r) => button(r.approval_task_key || r.task_key, () => cb.selectTask(r.approval_task_key || r.task_key), 'chip')),
+    ]) : null,
+    inReview.length ? el('div', { class: 'card' }, [
+      el('strong', { text: `${inReview.length} run(s) wait for your review before they merge. ` }),
+      'Their tasks have no verify_cmds, so nothing tested the change. Read the diff, then resolve the review decision to merge, or cancel it to stop the run: ',
+      ...inReview.map((r) => button(r.approval_task_key || r.task_key, () => cb.selectTask(r.approval_task_key || r.task_key), 'chip')),
     ]) : null,
     dispatchForm(project, models.profiles, act, cb),
     requestsList(reqs, cb),

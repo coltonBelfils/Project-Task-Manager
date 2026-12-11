@@ -466,3 +466,110 @@ func TestWorkerStopNamesOnlyTheAdaptersTools(t *testing.T) {
 		}
 	}
 }
+
+// unverifiedTask is a task with no verify_cmds: nothing can test a worker's change to it.
+func (e *env) unverifiedTask(title string) model.Task {
+	e.t.Helper()
+	tk, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, Difficulty: model.DifficultyEasy,
+		AcceptanceCriteria: "the wording reads well", FileRefs: []string{"README.md"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tk
+}
+
+// PTM-420: a run on a task with no verify_cmds never merges by itself; it waits for the
+// user's review of its diff, and the review's approval merges it.
+func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	r := e.dispatch(tk.Key)
+	if r.State != model.RunRunning {
+		t.Fatalf("launched run: %+v", r)
+	}
+	r = e.finished(r, dispatch.Report{Summary: "Reworded the intro."})
+	if r.State != model.RunVerifying || r.ErrorCode != dispatch.ErrCodeAwaitingReview || r.ApprovalTaskKey == "" {
+		t.Fatalf("run after finish: %+v", r)
+	}
+	for _, k := range e.link.kinds() {
+		if k == model.LinkCmdGitMerge {
+			t.Fatal("merged before the review")
+		}
+	}
+	rv := e.taskState(r.ApprovalTaskKey)
+	if rv.OwnerRole != model.OwnerUser || !strings.Contains(rv.Description, "git diff main..."+r.TaskBranch) ||
+		!strings.Contains(rv.Description, "Reworded the intro.") {
+		t.Fatalf("review decision: %+v", rv)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusInProgress {
+		t.Fatalf("task while in review: %s", got.Status)
+	}
+	// Nothing happens until the user reviews it; a duplicate report changes nothing.
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r = e.finished(r, dispatch.Report{Summary: "again"}); r.State != model.RunVerifying {
+		t.Fatalf("after tick and duplicate report: %+v", r)
+	}
+	if _, err := e.st.CompleteTask(e.ctx, "DSP", r.ApprovalTaskKey, "looks good", true, false, false, model.OwnerUser, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ = e.st.GetDispatchRun(e.ctx, r.ID); r.State != model.RunSucceeded {
+		t.Fatalf("after approval: %+v", r)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusDone || !strings.Contains(got.Resolution, "merged f00d into main") {
+		t.Fatalf("task after review: %s %q", got.Status, got.Resolution)
+	}
+}
+
+// PTM-420: rejecting the review stops the run without merging and hands the task to the user.
+func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."})
+	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "too terse", false, model.OwnerUser, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.Tick(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ = e.st.GetDispatchRun(e.ctx, r.ID); r.State != model.RunFailed || r.ErrorCode != "REVIEW_REJECTED" {
+		t.Fatalf("after rejection: %+v", r)
+	}
+	for _, k := range e.link.kinds() {
+		if k == model.LinkCmdGitMerge {
+			t.Fatal("a rejected change merged")
+		}
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusTodo || got.ClaimedBy != "" {
+		t.Fatalf("task after rejection: %s %s", got.Status, got.ClaimedBy)
+	}
+	var asked bool
+	for _, u := range e.userTasks() {
+		if strings.HasPrefix(u.Title, "Dispatch of "+tk.Key+" failed") && strings.Contains(u.Description, "too terse") {
+			asked = true
+		}
+	}
+	if !asked {
+		t.Fatalf("no follow-up decision: %+v", e.userTasks())
+	}
+}
+
+// PTM-420: cancelling a run in review withdraws the review decision.
+func TestCancellingARunInReviewWithdrawsTheReview(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."})
+	if _, err := e.o.Cancel(e.ctx, r.ID, "not now"); err != nil {
+		t.Fatal(err)
+	}
+	if rv := e.taskState(r.ApprovalTaskKey); rv.Status != model.StatusCancelled {
+		t.Fatalf("review after cancel: %s", rv.Status)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusTodo {
+		t.Fatalf("task after cancel: %s", got.Status)
+	}
+}

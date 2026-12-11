@@ -236,7 +236,8 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 }
 
 // Tick advances runs that wait on the user or on time: approved runs launch, rejected ones are
-// cancelled, and merges waiting for their turn retry.
+// cancelled, reviewed changes merge (or stop if the review was rejected), and merges waiting
+// for their turn retry.
 func (o *Orchestrator) Tick(ctx context.Context) error {
 	runs, err := o.Store.Runs(ctx, "", "", true)
 	if err != nil {
@@ -257,6 +258,8 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 				_, err = o.failover(ctx, r, t)
 			}
+		case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
+			err = o.checkReview(ctx, r)
 		case r.State == model.RunMerging && r.ErrorCode == ErrCodeMergeQueued:
 			var t model.Task
 			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {

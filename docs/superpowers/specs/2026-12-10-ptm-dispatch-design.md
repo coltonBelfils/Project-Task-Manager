@@ -419,7 +419,10 @@ Each profile also has an expense tier, independent of its band. **Only tier E5 n
     ├──(fail, retries left)───────────────────────┘
     ├──(fail, retries exhausted)──► escalating ──(moves spent)─► failed (ptm_ask user)
     │
-    ▼ (verify pass)
+    ├──(pass, task has no verify_cmds)──► awaiting review (verifying + AWAITING_REVIEW, for:user decision)
+    │                                        ├──(user cancels the review)──► failed (ptm_ask user)
+    │                                        ▼ (user resolves the review)
+    ▼ (verify pass, verify_cmds ran) ◄───────┘
  merging (PTM-273: turn -> fetch -> merge parent_branch -> verify -> ff -> non-force push -> cleanup)
     ├──(real git conflict)────────► resolving_conflict ──► running (or escalate if band ≤ 2)
     ├──(verify on merged fails)───► running (retry / escalate)
@@ -445,6 +448,7 @@ Also reachable from any active state:
    - creates a scoped checkpoint commit via `PTM-271` (rejecting secrets/untracked junk),
    - runs `PTM-250` `verify_cmds` and `file_scope_policy` diff checks in the worktree (`0` LLM tokens),
    - if verification fails and `verify_attempts < max_verify_retries` (default `2`), builds a compact `<= 4 KiB` failure excerpt and delivers it back via `Runner.Deliver` to fix in place,
+   - if verification passes but the task has no `verify_cmds` (so only the file scope was checked), it does not merge: the run waits for the user's review of the diff (`PTM-420`, below),
    - if verification passes, triggers `PTM-273` (`merge_start` -> fetch `parent_branch` -> merge `parent_branch` into `task_branch` -> re-run verification on merged result -> fast-forward `parent_branch` -> non-force `git push` -> `merge_done` -> worktree/branch teardown).
 3. If `PTM-273` hits a real merge conflict, it builds the compact conflict packet (conflicting hunks + `ptm` resolutions of commits landed since branch base) and delivers it to the running worker (or escalates if the worker was on band 1–2).
 4. Only after `merge_done` succeeds does the Pi record `PTM-251` telemetry and transition the task to `done` (clearing the claim and triggering `possibly_stale` checks).
@@ -503,6 +507,7 @@ The orchestrator is `internal/dispatch` (`orchestrator.go`, `escalation.go`, `re
 - **Consult.** A consult is read-only and does not claim the task. Its report ends with a JSON object: `{"diagnosis", "plan", "band", "lateral", "model_specific"}`. A consult that fails or escalates leads straight to the move, without advice.
 - **Max failovers.** Reaching `max_failovers` fails the run behind a `for:user` ask instead of pausing it. Pausing (`paused_rate_limit`) is only for "every candidate is cooling", and `Tick` resumes it.
 - **Orphans.** An orphaned run is never moved to another machine; `Reconnected` brings it back. A lost thread is relaunched in place once, then the user is asked.
+- **Review before an unverified merge (`PTM-420`).** No run merges with nothing checked. When a worker's run passes verification on a task without `verify_cmds`, only its file scope was checked, so `WorkerFinished` does not merge. The run stays `verifying` with error code `AWAITING_REVIEW` and `approval_task` set to a `for:user` decision ("Review run N's change to KEY before it merges?"). The decision blocks the task and carries the model, the branch and worktree, the `git diff <parent>...<branch>` to read, the worker's report and the acceptance criteria. `Tick` merges the run once the user resolves the decision, through the usual merge path (turn, re-verify, push, cleanup, `ptm_done`). If the user cancels it, the run fails with `review_rejected`; the branch is kept, the task goes back to `todo`, and the usual "how should it continue?" decision is raised with the user's reason. Cancelling the run withdraws the review. No migration is needed: the state is `verifying` plus the error code, as `MERGE_QUEUED` marks a queued merge. Tasks whose `verify_cmds` pass merge as before. A reviewer model (a consult at a higher band, within the expense ladder) instead of the user is a follow-up.
 
 #### Driven by the server (`PTM-370`, 2026-12-10)
 

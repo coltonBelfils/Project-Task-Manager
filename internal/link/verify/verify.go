@@ -54,7 +54,16 @@ type Outcome struct {
 	DurationMs int64
 	Excerpt    string // a one-line summary on success, a redacted output tail on failure
 	Err        string // the command could not run
+	// Confinement is how the command was confined: ConfinementSandbox, ConfinementNone, or
+	// "" when the Exec does not say.
+	Confinement string
 }
+
+// Confinement values for Outcome and CmdResult.
+const (
+	ConfinementSandbox = "sandbox" // bubblewrap: no network, nothing writable outside the checkout
+	ConfinementNone    = "none"    // no working sandbox on this machine: the command ran unconfined
+)
 
 // Exec runs one shell command in dir.
 type Exec func(ctx context.Context, dir, command string, env map[string]string, timeout time.Duration) Outcome
@@ -72,6 +81,8 @@ type CmdResult struct {
 	DurationMs int64  `json:"duration_ms"`
 	Summary    string `json:"summary,omitempty"` // passing command: one line
 	Excerpt    string `json:"excerpt,omitempty"` // failing command: output tail
+	// Confinement: sandbox, none (ran unconfined), or empty when unknown.
+	Confinement string `json:"confinement,omitempty"`
 }
 
 // ScopeResult is the diff-scope check.
@@ -133,7 +144,7 @@ func Run(ctx context.Context, spec Spec, exec Exec, differ Differ) Result {
 		} else {
 			o = exec(ctx, spec.Dir, c, spec.Env, timeout)
 		}
-		cr := CmdResult{Cmd: c, ExitCode: o.ExitCode, DurationMs: o.DurationMs}
+		cr := CmdResult{Cmd: c, ExitCode: o.ExitCode, DurationMs: o.DurationMs, Confinement: o.Confinement}
 		switch {
 		case o.Cancelled:
 			cr.Status = StatusCancelled
@@ -262,6 +273,21 @@ func (r Result) Text() string {
 				}
 			}
 		}
+	}
+	sandboxFailed, unconfined := false, false
+	for _, c := range r.Commands {
+		switch {
+		case c.Confinement == ConfinementNone:
+			unconfined = true
+		case c.Confinement == ConfinementSandbox && c.Status != StatusPassed && c.Status != StatusSkipped:
+			sandboxFailed = true
+		}
+	}
+	if sandboxFailed {
+		b.WriteString("note: verify commands run sandboxed: no network (GOPROXY=off, so missing modules fail), only the checkout, HOME and /tmp writable\n")
+	}
+	if unconfined {
+		b.WriteString("warning: no working bubblewrap sandbox on this computer: verify commands ran unconfined (network and files outside the checkout reachable)\n")
 	}
 	s := r.Scope
 	switch s.Status {

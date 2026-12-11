@@ -96,6 +96,11 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	if len(inner) == 0 {
 		return nil, nil, errors.New("no command to run")
 	}
+	// Binds and --chdir need absolute paths; a relative dir is the caller's working directory's.
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, nil, err

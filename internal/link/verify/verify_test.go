@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ptm/internal/link/git"
+	"ptm/internal/link/runner"
 )
 
 func TestOutOfScope(t *testing.T) {
@@ -227,11 +228,132 @@ func TestShellExecScrubsSecretsButGoTestWorks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	unconfined(t) // this checks CleanEnv's real-cache pinning; the sandbox has its own cache
 	o := ShellExec(context.Background(), dir, `env | grep -E 'ptm-secret|mistral-secret|^PTM_|_API_KEY=' && exit 1; go test ./... && go env GOCACHE`, nil, 5*time.Minute)
 	if o.ExitCode != 0 {
 		t.Fatalf("scrubbed go test failed: %+v", o)
 	}
 	if real, _ := os.UserCacheDir(); os.Getenv("GOCACHE") == "" && real != "" && !strings.Contains(o.Excerpt, real) {
 		t.Errorf("GOCACHE not pinned to the real cache %s: %q", real, o.Excerpt)
+	}
+}
+
+// unconfined makes ShellExec behave as on a computer without a working sandbox.
+func unconfined(t *testing.T) {
+	t.Helper()
+	old := sandboxFor
+	sandboxFor = func() *runner.Sandbox { return nil }
+	t.Cleanup(func() { sandboxFor = old })
+}
+
+// sandboxed makes ShellExec use this machine's sandbox with a Go build cache in a temporary
+// directory, and returns that cache. It skips the test without a working bubblewrap.
+func sandboxed(t *testing.T) string {
+	t.Helper()
+	sb := runner.DetectSandbox()
+	if sb == nil {
+		t.Skip("no working bubblewrap sandbox on this machine")
+	}
+	c := *sb
+	c.GoCache = filepath.Join(t.TempDir(), "go-build")
+	old := sandboxFor
+	sandboxFor = func() *runner.Sandbox { return &c }
+	t.Cleanup(func() { sandboxFor = old })
+	return c.GoCache
+}
+
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Verify commands run code a model wrote: with bubblewrap they cannot read files outside the
+// checkout, reach the network or write the user's Go build cache, while go test still passes.
+func TestShellExecRunsInSandbox(t *testing.T) {
+	cache := sandboxed(t)
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not on PATH")
+	}
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("s3cret-outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(cmd string) Outcome {
+		t.Helper()
+		return ShellExec(context.Background(), dir, cmd, nil, 5*time.Minute)
+	}
+
+	if o := run("cat " + outside); o.ExitCode == 0 || strings.Contains(o.Excerpt, "s3cret") || o.Confinement != ConfinementSandbox {
+		t.Errorf("read outside the checkout: %+v", o)
+	}
+	if o := run("touch " + filepath.Join(filepath.Dir(outside), "planted")); o.ExitCode == 0 {
+		t.Errorf("write outside the checkout: %+v", o)
+	}
+	// Only the loopback interface exists: no route anywhere.
+	o := run(`awk -F: 'NR>2 {gsub(/ /, "", $1); if ($1 != "lo") {print "iface " $1; bad=1}} END {exit bad}' /proc/net/dev`)
+	if o.ExitCode != 0 {
+		t.Errorf("network interface visible: %+v", o)
+	}
+	if _, err := exec.LookPath("curl"); err == nil {
+		if o := run("curl -sS -m 5 http://1.1.1.1/ >/dev/null"); o.ExitCode == 0 {
+			t.Errorf("network reachable: %+v", o)
+		}
+	}
+
+	writeFiles(t, dir, map[string]string{
+		"go.mod":         "module sample\n\ngo 1.21\n",
+		"sample.go":      "package sample\n\nfunc Add(a, b int) int { return a + b }\n",
+		"sample_test.go": "package sample\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
+	})
+	o = run("go test ./... && go env GOCACHE")
+	if o.ExitCode != 0 || o.Confinement != ConfinementSandbox {
+		t.Fatalf("sandboxed go test failed: %+v", o)
+	}
+	if o.Excerpt != cache {
+		t.Errorf("GOCACHE = %q, want the sandbox's own %q", o.Excerpt, cache)
+	}
+	// A relative checkout path (as a verify.run payload may carry) works too.
+	t.Chdir(filepath.Dir(dir))
+	if o := ShellExec(context.Background(), filepath.Base(dir), "test -f go.mod && touch made", nil, time.Minute); o.ExitCode != 0 {
+		t.Errorf("relative dir: %+v", o)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "made")); err != nil {
+		t.Errorf("relative dir write: %v", err)
+	}
+
+	// A command that needs the network fails at once and says why, and the report explains.
+	need := t.TempDir()
+	writeFiles(t, need, map[string]string{
+		"go.mod":  "module needy\n\ngo 1.21\n\nrequire example.invalid/nope v1.0.0\n",
+		"main.go": "package needy\n\nimport _ \"example.invalid/nope\"\n",
+	})
+	r := Run(context.Background(), Spec{Dir: need, Commands: []string{"go mod download"}}, ShellExec, nil)
+	if r.Passed || r.Commands[0].Confinement != ConfinementSandbox || !strings.Contains(r.Commands[0].Excerpt, "GOPROXY=off") {
+		t.Fatalf("network-needing download: %+v", r.Commands)
+	}
+	if text := r.Text(); !strings.Contains(text, "note: verify commands run sandboxed: no network") || strings.Contains(text, "unconfined") {
+		t.Errorf("text:\n%s", text)
+	}
+}
+
+// Without a sandbox, verify commands still run, and the report flags it.
+func TestShellExecFlagsUnconfinedRun(t *testing.T) {
+	unconfined(t)
+	r := Run(context.Background(), Spec{Dir: t.TempDir(), Commands: []string{"echo fine"}}, ShellExec, nil)
+	if !r.Passed || r.Commands[0].Confinement != ConfinementNone {
+		t.Fatalf("unconfined run: %+v", r)
+	}
+	if text := r.Text(); !strings.Contains(text, "warning: no working bubblewrap sandbox on this computer: verify commands ran unconfined") {
+		t.Errorf("text:\n%s", text)
+	}
+	// Results from an Exec that says nothing about confinement get neither line.
+	r = Run(context.Background(), Spec{Commands: []string{"fail x"}}, fakeExec(new([]string)), nil)
+	if text := r.Text(); strings.Contains(text, "sandbox") {
+		t.Errorf("fake exec text:\n%s", text)
 	}
 }

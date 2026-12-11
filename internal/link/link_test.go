@@ -1258,10 +1258,16 @@ func TestRemoteLinkCommandGitLifecycle(t *testing.T) {
 		t.Fatalf("expected merged after git.resume, got %+v", rRes)
 	}
 
-	// 4. Duplicate command ID is idempotent (does not fail or re-execute).
+	// 4. Duplicate command ID is idempotent (does not fail or re-execute). The counters live
+	// in the checkout: verify commands may run sandboxed, with nothing else writable.
+	countDir, err := os.MkdirTemp(w.repo, "ptm-idem-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(countDir)
 	dupPayload, _ := json.Marshal(model.VerifyRunPayload{
 		Dir:      w.repo,
-		Commands: []string{"echo ok >> " + filepath.Join(t.TempDir(), "count.txt")},
+		Commands: []string{"echo ok >> " + filepath.Join(countDir, "count.txt")},
 		NoReport: true,
 	})
 	dupID := "cmd_idempotent_test_1"
@@ -1274,7 +1280,7 @@ func TestRemoteLinkCommandGitLifecycle(t *testing.T) {
 		t.Fatalf("first dup command: res=%+v err=%v", first, err)
 	}
 	// Simulate redelivery of the exact same command.ID directly through handleLine.
-	countFile := filepath.Join(t.TempDir(), "calls.txt")
+	countFile := filepath.Join(countDir, "calls.txt")
 	p2, _ := json.Marshal(model.VerifyRunPayload{
 		Dir:      w.repo,
 		Commands: []string{"echo hit >> " + countFile},

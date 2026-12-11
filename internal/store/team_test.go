@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -298,12 +299,38 @@ func TestMergeTurns(t *testing.T) {
 	if err := s.MergeDone(ctx, MergeDoneInput{Agent: "green", Commit: "abc"}); appCode(err) != model.ErrCodeConflict {
 		t.Fatalf("merge out of turn: %v", err)
 	}
-	if err := s.MergeDone(ctx, MergeDoneInput{Agent: "blue", Commit: "abc", Files: []string{"a.go"}}); err != nil {
+	// Red gives up its turn on release: nobody hears of a merge.
+	if err := s.MergeDone(ctx, MergeDoneInput{Agent: "red", Branch: "release"}); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := s.UnreadMessages(ctx, "green", 0, 10); len(msgs) != 0 {
+		t.Fatalf("a merge given up must send no notice: %+v", msgs)
+	}
+	task, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "RV", Title: "Land it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MergeDone(ctx, MergeDoneInput{Agent: "blue", Commit: "abc", Task: task.Key, Files: []string{"a.go"}}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, _ := s.UnreadMessages(ctx, "green", 0, 10)
-	if len(msgs) != 2 || !strings.Contains(msgs[0].Body, "a.go") || !msgs[1].Wakes() {
+	if len(msgs) != 2 || !msgs[1].Wakes() {
 		t.Fatalf("green should hear about the merge and its turn: %+v", msgs)
+	}
+	notice := msgs[0]
+	for _, want := range []string{"blue", task.Key, "into main", "abc", "a.go", "merge it into your branch"} {
+		if !strings.Contains(notice.Body, want) {
+			t.Fatalf("merge notice lacks %q: %q", want, notice.Body)
+		}
+	}
+	if notice.To != "" || notice.NeedsReply || notice.Wakes() {
+		t.Fatalf("the merge notice must be a broadcast that wakes nobody: %+v", notice)
+	}
+	if msgs, _ := s.UnreadMessages(ctx, "red", 0, 10); len(msgs) != 1 || msgs[0].ID != notice.ID {
+		t.Fatalf("red should get the notice too: %+v", msgs)
+	}
+	if msgs, _ := s.UnreadMessages(ctx, "blue", 0, 10); slices.ContainsFunc(msgs, func(m model.TeamMessage) bool { return m.ID == notice.ID }) {
+		t.Fatalf("the merging agent must not be sent its own notice: %+v", msgs)
 	}
 	// Green dies holding the turn: the next agent gets it and is warned.
 	if _, err := s.db.Exec(`UPDATE merge_turns SET started_at = ?`, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)); err != nil {

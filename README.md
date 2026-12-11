@@ -165,6 +165,7 @@ When `ptm-link` is connected, `ptm_team` exposes four compact actions (`git_bran
 - `git_commit`: runs secret-checked, scoped checkpoint commits (explicit `files` or session-edited files, defaulting the message to `<KEY>: <title>`).
 - `git_merge`: acquires the serialized `merge_start` turn, fetches and merges the parent branch, halts on conflict with a redacted conflict packet + landed task resolutions, runs `verify_cmds` and `file_scope_policy` checks on the merged result, non-force pushes with retry if the remote moved, fast-forwards the local parent branch, reports `merge_done`, and removes the worktree/branch.
 - `git_resume`: checks that conflict markers are resolved, commits the merge resolution, and completes the verify/push/cleanup pipeline (or aborts with `gave_up: true`).
+- Every merge that lands (`git_merge`/`git_resume` reaching `merged`, or a manual `merge_done` with a commit) is announced to every other agent on the team in one broadcast naming the agent, task, target branch, commit and files, so they can merge the moved branch into theirs. It has no `needs_reply`, wakes no one and holds up nothing; a merge given up announces nothing.
 
 ## CLI Quickstart & Web UI
 

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -281,7 +282,31 @@ func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// a2's give-ups above announced no merge.
+	if msgs, err := st.UnreadMessages(ctx, a1.Name, 0, 20); err != nil || slices.ContainsFunc(msgs, func(m model.TeamMessage) bool { return strings.Contains(m.Body, " merged") }) {
+		t.Fatalf("a merge given up must send no notice: %+v %v", msgs, err)
+	}
+	// This is the call ptm-link makes when git_merge / git_resume reaches "merged".
 	api(t, h, tokA, "POST", "/v1/team/merge-done", `{"agent":"`+a1.Name+`","branch":"release/v1","commit":"deadbeef","task":"`+tk1.Key+`","files":["a.go"]}`, 200, nil)
+	msgs, err := st.UnreadMessages(ctx, a2.Name, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(msgs, func(m model.TeamMessage) bool { return strings.Contains(m.Body, " merged") })
+	if i < 0 {
+		t.Fatalf("a2 should hear about a1's merge: %+v", msgs)
+	}
+	for _, want := range []string{a1.Name, tk1.Key, "into release/v1", "deadbeef", "a.go"} {
+		if !strings.Contains(msgs[i].Body, want) {
+			t.Fatalf("merge notice lacks %q: %q", want, msgs[i].Body)
+		}
+	}
+	if msgs[i].To != "" || msgs[i].NeedsReply || msgs[i].Wakes() {
+		t.Fatalf("the merge notice must be a broadcast that wakes nobody: %+v", msgs[i])
+	}
+	if own, _ := st.UnreadMessages(ctx, a1.Name, 0, 20); slices.ContainsFunc(own, func(m model.TeamMessage) bool { return m.ID == msgs[i].ID }) {
+		t.Fatalf("a1 must not be sent its own merge notice: %+v", own)
+	}
 	api(t, h, tokA, "POST", "/v1/team/merge-start", `{"agent":"`+a2.Name+`","branch":"release/v1"}`, 200, &r2)
 	if !r2.YourTurn {
 		t.Fatalf("expected a2 turn after a1 merge-done: %+v", r2)

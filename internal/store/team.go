@@ -1746,7 +1746,10 @@ func (s *Store) MergeDone(ctx context.Context, in MergeDoneInput) error {
 				}
 				in.Task, what = t.Key, " "+t.Key
 			}
-			body := fmt.Sprintf("%s merged%s into %s (%s).", a.Name, what, branch, in.Commit)
+			// A plain broadcast (no recipient, no needs_reply): every other agent on the team
+			// reads it with its next ptm reply, and it wakes nobody.
+			body := fmt.Sprintf("%s merged%s into %s (%s). If you work from %s, merge it into your branch before your own merge.",
+				a.Name, what, branch, in.Commit, branch)
 			if n := len(in.Files); n > 0 {
 				body += " Files: " + strings.Join(in.Files[:min(n, 20)], ", ")
 				if n > 20 {

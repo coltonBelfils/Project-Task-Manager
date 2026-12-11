@@ -281,6 +281,8 @@ Several agents can work in one project at once. ptm tells you who they are, stop
   2. Commit your work, then call `ptm_team {action: "merge_start", agent, branch}` (your parent branch, or `main`). One agent merges at a time; if it is not your turn, you get a message when it is.
   3. Follow the steps in the reply: read what landed, merge the target into your branch keeping both sides' intent in every conflict, run the full tests, check the diff for lost work, fast-forward the target and push (never force-push or reset a shared branch), then call `ptm_team {action: "merge_done", agent, branch, task, commit, files}`, `ptm_done`, and remove your worktree.
 
+**Merge notices.** When a merge lands (`merge_done` with a `commit`, or `git_merge`/`git_resume` reaching `merged`), ptm tells every other agent on the team with one broadcast naming the merging agent, task, target branch, commit and files. You send nothing yourself and wait for no answer: the notice has no `needs_reply` and wakes nobody, and a merge given up (`gave_up`) sends none. When you get one for the branch you work from, merge it into your branch before your own merge.
+
 You are responsible for not breaking or erasing anyone else's work in your merge. If it turns out that you did, fix it or revert your own merge. Merging is not deploying.
 
 ## Feedback

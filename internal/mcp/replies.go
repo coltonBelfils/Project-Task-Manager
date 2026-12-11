@@ -342,15 +342,18 @@ type compactBlockedTask struct {
 }
 
 type compactNext struct {
-	ProjectKey   string                `json:"project_key,omitempty"`
-	ReadyAgent   []model.CompactTask   `json:"ready_agent"`
-	BlockingUser []compactUserItem     `json:"blocking_user"`
-	OtherUser    []compactUserItem     `json:"other_user"`
-	NeedsUpdate  []compactStaleTask    `json:"needs_update"`
-	InProgress   []model.CompactTask   `json:"in_progress"`
-	DueForReview []compactBlockedTask  `json:"due_for_review"`
-	Summary      *model.ProjectSummary `json:"summary,omitempty"`
-	Notes        []model.Note          `json:"notes,omitempty"`
+	ProjectKey   string               `json:"project_key,omitempty"`
+	ReadyAgent   []model.CompactTask  `json:"ready_agent"`
+	BlockingUser []compactUserItem    `json:"blocking_user"`
+	OtherUser    []compactUserItem    `json:"other_user"`
+	NeedsUpdate  []compactStaleTask   `json:"needs_update"`
+	InProgress   []model.CompactTask  `json:"in_progress"`
+	DueForReview []compactBlockedTask `json:"due_for_review"`
+	// PendingTierChanges wait for the user: ptm_resolve {tier_change, approve, by_user}.
+	PendingTierChanges     []model.ExpenseTierChange `json:"pending_tier_changes,omitempty"`
+	PendingTierChangesHint string                    `json:"pending_tier_changes_hint,omitempty"`
+	Summary                *model.ProjectSummary     `json:"summary,omitempty"`
+	Notes                  []model.Note              `json:"notes,omitempty"`
 }
 
 const maxWaitingKeys = 5
@@ -463,15 +466,17 @@ func compactTasks(tasks []model.Task) []model.CompactTask {
 
 func compactNextReport(r model.NextReport) compactNext {
 	out := compactNext{
-		ProjectKey:   r.ProjectKey,
-		ReadyAgent:   compactTasks(r.ReadyAgent),
-		BlockingUser: compactUserItems(r.BlockingUser),
-		OtherUser:    compactUserItems(r.OtherUser),
-		NeedsUpdate:  make([]compactStaleTask, 0, len(r.NeedsUpdate)),
-		InProgress:   compactTasks(r.InProgress),
-		DueForReview: make([]compactBlockedTask, 0, len(r.DueForReview)),
-		Summary:      r.Summary,
-		Notes:        r.Notes,
+		ProjectKey:             r.ProjectKey,
+		ReadyAgent:             compactTasks(r.ReadyAgent),
+		BlockingUser:           compactUserItems(r.BlockingUser),
+		OtherUser:              compactUserItems(r.OtherUser),
+		NeedsUpdate:            make([]compactStaleTask, 0, len(r.NeedsUpdate)),
+		InProgress:             compactTasks(r.InProgress),
+		DueForReview:           make([]compactBlockedTask, 0, len(r.DueForReview)),
+		PendingTierChanges:     r.PendingTierChanges,
+		PendingTierChangesHint: r.PendingTierChangesHint,
+		Summary:                r.Summary,
+		Notes:                  r.Notes,
 	}
 	for _, t := range r.NeedsUpdate {
 		out.NeedsUpdate = append(out.NeedsUpdate, compactStaleTask{CompactTask: model.CompactTaskOf(t), NeedsUpdateReason: t.NeedsUpdateReason})

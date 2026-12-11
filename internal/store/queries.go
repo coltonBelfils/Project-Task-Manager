@@ -326,6 +326,15 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 	if len(report.OtherUser) > limit {
 		report.OtherUser = report.OtherUser[:limit]
 	}
+	if report.PendingTierChanges, err = s.PendingExpenseTierChanges(ctx, projectKey, allProjects); err != nil {
+		return report, err
+	}
+	if len(report.PendingTierChanges) > limit {
+		report.PendingTierChanges = report.PendingTierChanges[:limit]
+	}
+	if len(report.PendingTierChanges) > 0 {
+		report.PendingTierChangesHint = PendingTierChangesHint
+	}
 
 	staleFlag := true
 	staleTasks, err := s.ListTasks(ctx, ListTasksFilter{

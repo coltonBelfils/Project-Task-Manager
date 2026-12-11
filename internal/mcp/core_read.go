@@ -163,7 +163,7 @@ func (s *Server) registerCoreReadTools() {
 	// ptm_next: orientation.
 	nextDef := Tool{
 		Name:        "ptm_next",
-		Description: "Start every session here: project summary, pinned notes, decisions waiting on the user (blocking_user), stale and in-progress tasks, and the top ready tasks. section:\"user\" gives the full user queue.",
+		Description: "Start every session here: project summary, pinned notes, decisions waiting on the user (blocking_user, pending_tier_changes), stale and in-progress tasks, and the top ready tasks. section:\"user\" gives the full user queue.",
 		InputSchema: objSchema(map[string]any{
 			"project":       projectProp(),
 			"cwd":           cwdProp(),

@@ -1326,22 +1326,26 @@ func (s *Server) registerTaskMutationTools() {
 	// 24. ptm_resolve
 	s.registerTool(Tool{
 		Name:        "ptm_resolve",
-		Description: "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update.",
+		Description: "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With tier_change and approve instead of task: record the user's approve/reject of a pending expense tier change from ptm_next's pending_tier_changes (needs by_user: true).",
 		InputSchema: objSchema(map[string]any{
-			"task":       strProp("Task key to resolve."),
-			"resolution": strProp("Recorded user decision, answer, or outcome (required). On an answered task: the amendment only, not the whole answer again."),
-			"by_user":    boolProp("Confirm the answer was provided by the human user (required for for:user tasks unless server actor is user)."),
-			"ack_stale":  boolProp("Allow resolving even if marked needs_update."),
-			"project":    projectProp(),
-			"cwd":        cwdProp(),
-			"verbose":    verboseProp(),
-		}, "task", "resolution"),
+			"task":        strProp("Task key to resolve."),
+			"resolution":  strProp("Recorded user decision, answer, or outcome (required with task). On an answered task: the amendment only, not the whole answer again."),
+			"by_user":     boolProp("Confirm the answer was provided by the human user (required for for:user tasks and tier changes unless server actor is user)."),
+			"tier_change": intProp("Instead of task: id of a pending expense tier change (ptm_next pending_tier_changes) the user decided.", intPtr(1), nil),
+			"approve":     boolProp("With tier_change: true applies the move, false rejects it. Only what the user said."),
+			"ack_stale":   boolProp("Allow resolving even if marked needs_update."),
+			"project":     projectProp(),
+			"cwd":         cwdProp(),
+			"verbose":     verboseProp(),
+		}),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Task       string `json:"task"`
 			Resolution string `json:"resolution"`
 			ByUser     bool   `json:"by_user"`
+			TierChange int64  `json:"tier_change"`
+			Approve    *bool  `json:"approve"`
 			AckStale   bool   `json:"ack_stale"`
 			Project    string `json:"project"`
 			CWD        string `json:"cwd"`
@@ -1349,6 +1353,15 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
+		}
+		if in.TierChange != 0 {
+			if strings.TrimSpace(in.Task) != "" {
+				return nil, model.NewAppError(model.ErrCodeValidation, "pass task or tier_change, not both", "")
+			}
+			return s.resolveTierChange(ctx, in.TierChange, in.Approve, in.ByUser)
+		}
+		if strings.TrimSpace(in.Task) == "" {
+			return nil, model.NewAppError(model.ErrCodeValidation, "task is required", "Pass task, or tier_change with approve for a pending expense tier change.")
 		}
 		if strings.TrimSpace(in.Resolution) == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "resolution is required", "Pass resolution with the user's decision or outcome.")
@@ -1880,4 +1893,22 @@ func (s *Server) registerRelationAndStaleTools() {
 		}
 		return s.store.ClearNeedsUpdate(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Recursive, in.ForceAll, in.Note, s.opts.ActorRole, s.opts.ActorName)
 	})
+}
+
+// resolveTierChange records the user's approve/reject of a pending expense tier change
+// (PTM-368). A pending move would stop a model needing the user's approval, so an agent acting
+// alone may not decide it: it needs by_user, or a server whose actor is the user.
+func (s *Server) resolveTierChange(ctx context.Context, id int64, approve *bool, byUser bool) (any, error) {
+	if !byUser && s.opts.ActorRole != model.OwnerUser {
+		return nil, model.NewAppError(model.ErrCodeForbidden, "only the user can approve or reject an expense tier change",
+			"Show the user the change from ptm_next pending_tier_changes; once they answer, call ptm_resolve {tier_change, approve, by_user: true}.")
+	}
+	if approve == nil {
+		return nil, model.NewAppError(model.ErrCodeValidation, "approve is required with tier_change", "Pass approve: true to apply the move or false to reject it.")
+	}
+	c, err := s.store.DecideExpenseTierChange(ctx, id, *approve)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"tier_change": c}, nil
 }

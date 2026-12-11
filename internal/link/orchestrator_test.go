@@ -3,6 +3,8 @@ package link
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,8 @@ import (
 	"ptm/internal/store"
 )
 
-// editRunner is a T3 stand-in whose "worker" writes a file into the worktree it is given.
+// editRunner is a T3 stand-in: like T3, it makes the task worktree itself (git worktree add
+// from the start point, on the task branch), and its "worker" writes a file there.
 type editRunner struct {
 	mu    sync.Mutex
 	specs []runner.LaunchSpec
@@ -32,6 +35,17 @@ func (r *editRunner) Launch(_ context.Context, spec runner.LaunchSpec) (runner.H
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.specs = append(r.specs, spec)
+	if spec.WorktreePath != "" {
+		return runner.Handle{}, errors.New("T3 cannot start a thread in an existing worktree")
+	}
+	start := spec.StartPoint
+	if start == "" {
+		start = spec.ParentBranch
+	}
+	spec.WorktreePath = filepath.Join(filepath.Dir(spec.RepoPath), "t3-worktrees", spec.TaskBranch)
+	if out, err := exec.Command("git", "-C", spec.RepoPath, "worktree", "add", "-b", spec.TaskBranch, spec.WorktreePath, start).CombinedOutput(); err != nil {
+		return runner.Handle{}, fmt.Errorf("git worktree add: %v: %s", err, out)
+	}
 	if err := os.WriteFile(filepath.Join(spec.WorktreePath, "work-"+strings.ToLower(spec.TaskKey)+".txt"), []byte("done by "+spec.Model+"\n"), 0o644); err != nil {
 		return runner.Handle{}, err
 	}

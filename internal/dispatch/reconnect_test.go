@@ -28,7 +28,7 @@ func TestReconnectKeepsLiveRunsAndRelaunchesLostOnesOnce(t *testing.T) {
 	}
 	next := e.latest(tk.Key)
 	if next.ID == r.ID || next.Move != model.MoveResume || *next.FailoverFromRunID != r.ID || next.Model != r.Model ||
-		next.WorktreePath != r.WorktreePath || next.Machine != "mac" || next.State != model.RunRunning {
+		!e.continues(next, r) || next.Machine != "mac" || next.State != model.RunRunning {
 		t.Fatalf("relaunched run: %+v", next)
 	}
 	if !strings.Contains(strings.Join(e.link.kinds(), ","), "runner.inspect,git.status,git.commit") {

@@ -102,11 +102,14 @@ func bindLaunchedSession(ctx context.Context, st *store.Store, cmd model.LinkCom
 		if h.ThreadURL != "" {
 			patch.ThreadURL = &h.ThreadURL
 		}
-		if h.WorktreePath != "" {
+		// Never record the main checkout or the parent branch as the run's own: merging "main"
+		// into main from the main checkout is what a thread T3 ran outside its worktree looks
+		// like (PTM-413).
+		if h.WorktreePath != "" && h.WorktreePath != p.RepoPath {
 			patch.WorktreePath = &h.WorktreePath
-		}
-		if h.Branch != "" {
-			patch.TaskBranch = &h.Branch
+			if h.Branch != "" && h.Branch != p.ParentBranch {
+				patch.TaskBranch = &h.Branch
+			}
 		}
 		if _, err := st.UpdateDispatchRun(ctx, runID, patch); err != nil {
 			errs = append(errs, err.Error())

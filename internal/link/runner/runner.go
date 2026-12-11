@@ -86,22 +86,25 @@ type ProviderOffering struct {
 
 // LaunchSpec is everything an adapter needs to start one dispatched attempt.
 type LaunchSpec struct {
-	RunID        int64             `json:"run_id"`
-	ProjectKey   string            `json:"project_key"`
-	TaskKey      string            `json:"task_key"`
-	Title        string            `json:"title"`
-	RepoPath     string            `json:"repo_path"`     // main repo checkout on this machine
-	WorktreePath string            `json:"worktree_path"` // set if the task worktree already exists
-	ParentBranch string            `json:"parent_branch"`
-	TaskBranch   string            `json:"task_branch"`
-	Provider     string            `json:"provider"`
-	Model        string            `json:"model"`
-	Effort       string            `json:"effort,omitempty"` // model.Effort*; the adapter maps it to the provider's option
-	Options      map[string]string `json:"options,omitempty"`
-	Prompt       string            `json:"prompt"`            // compact worker packet (PTM-255)
-	Command      []string          `json:"command,omitempty"` // argv for ScriptRunner; never run through a shell
-	Env          map[string]string `json:"env,omitempty"`
-	TimeoutSec   int               `json:"timeout_sec,omitempty"`
+	RunID        int64  `json:"run_id"`
+	ProjectKey   string `json:"project_key"`
+	TaskKey      string `json:"task_key"`
+	Title        string `json:"title"`
+	RepoPath     string `json:"repo_path"`     // main repo checkout on this machine
+	WorktreePath string `json:"worktree_path"` // set if the task worktree already exists
+	ParentBranch string `json:"parent_branch"`
+	TaskBranch   string `json:"task_branch"`
+	// StartPoint is the ref a runner that creates its own worktree (T3) bases it on; "" means
+	// ParentBranch. A successor run starts from its predecessor's task branch (PTM-413).
+	StartPoint string            `json:"start_point,omitempty"`
+	Provider   string            `json:"provider"`
+	Model      string            `json:"model"`
+	Effort     string            `json:"effort,omitempty"` // model.Effort*; the adapter maps it to the provider's option
+	Options    map[string]string `json:"options,omitempty"`
+	Prompt     string            `json:"prompt"`            // compact worker packet (PTM-255)
+	Command    []string          `json:"command,omitempty"` // argv for ScriptRunner; never run through a shell
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
 }
 
 // Dir returns the directory the work runs in: the worktree when there is one, else the repo.

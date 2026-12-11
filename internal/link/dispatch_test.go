@@ -32,7 +32,7 @@ func (f *fakeRunner) Launch(_ context.Context, spec runner.LaunchSpec) (runner.H
 	defer f.mu.Unlock()
 	f.launched = append(f.launched, spec)
 	return runner.Handle{Adapter: runner.AdapterT3, ExternalID: f.next, SessionKey: "t3:" + f.next,
-		ThreadURL: "https://t3.example/" + f.next, WorktreePath: spec.RepoPath + "-wt", Branch: spec.TaskBranch,
+		ThreadURL: "https://t3.example/" + f.next, Branch: spec.TaskBranch,
 		CancelMode: runner.CancelSoftHookStop}, nil
 }
 

@@ -162,7 +162,7 @@ func TestRedirectMovesTheWorkToAnotherModelInTheSameWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	if next.ID == r.ID || next.Move != model.MoveResume || next.ParentRunID == nil || *next.ParentRunID != r.ID ||
-		next.Provider != "antigravity" || next.WorktreePath != r.WorktreePath || next.Machine != r.Machine || next.State != model.RunRunning {
+		next.Provider != "antigravity" || !e.continues(next, r) || next.State != model.RunRunning {
 		t.Fatalf("redirected run = %+v (old %+v)", next, r)
 	}
 	old, _ := e.st.GetDispatchRun(e.ctx, r.ID)

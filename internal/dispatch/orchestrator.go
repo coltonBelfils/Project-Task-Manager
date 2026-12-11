@@ -434,7 +434,9 @@ func (o *Orchestrator) machineRepo(ctx context.Context, project, machine string)
 }
 
 // launch prepares the worktree (git.branch), sends runner.launch with the worker packet and
-// records the handle. A consult runs read-only in the same worktree as the run it diagnoses.
+// records the handle. A consult runs read-only in the same worktree as the run it diagnoses,
+// except on an adapter that makes its own worktree (T3), where every run gets a new one
+// started from the latest earlier run's branch (ownWorktreeBranch).
 func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t model.Task, prev *model.DispatchRun) (model.DispatchRun, error) {
 	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunLaunching), StatusNote: ptr("")})
 	if err != nil {
@@ -446,7 +448,17 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		worktree = prev.WorktreePath
 	}
 	script := run.ExecutionMode == model.ExecScript
-	if worktree == "" && !script {
+	startPoint := ""
+	if createsOwnWorktree(run.Adapter) && !script {
+		// T3 cannot run a thread in an existing worktree, so every run gets a new one from T3:
+		// the first from the parent branch, a successor from its predecessor's committed branch
+		// on a branch of its own (PTM-413). ptm-link adopts it after the launch.
+		var err error
+		if run.TaskBranch, startPoint, err = o.ownWorktreeBranch(ctx, run, t); err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not name the task branch: " + err.Error()})
+		}
+		worktree = ""
+	} else if worktree == "" && !script {
 		var wt struct {
 			WorktreePath string `json:"worktree_path"`
 			Branch       string `json:"branch"`
@@ -471,7 +483,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	payload := model.RunnerLaunchPayload{
 		Adapter: run.Adapter, Agent: run.AgentName, RunID: run.ID, ProjectKey: t.ProjectKey, TaskKey: t.Key, Title: t.Title,
 		RepoPath: repo.RootPath, WorktreePath: worktree, ParentBranch: run.ParentBranch, TaskBranch: run.TaskBranch,
-		Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
+		StartPoint: startPoint, Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
 	}
 	if script {
 		var opts struct {
@@ -499,16 +511,58 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	if h.ThreadURL != "" {
 		patch.ThreadURL = &h.ThreadURL
 	}
-	if h.WorktreePath != "" {
+	if h.WorktreePath != "" && h.WorktreePath != repo.RootPath {
 		worktree = h.WorktreePath
+		if h.Branch != "" && h.Branch != run.ParentBranch {
+			patch.TaskBranch = &h.Branch
+		}
 	}
 	if worktree != "" {
 		patch.WorktreePath = &worktree
 	}
-	if h.Branch != "" {
-		patch.TaskBranch = &h.Branch
-	}
 	return o.Store.UpdateRun(ctx, run.ID, patch)
+}
+
+// createsOwnWorktree reports whether the adapter makes the task worktree itself at launch
+// (T3), so ptm must not prepare one with git.branch.
+func createsOwnWorktree(adapter string) bool { return adapter == "t3" }
+
+// ownWorktreeBranch names the branch a self-worktree run works on and the ref its worktree
+// starts from. A task's first run takes the task branch from the parent branch. Any later run
+// gets <task key>-r<run id>, since a branch can be checked out in only one worktree and an
+// earlier run may hold it. It starts from the branch of the latest earlier run that had a
+// worktree on this machine and did not merge (its work was checkpointed there; a consult is
+// read-only, so it is skipped), else from the parent branch.
+func (o *Orchestrator) ownWorktreeBranch(ctx context.Context, run model.DispatchRun, t model.Task) (branch, start string, err error) {
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return "", "", err
+	}
+	start = run.ParentBranch
+	var latest int64
+	earlier := false
+	for _, r := range runs {
+		if r.ID >= run.ID {
+			continue
+		}
+		earlier = true
+		if r.ID > latest && r.Machine == run.Machine && r.WorktreePath != "" && r.State != model.RunSucceeded && r.Role != model.RoleConsult &&
+			r.TaskBranch != "" && r.TaskBranch != run.ParentBranch {
+			latest, start = r.ID, r.TaskBranch
+		}
+	}
+	if earlier {
+		return successorBranch(t.Key, run.ID), start, nil
+	}
+	branch = run.TaskBranch
+	if branch == "" || branch == run.ParentBranch {
+		branch = strings.ToLower(t.Key)
+	}
+	return branch, start, nil
+}
+
+func successorBranch(taskKey string, runID int64) string {
+	return fmt.Sprintf("%s-r%d", strings.ToLower(taskKey), runID)
 }
 
 func stringOptions(raw json.RawMessage) map[string]string {
@@ -816,7 +870,8 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 	}
 	var m mergeResult
 	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
-		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key}, &m)
+		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
+		RemoveUnmanaged: createsOwnWorktree(run.Adapter)}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
 }
 
@@ -831,8 +886,42 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 	}
 	var m mergeResult
 	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
-		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key}, &m)
+		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
+		RemoveUnmanaged: createsOwnWorktree(run.Adapter)}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+// cleanupPredecessors removes the worktrees and branches earlier runs of a self-worktree task
+// left on the machine: each successor worked in a new worktree on a branch of its own
+// (ownWorktreeBranch), and the merged branch contains theirs. Teardown refuses dirty
+// worktrees and unmerged branches, so nothing unmerged is lost. It returns what failed.
+func (o *Orchestrator) cleanupPredecessors(ctx context.Context, run model.DispatchRun) string {
+	if !createsOwnWorktree(run.Adapter) {
+		return ""
+	}
+	runs, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, false)
+	if err != nil {
+		return err.Error()
+	}
+	seen := map[string]bool{run.WorktreePath: true}
+	var warns []string
+	for _, r := range runs {
+		if r.ID == run.ID || r.Machine != run.Machine || r.WorktreePath == "" || seen[r.WorktreePath] ||
+			r.TaskBranch == "" || r.TaskBranch == run.ParentBranch {
+			continue
+		}
+		seen[r.WorktreePath] = true
+		res, err := o.cmd(ctx, run, model.LinkCmdGitTeardown, model.GitTeardownPayload{Agent: run.AgentName,
+			RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath, Branch: r.TaskBranch,
+			WorktreePath: r.WorktreePath, RemoveUnmanaged: true}, nil)
+		switch {
+		case err != nil:
+			warns = append(warns, r.TaskBranch+": "+err.Error())
+		case !res.OK && res.ErrorCode != model.ErrCodeNotFound:
+			warns = append(warns, r.TaskBranch+": "+cmdError(res))
+		}
+	}
+	return strings.Join(warns, "; ")
 }
 
 func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m mergeResult, err error) (model.DispatchRun, error) {
@@ -850,6 +939,9 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		}
 		if m.CleanupWarning != "" {
 			note += " (cleanup: " + m.CleanupWarning + ")"
+		}
+		if w := o.cleanupPredecessors(ctx, run); w != "" {
+			note += " (earlier runs' worktrees: " + w + ")"
 		}
 		return o.succeed(ctx, run, t, note)
 	case mergeQueued:

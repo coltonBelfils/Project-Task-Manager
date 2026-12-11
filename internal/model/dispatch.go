@@ -527,25 +527,28 @@ type ScriptRunPayload struct {
 
 // RunnerLaunchPayload configures runner.launch on ptm-link.
 type RunnerLaunchPayload struct {
-	Adapter      string            `json:"adapter,omitempty"`
-	Agent        string            `json:"agent,omitempty"`
-	RunID        int64             `json:"run_id,omitempty"`
-	ProjectKey   string            `json:"project_key,omitempty"`
-	TaskKey      string            `json:"task_key,omitempty"`
-	Title        string            `json:"title,omitempty"`
-	RepoPath     string            `json:"repo_path,omitempty"`
-	WorktreePath string            `json:"worktree_path,omitempty"`
-	ParentBranch string            `json:"parent_branch,omitempty"`
-	TaskBranch   string            `json:"task_branch,omitempty"`
-	Provider     string            `json:"provider,omitempty"`
-	Model        string            `json:"model,omitempty"`
-	Effort       string            `json:"effort,omitempty"`
-	Options      map[string]string `json:"options,omitempty"`
-	Prompt       string            `json:"prompt,omitempty"`
-	Command      []string          `json:"command,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	TimeoutSec   int               `json:"timeout_sec,omitempty"`
-	ApprovedR3   bool              `json:"approved_r3,omitempty"`
+	Adapter      string `json:"adapter,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	RunID        int64  `json:"run_id,omitempty"`
+	ProjectKey   string `json:"project_key,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	Title        string `json:"title,omitempty"`
+	RepoPath     string `json:"repo_path,omitempty"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+	TaskBranch   string `json:"task_branch,omitempty"`
+	// StartPoint is the ref the runner's new worktree starts from when the adapter creates it
+	// (T3); "" means ParentBranch.
+	StartPoint string            `json:"start_point,omitempty"`
+	Provider   string            `json:"provider,omitempty"`
+	Model      string            `json:"model,omitempty"`
+	Effort     string            `json:"effort,omitempty"`
+	Options    map[string]string `json:"options,omitempty"`
+	Prompt     string            `json:"prompt,omitempty"`
+	Command    []string          `json:"command,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	ApprovedR3 bool              `json:"approved_r3,omitempty"`
 }
 
 // RunnerInspectPayload configures runner.inspect on ptm-link.

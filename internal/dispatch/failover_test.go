@@ -1,6 +1,7 @@
 package dispatch_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func TestRateLimitFailsOverOnTheSameWorktree(t *testing.T) {
 	first := e.dispatch(tk.Key)
 	next := e.rateLimited(first, time.Hour)
 	if next.Move != model.MoveFailover || next.FailoverFromRunID == nil || *next.FailoverFromRunID != first.ID || next.ParentRunID != nil ||
-		next.Band != first.Band || next.WorktreePath != first.WorktreePath || next.TaskBranch != first.TaskBranch || next.Machine != first.Machine ||
+		next.Band != first.Band || !e.continues(next, first) ||
 		model.QuotaPool(next.Provider, next.Model) == model.QuotaPool(first.Provider, first.Model) || next.State != model.RunRunning {
 		t.Fatalf("failover: %+v (from %s/%s)", next, first.Provider, first.Model)
 	}
@@ -39,7 +40,7 @@ func TestRateLimitFailsOverOnTheSameWorktree(t *testing.T) {
 		t.Fatalf("the old thread must be stopped: %v", e.link.cancelled)
 	}
 	kinds := strings.Join(e.link.kinds(), ",")
-	if !strings.Contains(kinds, "runner.cancel,git.status,git.commit") || strings.Count(kinds, "git.branch") != 1 {
+	if !strings.Contains(kinds, "runner.cancel,git.status,git.commit,runner.launch") || strings.Contains(kinds, "git.branch") {
 		t.Fatalf("WIP checkpoint and worktree reuse: %s", kinds)
 	}
 	if p := e.link.launched[1].Prompt; !strings.Contains(p, "Continue earlier work") || !strings.Contains(p, "429 rate limit") {
@@ -99,7 +100,7 @@ func TestAllPoolsCooledPausesThenResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := e.latest(tk.Key)
-	if next.ID == r.ID || next.State != model.RunRunning || *next.FailoverFromRunID != r.ID || next.WorktreePath != r.WorktreePath ||
+	if next.ID == r.ID || next.State != model.RunRunning || *next.FailoverFromRunID != r.ID || next.WorktreePath == "" || next.WorktreePath == r.WorktreePath ||
 		(next.Move != model.MoveResume && next.Move != model.MoveFailover) {
 		t.Fatalf("resumed run: %+v", next)
 	}
@@ -118,5 +119,33 @@ func TestLaunchRateLimitFailsOver(t *testing.T) {
 	r := e.dispatch(tk.Key)
 	if r.Move != model.MoveFailover || r.State != model.RunRunning || (r.Provider == "claude" && r.Model == "claude-sonnet-5-5") {
 		t.Fatalf("launch failover: %+v", r)
+	}
+}
+
+// A T3 successor works in its own worktree (PTM-413); once its branch, which holds the
+// predecessor's committed WIP, merges, the predecessor's worktree and branch are torn down.
+func TestFailoverMergesTheSuccessorBranchAndTearsDownThePredecessor(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Quota", model.DifficultyMedium)
+	first := e.dispatch(tk.Key)
+	next := e.rateLimited(first, time.Hour)
+	if !e.continues(next, first) {
+		t.Fatalf("failover: %+v (from %+v)", next, first)
+	}
+	done := e.finished(next, dispatch.Report{Summary: "Finished after the failover."})
+	if done.State != model.RunSucceeded {
+		t.Fatalf("run after finish: %+v", done)
+	}
+	var mp model.GitMergePayload
+	for _, c := range e.link.cmds {
+		if c.Kind == model.LinkCmdGitMerge {
+			_ = json.Unmarshal(c.Payload, &mp)
+		}
+	}
+	if mp.Branch != next.TaskBranch || mp.WorktreeDir != next.WorktreePath || mp.ParentBranch != "main" || !mp.RemoveUnmanaged {
+		t.Fatalf("merge payload: %+v", mp)
+	}
+	if want := first.TaskBranch + "@" + first.WorktreePath; len(e.link.tornDown) != 1 || e.link.tornDown[0] != want {
+		t.Fatalf("torn down %v, want [%s]", e.link.tornDown, want)
 	}
 }

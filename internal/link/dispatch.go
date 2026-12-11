@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
+	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
@@ -256,7 +257,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		spec := runner.LaunchSpec{
 			RunID: p.RunID, ProjectKey: firstNonEmpty(p.ProjectKey, cmd.ProjectKey), TaskKey: firstNonEmpty(p.TaskKey, cmd.TaskKey),
 			Title: p.Title, RepoPath: p.RepoPath, WorktreePath: p.WorktreePath, ParentBranch: p.ParentBranch,
-			TaskBranch: p.TaskBranch, Provider: p.Provider, Model: p.Model, Effort: p.Effort, Options: p.Options,
+			TaskBranch: p.TaskBranch, StartPoint: p.StartPoint, Provider: p.Provider, Model: p.Model, Effort: p.Effort, Options: p.Options,
 			Prompt: p.Prompt, Command: p.Command, Env: p.Env, TimeoutSec: p.TimeoutSec,
 		}
 		if spec.RunID == 0 {
@@ -268,6 +269,9 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		h, err := r.Launch(ctx, spec)
 		if err != nil {
 			return nil, runnerError(err)
+		}
+		if err := d.adoptRunnerWorktree(ctx, r, p.Agent, spec, h); err != nil {
+			return nil, err
 		}
 		return model.RunnerHandle(h), nil
 
@@ -314,6 +318,30 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		return d.ReportCapabilities(ctx)
 	}
 	return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
+}
+
+// adoptRunnerWorktree records a worktree the runner created itself (T3 does, from the launch's
+// start point) in the git engine as the task branch's worktree with its parent branch, so
+// checkpoint, verify, merge and teardown work on it as on one ptm made (PTM-413). If that
+// fails the run is stopped: its worktree could never merge.
+func (d *Daemon) adoptRunnerWorktree(ctx context.Context, r runner.Runner, agent string, spec runner.LaunchSpec, h runner.Handle) error {
+	if spec.WorktreePath != "" || spec.ParentBranch == "" || h.WorktreePath == "" || spec.RepoPath == "" {
+		return nil
+	}
+	_, err := d.GitPrepareWorktree(ctx, agent, linkgit.PrepareWorktreeOptions{
+		RepoDir: spec.RepoPath, WorktreeDir: h.WorktreePath, BindExisting: true,
+		TaskKey: spec.TaskKey, Branch: h.Branch, ParentBranch: spec.ParentBranch,
+	})
+	if err == nil {
+		return nil
+	}
+	msg := fmt.Sprintf("could not adopt the runner's worktree %s on %s: %v", h.WorktreePath, h.Branch, err)
+	if cerr := r.Cancel(ctx, h); cerr != nil {
+		msg += " (stopping the run also failed: " + cerr.Error() + ")"
+	} else {
+		msg += "; the run was stopped"
+	}
+	return errors.New(msg)
 }
 
 func runnerError(err error) error {

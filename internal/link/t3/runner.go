@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -35,6 +36,10 @@ type Runner struct {
 	// SettingsPath is T3's settings.json, read for the provider instances it can launch;
 	// "" derives it from BaseDir, $T3CODE_HOME or ~/.t3.
 	SettingsPath string
+	// ShowRetries and ShowDelay bound re-reading a new thread until T3 reports its worktree.
+	// Defaults 3 and 1s.
+	ShowRetries int
+	ShowDelay   time.Duration
 	// LookPath finds a provider driver's CLI (claude, agy, codex); nil uses exec.LookPath.
 	LookPath func(string) (string, error)
 }
@@ -173,55 +178,36 @@ func EffortOption(provider string) string {
 // Launch starts a thread with the prompt on stdin (never on the command line, so packets
 // cannot hit ARG_MAX or show in ps), then reads it back to bind the handle.
 //
-// With spec.WorktreePath set the thread runs in that existing worktree (failover, retry);
-// otherwise, with spec.ParentBranch set, t3 creates a worktree from the parent branch on
-// spec.TaskBranch. spec.Provider is ptm's logical provider, mapped to t3's provider instance
-// id (InstanceID), and spec.Effort becomes that provider's effort option (EffortOption).
+// With spec.ParentBranch set, t3 creates a new worktree on spec.TaskBranch from
+// spec.StartPoint (default the parent branch), and the launch fails unless the thread reports
+// that worktree and branch: a worker must never run in the main checkout (PTM-413). t3@0.1.15
+// cannot start a thread in an existing worktree (it resolves the path to its project and runs
+// in the project root), so spec.WorktreePath is refused; a successor run starts a new worktree
+// from its predecessor's branch instead. Without a parent branch the thread runs in the repo
+// itself. spec.Provider is ptm's logical provider, mapped to t3's provider instance id
+// (InstanceID), and spec.Effort becomes that provider's effort option (EffortOption).
 // spec.Env and spec.Command do not apply: T3 runs the agent in its own service.
 func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Handle, error) {
-	project := spec.RepoPath
-	if spec.WorktreePath != "" {
-		project = spec.WorktreePath
-	}
 	switch {
-	case project == "":
-		return runner.Handle{}, errors.New("t3 runner: launch spec has no repo or worktree path")
+	case spec.WorktreePath != "":
+		return runner.Handle{}, errors.New("t3 runner: T3 cannot start a thread in an existing worktree; " +
+			"pass the parent branch, task branch and start point so it creates one")
+	case spec.RepoPath == "":
+		return runner.Handle{}, errors.New("t3 runner: launch spec has no repo path")
 	case strings.TrimSpace(spec.Prompt) == "":
 		return runner.Handle{}, errors.New("t3 runner: launch spec has no prompt")
 	case (spec.Provider == "") != (spec.Model == ""):
 		return runner.Handle{}, errors.New("t3 runner: provider and model go together")
 	case (len(spec.Options) > 0 || spec.Effort != "") && spec.Provider == "":
 		return runner.Handle{}, errors.New("t3 runner: model options need a provider and model")
-	case spec.TaskBranch != "" && spec.ParentBranch == "" && spec.WorktreePath == "":
+	case spec.TaskBranch != "" && spec.ParentBranch == "":
 		return runner.Handle{}, errors.New("t3 runner: a task branch needs its parent branch")
+	case spec.ParentBranch != "" && (spec.TaskBranch == "" || spec.TaskBranch == spec.ParentBranch):
+		return runner.Handle{}, errors.New("t3 runner: a worktree launch needs a task branch other than the parent branch")
 	}
-	args := []string{"thread", "start", project, "-", "--title", launchTitle(spec), "--json"}
-	if spec.Provider != "" {
-		args = append(args, "--provider", InstanceID(spec.Provider), "--model", spec.Model)
-		opts := make(map[string]string, len(spec.Options)+1)
-		for k, v := range spec.Options {
-			opts[k] = v
-		}
-		if spec.Effort != "" {
-			opts[EffortOption(spec.Provider)] = spec.Effort
-		}
-		keys := make([]string, 0, len(opts))
-		for k := range opts {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			args = append(args, "--option", k+"="+opts[k])
-		}
-	}
-	if spec.WorktreePath == "" && spec.ParentBranch != "" {
-		args = append(args, "--worktree", spec.ParentBranch)
-		if spec.TaskBranch != "" {
-			args = append(args, "--branch", spec.TaskBranch)
-		}
-	}
+	args := LaunchArgs(spec)
 	out, err := r.exec(ctx, r.launchTimeout(), spec.Prompt, args...)
-	if err != nil && spec.RepoPath != "" && isNoProject(err) {
+	if err != nil && isNoProject(err) {
 		// A checkout T3 has never seen fails every launch (PTM-412). Register the main
 		// checkout once, which also lets T3 match ptm's worktrees of it through git, and retry.
 		if _, addErr := r.exec(ctx, r.callTimeout(), "", "project", "add", spec.RepoPath); addErr != nil {
@@ -240,17 +226,29 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		return runner.Handle{}, fmt.Errorf("t3 thread start: no thread id in its output")
 	}
 	h := runner.Handle{
-		Adapter:      runner.AdapterT3,
-		ExternalID:   started.ThreadID,
-		SessionKey:   SessionKey(started.ThreadID),
-		CancelMode:   runner.CancelSoftHookStop,
-		WorktreePath: spec.WorktreePath,
-		Branch:       spec.TaskBranch,
+		Adapter:    runner.AdapterT3,
+		ExternalID: started.ThreadID,
+		SessionKey: SessionKey(started.ThreadID),
+		CancelMode: runner.CancelSoftHookStop,
 	}
 	// A retried launch in a thread id we soft-stopped before must not stay denied.
 	_ = r.cancels().Clear(h.SessionKey)
-	// The thread exists even if this read fails; return what we know rather than lose it.
-	if v, err := r.show(ctx, started.ThreadID); err == nil {
+	wantWorktree := spec.ParentBranch != ""
+	var v threadView
+	for attempt := 0; ; attempt++ {
+		v, err = r.show(ctx, started.ThreadID)
+		if err == nil && (!wantWorktree || v.Thread.WorktreePath != nil && *v.Thread.WorktreePath != "") {
+			break
+		}
+		if attempt >= r.showRetries() || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(r.showDelay()):
+		}
+	}
+	if err == nil {
 		h.ThreadURL = v.Thread.Link
 		if v.Thread.WorktreePath != nil {
 			h.WorktreePath = *v.Thread.WorktreePath
@@ -258,8 +256,99 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		if v.Thread.Branch != nil {
 			h.Branch = *v.Thread.Branch
 		}
+	} else if !wantWorktree {
+		// The thread exists even if this read fails; return what we know rather than lose it.
+		return h, nil
+	}
+	if wantWorktree {
+		if bad := CheckWorktreeHandle(spec, h, err); bad != "" {
+			// The agent may already be working in the wrong checkout: deny its edits and tell it
+			// to stop before failing the launch.
+			if cerr := r.Cancel(ctx, h); cerr != nil {
+				bad += " (stopping the thread also failed: " + cerr.Error() + ")"
+			}
+			return runner.Handle{}, fmt.Errorf("t3 runner: thread %s %s; it was stopped", started.ThreadID, bad)
+		}
 	}
 	return h, nil
+}
+
+// LaunchArgs builds the `t3 thread start` arguments for spec (the prompt goes on stdin).
+func LaunchArgs(spec runner.LaunchSpec) []string {
+	args := []string{"thread", "start", spec.RepoPath, "-", "--title", launchTitle(spec), "--json"}
+	if spec.Provider != "" {
+		args = append(args, "--provider", InstanceID(spec.Provider), "--model", spec.Model)
+		opts := make(map[string]string, len(spec.Options)+1)
+		for k, v := range spec.Options {
+			opts[k] = v
+		}
+		if spec.Effort != "" {
+			opts[EffortOption(spec.Provider)] = spec.Effort
+		}
+		keys := make([]string, 0, len(opts))
+		for k := range opts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--option", k+"="+opts[k])
+		}
+	}
+	if spec.ParentBranch != "" {
+		start := spec.StartPoint
+		if start == "" {
+			start = spec.ParentBranch
+		}
+		args = append(args, "--worktree", start, "--branch", spec.TaskBranch)
+	}
+	return args
+}
+
+// CheckWorktreeHandle says what is wrong with the handle of a launch that asked T3 for a new
+// worktree, or "" if it runs on the requested branch in a worktree other than the main
+// checkout. showErr is the error reading the thread back, if any.
+func CheckWorktreeHandle(spec runner.LaunchSpec, h runner.Handle, showErr error) string {
+	switch {
+	case showErr != nil:
+		return "could not be read back to confirm its worktree: " + showErr.Error()
+	case h.WorktreePath == "":
+		return "reports no worktree, so it would run in the main checkout"
+	case samePath(h.WorktreePath, spec.RepoPath):
+		return "runs in the main checkout " + spec.RepoPath + ", not a task worktree"
+	case h.Branch == "" || h.Branch == spec.ParentBranch:
+		return fmt.Sprintf("is on branch %q, not the task branch %q", h.Branch, spec.TaskBranch)
+	case h.Branch != spec.TaskBranch:
+		return fmt.Sprintf("is on branch %q, not the requested task branch %q", h.Branch, spec.TaskBranch)
+	}
+	return ""
+}
+
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if x, err := filepath.EvalSymlinks(ca); err == nil {
+		ca = x
+	}
+	if x, err := filepath.EvalSymlinks(cb); err == nil {
+		cb = x
+	}
+	return ca == cb
+}
+
+func (r *Runner) showRetries() int {
+	if r.ShowRetries > 0 {
+		return r.ShowRetries
+	}
+	return 3
+}
+
+func (r *Runner) showDelay() time.Duration {
+	if r.ShowDelay > 0 {
+		return r.ShowDelay
+	}
+	return time.Second
 }
 
 // isNoProject reports whether t3 refused a launch because no T3 Code project contains its path.

@@ -64,7 +64,11 @@ func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
 			var in model.RunnerLaunchPayload
 			_ = json.Unmarshal(c.Payload, &in)
 			id := fmt.Sprintf("th-%d", in.RunID)
-			result = model.RunnerHandle{Adapter: in.Adapter, ExternalID: id, SessionKey: "t3:" + id, WorktreePath: in.WorktreePath, Branch: in.TaskBranch}
+			wt := in.WorktreePath
+			if in.Adapter == "t3" && wt == "" && in.ParentBranch != "" {
+				wt = "/t3wt/" + in.TaskBranch // T3 makes the worktree itself (PTM-413)
+			}
+			result = model.RunnerHandle{Adapter: in.Adapter, ExternalID: id, SessionKey: "t3:" + id, WorktreePath: wt, Branch: in.TaskBranch}
 		case model.LinkCmdRunnerInspect:
 			var in model.RunnerInspectPayload
 			_ = json.Unmarshal(c.Payload, &in)
@@ -286,7 +290,7 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 	// (Band 2: approve_from_expense is 3 since step 5, and band 4 would wait for approval.)
 	q = request(model.NewDispatchRequest{RunID: r6b.ID, Action: model.RequestRetry, Payload: model.DispatchRequestPayload{Band: 2}})
 	if q.State != model.RequestDone || q.ResultRunID == nil || run(*q.ResultRunID).State != model.RunRunning {
-		t.Fatalf("retry request: %+v", q)
+		t.Fatalf("retry request: %+v %+v", q, run(*q.ResultRunID))
 	}
 	// A request that cannot be carried out fails with the reason.
 	q = request(model.NewDispatchRequest{RunID: *q.ResultRunID, Action: model.RequestRedirect,
@@ -297,3 +301,47 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 }
 
 func ptrInt(v int) *int { return &v }
+
+// The PTM-299 drill's handle (PTM-413): T3 ran the thread in the main checkout on the parent
+// branch. Binding the session must not record main or the main checkout as the run's own.
+func TestBindLaunchedSessionIgnoresAMainCheckoutHandle(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	ctx := context.Background()
+	var me model.User
+	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DRL", Name: "Drill", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DRL", Title: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := func(h model.RunnerHandle) model.DispatchRun {
+		t.Helper()
+		run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DRL", TaskKey: tk.Key, Machine: "pi", Adapter: "t3",
+			Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", ParentBranch: "main", TaskBranch: "drl-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := json.Marshal(model.RunnerLaunchPayload{Adapter: "t3", RunID: run.ID, RepoPath: "/repo", ParentBranch: "main", TaskBranch: "drl-1"})
+		res, _ := json.Marshal(h)
+		if err := bindLaunchedSession(ctx, st, model.LinkCommand{Kind: model.LinkCmdRunnerLaunch, Machine: "pi", RunID: run.ID, Payload: payload},
+			model.LinkCommandResult{OK: true, Result: res}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.GetDispatchRun(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := bind(model.RunnerHandle{Adapter: "t3", ExternalID: "th-bad", WorktreePath: "/repo", Branch: "main"}); got.TaskBranch != "drl-1" ||
+		got.WorktreePath != "" || got.ThreadID != "th-bad" {
+		t.Fatalf("main-checkout handle recorded: %+v", got)
+	}
+	if got := bind(model.RunnerHandle{Adapter: "t3", ExternalID: "th-ok", WorktreePath: "/t3wt/drl-1", Branch: "drl-1"}); got.TaskBranch != "drl-1" ||
+		got.WorktreePath != "/t3wt/drl-1" {
+		t.Fatalf("worktree handle not recorded: %+v", got)
+	}
+}

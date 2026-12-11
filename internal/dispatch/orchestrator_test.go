@@ -33,6 +33,7 @@ type fakeLink struct {
 	delivered  []string
 	launched   []model.RunnerLaunchPayload
 	cancelled  []string
+	tornDown   []string
 	offline    map[string]bool
 }
 
@@ -89,8 +90,18 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: msg}, nil
 		}
 		id := fmt.Sprintf("th-%d", p.RunID)
+		wt := p.WorktreePath
+		if p.Adapter == "t3" && wt == "" && p.ParentBranch != "" {
+			// T3 makes the worktree itself, from the start point, on the task branch.
+			wt = "/t3wt/" + p.TaskBranch
+		}
 		return ok(model.RunnerHandle{Adapter: p.Adapter, ExternalID: id, SessionKey: "t3:" + id, ThreadURL: "https://t3/" + id,
-			WorktreePath: p.WorktreePath, Branch: p.TaskBranch})
+			WorktreePath: wt, Branch: p.TaskBranch})
+	case model.LinkCmdGitTeardown:
+		var p model.GitTeardownPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		f.tornDown = append(f.tornDown, p.Branch+"@"+p.WorktreePath)
+		return ok(map[string]any{"worktree_removed": true, "branch_deleted": true})
 	case model.LinkCmdRunnerDeliver:
 		var p model.RunnerDeliverPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
@@ -117,6 +128,23 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		return ok(model.RunnerCancelResult{Cancelled: true})
 	}
 	return model.LinkCommandResult{CommandID: cmd.ID, Error: "unsupported " + cmd.Kind, ErrorCode: "UNSUPPORTED_COMMAND"}, nil
+}
+
+// continues reports whether next went on with prev's work the way a T3 successor does: on its
+// own branch <task>-r<id>, in a new worktree T3 started from prev's branch on the same machine.
+func (e *env) continues(next, prev model.DispatchRun) bool {
+	e.link.mu.Lock()
+	defer e.link.mu.Unlock()
+	var p *model.RunnerLaunchPayload
+	for i := range e.link.launched {
+		if e.link.launched[i].RunID == next.ID {
+			p = &e.link.launched[i]
+		}
+	}
+	branch := fmt.Sprintf("%s-r%d", strings.ToLower(next.TaskKey), next.ID)
+	return p != nil && next.Machine == prev.Machine && next.TaskBranch == branch && p.TaskBranch == branch &&
+		p.StartPoint == prev.TaskBranch && p.WorktreePath == "" && next.WorktreePath == "/t3wt/"+branch &&
+		next.ParentBranch == prev.ParentBranch
 }
 
 func (f *fakeLink) kinds() []string {
@@ -239,14 +267,17 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 	tk := e.task("Do the thing", model.DifficultyMedium)
 	r := e.dispatch(tk.Key)
 	if r.State != model.RunRunning || r.Band != 4 || r.Provider != "claude" || r.Model != "claude-sonnet-5-5" ||
-		r.ParentBranch != "main" || r.TaskBranch != strings.ToLower(tk.Key) || r.WorktreePath != "/wt/"+strings.ToLower(tk.Key) ||
+		r.ParentBranch != "main" || r.TaskBranch != strings.ToLower(tk.Key) || r.WorktreePath != "/t3wt/"+strings.ToLower(tk.Key) ||
 		r.ThreadID == "" || r.AgentName == "" {
 		t.Fatalf("launched run: %+v", r)
 	}
 	if got := e.taskState(tk.Key); got.Status != model.StatusInProgress || got.ClaimedBy != r.AgentName {
 		t.Fatalf("task after launch: status=%s claimed_by=%s", got.Status, got.ClaimedBy)
 	}
-	if p := e.link.launched[0]; !strings.HasPrefix(p.Prompt, "PACKET "+tk.Key+"\n\n## When finished\n") || p.WorktreePath == "" || p.Agent != r.AgentName || p.Effort != "medium" {
+	// T3 makes the worktree itself (PTM-413): no existing worktree in the payload, a new task
+	// branch started from the parent branch.
+	if p := e.link.launched[0]; !strings.HasPrefix(p.Prompt, "PACKET "+tk.Key+"\n\n## When finished\n") || p.WorktreePath != "" ||
+		p.StartPoint != "main" || p.TaskBranch != r.TaskBranch || p.ParentBranch != "main" || p.Agent != r.AgentName || p.Effort != "medium" {
 		t.Fatalf("launch payload: %+v", p)
 	}
 	// PTM-409: a T3 worker has the full ptm MCP, no ptm_finish: it ends its turn or escalates.
@@ -262,9 +293,14 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 	if got.Status != model.StatusDone || !strings.Contains(got.Resolution, "Implemented the thing") || !strings.Contains(got.Resolution, "merged f00d into main") {
 		t.Fatalf("task after merge: %s %q", got.Status, got.Resolution)
 	}
-	want := []string{"git.branch", "runner.launch", "git.status", "git.commit", "verify.run", "git.merge"}
+	want := []string{"runner.launch", "git.status", "git.commit", "verify.run", "git.merge"}
 	if k := e.link.kinds(); strings.Join(k, ",") != strings.Join(want, ",") {
 		t.Fatalf("commands %v, want %v", k, want)
+	}
+	var mp model.GitMergePayload
+	_ = json.Unmarshal(e.link.cmds[len(e.link.cmds)-1].Payload, &mp)
+	if mp.WorktreeDir != r.WorktreePath || mp.Branch != r.TaskBranch || mp.ParentBranch != "main" || !mp.RemoveUnmanaged {
+		t.Fatalf("merge payload: %+v", mp)
 	}
 	if as, _ := e.st.ListAgents(e.ctx, "DSP"); len(as) != 0 {
 		t.Fatalf("the run's agent should have left: %+v", as)

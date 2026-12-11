@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ptm/internal/link/runner"
 )
@@ -93,25 +94,106 @@ func TestLaunchPassesPromptOnStdinAndBindsHandle(t *testing.T) {
 	}
 }
 
-func TestLaunchIntoExistingWorktree(t *testing.T) {
+// T3 cannot run a thread in an existing worktree (PTM-413): it would resolve the path to its
+// project and run in the main checkout, so the runner refuses before calling t3.
+func TestLaunchRefusesAnExistingWorktree(t *testing.T) {
+	r, dir := newRunner(t)
+	_, err := r.Launch(context.Background(), runner.LaunchSpec{TaskKey: "PTM-8", RepoPath: "/repo", WorktreePath: "/wt/ptm-8",
+		ParentBranch: "main", TaskBranch: "ptm-8", Prompt: "continue"})
+	if err == nil || !strings.Contains(err.Error(), "existing worktree") {
+		t.Fatalf("err = %v", err)
+	}
+	if c := calls(t, dir); c != "" {
+		t.Fatalf("t3 was called:\n%s", c)
+	}
+}
+
+// A successor run gets a new worktree from its predecessor's branch, on a branch of its own.
+func TestLaunchSuccessorStartsFromThePreviousBranch(t *testing.T) {
 	r, dir := newRunner(t)
 	r.BaseDir = "/t3home"
-	put(t, dir, "thread-start.json", `{"threadId":"th-2","projectId":"p","runId":null}`)
-	put(t, dir, "thread-show.err", "boom")
-
-	h, err := r.Launch(context.Background(), runner.LaunchSpec{TaskKey: "PTM-8", RepoPath: "/repo", WorktreePath: "/wt/ptm-8",
-		ParentBranch: "main", TaskBranch: "ptm-8", Prompt: "continue"})
+	put(t, dir, "thread-start.json", `{"threadId":"th-1","projectId":"p","runId":null}`)
+	put(t, dir, "thread-show.json", strings.ReplaceAll(showRunning, "ptm-7", "ptm-7-r3"))
+	h, err := r.Launch(context.Background(), runner.LaunchSpec{TaskKey: "PTM-7", RepoPath: "/repo", ParentBranch: "main",
+		TaskBranch: "ptm-7-r3", StartPoint: "ptm-7", Prompt: "continue"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// show failed: the handle still carries what launch knew.
-	if h.ExternalID != "th-2" || h.WorktreePath != "/wt/ptm-8" || h.Branch != "ptm-8" || h.ThreadURL != "" {
+	if h.WorktreePath != "/wt/ptm-7-r3" || h.Branch != "ptm-7-r3" {
 		t.Fatalf("handle = %+v", h)
 	}
 	start := strings.SplitN(calls(t, dir), "\n", 2)[0]
-	if !strings.Contains(start, "[start] [/wt/ptm-8] [-]") || strings.Contains(start, "--worktree") || strings.Contains(start, "--provider") ||
-		!strings.Contains(start, "[--base-dir] [/t3home]") {
+	if !strings.Contains(start, "[start] [/repo] [-]") || !strings.Contains(start, "[--worktree] [ptm-7] [--branch] [ptm-7-r3]") ||
+		strings.Contains(start, "--provider") || !strings.Contains(start, "[--base-dir] [/t3home]") {
 		t.Fatalf("argv = %s", start)
+	}
+}
+
+func TestLaunchArgs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec runner.LaunchSpec
+		want string
+	}{
+		"in the repo": {runner.LaunchSpec{RepoPath: "/r", TaskKey: "K-1"},
+			"thread start /r - --title K-1 --json"},
+		"from the parent": {runner.LaunchSpec{RepoPath: "/r", TaskKey: "K-1", ParentBranch: "main", TaskBranch: "k-1"},
+			"thread start /r - --title K-1 --json --worktree main --branch k-1"},
+		"from a start point": {runner.LaunchSpec{RepoPath: "/r", TaskKey: "K-1", ParentBranch: "main", TaskBranch: "k-1-r4", StartPoint: "k-1"},
+			"thread start /r - --title K-1 --json --worktree k-1 --branch k-1-r4"},
+		"model and effort": {runner.LaunchSpec{RepoPath: "/r", TaskKey: "K-1", Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "low"},
+			"thread start /r - --title K-1 --json --provider antigravity --model gemini-4-hydrogen --option thought_level=low"},
+	} {
+		if got := strings.Join(LaunchArgs(tc.spec), " "); got != tc.want {
+			t.Errorf("%s:\n got %s\nwant %s", name, got, tc.want)
+		}
+	}
+}
+
+func TestCheckWorktreeHandle(t *testing.T) {
+	spec := runner.LaunchSpec{RepoPath: "/repo", ParentBranch: "main", TaskBranch: "ptm-7"}
+	good := runner.Handle{WorktreePath: "/t3/worktrees/repo/ptm-7-ab12", Branch: "ptm-7"}
+	if msg := CheckWorktreeHandle(spec, good, nil); msg != "" {
+		t.Fatalf("good handle refused: %s", msg)
+	}
+	for name, tc := range map[string]struct {
+		h    runner.Handle
+		err  error
+		want string
+	}{
+		"show failed":    {good, errors.New("boom"), "could not be read back"},
+		"no worktree":    {runner.Handle{Branch: "ptm-7"}, nil, "no worktree"},
+		"main checkout":  {runner.Handle{WorktreePath: "/repo/", Branch: "ptm-7"}, nil, "main checkout"},
+		"parent branch":  {runner.Handle{WorktreePath: "/t3/wt", Branch: "main"}, nil, `"main", not the task branch`},
+		"no branch":      {runner.Handle{WorktreePath: "/t3/wt"}, nil, "not the task branch"},
+		"another branch": {runner.Handle{WorktreePath: "/t3/wt", Branch: "other"}, nil, "requested task branch"},
+	} {
+		if got := CheckWorktreeHandle(spec, tc.h, tc.err); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want it to mention %q", name, got, tc.want)
+		}
+	}
+}
+
+// The drill's failure (PTM-413): T3 ran the thread in the project root on the parent branch.
+// The launch fails, and the thread is soft-stopped so it edits nothing.
+func TestLaunchStopsAThreadOutsideItsWorktree(t *testing.T) {
+	r, dir := newRunner(t)
+	r.ShowRetries, r.ShowDelay = 1, time.Millisecond
+	put(t, dir, "thread-start.json", `{"threadId":"th-1","projectId":"p","runId":"run-1"}`)
+	put(t, dir, "thread-show.json", `{"thread":{"threadId":"th-1","status":"running","activeRunId":"run-1","branch":"main","worktreePath":null},"error":null}`)
+	_, err := r.Launch(context.Background(), runner.LaunchSpec{TaskKey: "DRL-6", RepoPath: "/repo", ParentBranch: "main",
+		TaskBranch: "drl-6", Prompt: "do it"})
+	if err == nil || !strings.Contains(err.Error(), "no worktree") || !strings.Contains(err.Error(), "stopped") {
+		t.Fatalf("err = %v", err)
+	}
+	if ok, _ := r.cancels().Cancelled(SessionKey("th-1")); !ok {
+		t.Fatal("the thread's edits are not denied")
+	}
+	log := calls(t, dir)
+	if n := strings.Count(log, "[thread] [show]"); n != 2 {
+		t.Fatalf("show ran %d times, want a retry:\n%s", n, log)
+	}
+	if !strings.Contains(log, "[thread] [send] [th-1] [-]") {
+		t.Fatalf("no stop message:\n%s", log)
 	}
 }
 
@@ -125,6 +207,9 @@ func TestLaunchValidationAndErrors(t *testing.T) {
 		"options no pair": {RepoPath: "/r", Prompt: "x", Options: map[string]string{"effort": "low"}},
 		"effort no pair":  {RepoPath: "/r", Prompt: "x", Effort: "high"},
 		"branch no base":  {RepoPath: "/r", Prompt: "x", TaskBranch: "b"},
+		"no task branch":  {RepoPath: "/r", Prompt: "x", ParentBranch: "main"},
+		"parent as task":  {RepoPath: "/r", Prompt: "x", ParentBranch: "main", TaskBranch: "main"},
+		"worktree only":   {WorktreePath: "/wt", Prompt: "x"},
 	} {
 		if _, err := r.Launch(ctx, spec); err == nil {
 			t.Errorf("%s: want error", name)
@@ -358,7 +443,7 @@ func TestLaunchRegistersUnknownRepoAndRetriesOnce(t *testing.T) {
 	put(t, dir, "thread-show.json", showRunning)
 
 	h, err := r.Launch(context.Background(), runner.LaunchSpec{
-		TaskKey: "PTM-7", RepoPath: "/repo", WorktreePath: "/repo/.ptm-worktrees/ptm-7", Prompt: "do it",
+		TaskKey: "PTM-7", RepoPath: "/repo", ParentBranch: "main", TaskBranch: "ptm-7", Prompt: "do it",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +458,7 @@ func TestLaunchRegistersUnknownRepoAndRetriesOnce(t *testing.T) {
 		}
 	}
 	if len(argv) != 4 || !strings.Contains(argv[0], "[thread] [start]") ||
-		!strings.Contains(argv[1], "[project] [add] [/repo]") || !strings.Contains(argv[2], "[thread] [start] [/repo/.ptm-worktrees/ptm-7]") ||
+		!strings.Contains(argv[1], "[project] [add] [/repo]") || !strings.Contains(argv[2], "[thread] [start] [/repo] [-]") ||
 		!strings.Contains(argv[3], "[thread] [show]") {
 		t.Fatalf("calls:\n%s", strings.Join(argv, "\n"))
 	}

@@ -2,6 +2,7 @@ package dispatch_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -67,7 +68,7 @@ func TestEscalationConsultPlanRetryThenJump(t *testing.T) {
 	// The consult's plan goes to a retry on the original band and model.
 	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Diagnosis: "wrong API", Plan: "1. use the new API", Band: 6})})
 	if retry.Move != model.MovePlanRetry || retry.Band != 4 || retry.Model != first.Model || retry.Effort != first.Effort ||
-		*retry.ParentRunID != first.ID || retry.WorktreePath != first.WorktreePath || retry.TaskBranch != first.TaskBranch {
+		*retry.ParentRunID != first.ID || !e.continues(retry, first) {
 		t.Fatalf("plan retry: %+v", retry)
 	}
 	prompt = e.link.launched[len(e.link.launched)-1].Prompt
@@ -156,7 +157,7 @@ func TestLateralMoveLandsOnAnotherCompany(t *testing.T) {
 	}
 	lateral := e.exhaust(retry)
 	if lateral.Move != model.MoveLateral || dispatch.ModelCompany(lateral.Model) != dispatch.CompanyGoogle ||
-		lateral.Band < 3 || lateral.Band > 5 || lateral.WorktreePath != first.WorktreePath {
+		lateral.Band < 3 || lateral.Band > 5 || !e.continues(lateral, retry) {
 		t.Fatalf("lateral move: %+v", lateral)
 	}
 }
@@ -204,7 +205,8 @@ func TestJumpAboveTheApprovalLineWaitsForTheUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	jump, _ = e.st.GetDispatchRun(e.ctx, jump.ID)
-	if jump.State != model.RunRunning || e.taskState(tk.Key).ClaimedBy != jump.AgentName || jump.WorktreePath != first.WorktreePath {
+	if jump.State != model.RunRunning || e.taskState(tk.Key).ClaimedBy != jump.AgentName || jump.ParentBranch != first.ParentBranch ||
+		jump.TaskBranch != fmt.Sprintf("%s-r%d", strings.ToLower(tk.Key), jump.ID) || jump.WorktreePath != "/t3wt/"+jump.TaskBranch {
 		t.Fatalf("approved jump: %+v", jump)
 	}
 	if !strings.Contains(e.link.launched[len(e.link.launched)-1].Prompt, "Earlier attempts failed") {

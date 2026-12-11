@@ -463,6 +463,10 @@ type toolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
+	// ExtraContent is provider data on the call that must be echoed back
+	// unchanged, such as Gemini's extra_content.google.thought_signature:
+	// without it Gemini rejects the next request with HTTP 400 (PTM-406).
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 func text(s string) *string { return &s }

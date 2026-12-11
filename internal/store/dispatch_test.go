@@ -773,3 +773,40 @@ func findFree(t *testing.T, provider string) model.ModelProfile {
 	t.Fatalf("no free %s profile", provider)
 	return model.ModelProfile{}
 }
+
+// PTM-407: exploration settings round-trip and are validated; a run records the band it
+// explored from, which must be above its own band.
+func TestDispatchExplorationSettingsAndRuns(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+
+	ds, err := s.GetDispatchSettings(ctx, "DSP")
+	if err != nil || ds.ExploreRate != model.DefaultExploreRate || ds.ExploreDailyCap != model.DefaultExploreDailyCap {
+		t.Fatalf("defaults: %+v, %v", ds, err)
+	}
+	if ds, err = s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ExploreRate: ptr(0.25), ExploreDailyCap: ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if ds, err = s.GetDispatchSettings(ctx, "DSP"); err != nil || ds.ExploreRate != 0.25 || ds.ExploreDailyCap != 0 {
+		t.Fatalf("after update: %+v, %v", ds, err)
+	}
+	for _, p := range []model.DispatchSettingsPatch{{ExploreRate: ptr(0.6)}, {ExploreRate: ptr(-0.1)}, {ExploreDailyCap: ptr(-1)}, {ExploreDailyCap: ptr(101)}} {
+		if _, err := s.UpdateDispatchSettings(ctx, "DSP", p); appCode(err) != model.ErrCodeValidation {
+			t.Fatalf("patch %+v accepted: %v", p, err)
+		}
+	}
+
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
+		Model: "claude-haiku-5-5", Effort: "low", Band: ptr(2), ExploreFromBand: 2}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("explore_from_band at the run's band accepted: %v", err)
+	}
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
+		Model: "claude-haiku-5-5", Effort: "low", Band: ptr(1), ExploreFromBand: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetDispatchRun(ctx, r.ID); err != nil || got.ExploreFromBand != 2 {
+		t.Fatalf("run = %+v, %v", got, err)
+	}
+}

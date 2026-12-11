@@ -367,7 +367,8 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	var mode, adapter string
 	var paused, allowTraining bool
 	var maxParallel, softParallel, approveFrom, consultBand, maxVerify, maxEsc, maxFail int
-	var budget, startTarget float64
+	var budget, startTarget, exploreRate float64
+	var exploreCap int
 	cmd := &cobra.Command{
 		Use:   "settings",
 		Short: "Show or change the project's dispatch settings (changes: user only)",
@@ -418,6 +419,10 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			if f.Changed("start-band-target") {
 				patch.StartBandTarget, changed = &startTarget, true
 			}
+			if f.Changed("explore-rate") {
+				patch.ExploreRate, changed = &exploreRate, true
+			}
+			setInt("explore-cap", exploreCap, &patch.ExploreDailyCap)
 			var ds model.DispatchSettings
 			if changed {
 				if _, err := a.dispatchUser(); err != nil {
@@ -449,6 +454,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 				learned = strings.Join(parts, ", ")
 			}
 			fmt.Fprintf(a.Out, "  starting-band target first-pass rate %.2f; learned starting bands: %s\n", ds.StartBandTarget, learned)
+			fmt.Fprintf(a.Out, "  exploration: %.2f of first runs start one band lower, at most %d a day\n", ds.ExploreRate, ds.ExploreDailyCap)
 			return nil
 		},
 	}
@@ -466,6 +472,8 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	f.IntVar(&maxFail, "max-failovers", 0, "Rate-limit failovers per task")
 	f.Float64Var(&budget, "daily-budget-usd", 0, "Daily budget in USD (0 = none)")
 	f.Float64Var(&startTarget, "start-band-target", 0, "First-pass rate (0-1] a band must reach to become a difficulty's learned starting band")
+	f.Float64Var(&exploreRate, "explore-rate", 0, "Share (0-0.5) of first dispatches started one band below the starting band, so starting bands can fall (0 = off)")
+	f.IntVar(&exploreCap, "explore-cap", 0, "Most exploring runs a project starts per UTC day (0 = none)")
 	return cmd
 }
 

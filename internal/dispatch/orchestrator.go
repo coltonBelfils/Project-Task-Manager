@@ -183,7 +183,7 @@ func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.Dispatc
 	} else if len(active) > 0 {
 		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s already has dispatch run %d (%s)", t.Key, active[0].ID, active[0].State), "")
 	}
-	plan, err := o.pinnedPlan(ctx, t, req.Target, routeOpts{script: len(req.Script) > 0})
+	plan, err := o.pinnedPlan(ctx, t, req.Target, routeOpts{script: len(req.Script) > 0, explore: true})
 	if err != nil {
 		return model.DispatchRun{}, err
 	}
@@ -200,10 +200,12 @@ type routeOpts struct {
 	minBand int
 	exclude []Exclusion
 	machine string // keep to this machine (where the committed work is)
+	explore bool   // a first dispatch: the plan may start below the starting band (PTM-407)
 }
 
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
-	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude}
+	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude,
+		Explore: ro.explore && !ro.script && ro.band == 0}
 	var err error
 	if o.Packet != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
 		if pkt, err := o.Packet(ctx, t.ProjectKey, t.Key); err == nil {
@@ -218,6 +220,11 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	}
 	if in.Profiles, err = o.Store.Profiles(ctx, t.ProjectKey); err != nil {
 		return Plan{}, err
+	}
+	if in.Explore && in.Settings.ExploreRate > 0 && in.Settings.ExploreDailyCap > 0 && ExploreSampled(t.Key, in.Settings.ExploreRate) {
+		if in.ExploredToday, err = o.exploredToday(ctx, t.ProjectKey); err != nil {
+			return Plan{}, err
+		}
 	}
 	if in.Health, err = o.Store.Health(ctx); err != nil {
 		return Plan{}, err
@@ -251,6 +258,25 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 		in.ActiveRuns = append(in.ActiveRuns, ActiveRun{RunID: r.ID, TaskKey: r.TaskKey, Machine: r.Machine, Files: files})
 	}
 	return Select(in), nil
+}
+
+// exploredToday counts the project's exploring runs (PTM-407) created since UTC midnight.
+func (o *Orchestrator) exploredToday(ctx context.Context, project string) (int, error) {
+	runs, err := o.Store.Runs(ctx, project, "", false)
+	if err != nil {
+		return 0, err
+	}
+	midnight := o.now().Truncate(24 * time.Hour)
+	n := 0
+	for _, r := range runs {
+		if r.ExploreFromBand == 0 {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, r.CreatedAt); err == nil && !at.Before(midnight) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // startOpts says how a new run relates to the work before it.
@@ -312,6 +338,7 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		ProjectKey: t.ProjectKey, TaskKey: t.Key, ExecutionMode: plan.ExecutionMode, Machine: c.Machine, Adapter: c.Adapter,
 		Provider: c.Profile.Provider, Model: c.Profile.ModelSlug, Effort: c.Profile.Effort, Band: ptr(plan.Band),
 		Options: c.Profile.Options, AgentName: agent, RiskLevel: risk, Role: so.role, Move: so.move,
+		ExploreFromBand: plan.ExploredFrom,
 	}
 	if so.prev != nil {
 		id := so.prev.ID

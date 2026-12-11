@@ -82,7 +82,7 @@ func (o *Orchestrator) Preview(ctx context.Context, project, task string, tg Tar
 	if err != nil {
 		return Plan{}, err
 	}
-	return o.pinnedPlan(ctx, t, tg, routeOpts{script: script})
+	return o.pinnedPlan(ctx, t, tg, routeOpts{script: script, explore: true})
 }
 
 // Cancel stops an active run at the user's request: a launched worker is stopped (runner.cancel)

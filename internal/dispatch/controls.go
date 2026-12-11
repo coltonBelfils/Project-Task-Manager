@@ -117,6 +117,17 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	if run, err = o.stop(ctx, run, t, "WIP before cancel"); err != nil {
 		return run, err
 	}
+	if run.Role == model.RoleConsult {
+		// The task stays with the failed worker: escalation moves on without the advice.
+		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr("")})
+		if err != nil {
+			return run, err
+		}
+		if _, err := o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "the consult was " + note}); err != nil {
+			return run, err
+		}
+		return run, nil
+	}
 	holder := o.holder(ctx, t, run)
 	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr("")})
 	if err != nil {

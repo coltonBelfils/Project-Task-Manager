@@ -36,6 +36,9 @@ type Store interface {
 	UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error)
 	// Claim joins agent (no session yet) and starts task as it.
 	Claim(ctx context.Context, project, task, agent, machine string) error
+	// Join joins agent (no session yet) without claiming anything: a consult's agent, which
+	// its launched session binds to so its hooks reach the run.
+	Join(ctx context.Context, project, agent, machine string) error
 	// Release hands task back to todo if agent holds it, and removes agent from the team.
 	Release(ctx context.Context, project, task, agent, reason string) error
 	Complete(ctx context.Context, project, task, agent, resolution string) error
@@ -343,19 +346,24 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
 			StatusNote: ptr("waiting for the user's approval (" + key + ")")})
 	}
-	if so.role != model.RoleConsult {
-		if err := o.Store.Claim(ctx, t.ProjectKey, t.Key, agent, c.Machine); err != nil {
-			return model.DispatchRun{}, err
-		}
+	if err := o.join(ctx, t, agent, c.Machine, so.role); err != nil {
+		return model.DispatchRun{}, err
 	}
 	run, err := o.Store.CreateRun(ctx, in)
 	if err != nil {
-		if so.role != model.RoleConsult {
-			_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
-		}
+		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
 		return model.DispatchRun{}, err
 	}
 	return o.launch(ctx, run, t, so.prev)
+}
+
+// join puts a run's agent on the team before launch, so the launched session binds to it: a
+// worker claims the task as it; a consult only joins, since the task stays with the failed worker.
+func (o *Orchestrator) join(ctx context.Context, t model.Task, agent, machine, role string) error {
+	if role == model.RoleConsult {
+		return o.Store.Join(ctx, t.ProjectKey, agent, machine)
+	}
+	return o.Store.Claim(ctx, t.ProjectKey, t.Key, agent, machine)
 }
 
 func agentName(taskKey string, attempt int) string {
@@ -470,9 +478,6 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	}
 	if run.RiskLevel == model.RiskR3 && run.ApprovalTaskKey != "" {
 		payload.ApprovedR3 = true
-	}
-	if run.Role == model.RoleConsult {
-		payload.Agent = "" // a consult is not the task's worker; nothing binds to the claim
 	}
 	var h model.RunnerHandle
 	res, err := o.cmd(ctx, run, model.LinkCmdRunnerLaunch, payload, &h)

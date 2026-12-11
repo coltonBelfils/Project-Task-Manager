@@ -266,6 +266,7 @@ func (o *Orchestrator) consultFinished(ctx context.Context, consult model.Dispat
 	if err != nil {
 		return consult, err
 	}
+	o.leaveConsult(ctx, consult)
 	if consult.ParentRunID == nil {
 		return consult, nil
 	}
@@ -280,9 +281,20 @@ func (o *Orchestrator) consultFinished(ctx context.Context, consult model.Dispat
 	return o.retry(ctx, failed, t, model.MovePlanRetry, advice.ModelSpecific, "")
 }
 
+// leaveConsult takes a finished consult's agent off the team (it never held the task).
+func (o *Orchestrator) leaveConsult(ctx context.Context, consult model.DispatchRun) {
+	_ = o.Store.Release(ctx, consult.ProjectKey, "", consult.AgentName, "")
+}
+
 // consultFailed continues escalation without the consult's advice.
 func (o *Orchestrator) consultFailed(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
 	o.finishFailed(ctx, consult, "consult failed: "+f.Reason)
+	return o.withoutAdvice(ctx, consult, f)
+}
+
+// withoutAdvice makes the failed run's escalation move after its consult ended without advice.
+func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
+	o.leaveConsult(ctx, consult)
 	if consult.ParentRunID == nil {
 		return consult, nil
 	}

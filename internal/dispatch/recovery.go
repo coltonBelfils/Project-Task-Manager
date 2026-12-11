@@ -101,6 +101,7 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 	}
 	if run.Role == model.RoleConsult {
 		o.finishFailed(ctx, run, "rate limited: "+note)
+		o.leaveConsult(ctx, run)
 		if run.ParentRunID == nil {
 			return run, nil
 		}
@@ -268,13 +269,14 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 			}
 		}
 	}
-	if run.Role != model.RoleConsult {
-		if prev != nil && prev.AgentName != run.AgentName {
-			_ = o.Store.Release(ctx, t.ProjectKey, t.Key, prev.AgentName, "handed to dispatch run "+itoa(run.ID))
+	if run.Role != model.RoleConsult && prev != nil && prev.AgentName != run.AgentName {
+		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, prev.AgentName, "handed to dispatch run "+itoa(run.ID))
+	}
+	if err := o.join(ctx, t, run.AgentName, run.Machine, run.Role); err != nil {
+		if run.Role == model.RoleConsult {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not join the consult's agent: " + err.Error()})
 		}
-		if err := o.Store.Claim(ctx, t.ProjectKey, t.Key, run.AgentName, run.Machine); err != nil {
-			return o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not claim the task: " + err.Error()}, "")
-		}
+		return o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not claim the task: " + err.Error()}, "")
 	}
 	return o.launch(ctx, run, t, prev)
 }

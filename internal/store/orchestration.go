@@ -75,6 +75,14 @@ func (o Orchestration) Claim(ctx context.Context, project, task, agent, machine 
 	return nil
 }
 
+// Join joins agent to the project's team without a session or a task (a consult's agent).
+func (o Orchestration) Join(ctx context.Context, project, agent, machine string) error {
+	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
+		return fmt.Errorf("join %s: %w", agent, err)
+	}
+	return nil
+}
+
 // Release hands the task back to todo (if agent still holds it) and removes agent from the team.
 func (o Orchestration) Release(ctx context.Context, project, task, agent, reason string) error {
 	if agent == "" {

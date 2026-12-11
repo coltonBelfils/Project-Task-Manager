@@ -58,7 +58,7 @@ func TestEscalationConsultPlanRetryThenJump(t *testing.T) {
 		t.Fatalf("failed run while consulting: %+v", f)
 	}
 	prompt := e.link.launched[len(e.link.launched)-1].Prompt
-	if !strings.Contains(prompt, "read-only consult") || !strings.Contains(prompt, "--- FAIL: TestThing") || e.link.launched[len(e.link.launched)-1].Agent != "" {
+	if !strings.Contains(prompt, "read-only consult") || !strings.Contains(prompt, "--- FAIL: TestThing") || e.link.launched[len(e.link.launched)-1].Agent != consult.AgentName {
 		t.Fatalf("consult prompt: %s", prompt)
 	}
 	if got := e.taskState(tk.Key); got.ClaimedBy != first.AgentName {
@@ -233,5 +233,82 @@ func TestFailedConsultMovesWithoutAdvice(t *testing.T) {
 	}
 	if c, _ := e.st.GetDispatchRun(e.ctx, consult.ID); c.State != model.RunFailed {
 		t.Fatalf("consult: %+v", c)
+	}
+}
+
+// PTM-408: a consult joins its own agent (without claiming the task) so its launched session
+// binds to it and its hooks (idle, rate limit) reach the run; the agent leaves when it ends.
+func TestConsultSessionBindsToItsAgentAndLeaves(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Bind the consult", model.DifficultyMedium)
+	first := e.dispatch(tk.Key)
+	consult := e.exhaust(first)
+	if consult.Role != model.RoleConsult || consult.AgentName == "" || consult.AgentName == first.AgentName {
+		t.Fatalf("consult: %+v", consult)
+	}
+	if _, err := e.st.BindAgentSession(e.ctx, model.BindSessionRequest{Agent: consult.AgentName, SessionKey: "t3:" + consult.ThreadID,
+		Provider: consult.Provider, Machine: consult.Machine, Thread: consult.ThreadID}); err != nil {
+		t.Fatalf("bind the consult's session: %v", err)
+	}
+	// The idle and rate-limit hooks find the run through the agent (remote.agentEvent).
+	if d, err := e.st.AgentDispatch(e.ctx, consult.AgentName); err != nil || d == nil || d.RunID != consult.ID {
+		t.Fatalf("agent dispatch for the consult: %+v %v", d, err)
+	}
+	if got := e.taskState(tk.Key); got.ClaimedBy != first.AgentName {
+		t.Fatalf("the consult must not claim the task: %q", got.ClaimedBy)
+	}
+	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "p", Band: 6})})
+	if retry.Move != model.MovePlanRetry {
+		t.Fatalf("after the consult: %+v", retry)
+	}
+	if _, err := e.st.GetAgent(e.ctx, consult.AgentName); err == nil {
+		t.Fatalf("the consult's agent %s is still on the team", consult.AgentName)
+	}
+}
+
+func TestFailedConsultAgentLeaves(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Consult gives up", model.DifficultyMedium)
+	consult := e.exhaust(e.dispatch(tk.Key))
+	e.finished(consult, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot tell"})
+	if _, err := e.st.GetAgent(e.ctx, consult.AgentName); err == nil {
+		t.Fatalf("the failed consult's agent %s is still on the team", consult.AgentName)
+	}
+}
+
+func TestRateLimitedConsultAgentLeaves(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Consult hits a quota", model.DifficultyMedium)
+	consult := e.exhaust(e.dispatch(tk.Key))
+	if _, err := e.o.RateLimited(e.ctx, consult.ID, "429 rate limit", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.GetAgent(e.ctx, consult.AgentName); err == nil {
+		t.Fatalf("the rate-limited consult's agent %s is still on the team", consult.AgentName)
+	}
+}
+
+// Cancelling a consult moves its parent on without the advice instead of leaving it escalating.
+func TestCancelledConsultMovesTheParentOn(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Cancel the consult", model.DifficultyMedium)
+	first := e.dispatch(tk.Key)
+	consult := e.exhaust(first)
+	got, err := e.o.Cancel(e.ctx, consult.ID, "too slow")
+	if err != nil || got.State != model.RunCancelled {
+		t.Fatalf("cancel: %+v %v", got, err)
+	}
+	if f, _ := e.st.GetDispatchRun(e.ctx, first.ID); f.State == model.RunEscalating {
+		t.Fatalf("parent still escalating: %+v", f)
+	}
+	jump := e.latest(tk.Key)
+	if jump.Move != model.MoveJump || jump.ParentRunID == nil || *jump.ParentRunID != first.ID || jump.State != model.RunRunning {
+		t.Fatalf("after cancelling the consult: %+v", jump)
+	}
+	if got := e.taskState(tk.Key); got.ClaimedBy != jump.AgentName {
+		t.Fatalf("task holder: %q, want %q", got.ClaimedBy, jump.AgentName)
+	}
+	if _, err := e.st.GetAgent(e.ctx, consult.AgentName); err == nil {
+		t.Fatalf("the cancelled consult's agent %s is still on the team", consult.AgentName)
 	}
 }

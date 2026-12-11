@@ -107,6 +107,49 @@ func TestRetryStartsAFinishedRunsTaskAgain(t *testing.T) {
 	}
 }
 
+func TestRetryOfARunThatGaveUpAnswersItsQuestionAndKeepsItsModel(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Gave up", model.DifficultyMedium)
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key, Target: dispatch.Target{Provider: "claude", Model: "claude-haiku-5-5", Effort: "high"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "The spec is ambiguous about which file format to use"})
+	asks := e.asks()
+	if failed.State != model.RunFailed || len(asks) != 1 {
+		t.Fatalf("run did not give up: %+v, asks %+v", failed, asks)
+	}
+	next, err := e.o.Retry(e.ctx, failed.ID, dispatch.Target{})
+	if err != nil {
+		t.Fatalf("retry refused: %v", err)
+	}
+	if next.ID == failed.ID || next.State != model.RunRunning || next.Provider != "claude" || next.Model != "claude-haiku-5-5" || next.Effort != "high" || next.Band != failed.Band {
+		t.Fatalf("retry lost the run's pin: %+v", next)
+	}
+	if a := e.taskState(asks[0].Key); a.Status != model.StatusDone || !strings.Contains(a.Resolution, "Dispatch it again") {
+		t.Fatalf("question after retry: %s %q", a.Status, a.Resolution)
+	}
+	if st := e.taskState(tk.Key); st.ClaimedBy != next.AgentName {
+		t.Fatalf("task claimed by %q, want %q", st.ClaimedBy, next.AgentName)
+	}
+}
+
+func TestRetryTargetOverridesTheRunsModel(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Override", model.DifficultyMedium)
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key, Target: dispatch.Target{Provider: "claude", Model: "claude-haiku-5-5", Effort: "high"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.o.Cancel(e.ctx, r.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	next, err := e.o.Retry(e.ctx, r.ID, dispatch.Target{Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "high"})
+	if err != nil || next.Provider != "antigravity" || next.Model != "gemini-4-hydrogen" {
+		t.Fatalf("override = %+v, %v", next, err)
+	}
+}
+
 func TestRedirectMovesTheWorkToAnotherModelInTheSameWorktree(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Redirect me", model.DifficultyMedium)

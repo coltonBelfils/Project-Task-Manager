@@ -153,7 +153,10 @@ func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.
 }
 
 // Retry starts a failed or cancelled run's task again, as a new first attempt on the same
-// parent branch (the task branch, and any work committed on it, is reused).
+// parent branch (the task branch, and any work committed on it, is reused). The retry is the
+// user's answer to the "how should it continue?" decision a failed run raised, so that decision
+// is resolved first; otherwise it would keep the task blocked. A zero tg keeps the failed run's
+// model and effort (or its band, if that model has no profile any more).
 func (o *Orchestrator) Retry(ctx context.Context, runID int64, tg Target) (model.DispatchRun, error) {
 	run, err := o.Store.Run(ctx, runID)
 	if err != nil {
@@ -162,11 +165,53 @@ func (o *Orchestrator) Retry(ctx context.Context, runID int64, tg Target) (model
 	if run.State != model.RunFailed && run.State != model.RunCancelled {
 		return run, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d is %s: only a failed or cancelled run can be retried", run.ID, run.State), "")
 	}
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return run, err
+	}
+	title := giveUpTitle(run.TaskKey)
+	for _, b := range t.BlockingDeps {
+		if b.Inherited || b.OwnerRole != model.OwnerUser || b.Kind != model.KindDecision || b.Title != title {
+			continue
+		}
+		if err := o.Store.Answer(ctx, run.ProjectKey, b.Key, fmt.Sprintf("Dispatch it again: the user retried run %d.", run.ID)); err != nil {
+			return run, fmt.Errorf("answer %s: %w", b.Key, err)
+		}
+	}
 	req := Request{Project: run.ProjectKey, Task: run.TaskKey, ParentBranch: run.ParentBranch, Target: tg}
 	if run.ExecutionMode == model.ExecScript {
 		req.Script = scriptCommand(run)
+	} else if tg == (Target{}) {
+		if req.Target, err = o.retryTarget(ctx, run); err != nil {
+			return run, err
+		}
 	}
 	return o.Dispatch(ctx, req)
+}
+
+// retryTarget pins a retry to the run's model and effort, or to its band when that model has
+// no profile any more.
+func (o *Orchestrator) retryTarget(ctx context.Context, run model.DispatchRun) (Target, error) {
+	if run.Provider == "" || run.Model == "" {
+		if model.ValidBand(run.Band, false) {
+			return Target{Band: run.Band}, nil
+		}
+		return Target{}, nil
+	}
+	tg := Target{Provider: run.Provider, Model: run.Model, Effort: run.Effort}
+	profiles, err := o.Store.Profiles(ctx, run.ProjectKey)
+	if err != nil {
+		return Target{}, err
+	}
+	for _, p := range profiles {
+		if tg.matches(p) {
+			return tg, nil
+		}
+	}
+	if model.ValidBand(run.Band, false) {
+		return Target{Band: run.Band}, nil
+	}
+	return Target{}, nil
 }
 
 // Redirect replaces an active run with one in another band or on another model, on the same

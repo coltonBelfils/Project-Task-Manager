@@ -44,6 +44,9 @@ type Store interface {
 	Comment(ctx context.Context, project, task, body string) error
 	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
 	CoolPool(ctx context.Context, pool, note, resumeAt string) error
+	// Withdraw cancels an open decision the orchestrator raised (an approval), because the user
+	// cancelled what it was about. Only the user's own controls call it.
+	Withdraw(ctx context.Context, project, key, reason string) error
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -98,6 +101,8 @@ type Request struct {
 	ParentBranch string
 	// Script runs this argv as a zero-token script (band 0) instead of a model.
 	Script []string
+	// Target pins the band or model (PTM-397); the zero Target lets the router choose.
+	Target Target
 }
 
 // Report is what a worker run ended with: its ptm_finish (done or escalate) or its turn ending.
@@ -170,7 +175,7 @@ func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.Dispatc
 	} else if len(active) > 0 {
 		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s already has dispatch run %d (%s)", t.Key, active[0].ID, active[0].State), "")
 	}
-	plan, err := o.route(ctx, t, routeOpts{script: len(req.Script) > 0})
+	plan, err := o.pinnedPlan(ctx, t, req.Target, routeOpts{script: len(req.Script) > 0})
 	if err != nil {
 		return model.DispatchRun{}, err
 	}

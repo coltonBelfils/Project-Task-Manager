@@ -141,3 +141,18 @@ func orchNotFound(err error) bool {
 	var ae *model.AppError
 	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound
 }
+
+// Withdraw cancels an open decision the orchestrator raised, such as a run's approval, when the
+// user cancelled the run it was about. It acts for the user, so only the user's own controls
+// (dispatch requests) may reach it.
+func (o Orchestration) Withdraw(ctx context.Context, project, key, reason string) error {
+	d, err := o.S.GetTask(ctx, project, key)
+	if err != nil {
+		return err
+	}
+	if d.Status == model.StatusDone || d.Status == model.StatusCancelled {
+		return nil
+	}
+	_, _, err = o.S.CancelTask(ctx, project, key, reason, false, model.OwnerUser, "ptm-dispatch (user request)")
+	return err
+}

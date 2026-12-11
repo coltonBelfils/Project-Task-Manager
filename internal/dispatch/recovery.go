@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -192,7 +193,9 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 		var err error
 		switch {
 		case liveOnMachine(r.State):
-			err = o.checkOffline(ctx, r)
+			if err = o.checkOffline(ctx, r); err == nil && r.State == model.RunRunning && hookless(r) && o.online(r.Machine) {
+				err = o.poll(ctx, r)
+			}
 		case r.State == model.RunAwaitingApproval:
 			err = o.checkApproval(ctx, r)
 		case r.State == model.RunPausedRateLimit:
@@ -300,6 +303,91 @@ type runnerStatus struct {
 	State    string `json:"state"`
 	Error    string `json:"error"`
 	ResumeAt string `json:"resume_at"`
+	ExitCode *int   `json:"exit_code"`
+	Excerpt  string `json:"excerpt"`
+}
+
+// hookless reports whether run's worker lives inside ptm-link (a script, or a model called
+// over an OpenAI-compatible API) rather than in an agent harness. No agent hooks report when
+// such a worker stops, so the server asks ptm-link (runner.inspect) on each Tick.
+func hookless(run model.DispatchRun) bool {
+	if run.ThreadID == "" {
+		return false
+	}
+	return run.Adapter == runner.AdapterScript || run.Adapter == runner.AdapterOpenAICompat
+}
+
+func (o *Orchestrator) online(machine string) bool {
+	if o.Online == nil {
+		return true
+	}
+	ok, _ := o.Online(machine)
+	return ok
+}
+
+// inspect asks the run's machine how its worker is doing. A handle ptm-link no longer knows
+// reports "missing".
+func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (runnerStatus, error) {
+	var st runnerStatus
+	res, err := o.cmd(ctx, run, model.LinkCmdRunnerInspect, model.RunnerInspectPayload{Handle: handle(run)}, &st)
+	if err != nil {
+		return st, err
+	}
+	if !res.OK {
+		if res.ErrorCode != model.ErrCodeNotFound {
+			return st, fmt.Errorf("inspect: %s", cmdError(res))
+		}
+		st.State = "missing"
+	}
+	return st, nil
+}
+
+// poll advances a running hookless run once its worker has stopped.
+func (o *Orchestrator) poll(ctx context.Context, run model.DispatchRun) error {
+	st, err := o.inspect(ctx, run)
+	if err != nil {
+		return err
+	}
+	if st.State == "missing" { // ptm-link restarted and lost it: relaunch once, as on reconnect
+		return o.reconcileStatus(ctx, run, st)
+	}
+	_, _, err = o.stopped(ctx, run, st)
+	return err
+}
+
+// stopped acts on a hookless worker that has stopped: succeeded goes on to verification (or
+// completes a script), failed and timed_out fail the run with the worker's output, and
+// rate_limited fails over. It reports false while the worker is still going, and for states
+// it leaves to the caller (missing, cancelled).
+func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st runnerStatus) (model.DispatchRun, bool, error) {
+	switch st.State {
+	case runner.StateSucceeded:
+		r, err := o.WorkerFinished(ctx, run.ID, Report{Outcome: OutcomeDone, Summary: strings.TrimSpace(st.Excerpt)})
+		return r, true, err
+	case runner.StateRateLimited:
+		r, err := o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited"), st.ResumeAt)
+		return r, true, err
+	case runner.StateFailed, runner.StateTimedOut:
+		reason := orDefault(st.Error, st.State)
+		if st.ExitCode != nil {
+			reason = fmt.Sprintf("exit status %d", *st.ExitCode)
+			if st.Error != "" {
+				reason += ": " + st.Error
+			}
+		}
+		if run.ExecutionMode == model.ExecScript {
+			// A script has no model to retry or escalate: the user decides.
+			r, err := o.giveUp(ctx, run, Failure{Trigger: TriggerScript, Reason: "the script failed: " + reason, Evidence: st.Excerpt}, "")
+			return r, true, err
+		}
+		if IsRateLimitError("", st.Error) || IsTooLargeError("", st.Error) {
+			r, err := o.RateLimited(ctx, run.ID, st.Error, st.ResumeAt)
+			return r, true, err
+		}
+		r, err := o.fail(ctx, run, Failure{Trigger: TriggerWorker, Reason: "the model stopped: " + reason, Evidence: st.Excerpt})
+		return r, true, err
+	}
+	return run, false, nil
 }
 
 // Reconnected reconciles a machine's runs when its ptm-link connects again (spec §5.6):
@@ -327,16 +415,25 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 }
 
 func (o *Orchestrator) reconcile(ctx context.Context, run model.DispatchRun) error {
-	var st runnerStatus
-	res, err := o.cmd(ctx, run, model.LinkCmdRunnerInspect, model.RunnerInspectPayload{Handle: handle(run)}, &st)
+	st, err := o.inspect(ctx, run)
 	if err != nil {
 		return err
 	}
-	if !res.OK {
-		if res.ErrorCode != model.ErrCodeNotFound {
-			return fmt.Errorf("inspect: %s", cmdError(res))
+	return o.reconcileStatus(ctx, run, st)
+}
+
+func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRun, st runnerStatus) error {
+	var err error
+	if hookless(run) && st.State != "missing" && st.State != runner.StateCancelled {
+		// A script or API worker that ended while the machine was away has its result.
+		if run.State == model.RunOrphaned {
+			if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected")}); err != nil {
+				return err
+			}
 		}
-		st.State = "missing"
+		if _, done, err := o.stopped(ctx, run, st); done || err != nil {
+			return err
+		}
 	}
 	switch st.State {
 	case "running", "idle", "launching":

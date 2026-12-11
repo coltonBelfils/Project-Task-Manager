@@ -1,0 +1,153 @@
+package dispatch_test
+
+import (
+	"strings"
+	"testing"
+
+	"ptm/internal/dispatch"
+	"ptm/internal/model"
+)
+
+// Scripts and OpenAI-compatible workers run inside ptm-link with no agent hooks: Tick asks
+// ptm-link how they are doing (runner.inspect) and finishes them (PTM-405).
+
+func (e *env) script(key string) model.DispatchRun {
+	e.t.Helper()
+	r, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: key, Script: []string{"make", "generate"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func (e *env) tick() {
+	e.t.Helper()
+	if err := e.o.Tick(e.ctx); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) run(id int64) model.DispatchRun {
+	e.t.Helper()
+	r, err := e.st.GetDispatchRun(e.ctx, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func TestTickCompletesAFinishedScript(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Regenerate", model.DifficultyTrivial)
+	r := e.script(tk.Key)
+
+	e.tick() // still running: nothing changes
+	if got := e.run(r.ID); got.State != model.RunRunning {
+		t.Fatalf("running script after tick: %+v", got)
+	}
+
+	e.link.inspect[r.ThreadID] = "succeeded"
+	e.link.inspectOut[r.ThreadID] = "generated 3 files"
+	e.tick()
+	if got := e.run(r.ID); got.State != model.RunSucceeded {
+		t.Fatalf("finished script: %+v", got)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusDone || !strings.Contains(got.Resolution, "generated 3 files") {
+		t.Fatalf("task after script: %s %q", got.Status, got.Resolution)
+	}
+}
+
+func TestTickFailsAScriptToTheUser(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Regenerate", model.DifficultyTrivial)
+	r := e.script(tk.Key)
+	e.link.inspect[r.ThreadID] = "failed"
+	e.link.inspectOut[r.ThreadID] = "make: *** [generate] Error 2"
+	e.tick()
+	got := e.run(r.ID)
+	if got.State != model.RunFailed || got.ErrorCode != "SCRIPT_FAILED" || !strings.Contains(got.StatusNote, "exit status 2") {
+		t.Fatalf("failed script: %+v", got)
+	}
+	asks := e.asks()
+	if len(asks) != 1 || !strings.Contains(asks[0].Description, "Error 2") {
+		t.Fatalf("the user decides, with the output: %+v", asks)
+	}
+	if len(e.runs(tk.Key)) != 1 {
+		t.Fatal("a failed script is not retried on a model")
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusTodo || got.ClaimedBy != "" {
+		t.Fatalf("task after failed script: %+v", got)
+	}
+}
+
+func TestTickVerifiesAFinishedAPIWorker(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(true, "nvidia")
+	tk := e.smallTask("Free work", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	if r.Adapter != "openai_compat" || r.State != model.RunRunning {
+		t.Fatalf("free run: %+v", r)
+	}
+	e.link.inspect[r.ThreadID] = "succeeded"
+	e.link.inspectOut[r.ThreadID] = "added the thing"
+	e.tick()
+	if got := e.run(r.ID); got.State != model.RunSucceeded {
+		t.Fatalf("API worker after tick: %+v (%v)", got, e.link.kinds())
+	}
+	if k := strings.Join(e.link.kinds(), ","); !strings.Contains(k, "runner.inspect,git.status,git.commit,verify.run,git.merge") {
+		t.Fatalf("it must be checkpointed, verified and merged: %s", k)
+	}
+	if got := e.taskState(tk.Key); got.Status != model.StatusDone {
+		t.Fatalf("task: %s", got.Status)
+	}
+}
+
+func TestTickFailsOverARateLimitedAPIWorker(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(true, "nvidia", "zai")
+	tk := e.smallTask("Free work", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	e.link.inspect[r.ThreadID] = "rate_limited"
+	e.tick()
+	next := e.latest(tk.Key)
+	if next.ID == r.ID || next.Move != model.MoveFailover || next.Provider == r.Provider || next.State != model.RunRunning {
+		t.Fatalf("failover: %+v from %+v", next, r)
+	}
+}
+
+func TestTickEscalatesAnAPIWorkerThatStoppedWithoutFinishing(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(true, "nvidia")
+	tk := e.smallTask("Free work", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	e.link.inspect[r.ThreadID] = "failed"
+	e.tick()
+	if got := e.run(r.ID); got.State == model.RunRunning || !strings.Contains(got.Summary+got.StatusNote, "the model stopped") {
+		t.Fatalf("stopped API worker: %+v", got)
+	}
+}
+
+func TestReconnectCompletesAScriptThatFinishedWhileAway(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Regenerate", model.DifficultyTrivial)
+	r := e.script(tk.Key)
+	e.link.inspect[r.ThreadID] = "succeeded"
+	if err := e.o.Reconnected(e.ctx, "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.run(r.ID); got.State != model.RunSucceeded || len(e.runs(tk.Key)) != 1 {
+		t.Fatalf("a finished script is completed, not relaunched: %+v runs=%d", got, len(e.runs(tk.Key)))
+	}
+}
+
+func TestTickLeavesHookedRunsToTheirHooks(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Agent work", model.DifficultyMedium)
+	r := e.dispatch(tk.Key) // a T3 thread
+	e.tick()
+	for _, k := range e.link.kinds() {
+		if k == model.LinkCmdRunnerInspect {
+			t.Fatalf("T3 runs report through hooks; Tick must not inspect them (run %d)", r.ID)
+		}
+	}
+}

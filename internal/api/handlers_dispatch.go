@@ -57,7 +57,7 @@ func (s *Server) planner(st *store.Store) *dispatch.Orchestrator {
 			if err != nil {
 				return "", err
 			}
-			return mcp.WorkerPacket(d), nil
+			return mcp.WorkerBrief(d), nil
 		},
 	}
 }

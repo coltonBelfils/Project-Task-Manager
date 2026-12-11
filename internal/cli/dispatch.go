@@ -105,7 +105,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 				if err != nil {
 					return "", err
 				}
-				return mcp.WorkerPacket(d), nil
+				return mcp.WorkerBrief(d), nil
 			}}
 			plan, err := o.Preview(cmd.Context(), project, args[0], tf.target(), script)
 			if err != nil {

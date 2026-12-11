@@ -1,0 +1,72 @@
+package mcp
+
+import (
+	"context"
+	"testing"
+
+	"ptm/internal/dispatch"
+	"ptm/internal/model"
+)
+
+// PTM-409: a dispatched worker in a harness session has the full ptm MCP. It must not
+// complete or drop its own task; its escalate goes to the run.
+func TestDispatchedTaskGuards(t *testing.T) {
+	base, _ := feedbackServer(t)
+	type finished struct {
+		run int64
+		rep dispatch.Report
+	}
+	var got []finished
+	full := NewServer(base.store, Options{ActorRole: model.OwnerAgent, ActorName: "fb-agent",
+		WorkerFinished: func(runID int64, rep dispatch.Report) { got = append(got, finished{runID, rep}) }})
+	task := addTask(t, full, map[string]any{"title": "dispatched"})
+	for _, name := range []string{"cedar", "oak"} {
+		mustToolJSON(t, full, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": name}, nil)
+	}
+	mustToolJSON(t, full, "ptm_start", map[string]any{"project": "FB", "task": task.Key, "agent": "cedar"}, nil)
+	run, err := full.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: task.Key,
+		AgentName: "cedar", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ptm_done in every form, by the worker or anyone else, is refused.
+	for _, args := range []map[string]any{
+		{"project": "FB", "task": task.Key, "resolution": "did it", "agent": "cedar"},
+		{"project": "FB", "task": task.Key, "resolution": "did it"},
+		{"project": "FB", "items": []map[string]any{{"task": task.Key, "resolution": "did it"}}, "agent": "cedar"},
+	} {
+		expectToolAppError(t, full, "ptm_done", args, model.ErrCodeConflict)
+	}
+	expectToolAppError(t, full, "ptm_resolve", map[string]any{"project": "FB", "task": task.Key, "resolution": "x", "agent": "cedar"}, model.ErrCodeConflict)
+	for _, action := range []string{"release", "cancel", "block", "reopen"} {
+		expectToolAppError(t, full, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": action, "reason": "r", "agent": "cedar"}, model.ErrCodeConflict)
+		expectToolAppError(t, full, "ptm_update", map[string]any{"project": "FB", "items": []map[string]any{{"task": task.Key, "action": action, "reason": "r"}}, "agent": "cedar"}, model.ErrCodeConflict)
+	}
+	if d := taskNow(t, full, task.Key); d.Task.Status != model.StatusInProgress || d.Task.ClaimedBy != "cedar" {
+		t.Fatalf("task after refused calls: %+v", d.Task)
+	}
+	if len(got) != 0 {
+		t.Fatalf("nothing reported yet: %+v", got)
+	}
+
+	// Another agent's escalate stays an ordinary one (the store refuses it: cedar holds the task)
+	// and never reaches the run; the worker's goes to its run.
+	expectToolAppError(t, full, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": "escalate", "reason": "looked hard", "agent": "oak"}, model.ErrCodeConflict)
+	if len(got) != 0 {
+		t.Fatalf("another agent's escalate reached the run: %+v", got)
+	}
+	mustToolJSON(t, full, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": "escalate", "reason": "too hard",
+		"evidence": map[string]any{"output": "go test failed"}, "agent": "cedar"}, nil)
+	if len(got) != 1 || got[0].run != run.ID || got[0].rep.Outcome != dispatch.OutcomeEscalate || got[0].rep.Reason != "too hard" || got[0].rep.Evidence != "go test failed" {
+		t.Fatalf("worker escalate: %+v", got)
+	}
+
+	// Once the run ends, ptm_done works again.
+	if _, err := full.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunFailed)}); err != nil {
+		t.Fatal(err)
+	}
+	mustToolJSON(t, full, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "finished by hand"}, nil)
+}
+
+func ptrTo[T any](v T) *T { return &v }

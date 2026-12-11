@@ -87,7 +87,8 @@ const (
 type Orchestrator struct {
 	Store Store
 	Link  Link
-	// Packet builds the worker's launch prompt (mcp.WorkerPacket of the task's dossier).
+	// Packet builds the body of the worker's launch prompt (mcp.WorkerBrief of the task's dossier);
+	// prompt adds the adapter's "When finished" section (WorkerStop).
 	Packet func(ctx context.Context, project, task string) (string, error)
 	// Now defaults to time.Now.
 	Now func() time.Time
@@ -543,8 +544,8 @@ func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t mode
 	if err != nil {
 		return "", err
 	}
-	if brief == "" {
-		return base, nil
+	if run.Role != model.RoleConsult { // a consult's brief says how it finishes
+		brief = strings.TrimSpace(brief + "\n\n## When finished\n" + WorkerStop(run.Adapter, t.Key))
 	}
 	if base == "" {
 		return brief, nil

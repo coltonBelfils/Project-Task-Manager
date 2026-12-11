@@ -1368,6 +1368,9 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			if err := s.refuseDispatchedDone(ctx, projKey, in.Task); err != nil {
+				return writeOutcome{}, err
+			}
 			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: res.Task}, err
 		})

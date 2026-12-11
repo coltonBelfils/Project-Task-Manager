@@ -246,8 +246,13 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 	if got := e.taskState(tk.Key); got.Status != model.StatusInProgress || got.ClaimedBy != r.AgentName {
 		t.Fatalf("task after launch: status=%s claimed_by=%s", got.Status, got.ClaimedBy)
 	}
-	if p := e.link.launched[0]; p.Prompt != "PACKET "+tk.Key || p.WorktreePath == "" || p.Agent != r.AgentName || p.Effort != "medium" {
+	if p := e.link.launched[0]; !strings.HasPrefix(p.Prompt, "PACKET "+tk.Key+"\n\n## When finished\n") || p.WorktreePath == "" || p.Agent != r.AgentName || p.Effort != "medium" {
 		t.Fatalf("launch payload: %+v", p)
+	}
+	// PTM-409: a T3 worker has the full ptm MCP, no ptm_finish: it ends its turn or escalates.
+	if p := e.link.launched[0].Prompt; strings.Contains(p, "ptm_finish") || !strings.Contains(p, "end your turn") ||
+		!strings.Contains(p, `ptm_update {task: "`+tk.Key+`", action: "escalate"`) {
+		t.Fatalf("T3 stop section: %s", p)
 	}
 	r = e.finished(r, dispatch.Report{Summary: "Implemented the thing in a.go."})
 	if r.State != model.RunSucceeded {
@@ -414,3 +419,14 @@ func TestScriptRunCompletesWithoutAModel(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestWorkerStopNamesOnlyTheAdaptersTools(t *testing.T) {
+	if s := dispatch.WorkerStop("openai_compat", "X-1"); !strings.Contains(s, "call finish once") || strings.Contains(s, "ptm_") {
+		t.Fatalf("openai_compat: %s", s)
+	}
+	for _, a := range []string{"t3", "claude_cli", ""} {
+		if s := dispatch.WorkerStop(a, "X-1"); strings.Contains(s, "ptm_finish") || !strings.Contains(s, "Do not call ptm_done") {
+			t.Fatalf("%q: %s", a, s)
+		}
+	}
+}

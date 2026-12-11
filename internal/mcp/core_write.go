@@ -738,14 +738,19 @@ func (s *Server) registerCoreWriteTools() {
 			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
 				var key string
 				var warnings []string
+				var run *model.DispatchRun
 				err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 					var err error
+					if run, err = s.dispatchedUpdate(ctx, projKey, in.coreUpdateItem); err != nil {
+						return err
+					}
 					key, warnings, err = s.applyUpdateItem(ctx, projKey, in.coreUpdateItem)
 					return err
 				})
 				if err != nil {
 					return writeOutcome{}, err
 				}
+				s.reportEscalations([]*model.DispatchRun{run}, []coreUpdateItem{in.coreUpdateItem})
 				d, err := s.store.GetTask(ctx, projKey, key)
 				return writeOutcome{task: d.Task, warnings: warnings}, err
 			})
@@ -755,8 +760,14 @@ func (s *Server) registerCoreWriteTools() {
 		}
 		ctx, rec := store.WithEffects(ctx)
 		var keys, warnings []string
+		runs := make([]*model.DispatchRun, len(in.Items))
 		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 			for i, it := range in.Items {
+				run, err := s.dispatchedUpdate(ctx, projKey, it)
+				if err != nil {
+					return itemError(i, it.Task, err)
+				}
+				runs[i] = run
 				k, w, err := s.applyUpdateItem(ctx, projKey, it)
 				if err != nil {
 					return itemError(i, it.Task, err)
@@ -769,6 +780,7 @@ func (s *Server) registerCoreWriteTools() {
 		if err != nil {
 			return nil, err
 		}
+		s.reportEscalations(runs, in.Items)
 		reply := multiWriteReply{Tasks: make([]itemSummary, 0, len(keys)), Warnings: warnings}
 		seen := map[string]bool{}
 		for _, k := range keys {

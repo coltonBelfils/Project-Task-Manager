@@ -451,11 +451,11 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 	case model.MoveConsult:
 		fmt.Fprintf(&b, "## You are a read-only consult\nAn attempt at %s by %s/%s (%s effort, band %d) failed. Diagnose why and plan the fix. "+
 			"Read the code in this worktree, but do not edit files, commit or run anything that changes state.\n\n%s\n\n"+
-			"Finish with ptm_finish (outcome done). End your report with one JSON object, and nothing after it:\n"+
+			"%s End your report with one JSON object, and nothing after it:\n"+
 			"{\"diagnosis\": \"...\", \"plan\": \"numbered steps for the next attempt\", \"band\": <1-9: the capability band you would retry the task at>, "+
 			"\"lateral\": <true if another company's model at a similar band should try instead>, "+
 			"\"model_specific\": <true if the failure looks specific to that model: the same wrong approach repeated, a loop, a refusal>}\n",
-			t.Key, prev.Provider, prev.Model, orDefault(prev.Effort, "default"), prev.Band, failure)
+			t.Key, prev.Provider, prev.Model, orDefault(prev.Effort, "default"), prev.Band, failure, consultStop(run.Adapter))
 	case model.MoveTriageRetry:
 		fmt.Fprintf(&b, "## Retry\nThe previous attempt (run %d) failed in a way that looked environmental or flaky. Its work is committed on this branch; check it and finish the task.\n\n%s\n", prev.ID, failure)
 	case model.MovePlanRetry, model.MoveJump, model.MoveLateral:

@@ -101,7 +101,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 			if err != nil {
 				return "", err
 			}
-			return mcp.WorkerPacket(d), nil
+			return mcp.WorkerBrief(d), nil
 		},
 		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
 		ReconnectGrace: a.cfg.ReconnectGrace,

@@ -1,0 +1,189 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ptm/internal/db"
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+func newDispatchAPI(t *testing.T) (*httptest.Server, *Server, *store.Store) {
+	t.Helper()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.NewLocal(conn)
+	srv := NewServer(st, nil)
+	srv.noAuth = true
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := context.Background()
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"providers":[{"provider":"claude"},{"provider":"antigravity"}]}]`),
+		Repos:    json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	return ts, srv, st
+}
+
+func dispatchCall(t *testing.T, ts *httptest.Server, actor, method, path string, body any, want int) map[string]any {
+	t.Helper()
+	var rd *strings.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		rd = strings.NewReader(string(raw))
+	} else {
+		rd = strings.NewReader("")
+	}
+	req, _ := http.NewRequest(method, ts.URL+path, rd)
+	req.Header.Set("Content-Type", "application/json")
+	if actor != "" {
+		req.Header.Set("X-PTM-Actor", actor)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != want {
+		t.Fatalf("%s %s as %q: %d %v, want %d", method, path, actor, resp.StatusCode, out, want)
+	}
+	return out
+}
+
+func TestDispatchAPIPlanRunsAndControls(t *testing.T) {
+	ts, srv, st := newDispatchAPI(t)
+	ctx := context.Background()
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf", Difficulty: model.DifficultyMedium,
+		AcceptanceCriteria: "tests pass", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The plan preview routes from the database without starting anything.
+	out := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+tk.Key, nil, 200)
+	data := out["data"].(map[string]any)
+	plan := data["plan"].(map[string]any)
+	if plan["band"].(float64) != 4 || plan["deferred"] == true || len(plan["candidates"].([]any)) == 0 || data["task"].(map[string]any)["effective_state"] != "ready" {
+		t.Fatalf("plan = %v", data)
+	}
+	out = dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+tk.Key+"&provider=claude&model=claude-haiku-5-5&effort=high", nil, 200)
+	if plan := out["data"].(map[string]any)["plan"].(map[string]any); plan["band"].(float64) != 2 {
+		t.Fatalf("pinned plan = %v", plan)
+	}
+
+	// Starting a run records a request for the MCP server and tells open pages.
+	ch := srv.Broadcaster().Subscribe(store.LocalUserID)
+	defer srv.Broadcaster().Unsubscribe(ch)
+	out = dispatchCall(t, ts, "", "POST", "/api/v1/projects/DSP/dispatch/runs", map[string]any{"tasks": []string{tk.Key, "DSP-99"}, "band": 3}, 202)
+	data = out["data"].(map[string]any)
+	reqs := data["requests"].([]any)
+	if len(reqs) != 1 || reqs[0].(map[string]any)["state"] != "pending" || reqs[0].(map[string]any)["payload"].(map[string]any)["band"].(float64) != 3 ||
+		len(data["errors"].([]any)) != 1 {
+		t.Fatalf("dispatch = %v", data)
+	}
+	select {
+	case raw := <-ch:
+		var ev ChangeEvent
+		_ = json.Unmarshal(raw, &ev)
+		if ev.Action != "dispatch_request" || ev.Key != "DSP" {
+			t.Fatalf("event = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no SSE change for the dispatch request")
+	}
+	if got := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/requests?open=1", nil, 200)["data"].([]any); len(got) != 1 {
+		t.Fatalf("open requests = %v", got)
+	}
+
+	// The MCP server would make the run; make one here and control it.
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: tk.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", Machine: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID := int64(reqs[0].(map[string]any)["id"].(float64))
+	if _, err := st.CompleteDispatchRequest(ctx, reqID, &run.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	runs := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/runs?active=1", nil, 200)["data"].([]any)
+	if len(runs) != 1 || runs[0].(map[string]any)["model"] != "claude-haiku-5-5" {
+		t.Fatalf("runs = %v", runs)
+	}
+	dispatchCall(t, ts, "", "GET", fmt.Sprintf("/api/v1/dispatch/runs/%d", run.ID), nil, 200)
+	q := dispatchCall(t, ts, "", "POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/redirect", run.ID), map[string]any{"band": 5, "reason": "too hard"}, 202)["data"].(map[string]any)
+	if q["action"] != "redirect" || q["task_key"] != tk.Key {
+		t.Fatalf("redirect request = %v", q)
+	}
+	dispatchCall(t, ts, "", "POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/cancel", run.ID), map[string]any{}, 409) // one open request per task
+	dispatchCall(t, ts, "", "POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/retry", run.ID), map[string]any{}, 409)
+
+	// Models: the ladder and provider cooldowns.
+	models := dispatchCall(t, ts, "", "GET", "/api/v1/dispatch/models?project=DSP", nil, 200)["data"].(map[string]any)
+	if len(models["profiles"].([]any)) == 0 || models["health"] == nil {
+		t.Fatalf("models = %v", models)
+	}
+	saved := dispatchCall(t, ts, "", "PUT", "/api/v1/dispatch/models", map[string]any{"band": 3, "provider": "claude", "model_slug": "claude-test", "locality": "cloud", "enabled": true}, 200)["data"].(map[string]any)
+	dispatchCall(t, ts, "", "DELETE", fmt.Sprintf("/api/v1/dispatch/models/%d", int64(saved["id"].(float64))), nil, 200)
+	if ms := dispatchCall(t, ts, "", "GET", "/api/v1/dispatch/machines", nil, 200)["data"].([]any); len(ms) != 1 {
+		t.Fatalf("machines = %v", ms)
+	}
+	// The settings toggle for non-private models (PTM-351).
+	ds := dispatchCall(t, ts, "", "PATCH", "/api/v1/projects/DSP/dispatch/settings", map[string]any{"allow_training_free_tiers": false, "mode": "supervised"}, 200)["data"].(map[string]any)
+	if ds["allow_training_free_tiers"] != false || ds["mode"] != "supervised" {
+		t.Fatalf("settings = %v", ds)
+	}
+}
+
+// Every dispatch write carries the user's authority: an agent may not start, steer or
+// reconfigure dispatch through the API (spec §5.9).
+func TestDispatchAPIRefusesAgents(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := context.Background()
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: tk.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "/api/v1/projects/DSP/dispatch/runs", map[string]any{"task": tk.Key}},
+		{"PATCH", "/api/v1/projects/DSP/dispatch/settings", map[string]any{"mode": "auto"}},
+		{"POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/cancel", run.ID), map[string]any{}},
+		{"POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/redirect", run.ID), map[string]any{"band": 9}},
+		{"POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/retry", run.ID), map[string]any{}},
+		{"PUT", "/api/v1/dispatch/models", map[string]any{"band": 1, "provider": "claude", "model_slug": "claude-opus-5-5", "expense_tier": 0}},
+		{"DELETE", "/api/v1/dispatch/models/1", nil},
+	} {
+		dispatchCall(t, ts, "agent", c.method, c.path, c.body, http.StatusForbidden)
+	}
+	if reqs, _ := st.ListDispatchRequests(ctx, store.DispatchRequestFilter{}); len(reqs) != 0 {
+		t.Fatalf("an agent made requests: %+v", reqs)
+	}
+	if ds, _ := st.GetDispatchSettings(ctx, "DSP"); ds.Mode != model.DispatchManual {
+		t.Fatalf("an agent changed the mode to %s", ds.Mode)
+	}
+	// Reads stay open to agents.
+	dispatchCall(t, ts, "agent", "GET", "/api/v1/projects/DSP/dispatch/runs", nil, 200)
+	dispatchCall(t, ts, "agent", "GET", "/api/v1/dispatch/models", nil, 200)
+}

@@ -253,6 +253,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/expense-tier-changes/{id}/decision", s.handleDecideExpenseTierChange)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
+	// Dispatch (spec §5.8): writes are the user's and become dispatch requests the MCP server runs
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/plan", s.handleDispatchPlan)
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/runs", s.handleListDispatchRuns)
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/dispatch/runs", s.handleCreateDispatchRuns)
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/requests", s.handleListDispatchRequests)
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/settings", s.handleGetDispatchSettings)
+	s.mux.HandleFunc("PATCH /api/v1/projects/{key}/dispatch/settings", s.handlePatchDispatchSettings)
+	s.mux.HandleFunc("GET /api/v1/dispatch/runs", s.handleListDispatchRuns)
+	s.mux.HandleFunc("GET /api/v1/dispatch/runs/{id}", s.handleGetDispatchRun)
+	s.mux.HandleFunc("POST /api/v1/dispatch/runs/{id}/{action}", s.handleDispatchRunAction)
+	s.mux.HandleFunc("GET /api/v1/dispatch/machines", s.handleDispatchMachines)
+	s.mux.HandleFunc("GET /api/v1/dispatch/models", s.handleDispatchModels)
+	s.mux.HandleFunc("PUT /api/v1/dispatch/models", s.handleSaveDispatchModel)
+	s.mux.HandleFunc("DELETE /api/v1/dispatch/models/{id}", s.handleDeleteDispatchModel)
+
 	// Agents working together in a project
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/team", s.handleGetTeam)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/team/{action}", s.handleTeamAction)

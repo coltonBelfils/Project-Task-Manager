@@ -364,6 +364,17 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"dep",
 		"activity", // activity_test.go
 		"cost",     // cost_test.go
+		"dispatch", // dispatch_test.go
+		"dispatch cancel",
+		"dispatch machines",
+		"dispatch models",
+		"dispatch plan",
+		"dispatch redirect",
+		"dispatch requests",
+		"dispatch retry",
+		"dispatch run",
+		"dispatch runs",
+		"dispatch settings",
 		"dep add",
 		"dep rm",
 		"dep tree",
@@ -490,7 +501,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback" || fields[0] == "stale-rule") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback" || fields[0] == "stale-rule" || fields[0] == "dispatch") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

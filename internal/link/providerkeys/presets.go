@@ -41,7 +41,7 @@ var Presets = map[string]Preset{
 	"openai": {Provider: "openai", BaseURL: "https://api.openai.com/v1", KeyEnv: "OPENAI_API_KEY",
 		TrainsOnData: true, Note: "the data-sharing program's free tokens train on traffic; public or non-sensitive projects only"},
 	"ovh": {Provider: "ovh", BaseURL: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
-		Note: "anonymous: 2 requests per minute per IP per model"},
+		Note: "anonymous: 1 request per model per IP per calendar year (measured 2026-12-11); not seeded for dispatch (PTM-394)"},
 }
 
 // Names returns the preset provider ids, sorted.

@@ -723,7 +723,7 @@ func TestDefaultFreeProfiles(t *testing.T) {
 		if q.CooldownScope != wantScope {
 			t.Errorf("%s cooldown_scope %q, QuotaPool says %q", k, q.CooldownScope, wantScope)
 		}
-		if p.Provider == "cerebras" || strings.Contains(p.ModelSlug, "pollinations") {
+		if p.Provider == "cerebras" || p.Provider == "ovh" || strings.Contains(p.ModelSlug, "pollinations") { // ovh: PTM-394
 			t.Errorf("trial or non-OpenAI-compatible provider seeded: %s", k)
 		}
 		if p.Provider == "openai" && p.Enabled {

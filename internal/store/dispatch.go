@@ -243,7 +243,9 @@ var DefaultModelProfiles = defaultLadder()
 // Left out on purpose: retired or no-longer-free endpoints (GitHub Models, Qwen Code OAuth,
 // Hugging Face router, Together AI, Ollama Cloud), finite trial credits (Cerebras, Scaleway,
 // Fireworks, Hyperbolic, Nebius), Pollinations (not OpenAI-compatible) and OpenCode Zen, whose
-// free models rotate and are discovered at runtime rather than seeded by slug (PTM-311).
+// free models rotate and are discovered at runtime rather than seeded by slug (PTM-311). OVHcloud
+// is left out by the user's decision (PTM-394): anonymously it allows only 1 request per model
+// per IP per calendar year, and a key is billed per token.
 // OpenAI is seeded disabled: its free tokens need the data-sharing program, which an API key
 // alone does not prove, and it trains on traffic (allow_training_free_tiers gates it).
 var DefaultFreeProfiles = freeLadder()

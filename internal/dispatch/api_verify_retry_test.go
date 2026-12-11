@@ -127,8 +127,10 @@ func TestAPIWorkerEscalatesOnlyAfterItsVerifyRetries(t *testing.T) {
 	r := e.dispatch(tk.Key)
 
 	r = e.tickUntil(r.ID, "stopped", func(r model.DispatchRun) bool { return model.RunStateTerminal(r.State) })
-	if r.VerifyAttempts != 3 || len(api.requests()) != 3 {
-		t.Fatalf("it must use both retries first: %+v, %d model requests", r, len(api.requests()))
+	// Requests after the third belong to the run the escalation started.
+	asked := api.requests()
+	if r.VerifyAttempts != 3 || len(asked) < 3 || !strings.Contains(asked[1], "attempt 1 of 3") || !strings.Contains(asked[2], "attempt 2 of 3") {
+		t.Fatalf("it must use both retries first: %+v, model requests %q", r, asked)
 	}
 	why := r.StatusNote + " " + r.Summary + " " + r.ErrorCode
 	if !strings.Contains(why, "verification failed 3 times") || strings.Contains(why, "deliver") {

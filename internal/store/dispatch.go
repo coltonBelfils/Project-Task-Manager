@@ -946,6 +946,11 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 			return err
 		}
 		id, _ := res.LastInsertId()
+		if in.Role == model.RoleWorker {
+			if err := stampDispatchRunOnAttemptsTx(ctx, tx, t.ID, cleanName(in.AgentName, 64)); err != nil {
+				return err
+			}
+		}
 		out, err = getDispatchRunTx(ctx, tx, id)
 		return err
 	})

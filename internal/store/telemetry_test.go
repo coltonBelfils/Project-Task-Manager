@@ -623,3 +623,86 @@ func TestEfficiencyReport(t *testing.T) {
 		t.Fatal("unknown project")
 	}
 }
+
+// PTM-329: a dispatched run's attempt carries its band, effort and run id; a hand-run attempt
+// leaves them empty; the efficiency report splits rows by effort and band.
+func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	manual, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DSP", Title: "By hand", Difficulty: "easy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The orchestrator pre-claims, then creates the run.
+	o := Orchestration{S: s}
+	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-1", "pi"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
+		Model: "claude-haiku-5-5", Band: ptr(2), Effort: "low", AgentName: "d-dsp-1-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTask(ctx, "DSP", manual.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	atts, err := s.ListTaskAttempts(ctx, "DSP", task.Key)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("dispatched attempts = %+v, %v", atts, err)
+	}
+	a := atts[0]
+	if a.Band == nil || *a.Band != 2 || a.Effort != "low" || a.DispatchRunID == nil || *a.DispatchRunID != run.ID {
+		t.Fatalf("dispatched attempt = %+v", a)
+	}
+	atts, err = s.ListTaskAttempts(ctx, "DSP", manual.Key)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("manual attempts = %+v, %v", atts, err)
+	}
+	if m := atts[0]; m.Band != nil || m.DispatchRunID != nil || m.Effort != "" {
+		t.Fatalf("manual attempt = %+v", m)
+	}
+
+	// An approved run claims after it is created: the new attempt is stamped when it opens.
+	if err := o.Release(ctx, "DSP", task.Key, "d-dsp-1-1", "next"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
+		t.Fatal(err)
+	}
+	run2, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
+		Model: "claude-haiku-5-5", Band: ptr(3), Effort: "medium", AgentName: "d-dsp-1-2", ParentRunID: &run.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-2", "pi"); err != nil {
+		t.Fatal(err)
+	}
+	atts, err = s.ListTaskAttempts(ctx, "DSP", task.Key)
+	if err != nil || len(atts) != 2 {
+		t.Fatalf("attempts after retry = %+v, %v", atts, err)
+	}
+	var second model.TaskAttempt
+	for _, x := range atts {
+		if x.AttemptNum == 2 {
+			second = x
+		}
+	}
+	if second.Band == nil || *second.Band != 3 || second.Effort != "medium" || second.DispatchRunID == nil || *second.DispatchRunID != run2.ID {
+		t.Fatalf("second attempt = %+v", second)
+	}
+
+	rep, err := s.EfficiencyReport(ctx, "DSP", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, r := range rep.Rows {
+		seen[r.Effort+"/"+bandLabel(r.Band)] = true
+	}
+	if len(rep.Rows) != 3 || !seen["low/2"] || !seen["medium/3"] || !seen["/-"] {
+		t.Fatalf("rows = %+v", rep.Rows)
+	}
+}

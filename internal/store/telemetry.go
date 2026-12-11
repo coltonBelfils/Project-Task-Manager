@@ -17,6 +17,7 @@ const taskAttemptSelectCols = `
 	ta.agent_name, ta.provider, ta.model, ta.task_difficulty, ta.outcome,
 	ta.started_at, COALESCE(ta.ended_at, ''), ta.duration_ms,
 	ta.input_tokens, ta.output_tokens, ta.cached_tokens, ta.cache_write_tokens, ta.effort,
+	ta.band, ta.dispatch_run_id,
 	ta.verify_attempts, ta.verify_passed, ta.escalated, ta.escalation_reason,
 	ta.created_at, ta.updated_at
 `
@@ -126,11 +127,13 @@ func scanTaskAttempt(sc rowScanner) (model.TaskAttempt, error) {
 	var diffStr string
 	var verifyPassed sql.NullInt64
 	var escalated int
+	var band, runID sql.NullInt64
 	err := sc.Scan(
 		&a.ID, &a.TaskID, &a.TaskKey, &a.ProjectID, &a.AttemptNum,
 		&a.AgentName, &a.Provider, &a.Model, &diffStr, &a.Outcome,
 		&a.StartedAt, &a.EndedAt, &a.DurationMs,
 		&a.InputTokens, &a.OutputTokens, &a.CachedTokens, &a.CacheWriteTokens, &a.Effort,
+		&band, &runID,
 		&a.VerifyAttempts, &verifyPassed, &escalated, &a.EscalationReason,
 		&a.CreatedAt, &a.UpdatedAt,
 	)
@@ -143,6 +146,14 @@ func scanTaskAttempt(sc rowScanner) (model.TaskAttempt, error) {
 		a.VerifyPassed = &v
 	}
 	a.Escalated = escalated != 0
+	if band.Valid {
+		b := int(band.Int64)
+		a.Band = &b
+	}
+	if runID.Valid {
+		id := runID.Int64
+		a.DispatchRunID = &id
+	}
 	return a, nil
 }
 
@@ -216,7 +227,45 @@ func openAttemptWithStartTx(ctx context.Context, tx *Tx, t model.Task, agent *mo
 		return 0, err
 	}
 	id, _ := res.LastInsertId()
+	if err := stampDispatchRunOnAttemptsTx(ctx, tx, t.ID, agentName); err != nil {
+		return 0, err
+	}
 	return id, nil
+}
+
+// stampDispatchRunOnAttemptsTx records the band, effort and id of the dispatch run that
+// agentName works for on that agent's open, unstamped attempts on the task (PTM-329). The
+// orchestrator pre-claims a task before it creates the run, and an approved run claims it
+// after, so this runs both when an attempt opens and when a run is created. Agents that no
+// active worker run names, such as hand-run sessions, are left alone.
+func stampDispatchRunOnAttemptsTx(ctx context.Context, tx *Tx, taskID int64, agentName string) error {
+	if strings.TrimSpace(agentName) == "" {
+		return nil
+	}
+	var runID int64
+	var band int
+	var effort string
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, band, effort FROM dispatch_runs
+		WHERE task_id = ? AND role = 'worker' AND agent_name = ? COLLATE NOCASE
+		  AND state NOT IN ('succeeded', 'failed', 'cancelled')
+		ORDER BY id DESC LIMIT 1
+	`, taskID, agentName).Scan(&runID, &band, &effort)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		UPDATE task_attempts
+		SET band = ?, dispatch_run_id = ?,
+		    effort = CASE WHEN effort = '' THEN ? ELSE effort END,
+		    updated_at = ?
+		WHERE task_id = ? AND ended_at IS NULL AND dispatch_run_id IS NULL
+		  AND agent_name = ? COLLATE NOCASE
+	`, band, runID, effort, nowUTC(), taskID, agentName)
+	return err
 }
 
 func openAttemptTx(ctx context.Context, tx *Tx, t model.Task, agent *model.Agent, now string) error {
@@ -861,8 +910,9 @@ type attemptMeasures struct {
 // releases, escalations, and token and duration totals.
 func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProjects bool) (model.EfficiencyReport, error) {
 	type key struct {
-		diff            model.Difficulty
-		provider, model string
+		diff                    model.Difficulty
+		provider, model, effort string
+		band                    int // -1 = not dispatched
 	}
 	total := &effAcc{}
 	var usage []model.UsageDelta
@@ -889,7 +939,7 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT ta.task_id, ta.task_difficulty, ta.provider, ta.model, ta.outcome, ta.ended_at IS NULL,
+			SELECT ta.task_id, ta.task_difficulty, ta.provider, ta.model, ta.effort, COALESCE(ta.band, -1), ta.outcome, ta.ended_at IS NULL,
 			       ta.duration_ms, ta.input_tokens, ta.output_tokens, ta.cached_tokens,
 			       ta.verify_attempts, COALESCE(ta.verify_passed, 0), ta.escalated
 			FROM task_attempts ta
@@ -903,15 +953,17 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 			var (
 				taskID                 int64
 				diff, prov, mod, outc  string
+				effort                 string
+				band                   int
 				open, passed, escalate int
 				m                      attemptMeasures
 			)
-			if err := rows.Scan(&taskID, &diff, &prov, &mod, &outc, &open, &m.duration, &m.in, &m.out, &m.cached,
+			if err := rows.Scan(&taskID, &diff, &prov, &mod, &effort, &band, &outc, &open, &m.duration, &m.in, &m.out, &m.cached,
 				&m.verifyAttempts, &passed, &escalate); err != nil {
 				return err
 			}
 			m.verifyPassed, m.escalated = passed != 0, escalate != 0
-			k := key{model.Difficulty(diff), prov, mod}
+			k := key{model.Difficulty(diff), prov, mod, effort, band}
 			g := groups[k]
 			if g == nil {
 				g = &effAcc{}
@@ -927,7 +979,12 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 	}
 	rep := model.EfficiencyReport{EfficiencyStats: total.stats(), Rows: []model.EfficiencyRow{}, Usage: usage}
 	for k, g := range groups {
-		rep.Rows = append(rep.Rows, model.EfficiencyRow{Difficulty: k.diff, Provider: k.provider, Model: k.model, EfficiencyStats: g.stats()})
+		row := model.EfficiencyRow{Difficulty: k.diff, Provider: k.provider, Model: k.model, Effort: k.effort, EfficiencyStats: g.stats()}
+		if k.band >= 0 {
+			b := k.band
+			row.Band = &b
+		}
+		rep.Rows = append(rep.Rows, row)
 	}
 	rank := func(d model.Difficulty) int {
 		for i, v := range model.ValidDifficulties {
@@ -945,7 +1002,14 @@ func (s *Store) EfficiencyReport(ctx context.Context, projectKey string, allProj
 		if a.Attempts != b.Attempts {
 			return a.Attempts > b.Attempts
 		}
-		return a.Provider+"/"+a.Model < b.Provider+"/"+b.Model
+		return a.Provider+"/"+a.Model+"/"+a.Effort+"/"+bandLabel(a.Band) < b.Provider+"/"+b.Model+"/"+b.Effort+"/"+bandLabel(b.Band)
 	})
 	return rep, nil
+}
+
+func bandLabel(b *int) string {
+	if b == nil {
+		return "-"
+	}
+	return fmt.Sprint(*b)
 }

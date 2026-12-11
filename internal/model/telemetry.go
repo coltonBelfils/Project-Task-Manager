@@ -34,12 +34,16 @@ type TaskAttempt struct {
 	CachedTokens     int64      `json:"cached_tokens,omitempty"`
 	CacheWriteTokens int64      `json:"cache_write_tokens,omitempty"`
 	Effort           string     `json:"effort,omitempty"`
-	VerifyAttempts   int        `json:"verify_attempts,omitempty"`
-	VerifyPassed     *bool      `json:"verify_passed,omitempty"`
-	Escalated        bool       `json:"escalated,omitempty"`
-	EscalationReason string     `json:"escalation_reason,omitempty"`
-	CreatedAt        string     `json:"created_at"`
-	UpdatedAt        string     `json:"updated_at"`
+	// Band and DispatchRunID are set when a dispatch run did the attempt (PTM-329); nil for
+	// attempts an agent ran by hand.
+	Band             *int   `json:"band,omitempty"`
+	DispatchRunID    *int64 `json:"dispatch_run_id,omitempty"`
+	VerifyAttempts   int    `json:"verify_attempts,omitempty"`
+	VerifyPassed     *bool  `json:"verify_passed,omitempty"`
+	Escalated        bool   `json:"escalated,omitempty"`
+	EscalationReason string `json:"escalation_reason,omitempty"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 	// CostUSD is nil when the attempt used no tokens or a model without a price (CostBasis).
 	CostUSD   *float64 `json:"cost_usd,omitempty"`
 	CostBasis string   `json:"cost_basis,omitempty"`
@@ -128,7 +132,7 @@ type UsageDelta struct {
 }
 
 // EfficiencyReport aggregates task attempt telemetry (ptm_audit include:["efficiency"]).
-// Rows group attempts by task difficulty and the provider/model that ran them.
+// Rows group attempts by task difficulty and the provider/model/effort/band that ran them.
 type EfficiencyReport struct {
 	EfficiencyStats
 	Rows []EfficiencyRow `json:"rows"`
@@ -136,11 +140,14 @@ type EfficiencyReport struct {
 	Usage []UsageDelta `json:"usage,omitempty"`
 }
 
-// EfficiencyRow is one difficulty x provider/model group.
+// EfficiencyRow is one difficulty x provider/model/effort/band group. Band is nil for
+// attempts not run by dispatch.
 type EfficiencyRow struct {
 	Difficulty Difficulty `json:"difficulty,omitempty"` // "" = unset
 	Provider   string     `json:"provider,omitempty"`
 	Model      string     `json:"model,omitempty"`
+	Effort     string     `json:"effort,omitempty"`
+	Band       *int       `json:"band,omitempty"`
 	EfficiencyStats
 }
 

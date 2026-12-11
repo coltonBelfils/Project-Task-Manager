@@ -193,7 +193,7 @@ function settingsCard(project, ds, act) {
       dispatch_paused: f.dispatch_paused.checked,
       allow_training_free_tiers: f.allow_training_free_tiers.checked,
     };
-    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'start_band_target']) {
+    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
       if (f[k].value !== '') patch[k] = Number(f[k].value);
     }
     if (patch.mode === 'auto' && ds.mode !== 'auto' && !window.confirm('Auto mode starts ready tasks without asking (R0/R1 work, up to the parallel caps). Turn it on?')) return;
@@ -208,6 +208,8 @@ function settingsCard(project, ds, act) {
     el('div', { class: 'team-head' }, [num('max_verify_retries', 'Verify retries', 0, 10), num('max_escalations', 'Escalations', 0, 5),
       num('max_failovers', 'Failovers', 0, 20), num('consult_band', 'Consult band', 1, 9)]),
     el('div', { class: 'team-head' }, [num('start_band_target', 'Starting-band target pass rate', 0.05, 1, '0.05'),
+      num('explore_rate', 'Explore one band lower (share of first runs)', 0, 0.5, '0.05'),
+      num('explore_daily_cap', 'Exploring runs per day', 0, 100),
       el('span', { class: 'muted', text: 'Learned starting bands: ' + (Object.keys(ds.start_bands || {}).length
         ? ['trivial', 'easy', 'medium', 'hard', 'expert'].filter((d) => ds.start_bands[d]).map((d) => `${d} → ${ds.start_bands[d]}`).join(', ')
         : 'none yet (difficulty defaults)') })]),

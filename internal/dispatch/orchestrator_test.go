@@ -573,3 +573,39 @@ func TestCancellingARunInReviewWithdrawsTheReview(t *testing.T) {
 		t.Fatalf("task after cancel: %s", got.Status)
 	}
 }
+
+// PTM-407: a sampled first dispatch starts one band below the starting band and the run records
+// the band it explored from; the project's daily cap stops exploration until the next UTC day.
+func TestDispatchExploresBelowTheStartingBandUpToTheDailyCap(t *testing.T) {
+	e := newEnv(t)
+	e.settings(model.DispatchSettingsPatch{ExploreRate: ptr(0.5), ExploreDailyCap: ptr(1)})
+	var sampled []model.Task
+	for i := 0; len(sampled) < 3; i++ {
+		tk, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: fmt.Sprintf("Hard thing %d", i),
+			Difficulty: model.DifficultyHard, AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."},
+			FileRefs: []string{fmt.Sprintf("f%d.go", i)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dispatch.ExploreSampled(tk.Key, 0.5) {
+			sampled = append(sampled, tk)
+		}
+	}
+
+	plan, err := e.o.Preview(e.ctx, "DSP", sampled[0].Key, dispatch.Target{}, false)
+	if err != nil || plan.Band != 4 || plan.ExploredFrom != 5 {
+		t.Fatalf("preview = %+v, %v", plan, err)
+	}
+	if r := e.dispatch(sampled[0].Key); r.Band != 4 || r.ExploreFromBand != 5 {
+		t.Fatalf("exploring run: band %d, explore_from_band %d", r.Band, r.ExploreFromBand)
+	}
+	// The cap of one is spent today: the next sampled task starts at its band.
+	if r := e.dispatch(sampled[1].Key); r.Band != 5 || r.ExploreFromBand != 0 {
+		t.Fatalf("capped run: band %d, explore_from_band %d", r.Band, r.ExploreFromBand)
+	}
+	// A new UTC day resets the cap.
+	e.now = e.now.Add(24 * time.Hour)
+	if r := e.dispatch(sampled[2].Key); r.Band != 4 || r.ExploreFromBand != 5 {
+		t.Fatalf("next day's run: band %d, explore_from_band %d", r.Band, r.ExploreFromBand)
+	}
+}

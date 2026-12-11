@@ -210,6 +210,10 @@ type TeamEvent struct {
 	// SessionKey is the reporting session's key. When Agent has left the team (a stray name a
 	// bind retired), the event goes to the live agent that session is now bound to.
 	SessionKey string `json:"session_key,omitempty"`
+	// LastMessage is a dispatched session's final message when its turn ends (State idle),
+	// redacted and cut to its tail: the orchestrator uses it as the run's report, so a
+	// consult's advice JSON reaches it without ptm_finish.
+	LastMessage string `json:"last_message,omitempty"`
 }
 
 // WakeRequest asks whether a message from FromRole (agent, user or ptm) may wake an agent.

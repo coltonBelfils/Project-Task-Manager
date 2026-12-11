@@ -3,6 +3,7 @@ package dispatch
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"path"
 	"sort"
 	"strings"
@@ -55,6 +56,11 @@ type RouteInput struct {
 	// TPM pre-flight. A profile whose quota envelope's tpm is below the packet plus its
 	// reserved output (ReservedOutputTokens) is skipped: not a failure, no cooldown (PTM-308).
 	PacketTokens int
+	// Explore lets this plan start below the starting band (PTM-407): only a task's first
+	// dispatch sets it, never a retry, move or failover. ExploredToday is how many exploring
+	// runs the project started this UTC day, for Settings.ExploreDailyCap.
+	Explore       bool
+	ExploredToday int
 	// Approval reports whether a candidate needs the user's approval. nil uses
 	// NeedsApproval(Settings, the profile's expense tier).
 	Approval func(band int, c Candidate) bool
@@ -103,6 +109,8 @@ type Plan struct {
 	DeferReason   string          `json:"defer_reason,omitempty"`
 	ResumeAt      string          `json:"resume_at,omitempty"`
 	Overlaps      []model.Overlap `json:"overlaps,omitempty"`
+	// ExploredFrom is the starting band this plan explores below (PTM-407); 0 = not exploring.
+	ExploredFrom int `json:"explored_from,omitempty"`
 }
 
 func (p *Plan) deferWith(code, reason string) Plan {
@@ -163,6 +171,7 @@ func Select(in RouteInput) Plan {
 	} else {
 		plan.Reasons = append(plan.Reasons, fmt.Sprintf("difficulty %s: band %d", diff, plan.Band))
 	}
+	start := plan.Band
 	if plan.Band <= 2 && !model.WorkerReady(in.Task) {
 		why := model.ReadinessHint(model.ReadinessGaps(in.Task))
 		if why == "" {
@@ -177,7 +186,62 @@ func Select(in RouteInput) Plan {
 		plan.Reasons = append(plan.Reasons, fmt.Sprintf("escalation floor: raised from band %d to %d", plan.Band, in.MinBand))
 		plan.Band = in.MinBand
 	}
+	// Explore only from the difficulty's own starting band: a band raised for readiness or by
+	// an escalation floor is not one the starting bands learn about.
+	if plan.Band == start {
+		if explored, ok := in.explore(&plan); ok {
+			return explored
+		}
+	}
 	return in.candidates(&plan)
+}
+
+// ExploreMinHeadroom is the quota headroom the best candidate in an explored band needs: with
+// less, the quota is too tight to spend on an experiment and the task starts at its band.
+const ExploreMinHeadroom = 0.25
+
+// ExploreSampled reports whether a task falls in the exploring fraction rate. It hashes the
+// task key, so the same task always gets the same answer and a preview matches the dispatch.
+func ExploreSampled(taskKey string, rate float64) bool {
+	if rate <= 0 {
+		return false
+	}
+	h := fnv.New32a()
+	h.Write([]byte(taskKey))
+	return float64(h.Sum32()%10000) < rate*10000
+}
+
+// explore tries plan one band lower (PTM-407): the learned starting bands only see the bands
+// tasks start at, so without this a learned band could rise but never fall. It returns false,
+// leaving plan to start at its band (with a reason when it was sampled), when the task is not sampled, the day's cap is spent, the
+// lower band is not fit for the task, or its candidates are cooling or short on quota.
+func (in RouteInput) explore(plan *Plan) (Plan, bool) {
+	s := in.Settings
+	if !in.Explore || in.MinBand > 0 || s.ExploreRate <= 0 || s.ExploreDailyCap <= 0 || !ExploreSampled(in.Task.Key, s.ExploreRate) {
+		return *plan, false
+	}
+	lower := plan.Band - 1
+	if !model.ValidBand(lower, false) || (lower <= 2 && !model.WorkerReady(in.Task)) {
+		return *plan, false
+	}
+	if in.ExploredToday >= s.ExploreDailyCap {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("exploration sampled band %d, but the daily cap of %d exploring runs is spent", lower, s.ExploreDailyCap))
+		return *plan, false
+	}
+	trial := *plan
+	trial.Reasons = append(append([]string(nil), plan.Reasons...),
+		fmt.Sprintf("exploring: started one band lower, at band %d instead of %d (explore_rate %.2f), so starting bands can learn from lower bands", lower, plan.Band, s.ExploreRate))
+	trial.Band, trial.ExploredFrom = lower, plan.Band
+	got := in.candidates(&trial)
+	if got.Deferred {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("exploration sampled band %d, but it has no candidate now (%s)", lower, got.DeferCode))
+		return *plan, false
+	}
+	if h := in.Headroom.of(model.QuotaPool(got.Candidates[0].Profile.Provider, got.Candidates[0].Profile.ModelSlug)); h < ExploreMinHeadroom {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("exploration sampled band %d, but its quota headroom is %.2f (below %.2f)", lower, h, ExploreMinHeadroom))
+		return *plan, false
+	}
+	return got, true
 }
 
 // candidates fills in the plan's candidates in plan.Band, or defers it.

@@ -262,8 +262,13 @@ type DispatchSettings struct {
 	// StartBands are the learned starting bands that differ from the default, by difficulty
 	// (trivial..expert). Read-only: the band recalibration (PTM-320) sets them.
 	StartBands map[string]int `json:"start_bands,omitempty"`
-	UpdatedAt  string         `json:"updated_at,omitempty"`
-	Default    bool           `json:"default,omitempty"` // no row stored yet
+	// ExploreRate is the fraction (0..0.5) of first dispatches the router starts one band
+	// below the starting band, so lower bands collect evidence and a learned starting band
+	// can fall (PTM-407). ExploreDailyCap caps such runs per project per UTC day (0 = none).
+	ExploreRate     float64 `json:"explore_rate"`
+	ExploreDailyCap int     `json:"explore_daily_cap"`
+	UpdatedAt       string  `json:"updated_at,omitempty"`
+	Default         bool    `json:"default,omitempty"` // no row stored yet
 }
 
 // DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).
@@ -284,6 +289,8 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 
 		AllowTrainingFreeTiers: true,
 		StartBandTarget:        DefaultStartBandTarget,
+		ExploreRate:            DefaultExploreRate,
+		ExploreDailyCap:        DefaultExploreDailyCap,
 		Default:                true,
 	}
 }
@@ -307,7 +314,17 @@ type DispatchSettingsPatch struct {
 	AllowTrainingFreeTiers *bool `json:"allow_training_free_tiers,omitempty"`
 
 	StartBandTarget *float64 `json:"start_band_target,omitempty"`
+
+	ExploreRate     *float64 `json:"explore_rate,omitempty"`
+	ExploreDailyCap *int     `json:"explore_daily_cap,omitempty"`
 }
+
+// Starting-band exploration defaults (PTM-407): one first dispatch in ten, at most three a day.
+const (
+	DefaultExploreRate     = 0.1
+	DefaultExploreDailyCap = 3
+	MaxExploreRate         = 0.5
+)
 
 // DefaultStartBandTarget is the first-pass rate a starting band must reach (PTM-320). It is
 // low because a failed first run gets a consult and a same-band retry before anything climbs.
@@ -400,6 +417,9 @@ type DispatchRun struct {
 	UpdatedAt         string          `json:"updated_at"`
 	StartedAt         string          `json:"started_at,omitempty"`
 	FinishedAt        string          `json:"finished_at,omitempty"`
+	// ExploreFromBand is the band the run would have started at had the router not explored
+	// a lower one (PTM-407); 0 = not an exploring run.
+	ExploreFromBand int `json:"explore_from_band,omitempty"`
 }
 
 // NewDispatchRun is the input for creating a run.
@@ -423,6 +443,7 @@ type NewDispatchRun struct {
 	Move              string          `json:"move,omitempty"`
 	RiskLevel         string          `json:"risk_level,omitempty"`
 	State             string          `json:"state,omitempty"` // queued (default) or awaiting_approval
+	ExploreFromBand   int             `json:"explore_from_band,omitempty"`
 }
 
 // DispatchRunPatch changes a run; nil fields are kept. Moving to a terminal state stamps

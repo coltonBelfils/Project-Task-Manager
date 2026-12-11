@@ -50,6 +50,9 @@ type Request struct {
 	ResumeAt    string         `json:"resume_at,omitempty"`
 	Telemetry   *HookTelemetry `json:"telemetry,omitempty"`
 	Transcript  string         `json:"transcript,omitempty"` // the agent's local session record
+	// LastMessage is the agent's final message of the turn, at stop, when the provider's hook
+	// input carries it (Claude's last_assistant_message).
+	LastMessage string `json:"last_message,omitempty"`
 }
 
 // HookTelemetry holds sanitized model and token/duration metrics extracted from a hook payload.
@@ -82,6 +85,7 @@ type hookInput struct {
 	ErrorMessage string          `json:"error_message"`
 	ErrorDetails json.RawMessage `json:"error_details"`
 	Transcript   string          `json:"transcript_path"`
+	LastMessage  string          `json:"last_assistant_message"`
 
 	AgyEvent   string   `json:"hookEventName"`
 	AgySession string   `json:"conversationId"`
@@ -153,6 +157,9 @@ func parseHookAt(provider, project string, raw []byte, now time.Time) (req Reque
 	}
 	req.Telemetry = extractHookTelemetry(raw)
 	req.Transcript = in.Transcript
+	if req.Event == evStop {
+		req.LastMessage = in.LastMessage
+	}
 	return req, event, req.Event != "" && req.Session != ""
 }
 

@@ -107,6 +107,11 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 	if _, err := w.st.UpdateProject(ctx, "TM", store.UpdateProjectInput{RootPath: &root}); err != nil {
 		t.Fatal(err)
 	}
+	// This test is about merging: keep every task at its starting band (no PTM-407 exploration).
+	noExplore := 0.0
+	if _, err := w.st.UpdateDispatchSettings(ctx, "TM", model.DispatchSettingsPatch{ExploreRate: &noExplore}); err != nil {
+		t.Fatal(err)
+	}
 	// ptm-link reports the project's checkout once it knows the project's root.
 	w.until("capabilities are reported", func() bool { _, ok := w.machine(); return ok })
 	if res := w.cmd(model.LinkCmdRunnerProbe, "", 0, struct{}{}, nil); !res.OK {

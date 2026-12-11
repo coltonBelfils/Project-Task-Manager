@@ -82,10 +82,10 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	var paused, allowTraining int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, updated_at
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, updated_at
 		FROM dispatch_settings WHERE project_id = ? AND owner_id = ?`, p.ID, tx.userID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
-		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &allowTraining, &ds.StartBandTarget, &ds.UpdatedAt)
+		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &allowTraining, &ds.StartBandTarget, &ds.ExploreRate, &ds.ExploreDailyCap, &ds.UpdatedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ds, err
 	}
@@ -156,6 +156,7 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			{"max_failovers", patch.MaxFailovers, &ds.MaxFailovers, 0, 100},
 			{"approve_from_expense", patch.ApproveFromExpense, &ds.ApproveFromExpense, 1, model.ExpenseMax + 1},
 			{"consult_band", patch.ConsultBand, &ds.ConsultBand, model.BandMin, model.BandMax},
+			{"explore_daily_cap", patch.ExploreDailyCap, &ds.ExploreDailyCap, 0, 100},
 		} {
 			if f.in != nil {
 				if *f.in < f.min || *f.in > f.max {
@@ -178,6 +179,12 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 				return validationErr("start_band_target must be above 0 and at most 1")
 			}
 			ds.StartBandTarget = *patch.StartBandTarget
+		}
+		if patch.ExploreRate != nil {
+			if r := *patch.ExploreRate; !(r >= 0 && r <= model.MaxExploreRate) {
+				return validationErr(fmt.Sprintf("explore_rate must be between 0 and %g", model.MaxExploreRate))
+			}
+			ds.ExploreRate = *patch.ExploreRate
 		}
 		if patch.DailyBudgetUSD != nil {
 			if *patch.DailyBudgetUSD < 0 {
@@ -203,16 +210,17 @@ func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds mod
 	now := nowUTC()
 	_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
 			max_escalations=excluded.max_escalations, max_failovers=excluded.max_failovers,
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
 			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band,
-			allow_training_free_tiers=excluded.allow_training_free_tiers, start_band_target=excluded.start_band_target, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
+			allow_training_free_tiers=excluded.allow_training_free_tiers, start_band_target=excluded.start_band_target,
+			explore_rate=excluded.explore_rate, explore_daily_cap=excluded.explore_daily_cap, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
 		p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, now)
+		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, ds.ExploreRate, ds.ExploreDailyCap, now)
 	return err
 }
 
@@ -798,7 +806,7 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 const dispatchRunCols = `r.id, p.key, t.key, r.task_id, r.parent_run_id, r.failover_from_run_id, r.attempt_num, r.execution_mode,
 	r.machine, r.adapter, r.provider, r.model, r.band, r.effort, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
 	r.thread_id, r.thread_url, r.agent_name, r.role, r.move, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
-	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at`
+	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at, r.explore_from_band`
 
 const dispatchRunFrom = ` FROM dispatch_runs r JOIN projects p ON p.id = r.project_id JOIN tasks t ON t.id = r.task_id
 	LEFT JOIN tasks a ON a.id = r.approval_task_id`
@@ -810,7 +818,7 @@ func scanDispatchRun(row rowScanner) (model.DispatchRun, error) {
 	err := row.Scan(&r.ID, &r.ProjectKey, &r.TaskKey, &r.TaskID, &parent, &failover, &r.AttemptNum, &r.ExecutionMode,
 		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.Band, &r.Effort, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
 		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.Role, &r.Move, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
-		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
+		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt, &r.ExploreFromBand)
 	if parent.Valid {
 		r.ParentRunID = &parent.Int64
 	}
@@ -882,6 +890,9 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		if !model.ValidRunMove(in.Move) {
 			return validationErr("move must be empty, triage_retry, consult, plan_retry, jump, lateral, failover or resume")
 		}
+		if in.ExploreFromBand != 0 && (!model.ValidBand(in.ExploreFromBand, false) || in.ExploreFromBand <= band) {
+			return validationErr("explore_from_band must be a band above the run's band, or 0")
+		}
 		if in.RiskLevel == "" {
 			in.RiskLevel = model.RiskR1
 		}
@@ -952,10 +963,10 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `INSERT INTO dispatch_runs(owner_id, project_id, task_id, parent_run_id, failover_from_run_id,
 			attempt_num, execution_mode, machine, adapter, provider, model, band, effort, options_json, parent_branch, task_branch,
-			agent_name, role, move, state, risk_level, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			agent_name, role, move, state, risk_level, explore_from_band, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
 			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
-			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.State, in.RiskLevel, now, now)
+			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.State, in.RiskLevel, in.ExploreFromBand, now, now)
 		if err != nil {
 			return err
 		}

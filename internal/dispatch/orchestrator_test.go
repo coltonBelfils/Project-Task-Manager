@@ -27,6 +27,9 @@ type fakeLink struct {
 	inspect   map[string]string // thread id -> runner state
 	// inspectOut is a stopped worker's output (excerpt) and, for "failed", exit status 2.
 	inspectOut map[string]string
+	// inspectErr is a stopped API worker's error, as the OpenAI-compatible runner reports it
+	// (no exit status).
+	inspectErr map[string]string
 	delivered  []string
 	launched   []model.RunnerLaunchPayload
 	cancelled  []string
@@ -101,7 +104,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 			st = "running"
 		}
 		out := map[string]any{"state": st, "excerpt": f.inspectOut[p.Handle.ExternalID]}
-		if st == "failed" {
+		if msg := f.inspectErr[p.Handle.ExternalID]; msg != "" {
+			out["error"] = msg
+		} else if st == "failed" {
 			out["exit_code"] = 2
 		}
 		return ok(out)
@@ -156,7 +161,7 @@ func newEnv(t *testing.T, machines ...string) *env {
 			t.Fatal(err)
 		}
 	}
-	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, offline: map[string]bool{}},
+	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, offline: map[string]bool{}},
 		now: time.Now().UTC()}
 	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
 		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}

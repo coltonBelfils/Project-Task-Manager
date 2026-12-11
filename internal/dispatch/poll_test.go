@@ -3,9 +3,11 @@ package dispatch_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 // Scripts and OpenAI-compatible workers run inside ptm-link with no agent hooks: Tick asks
@@ -124,6 +126,64 @@ func TestTickEscalatesAnAPIWorkerThatStoppedWithoutFinishing(t *testing.T) {
 	e.tick()
 	if got := e.run(r.ID); got.State == model.RunRunning || !strings.Contains(got.Summary+got.StatusNote, "the model stopped") {
 		t.Fatalf("stopped API worker: %+v", got)
+	}
+}
+
+// A provider-side API error says nothing about the task (PTM-411): the run fails over to
+// another provider in its band, cools the failed pool briefly, and spends no consult.
+func TestTickFailsOverAnAPIWorkerStoppedByAProviderError(t *testing.T) {
+	for _, msg := range []string{
+		"bad_request (HTTP 400): Function call is missing a thought_signature in functionCall parts.",
+		"server_error (HTTP 500): internal error",
+	} {
+		e := newEnv(t)
+		e.freeMachine(true, "nvidia", "zai")
+		tk := e.smallTask("Free work", model.DifficultyEasy)
+		r := e.dispatch(tk.Key)
+		e.link.inspect[r.ThreadID] = "failed"
+		e.link.inspectErr[r.ThreadID] = msg
+		e.tick()
+		next := e.latest(tk.Key)
+		if next.ID == r.ID || next.Move != model.MoveFailover || next.Role != model.RoleWorker ||
+			next.Provider == r.Provider || next.Band != r.Band || next.State != model.RunRunning {
+			t.Fatalf("%s: failover %+v from %+v", msg, next, r)
+		}
+		if old := e.run(r.ID); old.ErrorCode != dispatch.ErrCodeProviderError {
+			t.Fatalf("%s: failed run %+v", msg, old)
+		}
+		runs, err := e.st.ListDispatchRuns(e.ctx, store.DispatchRunFilter{ProjectKey: "DSP", TaskKey: tk.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range runs {
+			if x.Role == model.RoleConsult {
+				t.Fatalf("%s: a provider error spent a consult: %+v", msg, x)
+			}
+		}
+		h, ok := e.health()[model.QuotaPool(r.Provider, r.Model)]
+		if !ok {
+			t.Fatalf("%s: pool not cooled: %+v", msg, e.health())
+		}
+		if until, _ := time.Parse(time.RFC3339Nano, h.CooldownUntil); time.Until(until) > dispatch.ProviderErrorCooldown+time.Minute {
+			t.Fatalf("%s: cooled until %s", msg, h.CooldownUntil)
+		}
+	}
+}
+
+func TestIsProviderAPIError(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"bad_request (HTTP 400): bad":         true,
+		"server_error (HTTP 502)":             true,
+		"network_error: connection reset":     true,
+		"exit status 2":                       false,
+		"the model gave up":                   false,
+		"rate_limit (HTTP 429)":               false,
+		"bad_requests are fine":               false,
+		"request_too_large (HTTP 413): Limit": false,
+	} {
+		if got := dispatch.IsProviderAPIError(msg); got != want {
+			t.Errorf("IsProviderAPIError(%q) = %v, want %v", msg, got, want)
+		}
 	}
 }
 

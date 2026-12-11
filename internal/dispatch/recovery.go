@@ -50,6 +50,34 @@ func IsDailyLimitError(msg string) bool {
 // model for the task instead of cooling its pool.
 const ErrCodeTooLarge = "REQUEST_TOO_LARGE"
 
+// ErrCodeProviderError marks a run stopped by a provider-side API error (a 4xx other than
+// 429/413, a 5xx, a network or response failure): failover excludes that model for the task,
+// and its pool cools for ProviderErrorCooldown.
+const ErrCodeProviderError = "PROVIDER_ERROR"
+
+// ProviderErrorCooldown is how long a provider-side API error cools the run's pool: long enough
+// that other tasks skip a broken provider for a while, short enough that a blip costs little.
+const ProviderErrorCooldown = 10 * time.Minute
+
+// providerErrorCategories are the APIError categories (internal/link/runner/openai_errors.go)
+// that say the provider or the adapter failed, not that the model could not do the task.
+var providerErrorCategories = []string{"bad_request", "server_error", "overloaded", "model_not_found",
+	"auth_error", "network_error", "bad_response", "timeout", "provider_error", "billing_error"}
+
+// IsProviderAPIError reports whether a stopped API worker's error is a provider-side failure as
+// the OpenAI-compatible runner words it ("bad_request (HTTP 400): ..."). Such an error says
+// nothing about the task's difficulty: the run moves laterally to another provider in its band
+// rather than escalating.
+func IsProviderAPIError(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	for _, c := range providerErrorCategories {
+		if rest, ok := strings.CutPrefix(s, c); ok && (rest == "" || strings.HasPrefix(rest, " (http") || strings.HasPrefix(rest, ":")) {
+			return true
+		}
+	}
+	return false
+}
+
 // cooldownEnd is when a rate-limited run's pool may be used again: the provider's hint when it
 // gave one, else for a daily limit the next reset boundary of the profile's quota envelope,
 // else "" (the store's default cooldown).
@@ -79,6 +107,19 @@ func (o *Orchestrator) cooldownEnd(ctx context.Context, run model.DispatchRun, n
 // (failover_from_run_id). Every switch counts against max_failovers. When every candidate's
 // pool is cooling, the run waits in paused_rate_limit and Tick resumes it.
 func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resumeAt string) (model.DispatchRun, error) {
+	return o.moveOver(ctx, runID, note, resumeAt, false)
+}
+
+// ProviderFailed handles a run stopped by a provider-side API error (PTM-411): like a rate
+// limit it is not an escalation and fails over within the band (counting against
+// max_failovers), but the pool cools only for ProviderErrorCooldown and the failed model is
+// excluded for the task.
+func (o *Orchestrator) ProviderFailed(ctx context.Context, runID int64, note string) (model.DispatchRun, error) {
+	return o.moveOver(ctx, runID, note, "", true)
+}
+
+// moveOver is RateLimited and ProviderFailed: checkpoint, cool, and fail over in the band.
+func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt string, providerErr bool) (model.DispatchRun, error) {
 	run, err := o.Store.Run(ctx, runID)
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
@@ -87,12 +128,20 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 	if err != nil {
 		return run, err
 	}
-	note = orDefault(note, "rate limited")
+	what := "rate limited"
+	if providerErr {
+		what = "provider error"
+	}
+	note = orDefault(note, what)
 	// A request too large for the model's cap says nothing about the pool's quota: fail over
 	// without cooling it, and keep that model away from this task (failover's exclusions).
-	tooLarge := IsTooLargeError("", note)
+	tooLarge := !providerErr && IsTooLargeError("", note)
 	if run.Provider != "" && !tooLarge {
-		if err := o.Store.CoolPool(ctx, model.QuotaPool(run.Provider, run.Model), note, o.cooldownEnd(ctx, run, note, resumeAt)); err != nil {
+		until := o.cooldownEnd(ctx, run, note, resumeAt)
+		if providerErr {
+			until = o.now().Add(ProviderErrorCooldown).UTC().Format(time.RFC3339)
+		}
+		if err := o.Store.CoolPool(ctx, model.QuotaPool(run.Provider, run.Model), note, until); err != nil {
 			return run, err
 		}
 	}
@@ -100,7 +149,7 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run)}, nil)
 	}
 	if run.Role == model.RoleConsult {
-		o.finishFailed(ctx, run, "rate limited: "+note)
+		o.finishFailed(ctx, run, what+": "+note)
 		o.leaveConsult(ctx, run)
 		if run.ParentRunID == nil {
 			return run, nil
@@ -113,24 +162,28 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 		if err != nil {
 			return run, err
 		}
-		return o.consult(ctx, failed, t, settings, Failure{Trigger: TriggerVerify, Reason: "consult rate limited"})
+		return o.consult(ctx, failed, t, settings, Failure{Trigger: TriggerVerify, Reason: "consult " + what})
 	}
 	if run.WorktreePath != "" {
-		_ = o.checkpoint(ctx, run, t, "WIP before rate-limit failover")
+		_ = o.checkpoint(ctx, run, t, "WIP before "+what+" failover")
 	}
 	code := "RATE_LIMITED"
-	if tooLarge {
+	switch {
+	case providerErr:
+		code = ErrCodeProviderError
+	case tooLarge:
 		code = ErrCodeTooLarge
 	}
 	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr(code),
-		StatusNote: ptr("rate limited: " + note)})
+		StatusNote: ptr(what + ": " + note)})
 	if err != nil {
 		return run, err
 	}
 	return o.failover(ctx, run, t)
 }
 
-// failover moves a rate-limited or paused run to a candidate whose pool is available.
+// failover moves a rate-limited, provider-failed or paused run to a candidate whose pool is
+// available.
 func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
 	settings, err := o.Store.Settings(ctx, t.ProjectKey)
 	if err != nil {
@@ -146,7 +199,7 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 		if r.Move == model.MoveFailover {
 			switches++
 		}
-		if r.ErrorCode == ErrCodeTooLarge && r.Provider != "" {
+		if (r.ErrorCode == ErrCodeTooLarge || r.ErrorCode == ErrCodeProviderError) && r.Provider != "" {
 			exclude = append(exclude, Exclusion{Provider: r.Provider, Model: r.Model})
 		}
 	}
@@ -171,7 +224,7 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 		move = model.MoveResume // the same model again once its cooldown ended: not a switch
 	} else if switches >= settings.MaxFailovers {
 		return o.giveUp(ctx, run, Failure{Trigger: "max_failovers",
-			Reason: fmt.Sprintf("rate limits forced %d provider switches (max_failovers %d)", switches, settings.MaxFailovers)}, o.history(ctx, t))
+			Reason: fmt.Sprintf("rate limits and provider errors forced %d provider switches (max_failovers %d)", switches, settings.MaxFailovers)}, o.history(ctx, t))
 	}
 	holder := o.holder(ctx, t, run)
 	o.finishFailed(ctx, run, orDefault(run.StatusNote, "rate limited")+"; continued by a "+move+" run")
@@ -384,6 +437,11 @@ func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st ru
 		}
 		if IsRateLimitError("", st.Error) || IsTooLargeError("", st.Error) {
 			r, err := o.RateLimited(ctx, run.ID, st.Error, st.ResumeAt)
+			return r, true, err
+		}
+		if IsProviderAPIError(st.Error) {
+			// The provider or the adapter failed, not the model (PTM-411): move laterally.
+			r, err := o.ProviderFailed(ctx, run.ID, st.Error)
 			return r, true, err
 		}
 		r, err := o.fail(ctx, run, Failure{Trigger: TriggerWorker, Reason: "the model stopped: " + reason, Evidence: st.Excerpt})

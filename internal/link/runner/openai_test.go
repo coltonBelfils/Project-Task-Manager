@@ -24,6 +24,10 @@ type gotRequest struct {
 		Role       string          `json:"role"`
 		Content    json.RawMessage `json:"content"`
 		ToolCallID string          `json:"tool_call_id"`
+		ToolCalls  []struct {
+			ID           string          `json:"id"`
+			ExtraContent json.RawMessage `json:"extra_content"`
+		} `json:"tool_calls"`
 	} `json:"messages"`
 	Tools           []json.RawMessage `json:"tools"`
 	ReasoningEffort string            `json:"reasoning_effort"`
@@ -217,6 +221,62 @@ func TestOpenAIWorkerLoopEditsWorktree(t *testing.T) {
 	}
 	if u := st.Usage; u == nil || u.Requests != 4 || u.InputTokens != 240 || u.CachedTokens != 160 || u.OutputTokens != 40 {
 		t.Fatalf("usage = %+v", st.Usage)
+	}
+}
+
+// Gemini's OpenAI-compatible endpoint returns tool calls with
+// extra_content.google.thought_signature and rejects the next request unless
+// the assistant message echoes it back unchanged (PTM-406).
+func TestOpenAIToolCallExtraContentRoundTrips(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const extra = `{"google":{"thought_signature":"c2lnLTEyMw=="}}`
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		switch n {
+		case 1:
+			msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+				map[string]any{"id": "c0", "type": "function", "extra_content": json.RawMessage(extra),
+					"function": map[string]any{"name": "read_file", "arguments": `{"path":"a.txt"}`}},
+				map[string]any{"id": "c1", "type": "function",
+					"function": map[string]any{"name": "list_files", "arguments": `{}`}},
+			}}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": msg}},
+			})
+		case 2:
+			found := false
+			for _, m := range req.Messages {
+				if m.Role != "assistant" {
+					continue
+				}
+				for _, tc := range m.ToolCalls {
+					switch tc.ID {
+					case "c0":
+						found = true
+						if string(tc.ExtraContent) != extra {
+							t.Errorf("extra_content = %s, want %s", tc.ExtraContent, extra)
+						}
+					case "c1":
+						if tc.ExtraContent != nil {
+							t.Errorf("c1 gained extra_content %s", tc.ExtraContent)
+						}
+					}
+				}
+			}
+			if !found {
+				t.Errorf("assistant tool call c0 not echoed: %+v", req.Messages)
+			}
+			reply(w, "", "finish", `{"outcome":"done","report":"ok"}`)
+		default:
+			t.Errorf("unexpected request %d", n)
+			reply(w, "?")
+		}
+	})
+	st := launchWait(t, newTestRunner(srv.URL), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "read a.txt", RepoPath: dir})
+	if st.State != StateSucceeded {
+		t.Fatalf("status = %+v", st)
 	}
 }
 

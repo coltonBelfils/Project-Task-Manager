@@ -221,6 +221,14 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		}
 	}
 	out, err := r.exec(ctx, r.launchTimeout(), spec.Prompt, args...)
+	if err != nil && spec.RepoPath != "" && isNoProject(err) {
+		// A checkout T3 has never seen fails every launch (PTM-412). Register the main
+		// checkout once, which also lets T3 match ptm's worktrees of it through git, and retry.
+		if _, addErr := r.exec(ctx, r.callTimeout(), "", "project", "add", spec.RepoPath); addErr != nil {
+			return runner.Handle{}, fmt.Errorf("%w (registering %s as a T3 project also failed: %v)", err, spec.RepoPath, addErr)
+		}
+		out, err = r.exec(ctx, r.launchTimeout(), spec.Prompt, args...)
+	}
 	if err != nil {
 		return runner.Handle{}, err
 	}
@@ -252,6 +260,11 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		}
 	}
 	return h, nil
+}
+
+// isNoProject reports whether t3 refused a launch because no T3 Code project contains its path.
+func isNoProject(err error) bool {
+	return strings.Contains(err.Error(), "No T3 Code project matches")
 }
 
 func launchTitle(spec runner.LaunchSpec) string {

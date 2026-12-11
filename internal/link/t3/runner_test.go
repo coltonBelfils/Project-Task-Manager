@@ -12,17 +12,19 @@ import (
 )
 
 // fakeT3 writes a t3 stand-in that records each call's argv and stdin in dir/calls and
-// answers from dir/<subcommand>.json (or fails with dir/<subcommand>.err on stderr).
+// answers from dir/<subcommand>.json (or fails with dir/<subcommand>.err on stderr, or with
+// dir/<subcommand>.err-once on the first call only).
 func fakeT3(t *testing.T) (bin, dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	bin = filepath.Join(dir, "t3")
 	script := `#!/bin/sh
 d="` + dir + `"
-sub="$1"; [ "$1" = thread ] && sub="thread-$2"
+sub="$1"; case "$1" in thread|project) sub="$1-$2";; esac
 { printf 'ARGS'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$d/calls"
 case " $* " in *" - "*) printf 'STDIN %s\n' "$(cat)" >> "$d/calls";; esac
 if [ -f "$d/$sub.err" ]; then cat "$d/$sub.err" >&2; exit 1; fi
+if [ -f "$d/$sub.err-once" ]; then cat "$d/$sub.err-once" >&2; rm "$d/$sub.err-once"; exit 1; fi
 [ -f "$d/$sub.json" ] && cat "$d/$sub.json"
 exit 0
 `
@@ -346,5 +348,57 @@ func TestLogicalProviderInvertsInstanceID(t *testing.T) {
 		if got := LogicalProvider(InstanceID(p)); got != p {
 			t.Fatalf("%s -> %s -> %s", p, InstanceID(p), got)
 		}
+	}
+}
+
+func TestLaunchRegistersUnknownRepoAndRetriesOnce(t *testing.T) {
+	r, dir := newRunner(t)
+	put(t, dir, "thread-start.err-once", "No T3 Code project matches '/repo/.ptm-worktrees/ptm-7'")
+	put(t, dir, "thread-start.json", `{"threadId":"th-1","projectId":"p-1","runId":"run-9"}`)
+	put(t, dir, "thread-show.json", showRunning)
+
+	h, err := r.Launch(context.Background(), runner.LaunchSpec{
+		TaskKey: "PTM-7", RepoPath: "/repo", WorktreePath: "/repo/.ptm-worktrees/ptm-7", Prompt: "do it",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.ExternalID != "th-1" {
+		t.Fatalf("handle = %+v", h)
+	}
+	var argv []string
+	for _, line := range strings.Split(calls(t, dir), "\n") {
+		if strings.HasPrefix(line, "ARGS") {
+			argv = append(argv, line)
+		}
+	}
+	if len(argv) != 4 || !strings.Contains(argv[0], "[thread] [start]") ||
+		!strings.Contains(argv[1], "[project] [add] [/repo]") || !strings.Contains(argv[2], "[thread] [start] [/repo/.ptm-worktrees/ptm-7]") ||
+		!strings.Contains(argv[3], "[thread] [show]") {
+		t.Fatalf("calls:\n%s", strings.Join(argv, "\n"))
+	}
+}
+
+func TestLaunchGivesUpAfterOneRegistration(t *testing.T) {
+	r, dir := newRunner(t)
+	put(t, dir, "thread-start.err", "No T3 Code project matches '/repo'")
+
+	_, err := r.Launch(context.Background(), runner.LaunchSpec{RepoPath: "/repo", Prompt: "do it"})
+	if err == nil || !strings.Contains(err.Error(), "No T3 Code project matches") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := strings.Count(calls(t, dir), "[project] [add]"); n != 1 {
+		t.Fatalf("project add ran %d times:\n%s", n, calls(t, dir))
+	}
+	if n := strings.Count(calls(t, dir), "[thread] [start]"); n != 2 {
+		t.Fatalf("thread start ran %d times", n)
+	}
+
+	r2, dir2 := newRunner(t)
+	put(t, dir2, "thread-start.err", "No T3 Code project matches '/repo'")
+	put(t, dir2, "project-add.err", "permission denied")
+	_, err = r2.Launch(context.Background(), runner.LaunchSpec{RepoPath: "/repo", Prompt: "do it"})
+	if err == nil || !strings.Contains(err.Error(), "registering /repo as a T3 project also failed") {
+		t.Fatalf("err = %v", err)
 	}
 }

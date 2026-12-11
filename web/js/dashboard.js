@@ -1,13 +1,14 @@
 import { api } from './api.js';
-import { el, relTime } from './utils.js';
+import { el, relTime, showToast } from './utils.js';
 
 export async function renderDashboard(container, state, cb) {
   container.replaceChildren(el('p', { class: 'muted', text: 'Loading dashboard...' }));
-  const [projects, activity, efficiency, cost] = await Promise.all([
+  const [projects, activity, efficiency, cost, pendingTiers] = await Promise.all([
     api.listProjects(),
     api.getActivity('', 20),
     api.getEfficiency('').catch(() => null),
     api.getCostReport('').catch(() => null),
+    api.listTierChanges('pending').catch(() => []),
   ]);
   state.projects = projects;
 
@@ -50,6 +51,11 @@ export async function renderDashboard(container, state, cb) {
 
   frag.append(el('h3', { text: 'Execution Efficiency' }));
   frag.append(renderEfficiency(efficiency));
+
+  if (pendingTiers && pendingTiers.length) {
+    frag.append(el('h3', { text: 'Expense Tier Changes Waiting for You' }));
+    frag.append(renderPendingTiers(pendingTiers, () => renderDashboard(container, state, cb)));
+  }
 
   frag.append(el('h3', { text: 'Cost by Model & Effort' }));
   frag.append(renderCost(cost));
@@ -131,6 +137,50 @@ function renderEfficiency(rep) {
 
 const usd = (v) => (v == null ? '–' : `$${v.toFixed(2)}`);
 const tier = (t) => (t == null ? '–' : `E${t}`);
+
+// tierEvidence says in a line why a tier move was proposed (dispatch.TierEvidence).
+function tierEvidence(ev) {
+  if (!ev || !ev.samples) return '–';
+  const diff = Object.entries(ev.by_difficulty || {}).map(([d, n]) => `${d} ${n}`).join(', ');
+  return `${ev.samples} priced attempts${diff ? ` (${diff})` : ''}, mean ${usd(ev.mean_cost_usd)}; `
+    + `observed weight ${(ev.observed_weight ?? 0).toFixed(2)} vs list ${(ev.list_weight ?? 0).toFixed(2)}`;
+}
+
+// renderPendingTiers lists the tier moves that would stop a model needing approval, with their
+// evidence and the user's approve/reject (PTM-368; also ptm_next pending_tier_changes).
+function renderPendingTiers(changes, reload) {
+  const decide = async (c, approve) => {
+    const what = `${c.provider} / ${c.model_slug}${c.effort ? ` (${c.effort})` : ''} ${tier(c.from_tier)} → E${c.to_tier}`;
+    if (approve && !window.confirm(`Move ${what}? Runs on it may then go ahead without asking you.`)) return;
+    try {
+      await api.decideTierChange(c.id, approve);
+      showToast(`${approve ? 'Approved' : 'Rejected'}: ${what}`);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+    reload();
+  };
+  const card = el('div', { class: 'card' });
+  card.append(el('p', { class: 'muted', text: 'Observed cost puts these models in a cheaper expense tier, below your approval line. Approve to move them (runs may then start without asking); reject to keep the current tier.' }));
+  const table = el('table', { class: 'eff-table' }, [
+    el('thead', {}, [el('tr', {}, ['Model', 'Effort', 'Move', 'Scope', 'Evidence', 'Proposed', ''].map((h) => el('th', { text: h })))]),
+    el('tbody', {}, changes.map((c) => el('tr', {}, [
+      el('td', { class: 'mono', text: `${c.provider} / ${c.model_slug}` }),
+      el('td', { text: c.effort || '–' }),
+      el('td', { text: `${tier(c.from_tier)} → E${c.to_tier}` }),
+      el('td', { text: c.project_key || 'global' }),
+      el('td', { text: tierEvidence(c.evidence) }),
+      el('td', { text: relTime(c.created_at) }),
+      el('td', {}, [
+        el('button', { class: 'btn btn-primary btn-sm', text: 'Approve', onClick: () => decide(c, true) }),
+        ' ',
+        el('button', { class: 'btn btn-sm', text: 'Reject', onClick: () => decide(c, false) }),
+      ]),
+    ]))),
+  ]);
+  card.append(el('div', { class: 'eff-scroll' }, [table]));
+  return card;
+}
 
 // renderCost shows tokens and cost per provider/model/effort with expense tiers and their
 // history (the same report as ptm_audit include:["cost"] and GET /api/v1/cost).

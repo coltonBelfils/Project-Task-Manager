@@ -336,6 +336,23 @@ func (a *App) renderNextReport(r model.NextReport) {
 		}
 		fmt.Fprintln(a.Out)
 	}
+	if len(r.PendingTierChanges) > 0 {
+		fmt.Fprintln(a.Out, "EXPENSE TIER CHANGES WAITING FOR USER (approve or reject on the dashboard or with ptm_resolve {tier_change, approve, by_user: true}):")
+		for _, c := range r.PendingTierChanges {
+			from, scope, effort := "?", "global", ""
+			if c.FromTier != nil {
+				from = fmt.Sprintf("E%d", *c.FromTier)
+			}
+			if c.ProjectKey != "" {
+				scope = c.ProjectKey
+			}
+			if c.Effort != "" {
+				effort = " (" + c.Effort + ")"
+			}
+			fmt.Fprintf(a.Out, "  #%d %s/%s%s %s -> E%d [%s] evidence: %s\n", c.ID, c.Provider, c.ModelSlug, effort, from, c.ToTier, scope, string(c.Evidence))
+		}
+		fmt.Fprintln(a.Out)
+	}
 	if len(r.NeedsUpdate) > 0 {
 		fmt.Fprintln(a.Out, "NEEDS UPDATE (refresh spec before executing):")
 		a.renderTaskList(r.NeedsUpdate)

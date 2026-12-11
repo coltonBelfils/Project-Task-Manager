@@ -379,6 +379,7 @@ kbd {
 .graph-hint { white-space: nowrap; }
 .graph-toolbar-group { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .graph-toolbar .btn-sm { padding: 3px 10px; font-size: 12px; }
+.eff-table .btn-sm { padding: 3px 10px; font-size: 12px; }
 .graph-canvas-wrap { touch-action: none; user-select: none; }
 .graph-canvas-wrap.dragging { cursor: grabbing; }
 .graph-svg { width: 100%; height: 100%; display: block; }

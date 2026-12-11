@@ -191,3 +191,40 @@ func TestExpenseTierMoveAppliesWhenNoApprovalLine(t *testing.T) {
 		t.Fatalf("%+v %v", rep, err)
 	}
 }
+
+// ptm_next lists a project's own pending tier moves and global ones, not other projects' (PTM-368).
+func TestNextListsPendingTierChanges(t *testing.T) {
+	s, ctx := setupProject(t)
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "OT", Name: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+	ins := func(projectKey string) {
+		t.Helper()
+		var pid any
+		if projectKey != "" {
+			var id int64
+			if err := s.db.QueryRowContext(ctx, `SELECT id FROM projects WHERE key = ?`, projectKey).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			pid = id
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO expense_tier_changes(owner_id, project_id, provider, model_slug,
+			effort, from_tier, to_tier, status, evidence_json, created_at) VALUES (?, ?, 'claude', ?, '', 5, 4, 'pending', '{}', ?)`,
+			s.userID, pid, "m-"+projectKey, nowUTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins("")
+	ins("RV")
+	ins("OT")
+	rep, err := s.GetNext(ctx, "RV", false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.PendingTierChanges) != 2 || rep.PendingTierChanges[0].ProjectKey != "" || rep.PendingTierChanges[1].ProjectKey != "RV" {
+		t.Fatalf("RV pending %+v", rep.PendingTierChanges)
+	}
+	if rep, err = s.GetNext(ctx, "", true, 10); err != nil || len(rep.PendingTierChanges) != 3 {
+		t.Fatalf("all projects pending %+v %v", rep.PendingTierChanges, err)
+	}
+}

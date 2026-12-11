@@ -198,7 +198,7 @@ const (
 	MovePlanRetry   = "plan_retry"   // the original band again, with the consult's plan
 	MoveJump        = "jump"         // up to the band the consult recommended
 	MoveLateral     = "lateral"      // another company's model, same band or one away
-	MoveFailover    = "failover"     // rate limit: same band, another quota pool, same worktree
+	MoveFailover    = "failover"     // rate limit: same band, another quota pool, continuing the committed work
 	MoveResume      = "resume"       // relaunched in place after a pause or a lost handle
 )
 

@@ -214,3 +214,35 @@ func TestTPMPreflightSkipsGroqForALargePacket(t *testing.T) {
 		t.Fatalf("a pre-flight skip cooled a pool: %+v", e.health())
 	}
 }
+
+// The PTM-413 drill: a T3 run rate-limited into a free API run, which goes on in the T3-made
+// worktree in place. Its merge must still remove that worktree, though the merging run is not T3.
+func TestFreeFailoverFromT3RemovesTheT3Worktree(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(false, "nvidia", "zai")
+	tk := e.smallTask("Mixed work", model.DifficultyEasy)
+	first, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key,
+		Target: dispatch.Target{Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Adapter != "t3" || first.WorktreePath != "/t3wt/"+first.TaskBranch {
+		t.Fatalf("T3 first: %+v", first)
+	}
+	next := e.limited(first, "rate_limit (HTTP 429)", "")
+	if !isFree(next) || next.WorktreePath != first.WorktreePath || next.TaskBranch != first.TaskBranch {
+		t.Fatalf("free failover in place: %+v", next)
+	}
+	if done := e.finished(next, dispatch.Report{Summary: "done"}); done.State != model.RunSucceeded {
+		t.Fatalf("finish: %+v", done)
+	}
+	var mp model.GitMergePayload
+	for _, c := range e.link.cmds {
+		if c.Kind == model.LinkCmdGitMerge {
+			_ = json.Unmarshal(c.Payload, &mp)
+		}
+	}
+	if mp.WorktreeDir != first.WorktreePath || !mp.RemoveUnmanaged || len(e.link.tornDown) != 0 {
+		t.Fatalf("merge payload %+v, torn down %v", mp, e.link.tornDown)
+	}
+}

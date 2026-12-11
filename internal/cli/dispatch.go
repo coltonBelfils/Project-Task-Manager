@@ -322,7 +322,7 @@ func (a *App) newDispatchControlCmd(action string) *cobra.Command {
 	short := map[string]string{
 		model.RequestCancel:   "Cancel an active run; its work stays committed on the task branch (user only)",
 		model.RequestRetry:    "Dispatch a failed or cancelled run's task again (user only)",
-		model.RequestRedirect: "Move an active run to another band or model in the same worktree (user only)",
+		model.RequestRedirect: "Move an active run to another band or model, continuing its committed work (user only)",
 	}[action]
 	cmd := &cobra.Command{
 		Use:   action + " RUN",

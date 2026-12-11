@@ -199,7 +199,7 @@ type routeOpts struct {
 	band    int // exact band (Select's Band)
 	minBand int
 	exclude []Exclusion
-	machine string // keep to this machine (same worktree)
+	machine string // keep to this machine (where the committed work is)
 }
 
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
@@ -526,6 +526,28 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 // createsOwnWorktree reports whether the adapter makes the task worktree itself at launch
 // (T3), so ptm must not prepare one with git.branch.
 func createsOwnWorktree(adapter string) bool { return adapter == "t3" }
+
+// runnerMadeWorktree reports whether run's worktree was made by a T3 launch, this run's or an
+// earlier one's that a non-T3 successor (a free-API failover, say) went on in. ptm-link adopted
+// it as unmanaged, so merge must be told to remove it.
+func (o *Orchestrator) runnerMadeWorktree(ctx context.Context, run model.DispatchRun) bool {
+	if createsOwnWorktree(run.Adapter) {
+		return true
+	}
+	if run.WorktreePath == "" {
+		return false
+	}
+	runs, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, false)
+	if err != nil {
+		return false
+	}
+	for _, r := range runs {
+		if createsOwnWorktree(r.Adapter) && r.Machine == run.Machine && r.WorktreePath == run.WorktreePath {
+			return true
+		}
+	}
+	return false
+}
 
 // ownWorktreeBranch names the branch a self-worktree run works on and the ref its worktree
 // starts from. A task's first run takes the task branch from the parent branch. Any later run
@@ -871,7 +893,7 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 	var m mergeResult
 	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: createsOwnWorktree(run.Adapter)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
 }
 
@@ -887,18 +909,16 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 	var m mergeResult
 	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: createsOwnWorktree(run.Adapter)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
 }
 
-// cleanupPredecessors removes the worktrees and branches earlier runs of a self-worktree task
-// left on the machine: each successor worked in a new worktree on a branch of its own
-// (ownWorktreeBranch), and the merged branch contains theirs. Teardown refuses dirty
+// cleanupPredecessors removes the worktrees and branches earlier runs of the task left on the
+// machine: each T3 successor worked in a new worktree on a branch of its own
+// (ownWorktreeBranch), and the merged branch contains theirs. Other adapters reuse one
+// worktree, so for them there is nothing to remove. Teardown refuses dirty
 // worktrees and unmerged branches, so nothing unmerged is lost. It returns what failed.
 func (o *Orchestrator) cleanupPredecessors(ctx context.Context, run model.DispatchRun) string {
-	if !createsOwnWorktree(run.Adapter) {
-		return ""
-	}
 	runs, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, false)
 	if err != nil {
 		return err.Error()

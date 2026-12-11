@@ -476,6 +476,77 @@ func TestOpenAIDeliverReachesModel(t *testing.T) {
 	}
 }
 
+// A worker run that called finish "done" resumes when ptm delivers a verify failure: same
+// handle, same conversation (finish answered), the failure as a new user message (PTM-437).
+func TestOpenAIDeliverResumesFinishedWorker(t *testing.T) {
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		switch n {
+		case 1:
+			reply(w, "", "write_file", `{"path":"a.txt","content":"one"}`, "finish", `{"outcome":"done","report":"first"}`)
+		case 2:
+			if !req.hasMessage("user", "ptm verification failed") {
+				t.Errorf("resumed request lacks the verify failure")
+			}
+			if !req.hasMessage("tool", "Finish received") || !req.hasMessage("user", "the task prompt") {
+				t.Errorf("resumed request lost the conversation")
+			}
+			answered := map[string]bool{}
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					answered[m.ToolCallID] = true
+				}
+				for _, tc := range m.ToolCalls {
+					defer func(id string) {
+						if !answered[id] {
+							t.Errorf("tool call %s has no answer", id)
+						}
+					}(tc.ID)
+				}
+			}
+			reply(w, "", "finish", `{"outcome":"done","report":"second"}`)
+		default:
+			t.Errorf("unexpected request %d", n)
+			reply(w, "", "finish", `{"outcome":"done","report":"extra"}`)
+		}
+	})
+	r := newTestRunner(srv.URL)
+	h, err := r.Launch(context.Background(), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "the task prompt", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if st, err := r.Wait(ctx, h); err != nil || st.State != StateSucceeded || !strings.Contains(st.Excerpt, "first") {
+		t.Fatalf("first leg = %+v, %v", st, err)
+	}
+	if err := r.Deliver(ctx, h, "ptm verification failed (attempt 1 of 3)"); err != nil {
+		t.Fatalf("Deliver to a finished worker: %v", err)
+	}
+	st, err := r.Wait(ctx, h)
+	if err != nil || st.State != StateSucceeded || !strings.Contains(st.Excerpt, "second") || !strings.Contains(st.Excerpt, "a.txt") {
+		t.Fatalf("resumed leg = %+v, %v", st, err)
+	}
+	if st.Usage == nil || st.Usage.Requests != 2 {
+		t.Fatalf("usage across legs = %+v", st.Usage)
+	}
+
+	// A failed (escalated) worker does not resume.
+	srv2, _ := mockAPI(t, func(_ int, _ gotRequest, w http.ResponseWriter) {
+		reply(w, "", "finish", `{"outcome":"escalate","report":"cannot"}`)
+	})
+	r2 := newTestRunner(srv2.URL)
+	h2, err := r2.Launch(context.Background(), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "p", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := r2.Wait(ctx, h2); st.State != StateFailed {
+		t.Fatalf("escalated = %+v", st)
+	}
+	if err := r2.Deliver(ctx, h2, "try again"); err == nil {
+		t.Fatal("Deliver resumed an escalated run")
+	}
+}
+
 func TestOpenAILaunchValidationAndBaseURLOverride(t *testing.T) {
 	var gotAuth atomic.Value
 	srv, _ := mockAPI(t, func(_ int, req gotRequest, w http.ResponseWriter) {

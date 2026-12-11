@@ -12,6 +12,7 @@ import (
 
 	"ptm/internal/db"
 	"ptm/internal/dispatch"
+	"ptm/internal/link/runner"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -35,6 +36,10 @@ type fakeLink struct {
 	cancelled  []string
 	tornDown   []string
 	offline    map[string]bool
+	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
+	// runner (against a mock API) in apiDir, as ptm-link would.
+	api    runner.Runner
+	apiDir string
 }
 
 func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
@@ -86,6 +91,15 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.RunnerLaunchPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.launched = append(f.launched, p)
+		if f.api != nil && p.Adapter == runner.AdapterOpenAICompat {
+			h, err := f.api.Launch(context.Background(), runner.LaunchSpec{RunID: p.RunID, WorktreePath: f.apiDir, TaskBranch: p.TaskBranch,
+				Provider: p.Provider, Model: p.Model, Effort: p.Effort, Options: p.Options, Prompt: p.Prompt, TimeoutSec: p.TimeoutSec})
+			if err != nil {
+				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: err.Error()}, nil
+			}
+			h.WorktreePath = p.WorktreePath
+			return ok(model.RunnerHandle(h))
+		}
 		if msg := f.launchErr[p.Model]; msg != "" {
 			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: msg}, nil
 		}
@@ -106,10 +120,22 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.RunnerDeliverPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.delivered = append(f.delivered, p.Handle.ExternalID+": "+p.Text)
+		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+			if err := f.api.Deliver(context.Background(), runner.Handle(p.Handle), p.Text); err != nil {
+				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: err.Error()}, nil
+			}
+		}
 		return ok(model.RunnerDeliverResult{Delivered: true})
 	case model.LinkCmdRunnerInspect:
 		var p model.RunnerInspectPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
+		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+			st, err := f.api.Inspect(context.Background(), runner.Handle(p.Handle))
+			if err != nil {
+				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: err.Error()}, nil
+			}
+			return ok(st)
+		}
 		st := f.inspect[p.Handle.ExternalID]
 		if st == "" {
 			st = "running"
@@ -125,6 +151,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.RunnerCancelPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.cancelled = append(f.cancelled, p.Handle.ExternalID)
+		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+			_ = f.api.Cancel(context.Background(), runner.Handle(p.Handle))
+		}
 		return ok(model.RunnerCancelResult{Cancelled: true})
 	}
 	return model.LinkCommandResult{CommandID: cmd.ID, Error: "unsupported " + cmd.Kind, ErrorCode: "UNSUPPORTED_COMMAND"}, nil

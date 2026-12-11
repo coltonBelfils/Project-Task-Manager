@@ -145,6 +145,11 @@ func (o Orchestration) CoolPool(ctx context.Context, pool, note, resumeAt string
 	return err
 }
 
+// RecordRunUsage records a hookless run's token usage (its running total) from runner.inspect.
+func (o Orchestration) RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error {
+	return o.S.RecordDispatchRunUsage(ctx, runID, usage)
+}
+
 func orchNotFound(err error) bool {
 	var ae *model.AppError
 	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound

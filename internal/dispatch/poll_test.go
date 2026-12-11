@@ -211,3 +211,60 @@ func TestTickLeavesHookedRunsToTheirHooks(t *testing.T) {
 		}
 	}
 }
+
+// An API worker has no hooks: the usage runner.inspect reports (its running total) goes on
+// the run's attempt and into model_usage, and inspecting the same run again never counts it
+// twice (PTM-438).
+func TestTickRecordsAnAPIWorkersUsageOnce(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(true, "nvidia")
+	tk := e.smallTask("Free work", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	if r.Adapter != "openai_compat" {
+		t.Fatalf("free run: %+v", r)
+	}
+	usage := func(in, out, cached, reqs int64) *model.UsageDelta {
+		return &model.UsageDelta{Provider: r.Provider, Model: r.Model, Effort: r.Effort,
+			InputTokens: in, OutputTokens: out, CachedTokens: cached, Requests: reqs}
+	}
+	e.link.inspectUsage[r.ThreadID] = usage(1000, 50, 100, 2)
+	e.tick()
+	e.tick() // the same total again adds nothing
+	e.link.inspectUsage[r.ThreadID] = usage(5489, 216, 300, 5)
+	e.link.inspect[r.ThreadID] = "succeeded"
+	e.tick()
+	if got := e.run(r.ID); got.State != model.RunSucceeded {
+		t.Fatalf("API worker after tick: %+v", got)
+	}
+	e.tick() // a finished run is no longer polled; nothing more is added
+
+	atts, err := e.st.ListTaskAttempts(e.ctx, "DSP", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, a := range atts {
+		if a.DispatchRunID == nil || *a.DispatchRunID != r.ID {
+			continue
+		}
+		found = true
+		if a.Provider != r.Provider || a.Model != r.Model || a.Band == nil || *a.Band != r.Band ||
+			a.InputTokens != 5489 || a.OutputTokens != 216 || a.CachedTokens != 300 {
+			t.Fatalf("attempt: %+v (run %+v)", a, r)
+		}
+	}
+	if !found {
+		t.Fatalf("no attempt for run %d: %+v", r.ID, atts)
+	}
+	rep, err := e.st.EfficiencyReport(e.ctx, "DSP", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Usage) != 1 {
+		t.Fatalf("model_usage: %+v", rep.Usage)
+	}
+	if u := rep.Usage[0]; u.Provider != r.Provider || u.Model != r.Model ||
+		u.InputTokens != 5489 || u.OutputTokens != 216 || u.CachedTokens != 300 || u.Requests != 5 {
+		t.Fatalf("model_usage: %+v", u)
+	}
+}

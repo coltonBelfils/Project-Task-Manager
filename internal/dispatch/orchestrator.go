@@ -47,6 +47,9 @@ type Store interface {
 	Comment(ctx context.Context, project, task, body string) error
 	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
 	CoolPool(ctx context.Context, pool, note, resumeAt string) error
+	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its
+	// running total, of which only the growth since the last call is counted.
+	RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error
 	// Withdraw cancels an open decision the orchestrator raised (an approval), because the user
 	// cancelled what it was about. Only the user's own controls call it.
 	Withdraw(ctx context.Context, project, key, reason string) error

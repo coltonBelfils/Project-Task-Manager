@@ -363,6 +363,8 @@ type runnerStatus struct {
 	ResumeAt string `json:"resume_at"`
 	ExitCode *int   `json:"exit_code"`
 	Excerpt  string `json:"excerpt"`
+	// Usage is the run's token usage so far, from runners that count it (openai_compat).
+	Usage *model.UsageDelta `json:"usage"`
 }
 
 // hookless reports whether run's worker lives inside ptm-link (a script, or a model called
@@ -396,6 +398,12 @@ func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (runn
 			return st, fmt.Errorf("inspect: %s", cmdError(res))
 		}
 		st.State = "missing"
+	}
+	// An API worker has no hooks to report its tokens: record what ptm-link counted (PTM-438).
+	if st.Usage != nil {
+		if err := o.Store.RecordRunUsage(ctx, run.ID, *st.Usage); err != nil {
+			return st, fmt.Errorf("record usage: %w", err)
+		}
 	}
 	return st, nil
 }

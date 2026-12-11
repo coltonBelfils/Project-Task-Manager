@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -61,24 +63,8 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 			prov = cleanProvider(a.Provider)
 		}
 		mod, effort := cleanModel(u.Model), cleanEffort(u.Effort)
-		res, err := tx.ExecContext(ctx, `UPDATE model_usage SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
-			cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?, requests = requests + ?, charge_usd = charge_usd + ?, updated_at = ?
-			WHERE project_id = ? AND task_id IS ? AND agent_name = ? AND day = ? AND provider = ? AND model = ? AND effort = ?
-			AND attempt_id IS ? AND (charge_usd IS NULL) = ?`,
-			u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, now,
-			projectID, task, a.Name, day, prov, mod, effort, attempt, u.CostUSD == nil)
-		if err != nil {
+		if err := addModelUsageTx(ctx, tx, projectID, task, attempt, a.Name, day, prov, mod, effort, u, now); err != nil {
 			return nil, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return nil, err
-		} else if n == 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO model_usage(project_id, task_id, agent_name, day, provider, model, effort,
-				input_tokens, output_tokens, cached_tokens, cache_write_tokens, requests, charge_usd, attempt_id, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				projectID, task, a.Name, day, prov, mod, effort,
-				u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, attempt, now); err != nil {
-				return nil, err
-			}
 		}
 		if sum.Model == "" {
 			sum.Provider, sum.Model, sum.Effort = prov, mod, effort
@@ -89,6 +75,28 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 		sum.CacheWriteTokens += u.CacheWriteTokens
 	}
 	return sum, nil
+}
+
+// addModelUsageTx adds u's counts to its model_usage slot, creating the slot if needed.
+func addModelUsageTx(ctx context.Context, tx *Tx, projectID int64, task, attempt any, agentName, day, prov, mod, effort string,
+	u model.UsageDelta, now string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE model_usage SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
+		cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?, requests = requests + ?, charge_usd = charge_usd + ?, updated_at = ?
+		WHERE project_id = ? AND task_id IS ? AND agent_name = ? AND day = ? AND provider = ? AND model = ? AND effort = ?
+		AND attempt_id IS ? AND (charge_usd IS NULL) = ?`,
+		u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, now,
+		projectID, task, agentName, day, prov, mod, effort, attempt, u.CostUSD == nil)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO model_usage(project_id, task_id, agent_name, day, provider, model, effort,
+		input_tokens, output_tokens, cached_tokens, cache_write_tokens, requests, charge_usd, attempt_id, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		projectID, task, agentName, day, prov, mod, effort,
+		u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, attempt, now)
+	return err
 }
 
 func hasTokens(usage []model.UsageDelta) bool {
@@ -157,4 +165,104 @@ func modelUsageTx(ctx context.Context, tx *Tx, projectID int64) ([]model.UsageDe
 // cleanEffort normalizes a reasoning-effort label (low, medium, high, xhigh, ...).
 func cleanEffort(s string) string {
 	return clipRunes(strings.ToLower(cleanStatusNote(s)), 16)
+}
+
+// RecordDispatchRunUsage records the token usage a hookless run's worker reported through
+// runner.inspect (PTM-438): an OpenAI-compatible API worker has no agent hooks to report it.
+// usage is the run's running total; only its growth since the last snapshot stored on the run
+// is added, to the run's task attempt (with the run's provider, model, effort and band) and to
+// model_usage, so inspecting the same run again never counts its tokens twice.
+func (s *Store) RecordDispatchRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		run, err := getDispatchRunTx(ctx, tx, runID)
+		if err != nil {
+			return err
+		}
+		var projectID int64
+		var prevJSON string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, usage_json FROM dispatch_runs WHERE id = ?`, runID).Scan(&projectID, &prevJSON); err != nil {
+			return err
+		}
+		var prev model.UsageDelta
+		if prevJSON != "" {
+			_ = json.Unmarshal([]byte(prevJSON), &prev) // an unreadable snapshot counts as none
+		}
+		grow := func(cur, old int64) int64 { return max(cur-old, 0) }
+		delta := model.UsageDelta{
+			InputTokens:      grow(usage.InputTokens, prev.InputTokens),
+			OutputTokens:     grow(usage.OutputTokens, prev.OutputTokens),
+			CachedTokens:     grow(usage.CachedTokens, prev.CachedTokens),
+			CacheWriteTokens: grow(usage.CacheWriteTokens, prev.CacheWriteTokens),
+			Requests:         grow(usage.Requests, prev.Requests),
+		}
+		if usage.CostUSD != nil {
+			var old float64
+			if prev.CostUSD != nil {
+				old = *prev.CostUSD
+			}
+			if c := *usage.CostUSD - old; c > 0 && !math.IsNaN(c) && !math.IsInf(c, 0) {
+				delta.CostUSD = &c
+			}
+		}
+		if delta.InputTokens+delta.OutputTokens+delta.CachedTokens+delta.CacheWriteTokens+delta.Requests == 0 && delta.CostUSD == nil {
+			return nil
+		}
+		// The snapshot keeps the highest count seen, so a stale lower report adds nothing.
+		snap := usage
+		snap.InputTokens = max(usage.InputTokens, prev.InputTokens)
+		snap.OutputTokens = max(usage.OutputTokens, prev.OutputTokens)
+		snap.CachedTokens = max(usage.CachedTokens, prev.CachedTokens)
+		snap.CacheWriteTokens = max(usage.CacheWriteTokens, prev.CacheWriteTokens)
+		snap.Requests = max(usage.Requests, prev.Requests)
+		if prev.CostUSD != nil && (snap.CostUSD == nil || *snap.CostUSD < *prev.CostUSD) {
+			snap.CostUSD = prev.CostUSD
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return err
+		}
+		now := nowUTC()
+		if _, err := tx.ExecContext(ctx, `UPDATE dispatch_runs SET usage_json = ? WHERE id = ?`, string(raw), runID); err != nil {
+			return err
+		}
+
+		prov := cleanProvider(orStr(usage.Provider, run.Provider))
+		mod := cleanModel(orStr(usage.Model, run.Model))
+		effort := cleanEffort(orStr(usage.Effort, run.Effort))
+		// The run's attempt: the one stamped with the run, else the run agent's open one.
+		var attempt any
+		var attemptID int64
+		err = tx.QueryRowContext(ctx, `SELECT id FROM task_attempts WHERE dispatch_run_id = ? ORDER BY id DESC LIMIT 1`, runID).Scan(&attemptID)
+		if errors.Is(err, sql.ErrNoRows) && run.AgentName != "" {
+			err = tx.QueryRowContext(ctx, `SELECT id FROM task_attempts WHERE task_id = ? AND agent_name = ? COLLATE NOCASE
+				AND ended_at IS NULL ORDER BY id DESC LIMIT 1`, run.TaskID, run.AgentName).Scan(&attemptID)
+		}
+		switch {
+		case err == nil:
+			attempt = attemptID
+			if _, err := tx.ExecContext(ctx, `UPDATE task_attempts
+				SET provider = CASE WHEN ? != '' THEN ? ELSE provider END,
+				    model = CASE WHEN ? != '' THEN ? ELSE model END,
+				    effort = CASE WHEN ? != '' THEN ? ELSE effort END,
+				    band = ?, dispatch_run_id = ?,
+				    input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
+				    cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?,
+				    updated_at = ?
+				WHERE id = ?`,
+				prov, prov, mod, mod, effort, effort, run.Band, runID,
+				delta.InputTokens, delta.OutputTokens, delta.CachedTokens, delta.CacheWriteTokens, now, attemptID); err != nil {
+				return err
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		return addModelUsageTx(ctx, tx, projectID, run.TaskID, attempt, run.AgentName, now[:len("2006-01-02")], prov, mod, effort, delta, now)
+	})
+}
+
+func orStr(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
 }

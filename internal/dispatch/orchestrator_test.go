@@ -31,11 +31,13 @@ type fakeLink struct {
 	// inspectErr is a stopped API worker's error, as the OpenAI-compatible runner reports it
 	// (no exit status).
 	inspectErr map[string]string
-	delivered  []string
-	launched   []model.RunnerLaunchPayload
-	cancelled  []string
-	tornDown   []string
-	offline    map[string]bool
+	// inspectUsage is the usage an API worker reports so far, as the openai_compat runner does.
+	inspectUsage map[string]*model.UsageDelta
+	delivered    []string
+	launched     []model.RunnerLaunchPayload
+	cancelled    []string
+	tornDown     []string
+	offline      map[string]bool
 	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
 	// runner (against a mock API) in apiDir, as ptm-link would.
 	api    runner.Runner
@@ -141,6 +143,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 			st = "running"
 		}
 		out := map[string]any{"state": st, "excerpt": f.inspectOut[p.Handle.ExternalID]}
+		if u := f.inspectUsage[p.Handle.ExternalID]; u != nil {
+			out["usage"] = u
+		}
 		if msg := f.inspectErr[p.Handle.ExternalID]; msg != "" {
 			out["error"] = msg
 		} else if st == "failed" {
@@ -218,7 +223,7 @@ func newEnv(t *testing.T, machines ...string) *env {
 			t.Fatal(err)
 		}
 	}
-	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, offline: map[string]bool{}},
+	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, inspectUsage: map[string]*model.UsageDelta{}, offline: map[string]bool{}},
 		now: time.Now().UTC()}
 	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
 		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}

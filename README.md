@@ -213,6 +213,11 @@ ptm export                              # writes .ptm/ (project.json + sorted *.
 ptm import --dir .ptm                   # recreates project keeping keys (--force to overwrite)
 ptm import --force --dry-run            # preview what --force would create and delete; writes nothing
 
+# Dispatch: preview a route, then start it (the ptm MCP server carries out the request)
+ptm dispatch plan LOW-2
+ptm --actor user dispatch run LOW-2 --band 3
+ptm dispatch runs --active
+
 # Launch the local Web UI (http://127.0.0.1:8787)
 ptm serve --open
 ```
@@ -237,6 +242,34 @@ Every `ptm serve` API request needs an API token, on every address including loo
 Tokens protect the HTTP servers. The CLI and the stdio MCP server open the database file directly as `local`, so anyone who can read that file does not need a token.
 
 API requests act as the **user** unless they send `X-PTM-Actor: agent`. Agents calling the API directly should always send that header so the for:user guardrails apply.
+
+### Dispatch: web, API and CLI
+
+The **Dispatch** tab hands ready tasks to agents or scripts on your `ptm-link` machines and shows what they are doing:
+
+- **Dispatch a task.** Enter a task key and pick a band or a model, or leave both to the router. **Preview** shows the route: script or agent, band, the machine/adapter/model candidates with their expense tiers, whether it needs your approval (R3), and why a task cannot go yet (no machine, every pool cooling, file overlap, waiting on dependencies, readiness gaps). **Dispatch** starts it.
+- **Running now** lists live runs: state, risk level (R2/R3 badges), band, model and effort, machine, task branch, verify attempts, status note and a link to the T3 thread. **Cancel** stops the worker and keeps its work committed on the task branch. **Redirect** moves the run to another band (same machine and worktree, so the work carries over). Finished runs can be **retried**. Runs waiting for your approval link to their approval decision: resolve it to launch, cancel it to drop the run.
+- **Settings**: mode (`manual`, `supervised`, `auto`), pause, the parallel caps, the approval tier, retry, escalation and failover limits, the consult band, and whether models that train on the code they are sent may run this project's tasks. Below that, **Machines** shows what each `ptm-link` last reported, and **Models** shows providers in cooldown and the model ladder, where profiles can be enabled or disabled. Per-model cost is on the All Projects page.
+
+`ptm serve` cannot reach `ptm-link`; only the MCP server (`ptm mcp --http`) can. So starting, cancelling, retrying and redirecting a run records a **dispatch request**. The MCP server picks it up within about two seconds, carries it out, and records the run it made or why it failed. The page updates live.
+
+The same operations as REST (`ptm serve`, token required):
+
+| Method and path | What it does |
+|---|---|
+| `GET /api/v1/projects/{key}/dispatch/plan?task=KEY[&band=&provider=&model=&effort=&script=1]` | Route preview; nothing starts |
+| `GET /api/v1/projects/{key}/dispatch/runs[?active=1&task=]`, `GET /api/v1/dispatch/runs` | Runs, newest first |
+| `POST /api/v1/projects/{key}/dispatch/runs` | `{task` or `tasks[], band?, provider?, model?, effort?, parent_branch?, script?}`: 202 with the requests |
+| `GET /api/v1/projects/{key}/dispatch/requests[?open=1]` | Requests and their outcomes |
+| `GET`/`PATCH /api/v1/projects/{key}/dispatch/settings` | Dispatch settings |
+| `GET /api/v1/dispatch/runs/{id}` | One run |
+| `POST /api/v1/dispatch/runs/{id}/cancel`, `retry`, `redirect` | `{reason?}` / `{band?, provider?, model?, effort?}`: 202 with the request |
+| `GET /api/v1/dispatch/machines` | What each `ptm-link` machine reported |
+| `GET /api/v1/dispatch/models[?project=&band=]`, `PUT /api/v1/dispatch/models`, `DELETE /api/v1/dispatch/models/{id}` | Model ladder and provider cooldowns; save or delete a profile |
+
+Every write is the user's: a request with `X-PTM-Actor: agent` gets `403 FORBIDDEN`, so an agent cannot raise its own autonomy, budget or model. Pausing and resuming a single run is not available yet; pause the whole project with `dispatch_paused`. No MCP tool was added for dispatch.
+
+On the machine with the database, `ptm dispatch` does the same: `plan`, `run`, `runs`, `requests`, `cancel`, `retry`, `redirect`, `settings`, `machines` and `models`. Writes need `--actor user`.
 
 ## Agent Integration
 

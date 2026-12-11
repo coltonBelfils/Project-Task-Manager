@@ -188,6 +188,7 @@ ptm move TMP-3 --to-project LOW         # move one task with its subtasks (new k
 ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes to do it)
 ptm activity --limit 100                # activity log, newest first
 ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
+ptm dispatch plan LOW-2                 # how LOW-2 would be dispatched now; run/cancel/retry/redirect/settings need --actor user
 ptm feedback add "ptm next is long for hooks" --category efficiency --tool ptm_next --suggestion "..."
 ptm feedback list                       # open feedback (--status all, --tool, --since 7d)
 ptm feedback promote 3 4 -p PTM         # one task from feedback 3 and 4; done task -> feedback done
@@ -236,6 +237,10 @@ For a small model doing one leaf task, the server can serve just that task: `POS
 - `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, the task stays claimed for the harness and `done` is recorded as a comment. Otherwise `done` completes the task and `escalate` returns it to `todo`. `escalate` does what `ptm_update {action: "escalate"}` does, with `evidence` as the failing output.
 
 Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.
+
+### Dispatch
+
+The user starts and steers dispatched runs from the web UI's **Dispatch** tab, `/api/v1/.../dispatch/...` or `ptm dispatch`. There are no MCP tools for it, and the API refuses agents (`X-PTM-Actor: agent` gets `FORBIDDEN`): don't start, cancel, redirect or reconfigure runs yourself. A task with an open dispatch run stays claimed by the run's agent; leave it alone. If the user asks you to dispatch something, tell them where to do it.
 
 ## Team
 

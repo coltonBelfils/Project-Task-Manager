@@ -547,6 +547,19 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
 - `GET/PUT/DELETE /api/v1/dispatch/models` — Manage `model_profiles` and inspect `provider_health` cooldowns.
 - **Live SSE stream:** Reuse existing `GET /api/v1/events` SSE broadcaster (`internal/api/sse.go`) to push `dispatch_run_*`, `provider_health_*`, and `link_command_*` events in real time.
 
+#### As built (`PTM-298`, 2026-12-11)
+
+- **Requests, not RPC.** `ptm serve` cannot run link commands, so every write that starts or controls a run records a row in `dispatch_requests` (migration 025): `action` is `dispatch`, `cancel`, `retry` or `redirect`, with a payload of parent branch, script argv, band, provider/model/effort and reason. `remote.App.RunDispatch` polls for pending requests every `Config.DispatchRequestPoll` (2 s), claims them and calls the orchestrator. A request about a run waits behind that run's other events. The request ends `done` with `result_run_id` or `failed` with the error. A request left `working` for 15 minutes is claimed again. Only one open request per task is allowed.
+- **Orchestrator controls** (`internal/dispatch/controls.go`):
+  - `Target` pins a band, a model, or both. A pinned model with no band routes in its profile's band, and a pin that matches no usable candidate defers with `NO_MATCHING_CANDIDATE`.
+  - `Preview` is the dry-run plan.
+  - `Cancel` stops a launched worker (`runner.cancel`), commits its WIP and returns the task to `todo`. For a run awaiting approval it withdraws the approval decision instead (`Store.Withdraw`, which acts for the user).
+  - `Retry` dispatches a failed or cancelled run's task again on the same parent branch.
+  - `Redirect` stops and checkpoints an active run and starts a `resume` run in the target band or model, on the same machine and worktree.
+- **API**: `internal/api/handlers_dispatch.go`, as listed above, plus `GET .../dispatch/requests`, `GET /api/v1/dispatch/runs[/{id}]` and `DELETE /api/v1/dispatch/models/{id}`. Writes return 202 with the request. Every write refuses `X-PTM-Actor: agent`. Writes publish SSE change events, and the MCP server's results reach pages through the `data_version` poller. Run-level `pause`/`resume` answers 400 and is left to `PTM-376`; `dispatch_paused` pauses a project.
+- **CLI**: `ptm dispatch plan|run|runs|requests|cancel|retry|redirect|settings|machines|models`. Writes need `--actor user`.
+- **Web UI**: the **Dispatch** tab (`web/js/dispatch.js`).
+
 #### Protecting Agent Token Budgets (`PTM-244`)
 
 - **No dispatch additions to MCP `tools/list` in Phase 1:** Dispatch controls live in the shared REST/SSE API, Web UI, and `ptm dispatch` CLI. The MCP interface may still change when needed (PTM-300), but any added or reshaped tool must justify its token cost; prefer extending an existing tool's actions over adding a tool.

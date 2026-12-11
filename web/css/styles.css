@@ -483,6 +483,13 @@ dialog::backdrop {
 .team-msg.from-agent { border-left-color: var(--wip-color); }
 .team-body { white-space: pre-wrap; }
 
+/* Dispatch tab (PTM-401) */
+.dispatch-table td { vertical-align: middle; }
+.dispatch-table td:nth-child(-n+4) { text-align: left; }
+.dispatch-note { max-width: 320px; overflow: hidden; text-overflow: ellipsis; text-align: left !important; }
+.dispatch-num { width: 4.5em; }
+tr.dispatch-first td { font-weight: 600; }
+
 /* Execution efficiency table (dashboard) */
 .eff-scroll { overflow-x: auto; margin-top: 10px; }
 .eff-table { width: 100%; border-collapse: collapse; font-size: 0.9em; }

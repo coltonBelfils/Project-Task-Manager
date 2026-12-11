@@ -8,6 +8,7 @@ import { renderStaleView } from './stale.js';
 import { renderGraphView } from './graph.js';
 import { renderFeedbackView } from './feedback.js';
 import { renderTeamView } from './team.js';
+import { renderDispatchView } from './dispatch.js';
 import { swapKeepingDrafts } from './drafts.js';
 import { openInspector, closeInspector } from './inspector.js';
 import {
@@ -182,6 +183,10 @@ async function renderMain() {
       case 'team':
         titleEl.textContent = 'Agent Team';
         await renderTeamView(container, state, cb);
+        break;
+      case 'dispatch':
+        titleEl.textContent = 'Dispatch';
+        await renderDispatchView(container, state, cb);
         break;
       case 'feedback':
         titleEl.textContent = 'Agent Feedback';

@@ -93,6 +93,20 @@ export const api = {
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
   getEfficiency: (projKey = '') => request('GET', `/api/v1/efficiency${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getCostReport: (projKey = '') => request('GET', `/api/v1/cost${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  dispatchPlan: (projKey, task, target = {}) => {
+    const q = new URLSearchParams({ task });
+    for (const [k, v] of Object.entries(target)) if (v !== undefined && v !== '') q.set(k, String(v));
+    return request('GET', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/plan?${q}`);
+  },
+  dispatchRunsList: (projKey, limit = 50) => request('GET', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/runs?limit=${limit}`),
+  dispatchRuns: (projKey, body) => request('POST', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/runs`, body),
+  dispatchRequests: (projKey) => request('GET', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/requests?limit=20`),
+  dispatchSettings: (projKey) => request('GET', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/settings`),
+  patchDispatchSettings: (projKey, patch) => request('PATCH', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/settings`, patch),
+  dispatchRunAction: (id, action, body = {}) => request('POST', `/api/v1/dispatch/runs/${encodeURIComponent(id)}/${action}`, body),
+  dispatchMachines: () => request('GET', '/api/v1/dispatch/machines'),
+  dispatchModels: (projKey = '') => request('GET', `/api/v1/dispatch/models${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  saveDispatchModel: (profile) => request('PUT', '/api/v1/dispatch/models', profile),
   getActivity: (projKey = '', limit = 25) => request('GET', `/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
 };
 

@@ -126,6 +126,17 @@ const (
 	OutcomeEscalate = "escalate"
 )
 
+// TurnEndReport is the report of a worker or consult whose turn ended without ptm_finish.
+// last is the session's final message as ptm-link sent it (redacted and cut), or "": a
+// consult's advice JSON is in it, so ParseAdvice still finds it.
+func TurnEndReport(last string) Report {
+	const note = "The worker's turn ended without ptm_finish; ptm verified the worktree."
+	if strings.TrimSpace(last) == "" {
+		return Report{Outcome: OutcomeDone, Summary: note}
+	}
+	return Report{Outcome: OutcomeDone, Summary: note + "\n\nIts final message:\n" + last}
+}
+
 // Failure triggers (spec §5.6 capability escalation).
 const (
 	TriggerWorker = "worker_escalated"

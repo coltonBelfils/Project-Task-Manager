@@ -82,7 +82,9 @@ func (d *Daemon) initRunnersLocked() {
 		d.runners[runner.AdapterScript] = runner.NewScriptRunner()
 	}
 	if d.runners[runner.AdapterOpenAICompat] == nil {
-		d.runners[runner.AdapterOpenAICompat] = newOpenAICompatRunner()
+		r := newOpenAICompatRunner()
+		r.ProbeModels = !d.NoProviderProbe
+		d.runners[runner.AdapterOpenAICompat] = r
 	}
 }
 
@@ -108,6 +110,48 @@ func newOpenAICompatRunner() *runner.OpenAICompatRunner {
 	}
 	r.CommandGuard = func(argv []string) error { return guardRisk(argv, "", false) }
 	return r
+}
+
+// ProbeProviders checks every preset provider's key on this machine now, with GET /models (no
+// chat quota). Providers without a key report no_key. Results never hold a key. The error
+// reports an unreadable or unsafe providers.env; the environment's keys are still probed.
+func ProbeProviders(ctx context.Context) ([]runner.ProviderProbe, error) {
+	_, err := providerkeys.Load()
+	return newOpenAICompatRunner().Probes(ctx, true), err
+}
+
+// FormatProviderProbes prints one line per provider: status, chat model count and key variable
+// (never the key). withModels adds each provider's models.
+func FormatProviderProbes(probes []runner.ProviderProbe, withModels bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%-12s %-13s %6s  %s\n", "PROVIDER", "STATUS", "MODELS", "KEY")
+	for _, p := range probes {
+		status := p.Status
+		if p.HTTPStatus != 0 && p.Status != runner.ProbeOK {
+			status = fmt.Sprintf("%s (%d)", p.Status, p.HTTPStatus)
+		}
+		count := "-"
+		if p.Status == runner.ProbeOK || p.ModelsTotal > 0 {
+			count = fmt.Sprint(p.ModelsTotal)
+		}
+		key := "none needed"
+		if p.KeyEnv != "" {
+			key = p.KeyEnv + " (set)"
+			if p.Status == runner.ProbeNoKey {
+				key = p.KeyEnv + " (not set)"
+			}
+		}
+		fmt.Fprintf(&b, "%-12s %-13s %6s  %s\n", p.Provider, status, count, key)
+		if withModels {
+			for _, m := range p.Models {
+				fmt.Fprintf(&b, "    %s\n", m)
+			}
+			if p.ModelsTotal > len(p.Models) {
+				fmt.Fprintf(&b, "    ... and %d more\n", p.ModelsTotal-len(p.Models))
+			}
+		}
+	}
+	return b.String()
 }
 
 func (d *Daemon) allRunners() []runner.Runner {

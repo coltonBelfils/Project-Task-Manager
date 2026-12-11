@@ -54,6 +54,9 @@ type Daemon struct {
 	// NoDispatch refuses script.run and runner.* commands and reports dispatch_enabled: false
 	// (~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH). Messaging and hooks still work.
 	NoDispatch bool
+	// NoProviderProbe stops the OpenAI-compatible runner from checking provider keys with
+	// GET /models; it then offers every provider whose key is present (tests, offline use).
+	NoProviderProbe bool
 
 	mu       sync.Mutex
 	sessions map[string]*session

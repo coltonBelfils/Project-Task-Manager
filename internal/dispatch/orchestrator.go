@@ -50,6 +50,9 @@ type Store interface {
 	// Withdraw cancels an open decision the orchestrator raised (an approval), because the user
 	// cancelled what it was about. Only the user's own controls call it.
 	Withdraw(ctx context.Context, project, key, reason string) error
+	// Answer resolves an open decision the orchestrator raised with the user's answer, because
+	// the user acted on it through their own controls (a retry answers "how should it continue?").
+	Answer(ctx context.Context, project, key, answer string) error
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -903,6 +906,11 @@ func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t mod
 	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr("")})
 }
 
+// giveUpTitle is the title of the decision giveUp raises for a task.
+func giveUpTitle(task string) string {
+	return fmt.Sprintf("Dispatch of %s failed: how should it continue?", task)
+}
+
 // giveUp stops automated work on the task: the run fails, the task goes back to todo, and the
 // user decides what happens next.
 func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Failure, history string) (model.DispatchRun, error) {
@@ -933,7 +941,7 @@ func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Fail
 		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
 	}
 	if _, err := o.Store.Ask(ctx, run.ProjectKey, Question{
-		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
+		Title:   giveUpTitle(run.TaskKey),
 		Context: ctxText,
 		Options: []string{"Refine or split the task, then dispatch it again", "Dispatch it at a stronger band", "Take it over by hand", "Drop it"},
 		Blocks:  []string{run.TaskKey},

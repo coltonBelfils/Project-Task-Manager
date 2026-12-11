@@ -164,3 +164,17 @@ func (o Orchestration) Withdraw(ctx context.Context, project, key, reason string
 	_, _, err = o.S.CancelTask(ctx, project, key, reason, false, model.OwnerUser, "ptm-dispatch (user request)")
 	return err
 }
+
+// Answer resolves an open decision the orchestrator raised with the user's answer, when the user
+// acted on it through their own controls (dispatch requests), such as retrying a failed run.
+func (o Orchestration) Answer(ctx context.Context, project, key, answer string) error {
+	d, err := o.S.GetTask(ctx, project, key)
+	if err != nil {
+		return err
+	}
+	if d.Status == model.StatusDone || d.Status == model.StatusCancelled {
+		return nil
+	}
+	_, err = o.S.CompleteTask(ctx, project, key, answer, true, false, true, model.OwnerUser, "ptm-dispatch (user request)")
+	return err
+}

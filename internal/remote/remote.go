@@ -67,6 +67,9 @@ type Config struct {
 	DispatchTick   time.Duration
 	ReconnectGrace time.Duration
 	OrphanAfter    time.Duration
+	// DispatchRequestPoll is how often RunDispatch picks up what the user asked for from the
+	// web UI or CLI (dispatch_requests; default DefaultDispatchRequestPoll).
+	DispatchRequestPoll time.Duration
 }
 
 // App is the HTTP application. It owns the database connection and reopens it when the file

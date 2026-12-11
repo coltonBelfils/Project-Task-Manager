@@ -92,6 +92,7 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 	app := newApp(t, path, func(c *Config) {
 		c.JournalMode = db.JournalWAL
 		c.DispatchTick = 50 * time.Millisecond
+		c.DispatchRequestPoll = 20 * time.Millisecond
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -242,6 +243,57 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually("the approved run to launch", func() bool { return run(r5.ID).State == model.RunRunning })
+
+	// 6. What the user asks for from the web UI or CLI (dispatch_requests) is carried out here.
+	request := func(in model.NewDispatchRequest) model.DispatchRequest {
+		t.Helper()
+		q, err := st.EnqueueDispatchRequest(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got model.DispatchRequest
+		eventually(fmt.Sprintf("request %d (%s) to finish", q.ID, q.Action), func() bool {
+			got, _ = st.GetDispatchRequest(ctx, q.ID)
+			return got.State == model.RequestDone || got.State == model.RequestFailed
+		})
+		return got
+	}
+	tk6 := newTask("Asked from the web") // claude is cooling since step 3
+	q := request(model.NewDispatchRequest{ProjectKey: "DSP", TaskKey: tk6.Key, Action: model.RequestDispatch,
+		Payload: model.DispatchRequestPayload{Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "low"}})
+	if q.State != model.RequestDone || q.ResultRunID == nil {
+		t.Fatalf("dispatch request: %+v", q)
+	}
+	r6 := run(*q.ResultRunID)
+	if r6.State != model.RunRunning || r6.Model != "gemini-4-hydrogen" || r6.Band != 2 {
+		t.Fatalf("requested run: %+v", r6)
+	}
+	q = request(model.NewDispatchRequest{RunID: r6.ID, Action: model.RequestRedirect, Payload: model.DispatchRequestPayload{Band: 3}})
+	if q.State != model.RequestDone || q.ResultRunID == nil || *q.ResultRunID == r6.ID || run(r6.ID).State != model.RunCancelled {
+		t.Fatalf("redirect request: %+v", q)
+	}
+	r6b := run(*q.ResultRunID)
+	if r6b.Band != 3 || r6b.Move != model.MoveResume || r6b.State != model.RunRunning {
+		t.Fatalf("redirected run: %+v", r6b)
+	}
+	q = request(model.NewDispatchRequest{RunID: r6b.ID, Action: model.RequestCancel, Payload: model.DispatchRequestPayload{Reason: "not now"}})
+	if q.State != model.RequestDone || run(r6b.ID).State != model.RunCancelled {
+		t.Fatalf("cancel request: %+v, run %+v", q, run(r6b.ID))
+	}
+	if d, _ := st.GetTask(ctx, "DSP", tk6.Key); d.Status != model.StatusTodo {
+		t.Fatalf("task after cancel: %s", d.Status)
+	}
+	// (Band 2: approve_from_expense is 3 since step 5, and band 4 would wait for approval.)
+	q = request(model.NewDispatchRequest{RunID: r6b.ID, Action: model.RequestRetry, Payload: model.DispatchRequestPayload{Band: 2}})
+	if q.State != model.RequestDone || q.ResultRunID == nil || run(*q.ResultRunID).State != model.RunRunning {
+		t.Fatalf("retry request: %+v", q)
+	}
+	// A request that cannot be carried out fails with the reason.
+	q = request(model.NewDispatchRequest{RunID: *q.ResultRunID, Action: model.RequestRedirect,
+		Payload: model.DispatchRequestPayload{Provider: "antigravity", Model: "gemini-4-carbon", Band: 2}})
+	if q.State != model.RequestFailed || !strings.Contains(q.Error, dispatch.DeferNoMatch) {
+		t.Fatalf("impossible redirect: %+v", q)
+	}
 }
 
 func ptrInt(v int) *int { return &v }

@@ -292,14 +292,21 @@ func (a *App) agentEvent(ctx context.Context, user int64, st *store.Store, ev mo
 	})
 }
 
-// RunDispatch advances every user's waiting runs each Config.DispatchTick until ctx ends.
+// RunDispatch advances every user's waiting runs each Config.DispatchTick, and carries out
+// their dispatch requests each Config.DispatchRequestPoll, until ctx ends.
 func (a *App) RunDispatch(ctx context.Context) {
 	every := a.cfg.DispatchTick
 	if every <= 0 {
 		every = DefaultDispatchTick
 	}
+	poll := a.cfg.DispatchRequestPoll
+	if poll <= 0 {
+		poll = DefaultDispatchRequestPoll
+	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	rq := time.NewTicker(poll)
+	defer rq.Stop()
 	stop := a.disp().ctx.Done()
 	for {
 		select {
@@ -309,6 +316,8 @@ func (a *App) RunDispatch(ctx context.Context) {
 			return
 		case <-t.C:
 			a.tickOnce(ctx)
+		case <-rq.C:
+			a.drainRequests(ctx)
 		}
 	}
 }

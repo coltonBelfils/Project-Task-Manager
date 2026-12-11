@@ -78,7 +78,7 @@ func TestDispatchRequestLifecycle(t *testing.T) {
 	if cancel.RunID == nil || *cancel.RunID != run.ID || cancel.TaskKey != task.Key || strings.Contains(cancel.Payload.Reason, "abcdefghij") {
 		t.Fatalf("cancel = %+v", cancel)
 	}
-	failed, err := s.CompleteDispatchRequest(ctx, cancel.ID, nil, "link offline: token " + "ptm" + "_0123456789abcdef0123")
+	failed, err := s.CompleteDispatchRequest(ctx, cancel.ID, nil, "link offline: token "+"ptm"+"_0123456789abcdef0123")
 	if err != nil || failed.State != model.RequestFailed || strings.Contains(failed.Error, "0123456789abcdef") {
 		t.Fatalf("failed = %+v, %v", failed, err)
 	}

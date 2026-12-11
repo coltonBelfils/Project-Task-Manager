@@ -93,6 +93,8 @@ export const api = {
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
   getEfficiency: (projKey = '') => request('GET', `/api/v1/efficiency${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getCostReport: (projKey = '') => request('GET', `/api/v1/cost${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+  listTierChanges: (status = '') => request('GET', `/api/v1/expense-tier-changes${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  decideTierChange: (id, approve) => request('POST', `/api/v1/expense-tier-changes/${encodeURIComponent(id)}/decision`, { approve }),
   dispatchPlan: (projKey, task, target = {}) => {
     const q = new URLSearchParams({ task });
     for (const [k, v] of Object.entries(target)) if (v !== undefined && v !== '') q.set(k, String(v));

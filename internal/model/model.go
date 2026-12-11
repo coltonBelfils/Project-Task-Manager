@@ -621,6 +621,10 @@ type NextReport struct {
 	// DueForReview lists blocked tasks whose review_after date has arrived: unblock them,
 	// push the date, or cancel them.
 	DueForReview []Task `json:"due_for_review"`
+	// PendingTierChanges are expense tier moves waiting for the user's approve/reject
+	// (PTM-368): moving a model to a cheaper tier would stop it needing approval.
+	PendingTierChanges     []ExpenseTierChange `json:"pending_tier_changes,omitempty"`
+	PendingTierChangesHint string              `json:"pending_tier_changes_hint,omitempty"`
 	// Summary holds the project's counts (single-project reports only).
 	Summary *ProjectSummary `json:"summary,omitempty"`
 	// Notes are the project's pinned notes (single-project reports only).

@@ -127,6 +127,7 @@ const (
 	TriggerLaunch = "launch_failed"
 	TriggerMerge  = "merge_failed"
 	TriggerLost   = "run_lost"
+	TriggerScript = "script_failed"
 )
 
 // Failure is why a run could not finish.

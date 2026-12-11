@@ -388,3 +388,25 @@ func (s *Store) DecideExpenseTierChange(ctx context.Context, id int64, approve b
 	})
 	return out, err
 }
+
+// PendingTierChangesHint tells the agent reading ptm_next what to do with pending tier moves.
+const PendingTierChangesHint = "Ask the user: each move would stop the model needing their approval for dispatched runs. " +
+	"Show the model, from_tier -> to_tier and evidence; record their answer with ptm_resolve {tier_change: id, approve, by_user: true}. Never decide one yourself."
+
+// PendingExpenseTierChanges returns the tier moves waiting for the user, oldest first (PTM-368).
+// For one project they are that project's own moves and the moves of global profiles, which
+// apply to every project; with allProjects or no project, all of them.
+func (s *Store) PendingExpenseTierChanges(ctx context.Context, projectKey string, allProjects bool) ([]model.ExpenseTierChange, error) {
+	var out []model.ExpenseTierChange
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		where, args := `AND c.status = ?`, []any{model.TierChangePending}
+		if key := strings.ToUpper(strings.TrimSpace(projectKey)); key != "" && !allProjects {
+			where += ` AND (c.project_id IS NULL OR p.key = ?)`
+			args = append(args, key)
+		}
+		var err error
+		out, err = queryTierChangesTx(ctx, tx, where+` ORDER BY c.id`, args...)
+		return err
+	})
+	return out, err
+}

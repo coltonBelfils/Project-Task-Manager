@@ -26,7 +26,8 @@ import (
 //   - a dispatched session hitting a rate limit   → RateLimited
 //   - a ptm-link stream connecting                → Reconnected
 //   - a ticker (Config.DispatchTick)              → Tick (approvals, merge turns, paused runs,
-//     offline and orphaned machines)
+//     offline and orphaned machines, and scripts and OpenAI-compatible workers, which run
+//     inside ptm-link with no hooks: Tick asks ptm-link about them with runner.inspect)
 //
 // Events run in the background, one at a time per run, so the hook or tool call that reported
 // them returns at once; Tick and Reconnected run one at a time per user. ptm serve (the web UI)

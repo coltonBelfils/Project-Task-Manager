@@ -51,6 +51,10 @@ type RouteInput struct {
 	Band int
 	// Exclude drops candidates, for failover and lateral moves (PTM-318).
 	Exclude []Exclusion
+	// PacketTokens estimates the worker packet's prompt tokens (EstimateTokens); 0 skips the
+	// TPM pre-flight. A profile whose quota envelope's tpm is below the packet plus its
+	// reserved output (ReservedOutputTokens) is skipped: not a failure, no cooldown (PTM-308).
+	PacketTokens int
 	// Approval reports whether a candidate needs the user's approval. nil uses
 	// NeedsApproval(Settings, the profile's expense tier).
 	Approval func(band int, c Candidate) bool
@@ -174,28 +178,45 @@ func Select(in RouteInput) Plan {
 // candidates fills in the plan's candidates in plan.Band, or defers it.
 func (in RouteInput) candidates(plan *Plan) Plan {
 	// Every enabled profile in the band, minus exclusions, ignoring cooldowns.
+	in.noteTPMSkips(plan)
 	all := in.excluded(BandCandidates(in.Profiles, plan.Band, nil, in.Headroom))
 	if len(all) == 0 {
-		return plan.deferWith(DeferNoProfiles, fmt.Sprintf("band %d has no enabled model profile that is not excluded (profiles that train on data need allow_training_free_tiers)", plan.Band))
+		return plan.deferWith(DeferNoProfiles, fmt.Sprintf("band %d has no enabled model profile that is not excluded (profiles that train on data need allow_training_free_tiers; a packet larger than a profile's tpm skips it)", plan.Band))
 	}
-	globalOK := func(pool string) bool { ok, _ := in.poolAvailable(pool, ""); return ok }
-	profiles := in.excluded(BandCandidates(in.Profiles, plan.Band, globalOK, in.Headroom))
-	if len(profiles) == 0 {
-		resume := ""
-		for _, p := range all {
-			if _, until := in.poolAvailable(model.QuotaPool(p.Provider, p.ModelSlug), ""); until != "" && (resume == "" || until < resume) {
-				resume = until
-			}
-		}
-		plan.ResumeAt = resume
-		return plan.deferWith(DeferAllCooling, fmt.Sprintf("every band %d candidate's quota pool is cooling down", plan.Band))
-	}
-
 	machines := in.eligibleMachines(plan)
 	preferred := in.Settings.PreferredAdapter
 	if preferred == "" {
 		preferred = runner.AdapterT3
 	}
+	// Only profiles some eligible machine can launch count: a free provider with no key on any
+	// machine must not keep a band from pausing when everything runnable is cooling.
+	reachable := all[:0:0]
+	for _, p := range all {
+		for _, m := range machines {
+			if (p.MachineFilter == "" || machineMatches(p.MachineFilter, m.name)) && pickAdapter(m.adapters, preferred, p.Provider, p.ModelSlug) != "" {
+				reachable = append(reachable, p)
+				break
+			}
+		}
+	}
+	if len(reachable) == 0 {
+		return plan.deferWith(DeferNoMachine, fmt.Sprintf("no online machine with this project's checkout and free capacity offers a band %d model", plan.Band))
+	}
+	var profiles []model.ModelProfile
+	resume := ""
+	for _, p := range reachable {
+		ok, until := in.poolAvailable(model.QuotaPool(p.Provider, p.ModelSlug), "")
+		if ok {
+			profiles = append(profiles, p)
+		} else if until != "" && (resume == "" || until < resume) {
+			resume = until
+		}
+	}
+	if len(profiles) == 0 {
+		plan.ResumeAt = resume
+		return plan.deferWith(DeferAllCooling, fmt.Sprintf("every band %d candidate's quota pool is cooling down", plan.Band))
+	}
+
 	for _, p := range profiles {
 		pool := model.QuotaPool(p.Provider, p.ModelSlug)
 		for _, m := range machines {
@@ -239,12 +260,12 @@ func (in RouteInput) finish(plan *Plan) Plan {
 	return *plan
 }
 
-// excluded drops excluded profiles and, unless the project opted in, profiles that train on
-// the data they are sent.
+// excluded drops excluded profiles, profiles that train on the data they are sent unless the
+// project opted in, and profiles whose tokens-per-minute cap the packet would overflow.
 func (in RouteInput) excluded(ps []model.ModelProfile) []model.ModelProfile {
 	out := ps[:0:0]
 	for _, p := range ps {
-		drop := !TrainingAllowed(in.Settings, p.TrainsOnData)
+		drop := !TrainingAllowed(in.Settings, p.TrainsOnData) || in.overflowsTPM(p) > 0
 		for _, e := range in.Exclude {
 			if e.matches(p) {
 				drop = true
@@ -256,6 +277,58 @@ func (in RouteInput) excluded(ps []model.ModelProfile) []model.ModelProfile {
 		}
 	}
 	return out
+}
+
+// DefaultReservedOutputTokens is the output a TPM pre-flight reserves when a profile's options
+// set no max_tokens.
+const DefaultReservedOutputTokens = 2048
+
+// EstimateTokens is a cheap prompt-size estimate: about four bytes a token, rounded up.
+func EstimateTokens(text string) int { return (len(text) + 3) / 4 }
+
+// ReservedOutputTokens is the output budget a run of p asks for: its max_tokens option, or
+// DefaultReservedOutputTokens.
+func ReservedOutputTokens(p model.ModelProfile) int {
+	var opts map[string]any
+	if json.Unmarshal(p.Options, &opts) == nil {
+		switch v := opts["max_tokens"].(type) {
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		case string:
+			var n int
+			if _, err := fmt.Sscan(v, &n); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return DefaultReservedOutputTokens
+}
+
+// overflowsTPM returns the tokens a run of p would need when that exceeds p's tpm, else 0.
+func (in RouteInput) overflowsTPM(p model.ModelProfile) int {
+	if in.PacketTokens <= 0 {
+		return 0
+	}
+	q, ok := model.QuotaOf(p.Capabilities)
+	if !ok || q.TPM <= 0 {
+		return 0
+	}
+	if need := in.PacketTokens + ReservedOutputTokens(p); need > q.TPM {
+		return need
+	}
+	return 0
+}
+
+// noteTPMSkips records in plan.Reasons the band's profiles the TPM pre-flight skipped.
+func (in RouteInput) noteTPMSkips(plan *Plan) {
+	for _, p := range BandCandidates(in.Profiles, plan.Band, nil, in.Headroom) {
+		if need := in.overflowsTPM(p); need > 0 {
+			q, _ := model.QuotaOf(p.Capabilities)
+			plan.Reasons = append(plan.Reasons, fmt.Sprintf("%s/%s skipped: needs about %d tokens, tpm is %d", p.Provider, p.ModelSlug, need, q.TPM))
+		}
+	}
 }
 
 // poolAvailable mirrors store.ProviderAvailable: a pool is unavailable while its global row,

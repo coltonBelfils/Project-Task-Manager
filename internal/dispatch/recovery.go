@@ -21,6 +21,56 @@ func IsRateLimitError(code, msg string) bool {
 	return false
 }
 
+// IsTooLargeError reports whether a runner error says one request exceeded the model's size or
+// tokens-per-minute cap (HTTP 413, request_too_large): waiting does not help, another model does.
+func IsTooLargeError(code, msg string) bool {
+	s := strings.ToLower(code + " " + msg)
+	for _, k := range []string{"request_too_large", "request too large", "413", "context_length_exceeded"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDailyLimitError reports whether a rate-limit note is about a daily (or longer) quota rather
+// than a per-minute one, so a cooldown without a reset hint lasts until the quota resets.
+func IsDailyLimitError(msg string) bool {
+	s := strings.ToLower(msg)
+	for _, k := range []string{"quota_exceeded", "per day", "daily", "rpd", "tpd", "requests per day", "tokens per day"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrCodeTooLarge marks a run whose packet overflowed its model's cap; failover excludes that
+// model for the task instead of cooling its pool.
+const ErrCodeTooLarge = "REQUEST_TOO_LARGE"
+
+// cooldownEnd is when a rate-limited run's pool may be used again: the provider's hint when it
+// gave one, else for a daily limit the next reset boundary of the profile's quota envelope,
+// else "" (the store's default cooldown).
+func (o *Orchestrator) cooldownEnd(ctx context.Context, run model.DispatchRun, note, resumeAt string) string {
+	if strings.TrimSpace(resumeAt) != "" || !IsDailyLimitError(note) {
+		return resumeAt
+	}
+	profiles, err := o.Store.Profiles(ctx, run.ProjectKey)
+	if err != nil {
+		return resumeAt
+	}
+	for _, p := range profiles {
+		if !strings.EqualFold(p.Provider, run.Provider) || !strings.EqualFold(p.ModelSlug, run.Model) {
+			continue
+		}
+		if q, ok := model.QuotaOf(p.Capabilities); ok {
+			return q.NextReset(o.now()).Format(time.RFC3339)
+		}
+	}
+	return resumeAt
+}
+
 // RateLimited handles a run stopped by a provider's rate or quota limit (spec §5.6). It is not
 // an escalation and does not count against max_escalations: the work so far is checkpointed,
 // the run's quota pool cools down until resumeAt ("" = the store's default), and a successor
@@ -37,8 +87,11 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 		return run, err
 	}
 	note = orDefault(note, "rate limited")
-	if run.Provider != "" {
-		if err := o.Store.CoolPool(ctx, model.QuotaPool(run.Provider, run.Model), note, resumeAt); err != nil {
+	// A request too large for the model's cap says nothing about the pool's quota: fail over
+	// without cooling it, and keep that model away from this task (failover's exclusions).
+	tooLarge := IsTooLargeError("", note)
+	if run.Provider != "" && !tooLarge {
+		if err := o.Store.CoolPool(ctx, model.QuotaPool(run.Provider, run.Model), note, o.cooldownEnd(ctx, run, note, resumeAt)); err != nil {
 			return run, err
 		}
 	}
@@ -63,7 +116,11 @@ func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resum
 	if run.WorktreePath != "" {
 		_ = o.checkpoint(ctx, run, t, "WIP before rate-limit failover")
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr("RATE_LIMITED"),
+	code := "RATE_LIMITED"
+	if tooLarge {
+		code = ErrCodeTooLarge
+	}
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr(code),
 		StatusNote: ptr("rate limited: " + note)})
 	if err != nil {
 		return run, err
@@ -82,12 +139,16 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 		return run, err
 	}
 	switches := 0
+	var exclude []Exclusion
 	for _, r := range runs {
 		if r.Move == model.MoveFailover {
 			switches++
 		}
+		if r.ErrorCode == ErrCodeTooLarge && r.Provider != "" {
+			exclude = append(exclude, Exclusion{Provider: r.Provider, Model: r.Model})
+		}
 	}
-	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript})
+	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript, exclude: exclude})
 	if err != nil {
 		return run, err
 	}

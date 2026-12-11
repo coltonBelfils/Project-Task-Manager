@@ -3,6 +3,8 @@ package model
 import (
 	"encoding/json"
 	"strings"
+	"time"
+	_ "time/tzdata" // America/Los_Angeles quota resets work without a system zoneinfo
 )
 
 // Dispatch modes (dispatch_settings.mode). manual is the safe default: nothing runs unless the
@@ -64,9 +66,15 @@ func ValidEffort(e string) bool {
 	return false
 }
 
+// PerModelQuotaProviders meter each model separately (cooldown_scope per_model): a 429 on one
+// Groq model leaves the provider's other models usable. Every other provider shares one limit
+// across its models (per_org). Seeded quota envelopes say the same in cooldown_scope.
+var PerModelQuotaProviders = map[string]bool{"groq": true, "ovh": true, "zai": true}
+
 // QuotaPool names the usage limit a provider/model draws on, which is the key for
 // provider_health cooldowns. Antigravity meters Gemini models and partner (Claude, GPT)
 // models separately, so a Gemini rate limit does not stop Claude-through-Antigravity.
+// Per-model providers (PerModelQuotaProviders) get one pool per model: "provider:slug".
 func QuotaPool(provider, modelSlug string) string {
 	if provider == "antigravity" {
 		if strings.HasPrefix(modelSlug, "claude-") || strings.HasPrefix(modelSlug, "gpt-") {
@@ -74,7 +82,54 @@ func QuotaPool(provider, modelSlug string) string {
 		}
 		return "antigravity:gemini"
 	}
+	if PerModelQuotaProviders[strings.ToLower(provider)] && modelSlug != "" {
+		return provider + ":" + modelSlug
+	}
 	return provider
+}
+
+// Quota envelope reset zones and cooldown scopes.
+const (
+	QuotaResetUTC     = "UTC"
+	QuotaResetPacific = "America/Los_Angeles"
+	CooldownPerModel  = "per_model"
+	CooldownPerOrg    = "per_org"
+)
+
+// QuotaEnvelope is a free-tier profile's published limits, stored under "quota" in the
+// profile's capabilities_json (PTM-308). Zero means unknown or unlimited. Reset is the zone
+// whose midnight resets the daily limits (UTC or America/Los_Angeles).
+type QuotaEnvelope struct {
+	RPM           int    `json:"rpm,omitempty"`
+	RPD           int    `json:"rpd,omitempty"`
+	TPM           int    `json:"tpm,omitempty"`
+	TPD           int    `json:"tpd,omitempty"`
+	Reset         string `json:"reset,omitempty"`
+	CooldownScope string `json:"cooldown_scope,omitempty"`
+}
+
+// QuotaOf reads the quota envelope from a profile's capabilities JSON; ok is false without one.
+func QuotaOf(capabilities json.RawMessage) (QuotaEnvelope, bool) {
+	var c struct {
+		Quota *QuotaEnvelope `json:"quota"`
+	}
+	if len(capabilities) == 0 || json.Unmarshal(capabilities, &c) != nil || c.Quota == nil {
+		return QuotaEnvelope{}, false
+	}
+	return *c.Quota, true
+}
+
+// NextReset returns the first midnight after now in the envelope's reset zone (UTC when unset
+// or unknown), in UTC.
+func (q QuotaEnvelope) NextReset(now time.Time) time.Time {
+	loc := time.UTC
+	if q.Reset != "" && q.Reset != QuotaResetUTC {
+		if l, err := time.LoadLocation(q.Reset); err == nil {
+			loc = l
+		}
+	}
+	t := now.In(loc)
+	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc).UTC()
 }
 
 // Execution modes of a dispatch run.

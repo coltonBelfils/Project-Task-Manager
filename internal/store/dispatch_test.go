@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/dispatch"
+	"ptm/internal/link/providerkeys"
 	"ptm/internal/model"
 )
 
@@ -79,11 +81,11 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != len(DefaultModelProfiles) {
-		t.Fatalf("seeded %d profiles, want %d", len(all), len(DefaultModelProfiles))
+	if len(all) != len(seedProfiles()) {
+		t.Fatalf("seeded %d profiles, want %d", len(all), len(seedProfiles()))
 	}
 	fast, _ := s.ListModelProfiles(ctx, ModelProfileFilter{Band: 1, EnabledOnly: true})
-	if len(fast) != 2 || fast[0].Source != "default" || fast[0].Locality != "cloud" || fast[0].Effort == "" {
+	if len(fast) != 2+freeInBand(1) || fast[len(fast)-1].Source != "default" || fast[len(fast)-1].Locality != "cloud" || fast[len(fast)-1].Effort == "" {
 		t.Fatalf("band 1 = %+v", fast)
 	}
 	// The ladder lists bands in order, and every band 1..9 has a candidate.
@@ -110,7 +112,7 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 		t.Fatalf("saved = %+v", local)
 	}
 	fast, _ = s.ListModelProfiles(ctx, ModelProfileFilter{ProjectKey: "DSP", Band: 1})
-	if len(fast) != 3 || fast[0].ID != local.ID {
+	if len(fast) != 3+freeInBand(1) || fast[0].ID != local.ID {
 		t.Fatalf("project order = %+v", fast)
 	}
 	if _, err := s.SaveModelProfile(ctx, model.ModelProfile{ProjectKey: "DSP", Band: 2, Provider: "ollama", ModelSlug: "qwen3-coder"}); appCode(err) != model.ErrCodeConflict {
@@ -142,7 +144,7 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	enabled, _ := s.ListModelProfiles(ctx, ModelProfileFilter{EnabledOnly: true})
-	if len(enabled) != len(DefaultModelProfiles)-1 {
+	if len(enabled) != enabledSeeds()-1 {
 		t.Fatalf("enabled after delete+seed = %d", len(enabled))
 	}
 	if err := s.DeleteModelProfile(ctx, local.ID); err != nil {
@@ -466,7 +468,7 @@ func TestDispatchOwnerIsolation(t *testing.T) {
 		t.Fatalf("bob changed alice's settings: %v", err)
 	}
 	// Bob gets his own seeded profiles.
-	if mine, _ := bob.ListModelProfiles(ctx, ModelProfileFilter{}); len(mine) != len(DefaultModelProfiles) || mine[0].ID == profiles[0].ID {
+	if mine, _ := bob.ListModelProfiles(ctx, ModelProfileFilter{}); len(mine) != len(seedProfiles()) || mine[0].ID == profiles[0].ID {
 		t.Fatalf("bob profiles = %+v", mine)
 	}
 }
@@ -661,4 +663,113 @@ func TestDispatchRunRoleAndMove(t *testing.T) {
 			t.Fatalf("%+v: want validation error, got %v", bad, err)
 		}
 	}
+}
+
+func freeInBand(band int) int {
+	n := 0
+	for _, p := range DefaultFreeProfiles {
+		if p.Band == band && p.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
+func enabledSeeds() int {
+	n := 0
+	for _, p := range seedProfiles() {
+		if p.Enabled {
+			n++
+		}
+	}
+	return n
+}
+
+// PTM-308: free presets rank first in their band, sit in bands 1-3, never need approval,
+// carry a quota envelope and their provider's data terms, and avoid denied endpoints.
+func TestDefaultFreeProfiles(t *testing.T) {
+	settings := model.DefaultDispatchSettings("X")
+	settings.ApproveFromExpense = 1 // even the strictest paid line leaves free alone
+	seen := map[string]bool{}
+	for _, p := range DefaultFreeProfiles {
+		k := p.Provider + "/" + p.ModelSlug
+		if seen[k] {
+			t.Fatalf("duplicate %s", k)
+		}
+		seen[k] = true
+		if p.Band < 1 || p.Band > 3 || p.Priority != 5 || p.CostWeight != 0 || p.Effort != "" || p.Locality != "cloud" {
+			t.Errorf("%s: %+v", k, p)
+		}
+		if p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree || dispatch.NeedsApproval(settings, p.ExpenseTier) {
+			t.Errorf("%s needs approval or is not tier free", k)
+		}
+		pre, ok := providerkeys.Presets[p.Provider]
+		if !ok || pre.TrainsOnData != p.TrainsOnData || pre.NonCommercialOnly != p.NonCommercialOnly || pre.ZeroDataRetention != p.ZeroDataRetention {
+			t.Errorf("%s terms differ from its preset %+v", k, pre)
+		}
+		for _, bad := range DeniedFreeEndpoints {
+			if strings.Contains(pre.BaseURL, bad) {
+				t.Errorf("%s uses denied endpoint %s", k, bad)
+			}
+		}
+		q, ok := model.QuotaOf(p.Capabilities)
+		if !ok || (q.Reset != model.QuotaResetUTC && q.Reset != model.QuotaResetPacific) {
+			t.Errorf("%s envelope %+v", k, q)
+		}
+		wantScope := model.CooldownPerOrg
+		if model.PerModelQuotaProviders[p.Provider] {
+			wantScope = model.CooldownPerModel
+		}
+		if q.CooldownScope != wantScope {
+			t.Errorf("%s cooldown_scope %q, QuotaPool says %q", k, q.CooldownScope, wantScope)
+		}
+		if p.Provider == "cerebras" || strings.Contains(p.ModelSlug, "pollinations") {
+			t.Errorf("trial or non-OpenAI-compatible provider seeded: %s", k)
+		}
+		if p.Provider == "openai" && p.Enabled {
+			t.Error("OpenAI's data-sharing tier must be seeded disabled")
+		}
+	}
+	if q, _ := model.QuotaOf(findFree(t, "groq").Capabilities); q.TPM != 8000 {
+		t.Fatalf("groq tpm = %d", q.TPM)
+	}
+	if q, _ := model.QuotaOf(findFree(t, "openrouter").Capabilities); q.RPD != 50 {
+		t.Fatalf("openrouter rpd = %d", q.RPD)
+	}
+
+	// Seeded rows keep the envelope, terms and enabled flag, and rank before paid ones.
+	s := newTestStore(t)
+	dispatchFixture(t, s)
+	band2, err := s.ListModelProfiles(context.Background(), ModelProfileFilter{Band: 2, EnabledOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranked := dispatch.BandCandidates(band2, 2, nil, nil)
+	if len(ranked) == 0 || ranked[0].Priority != 5 || ranked[len(ranked)-1].Priority != 10 {
+		t.Fatalf("band 2 order: %+v", ranked)
+	}
+	for _, p := range band2 {
+		if p.Provider == "gemini" {
+			if q, ok := model.QuotaOf(p.Capabilities); !ok || q.Reset != model.QuotaResetPacific || !p.TrainsOnData {
+				t.Fatalf("stored gemini profile: %+v", p)
+			}
+		}
+	}
+	all, _ := s.ListModelProfiles(context.Background(), ModelProfileFilter{})
+	for _, p := range all {
+		if p.Provider == "openai" && p.Enabled {
+			t.Fatal("openai stored enabled")
+		}
+	}
+}
+
+func findFree(t *testing.T, provider string) model.ModelProfile {
+	t.Helper()
+	for _, p := range DefaultFreeProfiles {
+		if p.Provider == provider {
+			return p
+		}
+	}
+	t.Fatalf("no free %s profile", provider)
+	return model.ModelProfile{}
 }

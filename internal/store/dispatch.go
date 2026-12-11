@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
+	"ptm/internal/link/providerkeys"
 	"ptm/internal/model"
 )
 
@@ -230,6 +231,80 @@ func validateAutonomyPolicy(raw json.RawMessage) error {
 // without recompiling ptm, and PTM-320 recalibrates bands from observed outcomes.
 var DefaultModelProfiles = defaultLadder()
 
+// DefaultFreeProfiles are the free-tier API models (PTM-308) run by ptm-link's OpenAI-compatible
+// adapter. They are expense tier 0 (never need approval), cost_weight 0 and priority 5, so they
+// rank before the paid profiles (priority 10) of their band; they sit in bands 1-3 only. A
+// machine offers one only when its key is set (OpenAICompatRunner.Capabilities), so a profile
+// needs no enabled switch for that. Each carries its quota envelope in capabilities_json
+// ("quota": rpm, rpd, tpm, tpd, reset, cooldown_scope; 0 = unknown) and its provider's data
+// terms from providerkeys.Presets. Slugs are the ones verified on 2026-12-10 (PTM-303, notes 24,
+// 31, 32); they churn, and the user edits them like any profile.
+//
+// Left out on purpose: retired or no-longer-free endpoints (GitHub Models, Qwen Code OAuth,
+// Hugging Face router, Together AI, Ollama Cloud), finite trial credits (Cerebras, Scaleway,
+// Fireworks, Hyperbolic, Nebius), Pollinations (not OpenAI-compatible) and OpenCode Zen, whose
+// free models rotate and are discovered at runtime rather than seeded by slug (PTM-311).
+// OpenAI is seeded disabled: its free tokens need the data-sharing program, which an API key
+// alone does not prove, and it trains on traffic (allow_training_free_tiers gates it).
+var DefaultFreeProfiles = freeLadder()
+
+// DeniedFreeEndpoints are base URLs that look free but are retired or charge (comment on
+// PTM-308, from PTM-305). A free profile must never point at one.
+var DeniedFreeEndpoints = []string{
+	"models.github.ai", "router.huggingface.co", "api.together.xyz", "ollama.com/api", "portal.qwen.ai",
+}
+
+func freeLadder() []model.ModelProfile {
+	type slot struct {
+		band            int
+		provider, model string
+		q               model.QuotaEnvelope
+		disabled        bool
+	}
+	utc, pt := model.QuotaResetUTC, model.QuotaResetPacific
+	org, per := model.CooldownPerOrg, model.CooldownPerModel
+	gemini := func(rpm, rpd int) model.QuotaEnvelope {
+		return model.QuotaEnvelope{RPM: rpm, RPD: rpd, TPM: 250000, Reset: pt, CooldownScope: org}
+	}
+	nvidia := model.QuotaEnvelope{RPM: 40, Reset: utc, CooldownScope: org}
+	samba := model.QuotaEnvelope{RPM: 20, RPD: 20, TPD: 200000, Reset: utc, CooldownScope: org}
+	zai := model.QuotaEnvelope{Reset: utc, CooldownScope: per}
+	slots := []slot{
+		// Band 1: small models, about Haiku at low effort.
+		{1, "groq", "openai/gpt-oss-20b", model.QuotaEnvelope{RPM: 30, RPD: 1000, TPM: 8000, TPD: 200000, Reset: utc, CooldownScope: per}, false},
+		{1, "nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", nvidia, false},
+		{1, "zai", "glm-4.5-flash", zai, false},
+		// OpenRouter's free router picks a varying :free model. rpd is 50, or 1000 once the
+		// account holds $10 of credit (PTM-311): edit the profile's capabilities to raise it.
+		{1, "openrouter", "openrouter/free", model.QuotaEnvelope{RPM: 20, RPD: 50, Reset: utc, CooldownScope: org}, false},
+		// Band 2: mid-size free models.
+		{2, "gemini", "gemini-3.5-flash-lite", gemini(15, 1000), false},
+		{2, "nvidia", "z-ai/glm-5.3-flash", nvidia, false},
+		{2, "zai", "glm-4.7-flash", zai, false},
+		{2, "sambanova", "gemma-4-31B-it", samba, false},
+		// Band 3: the strongest free models, about Sonnet at low effort.
+		{3, "gemini", "gemini-3.5-flash", gemini(10, 250), false},
+		{3, "nvidia", "mistralai/mistral-large-4-1t-a52b", nvidia, false},
+		{3, "sambanova", "gpt-oss-120b", samba, false},
+		{3, "openai", "gpt-6-luna", model.QuotaEnvelope{TPD: 10000000, Reset: utc, CooldownScope: org}, true},
+	}
+	free := model.ExpenseFree
+	out := make([]model.ModelProfile, 0, len(slots))
+	for _, s := range slots {
+		caps, _ := json.Marshal(map[string]any{"quota": s.q})
+		pre := providerkeys.Presets[s.provider]
+		out = append(out, model.ModelProfile{ExpenseTier: &free, Band: s.band, Provider: s.provider, ModelSlug: s.model,
+			Locality: "cloud", Priority: 5, CostWeight: 0, Capabilities: caps, Enabled: !s.disabled,
+			TrainsOnData: pre.TrainsOnData, NonCommercialOnly: pre.NonCommercialOnly, ZeroDataRetention: pre.ZeroDataRetention})
+	}
+	return out
+}
+
+// seedProfiles is every default profile: the paid ladder, then the free tier.
+func seedProfiles() []model.ModelProfile {
+	return append(append([]model.ModelProfile(nil), DefaultModelProfiles...), DefaultFreeProfiles...)
+}
+
 func defaultLadder() []model.ModelProfile {
 	const (
 		haiku    = "claude-haiku-5-5"
@@ -269,7 +344,7 @@ func defaultLadder() []model.ModelProfile {
 	for _, s := range slots {
 		tier := expense[s.model][effortIndex[s.effort]]
 		out = append(out, model.ModelProfile{ExpenseTier: &tier, Band: s.band, Provider: s.provider, ModelSlug: s.model, Effort: s.effort,
-			Priority: 10, CostWeight: outPrice[s.model] * effortScale[s.effort]})
+			Priority: 10, CostWeight: outPrice[s.model] * effortScale[s.effort], Locality: "cloud", Enabled: true})
 	}
 	return out
 }
@@ -286,7 +361,7 @@ func seedMissingModelProfilesTx(ctx context.Context, tx *Tx) error {
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles WHERE owner_id = ? AND source = 'default'`, tx.userID).Scan(&n); err != nil {
 		return err
 	}
-	if n >= len(DefaultModelProfiles) {
+	if n >= len(seedProfiles()) {
 		return nil
 	}
 	return seedModelProfilesTx(ctx, tx)
@@ -294,11 +369,17 @@ func seedMissingModelProfilesTx(ctx context.Context, tx *Tx) error {
 
 func seedModelProfilesTx(ctx context.Context, tx *Tx) error {
 	now := nowUTC()
-	for _, p := range DefaultModelProfiles {
+	for _, p := range seedProfiles() {
+		caps := "{}"
+		if len(p.Capabilities) > 0 {
+			caps = string(p.Capabilities)
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO model_profiles(owner_id, project_id, band, provider, model_slug,
-			effort, options_json, locality, priority, cost_weight, capabilities_json, enabled, source, created_at, updated_at, expense_tier)
-			VALUES (?, NULL, ?, ?, ?, ?, '{}', 'cloud', ?, ?, '{}', 1, 'default', ?, ?, ?)`,
-			tx.userID, p.Band, p.Provider, p.ModelSlug, p.Effort, p.Priority, p.CostWeight, now, now, p.ExpenseTier); err != nil {
+			effort, options_json, locality, priority, cost_weight, capabilities_json, enabled, source, created_at, updated_at, expense_tier,
+			trains_on_data, non_commercial_only, zero_data_retention)
+			VALUES (?, NULL, ?, ?, ?, ?, '{}', 'cloud', ?, ?, ?, ?, 'default', ?, ?, ?, ?, ?, ?)`,
+			tx.userID, p.Band, p.Provider, p.ModelSlug, p.Effort, p.Priority, p.CostWeight, caps, boolInt(p.Enabled), now, now, p.ExpenseTier,
+			boolInt(p.TrainsOnData), boolInt(p.NonCommercialOnly), boolInt(p.ZeroDataRetention)); err != nil {
 			return err
 		}
 	}
@@ -546,7 +627,7 @@ func (s *Store) ReportProviderSuccess(ctx context.Context, provider, scope strin
 
 func (s *Store) upsertProviderHealth(ctx context.Context, provider, scope string, apply func(*model.ProviderHealth)) (model.ProviderHealth, error) {
 	var h model.ProviderHealth
-	provider = strings.ToLower(cleanName(provider, 64))
+	provider = strings.ToLower(cleanName(provider, 192)) // a quota pool: provider, or provider:model
 	if provider == "" {
 		return h, validationErr("provider is required")
 	}

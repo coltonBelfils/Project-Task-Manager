@@ -192,6 +192,11 @@ type routeOpts struct {
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
 	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude}
 	var err error
+	if o.Packet != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
+		if pkt, err := o.Packet(ctx, t.ProjectKey, t.Key); err == nil {
+			in.PacketTokens = EstimateTokens(pkt)
+		}
+	}
 	if in.ProjectRoot, err = o.Store.ProjectRoot(ctx, t.ProjectKey); err != nil {
 		return Plan{}, err
 	}
@@ -469,7 +474,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: err.Error()})
 	}
 	if !res.OK {
-		if IsRateLimitError(res.ErrorCode, res.Error) {
+		if IsRateLimitError(res.ErrorCode, res.Error) || IsTooLargeError(res.ErrorCode, res.Error) {
 			return o.RateLimited(ctx, run.ID, res.Error, "")
 		}
 		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: cmdError(res)})

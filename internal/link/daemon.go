@@ -452,7 +452,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 			s.target.PID = pid
 			d.mu.Unlock()
 		}
-		return d.stop(ctx, s)
+		return d.stop(ctx, s, req)
 	}
 	d.setState(ctx, s, model.AgentBusy)
 	d.syncRead(ctx, s, readPosBudget)
@@ -837,7 +837,7 @@ func (d *Daemon) allowWake(ctx context.Context, name, role string, budget time.D
 
 // stop lets the agent end its turn unless someone wrote to it directly. These continuations
 // count as wakes, so two agents cannot keep each other running past the runaway guard.
-func (d *Daemon) stop(ctx context.Context, s *session) (Reply, func(bool)) {
+func (d *Daemon) stop(ctx context.Context, s *session, req Request) (Reply, func(bool)) {
 	d.syncRead(ctx, s, 700*time.Millisecond)
 	d.mu.Lock()
 	role, name := wakeRole(s.inbox, func(m model.TeamMessage) bool { return m.To != "" }), s.name
@@ -850,8 +850,103 @@ func (d *Daemon) stop(ctx context.Context, s *session) (Reply, func(bool)) {
 			return Reply{Text: text, Continue: true}, undo
 		}
 	}
-	d.setState(ctx, s, model.AgentIdle)
+	last := d.lastMessage(s, req)
+	if last == "" {
+		d.setState(ctx, s, model.AgentIdle)
+		return Reply{}, nil
+	}
+	// Always report a dispatched turn's end with its message, even if the state is unchanged.
+	d.mu.Lock()
+	s.state, s.statusNote, s.resumeAt = model.AgentIdle, "", time.Time{}
+	s.reported, s.synced = time.Now(), false
+	name = s.name
+	d.mu.Unlock()
+	if name != "" {
+		d.report(ctx, s, model.TeamEvent{Agent: name, State: model.AgentIdle, LastMessage: last})
+	}
 	return Reply{}, nil
+}
+
+// maxLastMessage caps the final message a dispatched session reports at its turn end.
+const maxLastMessage = 16 << 10
+
+// lastMessage is the final message of a dispatched session's turn, redacted and cut to its
+// tail, or "" for a session no dispatch run launched. It comes from the hook input, or else
+// from the agent's transcript.
+func (d *Daemon) lastMessage(s *session, req Request) string {
+	d.mu.Lock()
+	dispatched := s.dispatch != nil
+	d.mu.Unlock()
+	if !dispatched || req.Subagent {
+		return ""
+	}
+	last := req.LastMessage
+	if strings.TrimSpace(last) == "" && req.Provider == "claude" {
+		last = lastClaudeText(req.Transcript)
+	}
+	if strings.TrimSpace(last) == "" {
+		return ""
+	}
+	return runner.TailExcerpt(last, maxLastMessage)
+}
+
+// transcriptTail is how much of a Claude transcript's end lastClaudeText reads.
+const transcriptTail = 2 << 20
+
+// lastClaudeText returns the text of the last assistant message in a Claude transcript
+// (JSONL; one message's content blocks may span several lines sharing its id), or "".
+func lastClaudeText(path string) string {
+	if filepath.Ext(path) != ".jsonl" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Size() > transcriptTail {
+		if _, err := f.Seek(info.Size()-transcriptTail, 0); err != nil {
+			return ""
+		}
+	}
+	var id string
+	var parts []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), transcriptTail)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !strings.Contains(string(line), `"assistant"`) {
+			continue
+		}
+		var e struct {
+			Type        string `json:"type"`
+			IsSidechain bool   `json:"isSidechain"`
+			Message     struct {
+				ID      string `json:"id"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.IsSidechain {
+			continue
+		}
+		var text []string
+		for _, c := range e.Message.Content {
+			if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
+				text = append(text, c.Text)
+			}
+		}
+		if len(text) == 0 {
+			continue
+		}
+		if e.Message.ID == "" || e.Message.ID != id {
+			id, parts = e.Message.ID, nil
+		}
+		parts = append(parts, text...)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // edit records the files and checks them against what other agents hold.

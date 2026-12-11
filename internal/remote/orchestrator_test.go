@@ -196,8 +196,11 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 	// 2. A turn that ends without ptm_finish counts as done: ptm verifies the worktree.
 	tk2 := newTask("Ends its turn quietly")
 	r2 := dispatchTask(tk2.Key)
-	api(t, h, tokA, "POST", "/v1/team/event", `{"agent":"`+r2.AgentName+`","state":"idle"}`, 200, nil)
+	api(t, h, tokA, "POST", "/v1/team/event", `{"agent":"`+r2.AgentName+`","state":"idle","last_message":"Changed b.go."}`, 200, nil)
 	eventually("the quiet run to succeed", func() bool { return run(r2.ID).State == model.RunSucceeded })
+	if s := run(r2.ID).Summary; !strings.Contains(s, "without ptm_finish") || !strings.HasSuffix(s, "Its final message:\nChanged b.go.") {
+		t.Fatalf("turn-end summary: %q", s) // the final message is the report (PTM-423)
+	}
 
 	// 3. A rate-limit hook on the dispatched session fails over to another quota pool.
 	tk3 := newTask("Hits a quota")

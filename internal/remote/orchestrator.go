@@ -287,8 +287,7 @@ func (a *App) agentEvent(ctx context.Context, user int64, st *store.Store, ev mo
 		if err != nil || run.State != model.RunRunning || run.ThreadID == "" {
 			return err // only a launched worker's own turn counts
 		}
-		_, err = o.WorkerFinished(ctx, runID, dispatch.Report{Outcome: dispatch.OutcomeDone,
-			Summary: "The worker's turn ended without ptm_finish; ptm verified the worktree."})
+		_, err = o.WorkerFinished(ctx, runID, dispatch.TurnEndReport(ev.LastMessage))
 		return err
 	})
 }

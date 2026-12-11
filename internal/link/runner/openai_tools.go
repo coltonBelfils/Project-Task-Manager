@@ -17,13 +17,16 @@ import (
 )
 
 // worktreeTools are the tools an OpenAICompatRunner worker gets. Every path is resolved
-// inside the worktree (symlinks included) and .git is off limits. This keeps a model's
-// mistakes in the worktree; it is not a sandbox: run_command runs as this user, so its
-// guard and the dispatch risk policy are what stop a harmful command.
+// inside the worktree (symlinks included) and .git is off limits. run_command is offered
+// only with a guard and a Sandbox (or UnconfinedCommands): its argv is checked by the guard
+// (destructive and deploy commands) and by confineArgv (network clients, git remote and
+// config operations, paths outside the worktree), then it runs in the Sandbox with a
+// clean environment.
 type worktreeTools struct {
 	root     string // as given, cleaned
 	realRoot string // symlinks resolved
 	guard    func(argv []string) error
+	sandbox  *Sandbox
 	cmdLimit time.Duration
 	maxOut   int
 	changed  map[string]bool
@@ -53,10 +56,15 @@ func newWorktreeTools(dir string, r *OpenAICompatRunner) (*worktreeTools, error)
 	if err != nil {
 		return nil, err
 	}
+	guard := r.CommandGuard
+	if r.Sandbox == nil && !r.UnconfinedCommands {
+		guard = nil // no way to confine run_command here: do not offer it
+	}
 	return &worktreeTools{
 		root:     filepath.Clean(root),
 		realRoot: real,
-		guard:    r.CommandGuard,
+		guard:    guard,
+		sandbox:  r.Sandbox,
 		cmdLimit: durOr(r.CommandTimeout, 10*time.Minute),
 		maxOut:   intOr(r.MaxToolOutput, 16<<10),
 		changed:  map[string]bool{},
@@ -164,7 +172,7 @@ func (w *worktreeTools) definitions() []any {
 		}, "path", "old_text", "new_text"),
 	}
 	if w.guard != nil {
-		defs = append(defs, fn("run_command", "Run a command in the worktree (no shell) and get its exit code and output tail.", map[string]any{
+		defs = append(defs, fn("run_command", "Run a command in the worktree (no shell, no network, nothing outside the worktree) and get its exit code and output tail.", map[string]any{
 			"argv":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Program and arguments, e.g. [\"go\",\"test\",\"./...\"]."},
 			"timeout_sec": num("Time limit in seconds."),
 		}, "argv"))
@@ -530,11 +538,14 @@ func (w *worktreeTools) runCommand(ctx context.Context, argv []string, timeoutSe
 	if err := w.guard(argv); err != nil {
 		return "", fmt.Errorf("refused: %v", err)
 	}
+	if err := w.confineArgv(argv); err != nil {
+		return "", fmt.Errorf("refused: %v", err)
+	}
 	limit := w.cmdLimit
 	if timeoutSec > 0 && time.Duration(timeoutSec)*time.Second < limit {
 		limit = time.Duration(timeoutSec) * time.Second
 	}
-	res := RunScript(ctx, ScriptSpec{Dir: w.root, Argv: argv, ScrubEnv: true, Timeout: limit, TailBytes: w.maxOut})
+	res := RunScript(ctx, ScriptSpec{Dir: w.root, Argv: argv, CleanEnv: true, Sandbox: w.sandbox, Timeout: limit, TailBytes: w.maxOut})
 	var sb strings.Builder
 	switch {
 	case res.Err != "":

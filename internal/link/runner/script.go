@@ -46,6 +46,9 @@ type ScriptSpec struct {
 	// build caches stay pointed at the real ones. Env is still added on top. Use it for
 	// code a model wrote, such as a task's verify_cmds.
 	CleanEnv bool
+	// Sandbox, when set, runs the command confined by it (see Sandbox): no network and
+	// nothing writable but Dir, HOME and /tmp. It implies CleanEnv.
+	Sandbox *Sandbox
 	// Timeout of 0 means no limit beyond ctx.
 	Timeout      time.Duration
 	TailBytes    int // default DefaultTailBytes
@@ -86,34 +89,49 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 		s.ExcerptBytes = DefaultExcerptBytes
 	}
 
-	var cmd *exec.Cmd
+	var argv []string
 	switch {
 	case s.Shell != "":
-		cmd = exec.Command("sh", "-c", s.Shell)
+		argv = []string{"sh", "-c", s.Shell}
 	case len(s.Argv) > 0 && s.Argv[0] != "":
-		cmd = exec.Command(s.Argv[0], s.Argv[1:]...)
+		argv = s.Argv
 	default:
 		res.Err = "no command to run"
 		res.Excerpt = res.Err
 		return finish()
 	}
-	cmd.Dir = s.Dir
-	cmd.Env = os.Environ()
-	if s.CleanEnv {
-		home, err := os.MkdirTemp("", "ptm-verify-home-")
-		if err != nil {
+	env := os.Environ()
+	home := ""
+	if s.CleanEnv || s.Sandbox != nil {
+		var err error
+		if home, err = os.MkdirTemp("", "ptm-verify-home-"); err != nil {
 			res.Err = TailExcerpt("temporary HOME: "+err.Error(), 240)
 			res.Excerpt = res.Err
 			return finish()
 		}
 		defer os.RemoveAll(home)
-		cmd.Env = CleanEnv(cmd.Env, home)
+		env = CleanEnv(env, home)
 	} else if s.ScrubEnv {
-		cmd.Env = scrubEnv(cmd.Env)
+		env = scrubEnv(env)
 	}
 	for k, v := range s.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
+		env = append(env, k+"="+v)
 	}
+	if s.Sandbox != nil {
+		dir := s.Dir
+		if dir == "" {
+			dir, _ = os.Getwd()
+		}
+		var err error
+		if argv, env, err = s.Sandbox.wrap(argv, dir, home, env); err != nil {
+			res.Err = TailExcerpt("sandbox: "+err.Error(), 240)
+			res.Excerpt = res.Err
+			return finish()
+		}
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = s.Dir
+	cmd.Env = env
 	cmd.Stdin = nil
 	out := &tailBuffer{max: s.TailBytes}
 	cmd.Stdout, cmd.Stderr = out, out

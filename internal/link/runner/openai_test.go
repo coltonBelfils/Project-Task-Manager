@@ -531,7 +531,7 @@ func TestWorktreeToolsRunCommand(t *testing.T) {
 			return errors.New("destructive")
 		}
 		return nil
-	}}
+	}, UnconfinedCommands: true}
 	w, err := newWorktreeTools(dir, r)
 	if err != nil {
 		t.Fatal(err)

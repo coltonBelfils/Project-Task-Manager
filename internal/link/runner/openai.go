@@ -39,11 +39,18 @@ type OpenAICompatRunner struct {
 	// CommandGuard vets run_command argv (for example refusing destructive or deploy
 	// commands). When nil the model gets no run_command tool.
 	CommandGuard func(argv []string) error
-	Client       *http.Client
-	MaxTurns     int           // model requests per run (default 40)
-	MaxRetries   int           // retries of one request after a transient error (default 3)
-	MaxRetryWait time.Duration // longest Retry-After waited out in the run (default 30s)
-	RetryBase    time.Duration // first backoff for errors without Retry-After (default 1s)
+	// Sandbox confines every run_command (no network, nothing outside the worktree, a
+	// clean environment). When nil the model gets no run_command tool, unless
+	// UnconfinedCommands is set.
+	Sandbox *Sandbox
+	// UnconfinedCommands offers run_command without a Sandbox (still argv-checked, with a
+	// clean environment). For tests and hosts that accept the risk; never set by ptm-link.
+	UnconfinedCommands bool
+	Client             *http.Client
+	MaxTurns           int           // model requests per run (default 40)
+	MaxRetries         int           // retries of one request after a transient error (default 3)
+	MaxRetryWait       time.Duration // longest Retry-After waited out in the run (default 30s)
+	RetryBase          time.Duration // first backoff for errors without Retry-After (default 1s)
 	// RequestTimeout bounds one HTTP request (default 5m).
 	RequestTimeout time.Duration
 	// CommandTimeout bounds one run_command (default 10m).

@@ -93,7 +93,7 @@ func (d *Daemon) initRunnersLocked() {
 // providerkeys.Presets with keys from this machine's environment or providers.env, read at
 // each launch so a key added later needs no restart. The model's run_command gets the same
 // risk guard as script.run, without the R3 approval escape: a model never runs a
-// destructive or deploy command.
+// destructive or deploy command. It also runs confined (see runner.Sandbox).
 func newOpenAICompatRunner() *runner.OpenAICompatRunner {
 	providers := map[string]runner.OpenAIProvider{}
 	for name, p := range providerkeys.Presets {
@@ -110,6 +110,9 @@ func newOpenAICompatRunner() *runner.OpenAICompatRunner {
 		return keys.Get(env)
 	}
 	r.CommandGuard = func(argv []string) error { return guardRisk(argv, "", false) }
+	// Without a working bubblewrap sandbox the model gets no run_command: its commands could
+	// otherwise reach the network or read ptm's keys and token.
+	r.Sandbox = runner.DetectSandbox()
 	return r
 }
 

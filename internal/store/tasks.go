@@ -1565,6 +1565,8 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		}
 		// Expense tiers follow observed cost once there is new evidence (PTM-332).
 		maybeRecalibrateExpenseTiersTx(ctx, tx)
+		// Band placements and starting bands follow dispatch outcomes (PTM-320).
+		maybeRecalibrateBandsTx(ctx, tx)
 
 		completedIDs := append([]int64{t.ID}, completedDescIDs...)
 		direct := completedIDs

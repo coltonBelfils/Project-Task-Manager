@@ -82,15 +82,23 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	var paused, allowTraining int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, updated_at
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, updated_at
 		FROM dispatch_settings WHERE project_id = ? AND owner_id = ?`, p.ID, tx.userID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
-		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &allowTraining, &ds.UpdatedAt)
+		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &allowTraining, &ds.StartBandTarget, &ds.UpdatedAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return ds, err
+	}
+	// Learned starting bands (PTM-320) apply with or without a settings row.
+	learned, lerr := startBandsTx(ctx, tx, p.ID)
+	if lerr != nil {
+		return ds, lerr
+	}
+	if len(learned) > 0 {
+		ds.StartBands = learned
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ds, nil
-	}
-	if err != nil {
-		return ds, err
 	}
 	ds.DispatchPaused = paused != 0
 	ds.AllowTrainingFreeTiers = allowTraining != 0
@@ -165,6 +173,12 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			}
 			ds.AutonomyPolicy = *patch.AutonomyPolicy
 		}
+		if patch.StartBandTarget != nil {
+			if t := *patch.StartBandTarget; !(t > 0 && t <= 1) {
+				return validationErr("start_band_target must be above 0 and at most 1")
+			}
+			ds.StartBandTarget = *patch.StartBandTarget
+		}
 		if patch.DailyBudgetUSD != nil {
 			if *patch.DailyBudgetUSD < 0 {
 				return validationErr("daily_budget_usd cannot be negative")
@@ -189,16 +203,16 @@ func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds mod
 	now := nowUTC()
 	_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, allow_training_free_tiers, start_band_target, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
 			max_escalations=excluded.max_escalations, max_failovers=excluded.max_failovers,
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
 			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band,
-			allow_training_free_tiers=excluded.allow_training_free_tiers, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
+			allow_training_free_tiers=excluded.allow_training_free_tiers, start_band_target=excluded.start_band_target, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
 		p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), now)
+		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, now)
 	return err
 }
 

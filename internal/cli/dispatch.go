@@ -367,7 +367,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	var mode, adapter string
 	var paused, allowTraining bool
 	var maxParallel, softParallel, approveFrom, consultBand, maxVerify, maxEsc, maxFail int
-	var budget float64
+	var budget, startTarget float64
 	cmd := &cobra.Command{
 		Use:   "settings",
 		Short: "Show or change the project's dispatch settings (changes: user only)",
@@ -415,6 +415,9 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			if f.Changed("daily-budget-usd") {
 				patch.DailyBudgetUSD, changed = &budget, true
 			}
+			if f.Changed("start-band-target") {
+				patch.StartBandTarget, changed = &startTarget, true
+			}
 			var ds model.DispatchSettings
 			if changed {
 				if _, err := a.dispatchUser(); err != nil {
@@ -435,6 +438,17 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 				ds.SoftParallelRuns, ds.MaxParallelRuns, ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers)
 			fmt.Fprintf(a.Out, "  approval from expense tier E%d; consult band %d; daily budget $%.2f; models that train on data allowed: %v\n",
 				ds.ApproveFromExpense, ds.ConsultBand, ds.DailyBudgetUSD, ds.AllowTrainingFreeTiers)
+			learned := "none (defaults)"
+			if len(ds.StartBands) > 0 {
+				var parts []string
+				for _, d := range dispatch.Difficulties {
+					if b, ok := ds.StartBands[string(d)]; ok {
+						parts = append(parts, fmt.Sprintf("%s → %d", d, b))
+					}
+				}
+				learned = strings.Join(parts, ", ")
+			}
+			fmt.Fprintf(a.Out, "  starting-band target first-pass rate %.2f; learned starting bands: %s\n", ds.StartBandTarget, learned)
 			return nil
 		},
 	}
@@ -451,6 +465,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	f.IntVar(&maxEsc, "max-escalations", 0, "Escalation moves per task")
 	f.IntVar(&maxFail, "max-failovers", 0, "Rate-limit failovers per task")
 	f.Float64Var(&budget, "daily-budget-usd", 0, "Daily budget in USD (0 = none)")
+	f.Float64Var(&startTarget, "start-band-target", 0, "First-pass rate (0-1] a band must reach to become a difficulty's learned starting band")
 	return cmd
 }
 

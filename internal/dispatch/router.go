@@ -157,7 +157,12 @@ func Select(in RouteInput) Plan {
 	if diff == "" {
 		diff = "unset"
 	}
-	plan.Reasons = append(plan.Reasons, fmt.Sprintf("difficulty %s: band %d", diff, plan.Band))
+	if learned, ok := in.Settings.StartBands[difficultyOrMedium(string(in.Task.Difficulty))]; ok && model.ValidBand(learned, false) && learned != plan.Band {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("difficulty %s: learned starting band %d (default %d)", diff, learned, plan.Band))
+		plan.Band = learned
+	} else {
+		plan.Reasons = append(plan.Reasons, fmt.Sprintf("difficulty %s: band %d", diff, plan.Band))
+	}
 	if plan.Band <= 2 && !model.WorkerReady(in.Task) {
 		why := model.ReadinessHint(model.ReadinessGaps(in.Task))
 		if why == "" {

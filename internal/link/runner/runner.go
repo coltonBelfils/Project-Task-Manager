@@ -13,6 +13,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -75,6 +76,12 @@ type Capabilities struct {
 type ProviderOffering struct {
 	Provider string   `json:"provider"`
 	Models   []string `json:"models,omitempty"`
+	// Status, ModelsTotal and CheckedAt come from a live key probe (PTM-371), when the adapter
+	// runs one: Status is ok or rate_limited, ModelsTotal counts chat models before Models'
+	// cap, CheckedAt is when the probe ran.
+	Status      string     `json:"status,omitempty"`
+	ModelsTotal int        `json:"models_total,omitempty"`
+	CheckedAt   *time.Time `json:"checked_at,omitempty"`
 }
 
 // LaunchSpec is everything an adapter needs to start one dispatched attempt.

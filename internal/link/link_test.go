@@ -98,7 +98,8 @@ func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 	if err := os.MkdirAll(filepath.Join(w.repo, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	w.d = &Daemon{Client: Client{Server: srv.URL + "/mcp", Token: tok}, Machine: "pi", T3: w.t3, Logf: t.Logf}
+	w.d = &Daemon{Client: Client{Server: srv.URL + "/mcp", Token: tok}, Machine: "pi", T3: w.t3, Logf: t.Logf,
+		NoProviderProbe: true} // never call real model providers from tests
 	for _, o := range opts {
 		o(w.d)
 	}

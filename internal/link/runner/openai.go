@@ -50,6 +50,18 @@ type OpenAICompatRunner struct {
 	CommandTimeout time.Duration
 	// MaxToolOutput bounds the text one tool call returns to the model (default 16 KiB).
 	MaxToolOutput int
+	// ProbeModels makes Capabilities check each keyed provider with GET {base}/models
+	// (cached; see Probes) and offer only those whose key works, with their live chat models.
+	// Off, Capabilities offers every provider whose key is present and makes no network call.
+	ProbeModels bool
+	// ProbeInterval is how long a passed probe is trusted (default 1h); ProbeRetry how soon a
+	// transient failure is retried (default 5m); ProbeTimeout bounds one probe (default 15s).
+	ProbeInterval time.Duration
+	ProbeRetry    time.Duration
+	ProbeTimeout  time.Duration
+
+	probeMu sync.Mutex
+	probes  map[string]probeEntry
 
 	mu   sync.Mutex
 	runs map[string]*openaiRun
@@ -157,13 +169,27 @@ func durOr(v, def time.Duration) time.Duration {
 	return def
 }
 
-// Capabilities lists the providers whose keys are present. It makes no network calls.
-func (r *OpenAICompatRunner) Capabilities(context.Context) Capabilities {
+// Capabilities lists the providers whose keys are present. With ProbeModels it lists only
+// those whose cached probe passed (or is rate limited), with status and live models; without
+// it, it makes no network calls.
+func (r *OpenAICompatRunner) Capabilities(ctx context.Context) Capabilities {
 	c := Capabilities{
 		Adapter:        r.adapter(),
 		SupportsLaunch: true,
 		SupportsCancel: true,
 		CancelMode:     CancelHardKill,
+	}
+	if r.ProbeModels {
+		for _, p := range r.Probes(ctx, false) {
+			if !p.Offered() {
+				continue
+			}
+			checkedAt := p.CheckedAt
+			c.Providers = append(c.Providers, ProviderOffering{Provider: p.Provider, Models: p.Models,
+				Status: p.Status, ModelsTotal: p.ModelsTotal, CheckedAt: &checkedAt})
+		}
+		c.Available = len(c.Providers) > 0
+		return c
 	}
 	names := make([]string, 0, len(r.Providers))
 	for name := range r.Providers {

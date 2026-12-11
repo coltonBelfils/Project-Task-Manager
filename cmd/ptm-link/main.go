@@ -38,6 +38,10 @@ const usage = `ptm-link carries ptm team messages to the AI agents on this machi
   ptm-link verify TASK [--dir D] [--base REF]      run the task's verify_cmds here and check the
                                           changed files against its file_refs (no LLM tokens);
                                           exit status 1 if a check fails. --help lists more flags
+  ptm-link providers [--models] [--json]  check each free/near-free model provider's key with
+                                          GET /models (no chat quota): status and chat models;
+                                          keys come from the environment or providers.env and
+                                          are never printed
 
 The server address comes from --server, $PTM_LINK_SERVER or ~/.config/ptm/prime-remote.
 The API token comes from $PTM_REMOTE_TOKEN or ~/.config/ptm/token. It must belong to the ptm
@@ -121,6 +125,23 @@ func run(args []string) error {
 			return err
 		}
 		link.RunHook(args[1], *project, socketPath(), os.Stdin, os.Stdout)
+		return nil
+	case "providers":
+		asJSON := fs.Bool("json", false, "print the probes as JSON")
+		withModels := fs.Bool("models", false, "list each provider's chat models")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		probes, err := link.ProbeProviders(context.Background())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ptm-link: providers.env:", err)
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(probes, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Print(link.FormatProviderProbes(probes, *withModels))
+		}
 		return nil
 	case "status":
 		asJSON := fs.Bool("json", false, "print one JSON object: the link's status and the harness scan")

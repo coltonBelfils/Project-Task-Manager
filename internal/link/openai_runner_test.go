@@ -25,7 +25,7 @@ func TestDaemonRegistersOpenAICompatRunnerWithLocalKeys(t *testing.T) {
 	}
 	t.Setenv("PTM_PROVIDERS_ENV", keyFile)
 
-	d := &Daemon{Machine: "test"}
+	d := &Daemon{Machine: "test", NoProviderProbe: true}
 	caps := d.Capabilities(context.Background())
 	var adapters []runner.Capabilities
 	if err := json.Unmarshal(caps.Adapters, &adapters); err != nil {

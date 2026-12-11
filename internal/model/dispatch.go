@@ -255,9 +255,15 @@ type DispatchSettings struct {
 	ConsultBand        int `json:"consult_band"` // band of the failure-diagnosis consult
 	// AllowTrainingFreeTiers lets profiles tagged trains_on_data run this project's tasks.
 	// On by default (user, PTM-351); turn it off for private code.
-	AllowTrainingFreeTiers bool   `json:"allow_training_free_tiers"`
-	UpdatedAt              string `json:"updated_at,omitempty"`
-	Default                bool   `json:"default,omitempty"` // no row stored yet
+	AllowTrainingFreeTiers bool `json:"allow_training_free_tiers"`
+	// StartBandTarget is the first-pass rate a band must reach to become a difficulty's
+	// learned starting band (PTM-320); 0 < target <= 1.
+	StartBandTarget float64 `json:"start_band_target"`
+	// StartBands are the learned starting bands that differ from the default, by difficulty
+	// (trivial..expert). Read-only: the band recalibration (PTM-320) sets them.
+	StartBands map[string]int `json:"start_bands,omitempty"`
+	UpdatedAt  string         `json:"updated_at,omitempty"`
+	Default    bool           `json:"default,omitempty"` // no row stored yet
 }
 
 // DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).
@@ -277,6 +283,7 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 		ConsultBand:        DefaultConsultBand,
 
 		AllowTrainingFreeTiers: true,
+		StartBandTarget:        DefaultStartBandTarget,
 		Default:                true,
 	}
 }
@@ -298,7 +305,13 @@ type DispatchSettingsPatch struct {
 	ConsultBand        *int `json:"consult_band,omitempty"`
 
 	AllowTrainingFreeTiers *bool `json:"allow_training_free_tiers,omitempty"`
+
+	StartBandTarget *float64 `json:"start_band_target,omitempty"`
 }
+
+// DefaultStartBandTarget is the first-pass rate a starting band must reach (PTM-320). It is
+// low because a failed first run gets a consult and a same-band retry before anything climbs.
+const DefaultStartBandTarget = 0.5
 
 // ModelProfile places one provider/model/effort candidate on the capability ladder.
 // Provider is the logical provider (claude, antigravity, codex); runner adapters map it to

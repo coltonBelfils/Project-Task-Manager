@@ -240,7 +240,7 @@ Worker mode narrows what a model sees. It is **not** a security boundary: the sa
 
 ### Dispatch
 
-The user starts and steers dispatched runs from the web UI's **Dispatch** tab, `/api/v1/.../dispatch/...` or `ptm dispatch`. There are no MCP tools for it, and the API refuses agents (`X-PTM-Actor: agent` gets `FORBIDDEN`): don't start, cancel, redirect or reconfigure runs yourself. A task with an open dispatch run stays claimed by the run's agent; leave it alone. If the user asks you to dispatch something, tell them where to do it.
+The user starts and steers dispatched runs from the web UI's **Dispatch** tab, `/api/v1/.../dispatch/...` or `ptm dispatch`. There are no MCP tools for it, and the API refuses agents (`X-PTM-Actor: agent` gets `FORBIDDEN`): don't start, cancel, redirect or reconfigure runs yourself. A task with an open dispatch run stays claimed by the run's agent; leave it alone. If the user asks you to dispatch something, tell them where to do it. Dispatch outcomes recalibrate the ladder by themselves: a model that keeps failing at its band moves down, one that nearly always passes first time moves up, and each project learns a starting band per difficulty (`start_bands` in its dispatch settings). Your attempts' outcomes feed this, so report `verify_passed` and escalations honestly.
 
 ## Team
 

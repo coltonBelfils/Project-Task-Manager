@@ -299,8 +299,8 @@ func rehomeTasksTx(ctx context.Context, tx *Tx, ids []int64, dest model.Project,
 		if _, err := tx.ExecContext(ctx, `UPDATE activity_log SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
 			return out, err
 		}
-		// Telemetry, usage and dispatch runs follow their task (PTM-340).
-		for _, table := range []string{"task_attempts", "model_usage", "dispatch_runs"} {
+		// Telemetry, usage, dispatch runs and dispatch requests follow their task (PTM-340, PTM-396).
+		for _, table := range []string{"task_attempts", "model_usage", "dispatch_runs", "dispatch_requests"} {
 			if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET project_id = ? WHERE task_id = ?`, dest.ID, t.ID); err != nil {
 				return out, err
 			}

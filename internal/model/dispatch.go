@@ -561,3 +561,68 @@ type RunnerCancelResult struct {
 	Cancelled  bool   `json:"cancelled"`
 	CancelMode string `json:"cancel_mode,omitempty"`
 }
+
+// Dispatch request actions (PTM-396): what the user asked dispatch to do from the web UI or CLI.
+// ptm serve records them in dispatch_requests; the MCP server, which runs ptm-link commands,
+// carries them out.
+const (
+	RequestDispatch = "dispatch" // start a task
+	RequestCancel   = "cancel"   // cancel an active run
+	RequestRetry    = "retry"    // start a finished run's task again
+	RequestRedirect = "redirect" // cancel an active run and start it again on another band or model
+)
+
+// ValidRequestAction reports whether a is a dispatch request action.
+func ValidRequestAction(a string) bool {
+	switch a {
+	case RequestDispatch, RequestCancel, RequestRetry, RequestRedirect:
+		return true
+	}
+	return false
+}
+
+// Dispatch request states.
+const (
+	RequestPending = "pending"
+	RequestWorking = "working"
+	RequestDone    = "done"
+	RequestFailed  = "failed"
+)
+
+// DispatchRequestPayload says how to dispatch, retry or redirect. Every field is optional.
+type DispatchRequestPayload struct {
+	ParentBranch string   `json:"parent_branch,omitempty"` // dispatch: where the work merges
+	Script       []string `json:"script,omitempty"`        // dispatch: run this argv as a script (band 0)
+	Band         int      `json:"band,omitempty"`          // 1..9: route in exactly this band
+	Provider     string   `json:"provider,omitempty"`      // with Model: use this candidate
+	Model        string   `json:"model,omitempty"`
+	Effort       string   `json:"effort,omitempty"`
+	Reason       string   `json:"reason,omitempty"` // cancel, redirect: shown on the run
+}
+
+// DispatchRequest is one thing the user asked dispatch to do.
+type DispatchRequest struct {
+	ID          int64                  `json:"id"`
+	ProjectKey  string                 `json:"project_key"`
+	TaskKey     string                 `json:"task_key,omitempty"`
+	RunID       *int64                 `json:"run_id,omitempty"`
+	Action      string                 `json:"action"`
+	Payload     DispatchRequestPayload `json:"payload"`
+	State       string                 `json:"state"`
+	ResultRunID *int64                 `json:"result_run_id,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+	RequestedBy string                 `json:"requested_by,omitempty"`
+	CreatedAt   string                 `json:"created_at"`
+	UpdatedAt   string                 `json:"updated_at"`
+}
+
+// NewDispatchRequest is the input for EnqueueDispatchRequest: dispatch names a task; cancel,
+// retry and redirect name a run (its project and task come from the run).
+type NewDispatchRequest struct {
+	ProjectKey  string                 `json:"project_key,omitempty"`
+	TaskKey     string                 `json:"task_key,omitempty"`
+	RunID       int64                  `json:"run_id,omitempty"`
+	Action      string                 `json:"action"`
+	Payload     DispatchRequestPayload `json:"payload"`
+	RequestedBy string                 `json:"requested_by,omitempty"`
+}

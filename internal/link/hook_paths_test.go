@@ -11,7 +11,10 @@ import (
 // file can name the repository through the symlink while the agent's cwd resolves to the real
 // path; an edit there is still an edit of the same repository (PTM-482).
 func TestEditedFilesAcrossSymlinkedWorktree(t *testing.T) {
-	real := t.TempDir()
+	real, err := filepath.EvalSymlinks(t.TempDir()) // already a symlink on macOS
+	if err != nil {
+		t.Fatal(err)
+	}
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)

@@ -202,6 +202,10 @@ func (o Orchestration) SpentUSD(ctx context.Context, day string) (float64, error
 	return o.S.SpentUSD(ctx, day)
 }
 
+func (o Orchestration) UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error) {
+	return o.S.UsageOn(ctx, day)
+}
+
 func (o Orchestration) EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (float64, bool, error) {
 	return o.S.EstimateRunCostUSD(ctx, provider, model, band)
 }

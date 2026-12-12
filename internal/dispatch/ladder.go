@@ -21,6 +21,57 @@ func (h Headroom) of(pool string) float64 {
 	return unknownHeadroom
 }
 
+// ComputeHeadroom returns each quota pool's headroom from usage, the user's usage today
+// (Store.UsageOn), against the daily limits (rpd, tpd) in its enabled profiles' quota
+// envelopes (PTM-469). A profile whose cooldown_scope is per_model is measured by its own
+// model's usage; any other by its whole pool's. A pool's headroom is the lowest any of its
+// limits leaves, from 0 (spent) to 1 (unused). Pools with no daily limit are left out, so they
+// rank as unknownHeadroom. model_usage keeps whole UTC days, so a limit that resets at Pacific
+// midnight is measured over the UTC day, and per-minute limits (rpm, tpm) are not tracked here.
+func ComputeHeadroom(profiles []model.ModelProfile, usage []model.UsageDelta) Headroom {
+	type used struct{ requests, tokens int64 }
+	byModel, byPool := map[[2]string]used{}, map[string]used{}
+	for _, u := range usage {
+		prov, slug := strings.ToLower(u.Provider), strings.ToLower(u.Model)
+		tok := u.InputTokens + u.OutputTokens + u.CachedTokens + u.CacheWriteTokens
+		m := byModel[[2]string{prov, slug}]
+		m.requests, m.tokens = m.requests+u.Requests, m.tokens+tok
+		byModel[[2]string{prov, slug}] = m
+		pool := model.QuotaPool(prov, slug)
+		pu := byPool[pool]
+		pu.requests, pu.tokens = pu.requests+u.Requests, pu.tokens+tok
+		byPool[pool] = pu
+	}
+	left := func(n int64, limit int) float64 {
+		return min(max(1-float64(n)/float64(limit), 0), 1)
+	}
+	out := Headroom{}
+	for _, p := range profiles {
+		q, ok := model.QuotaOf(p.Capabilities)
+		if !ok || !p.Enabled || (q.RPD <= 0 && q.TPD <= 0) {
+			continue
+		}
+		prov, slug := strings.ToLower(p.Provider), strings.ToLower(p.ModelSlug)
+		pool := model.QuotaPool(prov, slug)
+		u := byPool[pool]
+		if q.CooldownScope == model.CooldownPerModel {
+			u = byModel[[2]string{prov, slug}]
+		}
+		h := 1.0
+		if q.RPD > 0 {
+			h = min(h, left(u.requests, q.RPD))
+		}
+		if q.TPD > 0 {
+			h = min(h, left(u.tokens, q.TPD))
+		}
+		key := model.QuotaPool(p.Provider, p.ModelSlug)
+		if old, seen := out[key]; !seen || h < old {
+			out[key] = h
+		}
+	}
+	return out
+}
+
 // BandCandidates returns the enabled profiles in band, in the order the router should try
 // them (PTM-319). Candidates in a band are equal choices across providers: they are ordered
 // by priority, then by quota headroom (more first), then cost_weight, so Claude and Gemini

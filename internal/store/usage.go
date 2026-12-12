@@ -266,3 +266,30 @@ func orStr(s, def string) string {
 	}
 	return s
 }
+
+// UsageOn totals the user's model usage on day (YYYY-MM-DD, UTC) per provider and model,
+// across all their projects, for quota headroom (PTM-469): a free tier's daily limits belong
+// to the user's key, not to one project. Only the token and request counts are filled in.
+func (s *Store) UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error) {
+	var out []model.UsageDelta
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT u.provider, u.model, SUM(u.input_tokens), SUM(u.output_tokens),
+			SUM(u.cached_tokens), SUM(u.cache_write_tokens), SUM(u.requests)
+			FROM model_usage u JOIN projects p ON p.id = u.project_id WHERE `+ownedBy+` AND u.day = ?
+			GROUP BY u.provider, u.model ORDER BY u.provider, u.model`, tx.userID, day)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var u model.UsageDelta
+			if err := rows.Scan(&u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
+				&u.CachedTokens, &u.CacheWriteTokens, &u.Requests); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			out = append(out, u)
+		}
+		return errors.Join(rows.Err(), rows.Close())
+	})
+	return out, err
+}

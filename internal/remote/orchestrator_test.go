@@ -29,6 +29,11 @@ type linkPlayer struct {
 	inspect map[string]string // thread id -> runner.inspect state (default running)
 }
 
+// waitLimit is how long these tests wait for the orchestrator to act. It is generous because
+// a macOS CI runner with -race, or a loaded Pi, can take well over 5s for one step (PTM-497);
+// a passing run returns as soon as the condition holds.
+const waitLimit = 30 * time.Second
+
 func (p *linkPlayer) seen() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -148,7 +153,7 @@ func TestServerDrivesDispatchRuns(t *testing.T) {
 	}
 	eventually := func(what string, cond func() bool) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(waitLimit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 			if cond() {
 				return
 			}
@@ -393,7 +398,7 @@ func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 	if _, err := st.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{Mode: &auto, ExploreRate: &zero}); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(waitLimit); ; time.Sleep(20 * time.Millisecond) {
 		rs, _ := st.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: "DSP", TaskKey: tk.Key})
 		if len(rs) == 1 && rs[0].State == model.RunRunning && rs[0].Provider == "gemini" {
 			break

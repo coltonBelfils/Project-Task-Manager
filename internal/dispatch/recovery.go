@@ -152,6 +152,11 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		}
 		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: why}, nil)
 	}
+	if isReview(run) {
+		w, err := o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")")
+		o.finishFailed(ctx, run, what+": "+note)
+		return w, err
+	}
 	if run.Role == model.RoleConsult {
 		o.finishFailed(ctx, run, what+": "+note)
 		o.leaveConsult(ctx, run)
@@ -264,6 +269,8 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 			}
 		case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
 			err = o.checkReview(ctx, r)
+		case r.State == model.RunVerifying && r.ErrorCode == ErrCodeReviewing:
+			err = o.checkReviewer(ctx, r)
 		case r.State == model.RunMerging && r.ErrorCode == ErrCodeMergeQueued:
 			var t model.Task
 			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {

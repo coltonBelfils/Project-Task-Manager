@@ -530,7 +530,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 	if r.State != model.RunRunning {
 		t.Fatalf("launched run: %+v", r)
 	}
-	r = e.finished(r, dispatch.Report{Summary: "Reworded the intro."})
+	r = e.reviewDefers(e.finished(r, dispatch.Report{Summary: "Reworded the intro."})) // PTM-428: the reviewer model goes first
 	if r.State != model.RunVerifying || r.ErrorCode != dispatch.ErrCodeAwaitingReview || r.ApprovalTaskKey == "" {
 		t.Fatalf("run after finish: %+v", r)
 	}
@@ -572,7 +572,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."})
+	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."}))
 	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "too terse", false, model.OwnerUser, "user"); err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +605,7 @@ func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
 func TestCancellingARunInReviewWithdrawsTheReview(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."})
+	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."}))
 	if _, err := e.o.Cancel(e.ctx, r.ID, "not now"); err != nil {
 		t.Fatal(err)
 	}

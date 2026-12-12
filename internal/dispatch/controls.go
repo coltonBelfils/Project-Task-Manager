@@ -133,12 +133,16 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	if run.ErrorCode == ErrCodeAwaitingReview {
 		review = run.ApprovalTaskKey
 	}
+	reviewing := run.ErrorCode == ErrCodeReviewing
 	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr("")})
 	if err != nil {
 		return run, err
 	}
 	if review != "" {
 		_ = o.Store.Withdraw(ctx, run.ProjectKey, review, "dispatch run "+itoa(run.ID)+" was cancelled")
+	}
+	if reviewing {
+		o.withdrawReviewers(ctx, run, note)
 	}
 	_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch run "+itoa(run.ID)+" "+note)
 	if run.AgentName != holder {

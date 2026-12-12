@@ -305,6 +305,7 @@ func (o *Orchestrator) exploredToday(ctx context.Context, project string) (int, 
 type startOpts struct {
 	prev         *model.DispatchRun // the run this one follows (retry, move, failover, consult)
 	role, move   string
+	purpose      string // a consult's purpose: "" (diagnosis) or model.PurposeReview
 	failover     bool
 	parentBranch string
 	script       []string
@@ -360,7 +361,7 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		ProjectKey: t.ProjectKey, TaskKey: t.Key, ExecutionMode: plan.ExecutionMode, Machine: c.Machine, Adapter: c.Adapter,
 		Provider: c.Profile.Provider, Model: c.Profile.ModelSlug, Effort: c.Profile.Effort, Band: ptr(plan.Band),
 		Options: c.Profile.Options, AgentName: agent, RiskLevel: risk, Role: so.role, Move: so.move,
-		ExploreFromBand: plan.ExploredFrom,
+		ExploreFromBand: plan.ExploredFrom, Purpose: so.purpose,
 	}
 	if so.prev != nil {
 		id := so.prev.ID
@@ -380,6 +381,9 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	if len(so.script) > 0 {
 		opts, _ := json.Marshal(map[string]any{"command": so.script})
 		in.Options = opts
+	}
+	if gated && so.purpose == model.PurposeReview {
+		return model.DispatchRun{}, errReviewGated // the user's review is the fallback: never ask twice
 	}
 	if so.releaseAgent != "" && so.releaseAgent != agent && so.role != model.RoleConsult {
 		if err := o.Store.Release(ctx, t.ProjectKey, t.Key, so.releaseAgent, "handed to the next dispatch run"); err != nil {
@@ -779,7 +783,7 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 		return o.verifyFailed(ctx, run, v.text(), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
 	}
 	if needsReview(t) {
-		return o.awaitReview(ctx, run, t)
+		return o.startReview(ctx, run, t)
 	}
 	return o.merge(ctx, run, t)
 }
@@ -802,8 +806,9 @@ func reviewTitle(run model.DispatchRun) string {
 
 // awaitReview parks a checked-in, scope-verified run whose task has no verify_cmds behind a
 // for:user review of its diff. The run stays verifying with ErrCodeAwaitingReview; Tick merges
-// it once the user resolves the review and stops it if they cancel the review.
-func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+// it once the user resolves the review and stops it if they cancel the review. notes says what
+// the automated reviewer (PTM-428) found, or why there was none.
+func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task, notes string) (model.DispatchRun, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Dispatch run %d (%s/%s %s, band %d on %s) finished %s (%s), and it passed the file-scope check. "+
 		"The task has no verify_cmds, so nothing tested the change: ptm will not merge it until you review the diff.\n\n",
@@ -824,6 +829,9 @@ func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t
 	}
 	if ac := strings.TrimSpace(t.AcceptanceCriteria); ac != "" {
 		b.WriteString("\n\nAcceptance criteria:\n" + ac)
+	}
+	if n := strings.TrimSpace(notes); n != "" {
+		b.WriteString("\n\nAutomated review: " + clip(n, 2500))
 	}
 	b.WriteString("\n\nResolve this to merge the change into " + run.ParentBranch + " and complete " + t.Key +
 		"; cancel it to stop the run, keep the branch, and decide what happens next.")

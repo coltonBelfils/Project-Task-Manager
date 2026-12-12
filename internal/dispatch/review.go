@@ -1,0 +1,386 @@
+package dispatch
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"ptm/internal/model"
+)
+
+// Automated review (PTM-428). A worker run whose task has no verify_cmds passed only the file
+// scope check: nothing ran the change. Before the user is asked to review it (PTM-420), a
+// read-only reviewer run looks at `git diff parent...branch` against the task's description and
+// acceptance criteria. The reviewer is a consult (role consult, move consult) with purpose
+// review, whose parent run is the worker. It runs at the worker's band + review_band_offset
+// (capped at 9), going up a band at a time when nothing is available, and prefers another model
+// company. It never asks for launch approval: a candidate that would need it is skipped, since
+// the user's own review is the fallback and asking twice would gain nothing.
+//
+// While it runs, the worker stays verifying with ErrCodeReviewing. Its verdict:
+//   - approve: the worker's change merges through the normal path; the resolution names the reviewer;
+//   - request_changes: the changes go back to the worker as a verify failure does (counting
+//     against max_verify_retries), and its next finish is reviewed again;
+//   - defer, no verdict, a failed, cancelled or rate-limited reviewer, or no reviewer available:
+//     the PTM-420 user review, with the reviewer's notes.
+
+// ErrCodeReviewing marks a verifying worker run whose change a reviewer run is reviewing.
+const ErrCodeReviewing = "REVIEWING"
+
+// Review verdicts.
+const (
+	VerdictApprove        = "approve"
+	VerdictRequestChanges = "request_changes"
+	VerdictDefer          = "defer"
+)
+
+// Verdict is a reviewer's answer, the JSON object at the end of its report.
+type Verdict struct {
+	Verdict string   `json:"verdict"`
+	Reasons flexText `json:"reasons"`
+	Changes flexText `json:"changes"`
+}
+
+// flexText accepts a JSON string, or a list of them (one per line), or any other JSON as text:
+// models do not always keep to "a string".
+type flexText string
+
+func (f *flexText) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*f = flexText(strings.TrimSpace(s))
+		return nil
+	}
+	var list []any
+	if json.Unmarshal(b, &list) == nil {
+		var lines []string
+		for _, v := range list {
+			if s, ok := v.(string); ok {
+				lines = append(lines, "- "+strings.TrimSpace(s))
+			} else {
+				raw, _ := json.Marshal(v)
+				lines = append(lines, "- "+string(raw))
+			}
+		}
+		*f = flexText(strings.Join(lines, "\n"))
+		return nil
+	}
+	if string(b) == "null" {
+		*f = ""
+		return nil
+	}
+	*f = flexText(b)
+	return nil
+}
+
+// ParseVerdict finds the last JSON object in a reviewer's report with a known verdict.
+func ParseVerdict(report string) (Verdict, bool) {
+	raw, ok := lastObject(report, func(m map[string]json.RawMessage) bool { _, has := m["verdict"]; return has })
+	if !ok {
+		return Verdict{}, false
+	}
+	var v Verdict
+	if json.Unmarshal(raw, &v) != nil {
+		return Verdict{}, false
+	}
+	v.Verdict = strings.ToLower(strings.TrimSpace(v.Verdict))
+	switch v.Verdict {
+	case VerdictApprove, VerdictRequestChanges, VerdictDefer:
+		return v, true
+	}
+	return Verdict{}, false
+}
+
+// lastObject finds the last JSON object in text that want accepts.
+func lastObject(text string, want func(map[string]json.RawMessage) bool) ([]byte, bool) {
+	for i := strings.LastIndexByte(text, '{'); i >= 0; i = strings.LastIndexByte(text[:i], '{') {
+		for j := strings.LastIndexByte(text, '}'); j > i; j = strings.LastIndexByte(text[:j], '}') {
+			var m map[string]json.RawMessage
+			if json.Unmarshal([]byte(text[i:j+1]), &m) != nil {
+				continue
+			}
+			if want(m) {
+				return []byte(text[i : j+1]), true
+			}
+			break
+		}
+		if i == 0 {
+			break
+		}
+	}
+	return nil, false
+}
+
+// isReview reports whether run is a reviewer run.
+func isReview(run model.DispatchRun) bool {
+	return run.Role == model.RoleConsult && run.Purpose == model.PurposeReview
+}
+
+// reviewStartBand is the band a worker's reviewer starts at: its band + the offset, capped at 9.
+func reviewStartBand(workerBand int, settings model.DispatchSettings) int {
+	off := settings.ReviewBandOffset
+	if off < 0 || off > model.MaxReviewBandOffset {
+		off = model.DefaultReviewBandOffset
+	}
+	b := workerBand + off
+	if b < model.BandMin {
+		b = model.BandMin
+	}
+	if b > model.BandMax {
+		b = model.BandMax
+	}
+	return b
+}
+
+// errReviewGated: the reviewer candidate would need the user's go-ahead to launch.
+var errReviewGated = errors.New("the reviewer would need the user's approval to launch")
+
+// reviewer picks the reviewer of worker's change: from the start band up to 9, the first band
+// with a candidate that needs no launch approval, preferring another model company. It returns
+// why there is none when ok is false.
+func (o *Orchestrator) reviewer(ctx context.Context, worker model.DispatchRun, t model.Task, settings model.DispatchSettings) (plan Plan, c Candidate, why string, ok bool, err error) {
+	profiles, err := o.Store.Profiles(ctx, t.ProjectKey)
+	if err != nil {
+		return Plan{}, Candidate{}, "", false, err
+	}
+	other := CompanyExclusions(profiles, ModelCompany(worker.Model))
+	start := reviewStartBand(worker.Band, settings)
+	var notes []string
+	for b := start; b <= model.BandMax; b++ {
+		gated := false
+		for _, ex := range [][]Exclusion{other, nil} {
+			if ex != nil && len(ex) == 0 {
+				continue
+			}
+			plan, err := o.route(ctx, t, routeOpts{band: b, machine: worker.Machine, exclude: ex})
+			if err != nil {
+				return Plan{}, Candidate{}, "", false, err
+			}
+			if plan.Deferred {
+				continue
+			}
+			for _, cand := range plan.Candidates {
+				if !cand.NeedsApproval {
+					return plan, cand, "", true, nil
+				}
+			}
+			gated = true
+		}
+		if gated {
+			notes = append(notes, fmt.Sprintf("band %d: only models that need launch approval", b))
+		}
+	}
+	why = fmt.Sprintf("no reviewer model was available from band %d to %d on %s", start, model.BandMax, worker.Machine)
+	if len(notes) > 0 {
+		why += " (" + strings.Join(notes, "; ") + ")"
+	}
+	return Plan{}, Candidate{}, why, false, nil
+}
+
+// startReview hands a checked-in, scope-verified worker run with no verify_cmds to a reviewer
+// run, or to the user when no reviewer can run.
+func (o *Orchestrator) startReview(ctx context.Context, worker model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return worker, err
+	}
+	plan, c, why, ok, err := o.reviewer(ctx, worker, t, settings)
+	if err != nil {
+		return o.awaitReview(ctx, worker, t, "ptm could not pick a reviewer model: "+err.Error())
+	}
+	if !ok {
+		return o.awaitReview(ctx, worker, t, why)
+	}
+	// Mark the worker first: a reviewer whose launch fails falls back to the user at once.
+	worker, err = o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeReviewing),
+		StatusNote: ptr("checks passed; no verify_cmds, so a reviewer model reviews the diff")})
+	if err != nil {
+		return worker, err
+	}
+	rv, err := o.start(ctx, t, plan, c, startOpts{prev: &worker, role: model.RoleConsult, move: model.MoveConsult, purpose: model.PurposeReview})
+	if err != nil {
+		if cur, rerr := o.Store.Run(ctx, worker.ID); rerr == nil && cur.ErrorCode == ErrCodeReviewing {
+			return o.awaitReview(ctx, cur, t, "the reviewer run could not start: "+err.Error())
+		}
+		return o.Store.Run(ctx, worker.ID)
+	}
+	cur, err := o.Store.Run(ctx, worker.ID)
+	if err != nil || cur.ErrorCode != ErrCodeReviewing || model.RunStateTerminal(rv.State) {
+		return cur, err
+	}
+	return o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{StatusNote: ptr(fmt.Sprintf(
+		"checks passed; no verify_cmds, so reviewer run %d (%s/%s, band %d) reviews the diff", rv.ID, rv.Provider, rv.Model, rv.Band))})
+}
+
+// reviewedWorker is the worker run a reviewer reviews, if it still waits on that review.
+func (o *Orchestrator) reviewedWorker(ctx context.Context, rv model.DispatchRun) (model.DispatchRun, bool) {
+	if rv.ParentRunID == nil {
+		return model.DispatchRun{}, false
+	}
+	w, err := o.Store.Run(ctx, *rv.ParentRunID)
+	if err != nil || w.State != model.RunVerifying || w.ErrorCode != ErrCodeReviewing {
+		return w, false
+	}
+	return w, true
+}
+
+// reviewerName names a reviewer run for notes and resolutions.
+func reviewerName(rv model.DispatchRun) string {
+	return fmt.Sprintf("reviewer run %d (%s/%s %s, band %d)", rv.ID, orDefault(rv.Provider, "-"), orDefault(rv.Model, "-"), orDefault(rv.Effort, "default"), rv.Band)
+}
+
+// reviewFinished acts on a reviewer's verdict. The worker is moved on before the reviewer is
+// marked done, so Tick never sees a finished reviewer with a worker still waiting on it.
+func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun, rep Report) (model.DispatchRun, error) {
+	v, parsed := ParseVerdict(rep.Summary)
+	summary := strings.TrimSpace(rep.Summary)
+	note := "no verdict"
+	if parsed {
+		raw, _ := json.Marshal(map[string]string{"verdict": v.Verdict, "reasons": string(v.Reasons), "changes": string(v.Changes)})
+		summary, note = string(raw), "verdict: "+v.Verdict
+	}
+	defer func() {
+		_, _ = o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: &summary, StatusNote: &note})
+		o.leaveConsult(ctx, rv)
+	}()
+	w, ok := o.reviewedWorker(ctx, rv)
+	if !ok {
+		return rv, nil // the worker moved on (cancelled, say): the verdict is moot
+	}
+	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
+	if err != nil {
+		return w, err
+	}
+	who := reviewerName(rv)
+	switch {
+	case parsed && v.Verdict == VerdictApprove:
+		s := strings.TrimSpace(w.Summary)
+		if s != "" {
+			s += "\n\n"
+		}
+		s += "Reviewed and approved by " + who
+		if r := strings.TrimSpace(string(v.Reasons)); r != "" {
+			s += ": " + r
+		}
+		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{Summary: &s, ErrorCode: ptr("")}); err != nil {
+			return w, err
+		}
+		return o.merge(ctx, w, t)
+	case parsed && v.Verdict == VerdictRequestChanges:
+		changes := strings.TrimSpace(string(v.Changes))
+		if changes == "" {
+			changes = strings.TrimSpace(string(v.Reasons))
+		}
+		text := "A reviewer model (" + who + ") asked for changes before this merges:\n" + changes
+		if r := strings.TrimSpace(string(v.Reasons)); r != "" && r != changes {
+			text += "\n\nIts reasons: " + r
+		}
+		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{ErrorCode: ptr("")}); err != nil {
+			return w, err
+		}
+		return o.verifyFailed(ctx, w, text, false, "")
+	}
+	notes := who + " deferred to you"
+	if !parsed {
+		notes = who + " gave no verdict"
+	}
+	if parsed {
+		if r := strings.TrimSpace(string(v.Reasons)); r != "" {
+			notes += ": " + r
+		}
+		if c := strings.TrimSpace(string(v.Changes)); c != "" {
+			notes += "\nSuggested changes: " + c
+		}
+	} else if summary != "" {
+		notes += ". Its report:\n" + clip(summary, 1500)
+	}
+	return o.awaitReview(ctx, w, t, notes)
+}
+
+// reviewEnded falls back to the user's review when a reviewer stopped without a verdict.
+func (o *Orchestrator) reviewEnded(ctx context.Context, rv model.DispatchRun, why string) (model.DispatchRun, error) {
+	o.leaveConsult(ctx, rv)
+	w, ok := o.reviewedWorker(ctx, rv)
+	if !ok {
+		return rv, nil
+	}
+	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
+	if err != nil {
+		return w, err
+	}
+	return o.awaitReview(ctx, w, t, reviewerName(rv)+" "+why)
+}
+
+// checkReviewer is Tick's safety net for a worker waiting on a reviewer: if no reviewer run of
+// it is active any more (it ended in a way nothing reported), the user reviews the change.
+func (o *Orchestrator) checkReviewer(ctx context.Context, w model.DispatchRun) error {
+	runs, err := o.Store.Runs(ctx, w.ProjectKey, w.TaskKey, false)
+	if err != nil {
+		return err
+	}
+	for _, r := range runs {
+		if isReview(r) && r.ParentRunID != nil && *r.ParentRunID == w.ID && !model.RunStateTerminal(r.State) {
+			return nil
+		}
+	}
+	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
+	if err != nil {
+		return err
+	}
+	_, err = o.awaitReview(ctx, w, t, "the reviewer run ended without a verdict")
+	return err
+}
+
+// withdrawReviewers stops the active reviewer runs of a worker the user cancelled.
+func (o *Orchestrator) withdrawReviewers(ctx context.Context, w model.DispatchRun, note string) {
+	runs, err := o.Store.Runs(ctx, w.ProjectKey, w.TaskKey, true)
+	if err != nil {
+		return
+	}
+	for _, r := range runs {
+		if !isReview(r) || r.ParentRunID == nil || *r.ParentRunID != w.ID {
+			continue
+		}
+		if r.ThreadID != "" {
+			_, _ = o.cmd(ctx, r, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(r), Reason: model.StopUser}, nil)
+		}
+		if r.State == model.RunAwaitingApproval && r.ApprovalTaskKey != "" {
+			_ = o.Store.Withdraw(ctx, r.ProjectKey, r.ApprovalTaskKey, "dispatch run "+itoa(w.ID)+" was cancelled")
+		}
+		_, _ = o.Store.UpdateRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
+			StatusNote: ptr("withdrawn: the reviewed run was " + note)})
+		o.leaveConsult(ctx, r)
+	}
+}
+
+// reviewBrief is a reviewer's instructions, after the task's packet.
+func reviewBrief(rv, w model.DispatchRun) string {
+	report := clip(strings.TrimSpace(w.Summary), 3000)
+	if report == "" {
+		report = "(none)"
+	}
+	return fmt.Sprintf("## You are a read-only reviewer\n"+
+		"Dispatch run %d (%s/%s %s, band %d) finished this task on branch %s. The task has no verify_cmds, so nothing tested the change: "+
+		"you review it before it merges into %s.\n\n"+
+		"Read the change with `git diff %s...%s` and the files it touches, and judge it against the task's description and acceptance criteria above. "+
+		"Do not edit files, commit, or run anything that changes state.\n\n"+
+		"The worker's report:\n%s\n\n"+
+		"Approve only if the change meets the acceptance criteria and you found no bug or regression. Request changes when there are concrete fixes the worker can make. "+
+		"Defer when the user must judge: taste, a product decision, or a risk you cannot assess from the diff.\n\n"+
+		"%s End your report with one JSON object, and nothing after it:\n"+
+		"{\"verdict\": \"approve\" | \"request_changes\" | \"defer\", \"reasons\": \"why, briefly\", "+
+		"\"changes\": \"numbered changes the worker must make (request_changes only)\"}\n",
+		w.ID, orDefault(w.Provider, "-"), orDefault(w.Model, "-"), orDefault(w.Effort, "default"), w.Band, w.TaskBranch, w.ParentBranch,
+		w.ParentBranch, w.TaskBranch, report, consultStop(rv.Adapter))
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "\n…[truncated]"
+	}
+	return s
+}

@@ -256,6 +256,9 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 
 // consultFinished takes a consult's advice and retries the failed run's band with its plan.
 func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep Report) (model.DispatchRun, error) {
+	if isReview(consult) {
+		return o.reviewFinished(ctx, consult, rep)
+	}
 	advice, ok := ParseAdvice(rep.Summary)
 	if !ok {
 		advice = Advice{Diagnosis: "the consult gave no structured advice", Plan: strings.TrimSpace(rep.Summary)}
@@ -288,12 +291,20 @@ func (o *Orchestrator) leaveConsult(ctx context.Context, consult model.DispatchR
 
 // consultFailed continues escalation without the consult's advice.
 func (o *Orchestrator) consultFailed(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
+	if isReview(consult) {
+		run, err := o.reviewEnded(ctx, consult, "failed ("+f.Trigger+"): "+f.Reason)
+		o.finishFailed(ctx, consult, "review failed: "+f.Reason)
+		return run, err
+	}
 	o.finishFailed(ctx, consult, "consult failed: "+f.Reason)
 	return o.withoutAdvice(ctx, consult, f)
 }
 
 // withoutAdvice makes the failed run's escalation move after its consult ended without advice.
 func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
+	if isReview(consult) {
+		return o.reviewEnded(ctx, consult, "stopped without a verdict: "+f.Reason)
+	}
 	o.leaveConsult(ctx, consult)
 	if consult.ParentRunID == nil {
 		return consult, nil
@@ -394,7 +405,7 @@ func (o *Orchestrator) lateral(ctx context.Context, failed model.DispatchRun, t 
 // latestAdvice is the newest consult advice among a task's runs (newest first).
 func latestAdvice(runs []model.DispatchRun) (Advice, bool) {
 	for _, r := range runs {
-		if r.Role == model.RoleConsult && r.State == model.RunSucceeded {
+		if r.Role == model.RoleConsult && r.State == model.RunSucceeded && !isReview(r) {
 			var a Advice
 			if json.Unmarshal([]byte(r.Summary), &a) == nil {
 				return a, true
@@ -414,7 +425,9 @@ func (o *Orchestrator) history(ctx context.Context, t model.Task) string {
 	for i := len(runs) - 1; i >= 0; i-- {
 		r := runs[i]
 		what := orDefault(r.Move, "first attempt")
-		if r.Role == model.RoleConsult {
+		if isReview(r) {
+			what = "review"
+		} else if r.Role == model.RoleConsult {
 			what = "consult"
 		}
 		fmt.Fprintf(&b, "- run %d, %s: %s/%s %s, band %d → %s", r.ID, what, orDefault(r.Provider, "script"), orDefault(r.Model, "-"), r.Effort, r.Band, r.State)
@@ -449,6 +462,9 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 	var b strings.Builder
 	switch run.Move {
 	case model.MoveConsult:
+		if isReview(run) {
+			return reviewBrief(run, prev), nil
+		}
 		fmt.Fprintf(&b, "## You are a read-only consult\nAn attempt at %s by %s/%s (%s effort, band %d) failed. Diagnose why and plan the fix. "+
 			"Read the code in this worktree, but do not edit files, commit or run anything that changes state.\n\n%s\n\n"+
 			"%s End your report with one JSON object, and nothing after it:\n"+

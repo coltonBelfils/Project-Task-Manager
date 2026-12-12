@@ -65,7 +65,7 @@ function runRow(r, act, cb) {
     el('td', {}, [riskBadge(r.risk_level), r.approval_task_key ? button(r.approval_task_key, () => cb.selectTask(r.approval_task_key), 'chip') : null]),
     el('td', { text: r.execution_mode === 'script' ? '0' : String(r.band) }),
     el('td', { class: 'mono', text: [modelName(r), r.effort].filter(Boolean).join(' @ ') }),
-    el('td', { text: [r.machine, r.role === 'consult' ? 'consult' : '', r.move].filter(Boolean).join(' · ') || '–' }),
+    el('td', { text: [r.machine, r.role === 'consult' ? (r.purpose === 'review' ? 'reviewer' : 'consult') : '', r.purpose === 'review' ? '' : r.move].filter(Boolean).join(' · ') || '–' }),
     el('td', { class: 'mono', text: r.task_branch || '–' }),
     el('td', { text: r.verify_attempts ? String(r.verify_attempts) : '–' }),
     el('td', {}, [url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Thread' }) : '–']),
@@ -193,7 +193,7 @@ function settingsCard(project, ds, act) {
       dispatch_paused: f.dispatch_paused.checked,
       allow_training_free_tiers: f.allow_training_free_tiers.checked,
     };
-    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
+    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'review_band_offset', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
       if (f[k].value !== '') patch[k] = Number(f[k].value);
     }
     if (patch.mode === 'auto' && ds.mode !== 'auto' && !window.confirm('Auto mode starts ready tasks without asking (R0/R1 work, up to the parallel caps). Turn it on?')) return;
@@ -206,7 +206,8 @@ function settingsCard(project, ds, act) {
     el('div', { class: 'team-head' }, [num('soft_parallel_runs', 'Soft parallel cap (R2)', 1, 50), num('max_parallel_runs', 'Hard parallel cap (R3)', 1, 50),
       num('approve_from_expense', 'Approve from tier', 0, 6)]),
     el('div', { class: 'team-head' }, [num('max_verify_retries', 'Verify retries', 0, 10), num('max_escalations', 'Escalations', 0, 5),
-      num('max_failovers', 'Failovers', 0, 20), num('consult_band', 'Consult band', 1, 9)]),
+      num('max_failovers', 'Failovers', 0, 20), num('consult_band', 'Consult band', 1, 9),
+      num('review_band_offset', 'Reviewer bands above the worker', 0, 8)]),
     el('div', { class: 'team-head' }, [num('start_band_target', 'Starting-band target pass rate', 0.05, 1, '0.05'),
       num('explore_rate', 'Explore one band lower (share of first runs)', 0, 0.5, '0.05'),
       num('explore_daily_cap', 'Exploring runs per day', 0, 100),
@@ -294,6 +295,8 @@ export async function renderDispatchView(container, state, cb) {
   const needsYou = live.filter((r) => r.state === 'awaiting_approval');
   // PTM-420: a run on a task without verify_cmds waits for the user's review before it merges.
   const inReview = live.filter((r) => r.error_code === 'AWAITING_REVIEW');
+  // PTM-428: before that, a reviewer model two bands above the worker looks at the diff.
+  const reviewers = live.filter((r) => r.role === 'consult' && r.purpose === 'review');
 
   container.replaceChildren(
     ds.dispatch_paused ? el('div', { class: 'card' }, [el('strong', { text: 'Dispatch is paused for this project: nothing new launches.' })]) : null,
@@ -306,6 +309,11 @@ export async function renderDispatchView(container, state, cb) {
       el('strong', { text: `${inReview.length} run(s) wait for your review before they merge. ` }),
       'Their tasks have no verify_cmds, so nothing tested the change. Read the diff, then resolve the review decision to merge, or cancel it to stop the run: ',
       ...inReview.map((r) => button(r.approval_task_key || r.task_key, () => cb.selectTask(r.approval_task_key || r.task_key), 'chip')),
+    ]) : null,
+    reviewers.length ? el('div', { class: 'card' }, [
+      el('strong', { text: `${reviewers.length} reviewer run(s) are reading a change before it merges. ` }),
+      'An approval merges it, requested changes go back to the worker, and a deferral comes to you as a review decision: ',
+      ...reviewers.map((r) => button(`${r.task_key} · ${modelName(r)}`, () => cb.selectTask(r.task_key), 'chip')),
     ]) : null,
     dispatchForm(project, models.profiles, act, cb),
     requestsList(reqs, cb),

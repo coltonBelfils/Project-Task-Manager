@@ -366,7 +366,7 @@ func (a *App) newDispatchControlCmd(action string) *cobra.Command {
 func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	var mode, adapter string
 	var paused, allowTraining bool
-	var maxParallel, softParallel, approveFrom, consultBand, maxVerify, maxEsc, maxFail int
+	var maxParallel, softParallel, approveFrom, consultBand, reviewOffset, maxVerify, maxEsc, maxFail int
 	var budget, startTarget, exploreRate float64
 	var exploreCap int
 	cmd := &cobra.Command{
@@ -404,6 +404,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			setInt("soft-parallel", softParallel, &patch.SoftParallelRuns)
 			setInt("approve-from-expense", approveFrom, &patch.ApproveFromExpense)
 			setInt("consult-band", consultBand, &patch.ConsultBand)
+			setInt("review-band-offset", reviewOffset, &patch.ReviewBandOffset)
 			setInt("max-verify-retries", maxVerify, &patch.MaxVerifyRetries)
 			setInt("max-escalations", maxEsc, &patch.MaxEscalations)
 			setInt("max-failovers", maxFail, &patch.MaxFailovers)
@@ -441,8 +442,8 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			fmt.Fprintf(a.Out, "%s dispatch: mode %s, adapter %s, paused %v\n", ds.ProjectKey, ds.Mode, ds.PreferredAdapter, ds.DispatchPaused)
 			fmt.Fprintf(a.Out, "  parallel runs: soft %d, max %d; verify retries %d; escalations %d; failovers %d\n",
 				ds.SoftParallelRuns, ds.MaxParallelRuns, ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers)
-			fmt.Fprintf(a.Out, "  approval from expense tier E%d; consult band %d; daily budget $%.2f; models that train on data allowed: %v\n",
-				ds.ApproveFromExpense, ds.ConsultBand, ds.DailyBudgetUSD, ds.AllowTrainingFreeTiers)
+			fmt.Fprintf(a.Out, "  approval from expense tier E%d; consult band %d; reviewer %d bands above the worker; daily budget $%.2f; models that train on data allowed: %v\n",
+				ds.ApproveFromExpense, ds.ConsultBand, ds.ReviewBandOffset, ds.DailyBudgetUSD, ds.AllowTrainingFreeTiers)
 			learned := "none (defaults)"
 			if len(ds.StartBands) > 0 {
 				var parts []string
@@ -467,6 +468,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	f.IntVar(&softParallel, "soft-parallel", 0, "Soft cap on parallel runs (R2 above it)")
 	f.IntVar(&approveFrom, "approve-from-expense", 0, "Runs at this expense tier or above need approval (6 = never)")
 	f.IntVar(&consultBand, "consult-band", 0, "Band of the failure-diagnosis consult")
+	f.IntVar(&reviewOffset, "review-band-offset", 0, "Bands above the worker that the reviewer of a change with no verify_cmds runs at (0-8, capped at band 9)")
 	f.IntVar(&maxVerify, "max-verify-retries", 0, "Verify retries before escalating")
 	f.IntVar(&maxEsc, "max-escalations", 0, "Escalation moves per task")
 	f.IntVar(&maxFail, "max-failovers", 0, "Rate-limit failovers per task")

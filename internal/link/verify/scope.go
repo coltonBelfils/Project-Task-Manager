@@ -49,16 +49,14 @@ func matchRef(pattern, p string) bool {
 	if pattern == "" {
 		return false
 	}
-	if i := strings.Index(pattern, "**"); i >= 0 {
-		return strings.HasPrefix(p, pattern[:i])
-	}
 	if strings.ContainsAny(pattern, "*?[") {
-		if ok, _ := path.Match(pattern, p); ok {
+		pat := strings.Split(strings.TrimSuffix(pattern, "/"), "/")
+		if matchSegments(pat, strings.Split(p, "/")) {
 			return true
 		}
 		// A glob naming a directory covers what is under it.
 		for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
-			if ok, _ := path.Match(strings.TrimSuffix(pattern, "/"), dir); ok {
+			if matchSegments(pat, strings.Split(dir, "/")) {
 				return true
 			}
 		}
@@ -68,6 +66,36 @@ func matchRef(pattern, p string) bool {
 		return strings.HasPrefix(p, pattern)
 	}
 	return p == pattern || strings.HasPrefix(p, pattern+"/")
+}
+
+// matchSegments matches path segments against pattern segments: a "**" segment matches
+// zero or more whole segments, and every other segment is matched with path.Match, so "*"
+// never crosses a "/". A "**" inside a longer segment ("a**b") acts like "*".
+func matchSegments(pat, segs []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(segs); i++ {
+				if matchSegments(pat[1:], segs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(segs) == 0 {
+			return false
+		}
+		if ok, err := path.Match(pat[0], segs[0]); err != nil || !ok {
+			return false
+		}
+		pat, segs = pat[1:], segs[1:]
+	}
+	return len(segs) == 0
 }
 
 // OutOfScope returns the paths no file_refs entry covers, in their original order.

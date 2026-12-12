@@ -997,6 +997,9 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
 			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
 			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.Purpose, in.State, in.RiskLevel, in.ExploreFromBand, now, now)
+		if err != nil && in.Role == model.RoleWorker && isActiveWorkerConflict(err) {
+			return activeWorkerConflictTx(ctx, tx, t)
+		}
 		if err != nil {
 			return err
 		}
@@ -1010,6 +1013,26 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		return err
 	})
 	return out, err
+}
+
+// isActiveWorkerConflict reports whether err is the unique index that allows a task one active
+// worker run (migration 034, PTM-447) rejecting an insert.
+func isActiveWorkerConflict(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE") && strings.Contains(msg, "dispatch_runs.task_id")
+}
+
+// activeWorkerConflictTx is the CONFLICT for a second active worker run of t, naming the
+// active one, worded like Orchestrator.Dispatch's own check.
+func activeWorkerConflictTx(ctx context.Context, tx *Tx, t model.Task) error {
+	var id int64
+	var state string
+	err := tx.QueryRowContext(ctx, `SELECT id, state FROM dispatch_runs WHERE task_id = ? AND role = 'worker'
+		AND state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY id DESC LIMIT 1`, t.ID).Scan(&id, &state)
+	if err != nil {
+		return model.NewAppError(model.ErrCodeConflict, t.Key+" already has an active dispatch run", "")
+	}
+	return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s already has dispatch run %d (%s)", t.Key, id, state), "")
 }
 
 // profileTermsTx returns the expense tier and trains_on_data flag of the profile a run uses,

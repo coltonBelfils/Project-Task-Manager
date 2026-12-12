@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,18 +189,24 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 			mounts = append(mounts, sandboxMount{"--bind", filepath.Clean(p)})
 		}
 	}
-	// The git directories must stay read-only even when they lie inside the worktree (a
-	// plain checkout's .git): hooks or config written there would run outside the sandbox.
-	for _, g := range gitDirs(realDir) {
-		if within(realDir, g) {
-			mounts = append(mounts, sandboxMount{"--ro-bind", g})
-		}
+	protect, err := gitProtected(realDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range protect {
+		mounts = append(mounts, sandboxMount{"--ro-bind", p})
 	}
 	for _, m := range mounts {
 		args = append(args, m.flag, m.path, m.path)
 	}
 	if dir != realDir {
-		args = append(args, "--bind", realDir, filepath.Clean(dir))
+		// The worktree is mounted a second time at the symlinked path the caller used: the
+		// git paths must be read-only there too, or they could be rewritten through it.
+		args = append(args, "--bind", realDir, dir)
+		for _, p := range protect {
+			rel, _ := filepath.Rel(realDir, p)
+			args = append(args, "--ro-bind", p, filepath.Join(dir, rel))
+		}
 	}
 	args = append(args, "--chdir", realDir, "--")
 	args = append(append([]string{s.Bwrap}, args...), inner...)
@@ -233,6 +240,31 @@ func (s *Sandbox) private(p string) bool {
 		}
 	}
 	return false
+}
+
+// gitProtected returns the paths inside the worktree at realDir that must stay read-only:
+// its .git, whether a plain checkout's directory or a linked worktree's "gitdir:" file, and
+// any git directory it points to inside the worktree. A sandboxed command that rewrote the
+// .git file could point it at a git directory it made, whose config (core.fsmonitor,
+// core.hooksPath, ...) the next git call on the host would run outside the sandbox. A
+// read-only bind of the .git file also keeps it from being removed or renamed over (EBUSY).
+// A .git that is a symbolic link is refused: the link itself cannot be bound read-only.
+func gitProtected(realDir string) ([]string, error) {
+	dotgit := filepath.Join(realDir, ".git")
+	fi, err := os.Lstat(dotgit)
+	if err != nil {
+		return nil, nil // not a checkout's root: nothing to protect
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s is a symbolic link: it cannot be kept read-only in the sandbox", dotgit)
+	}
+	out := []string{dotgit}
+	for _, g := range gitDirs(realDir) {
+		if g != dotgit && within(realDir, g) {
+			out = append(out, g)
+		}
+	}
+	return out, nil
 }
 
 func depth(p string) int { return strings.Count(filepath.Clean(p), string(filepath.Separator)) }

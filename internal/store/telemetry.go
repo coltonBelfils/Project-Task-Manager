@@ -312,6 +312,9 @@ func ensureOpenAttemptTx(ctx context.Context, tx *Tx, t model.Task, agent *model
 	return id, nil
 }
 
+// closeOpenAttemptsTx ends the task's open attempts with outcome. Releasing an attempt already
+// marked escalated (a worker's or the orchestrator's escalation, PTM-440) closes it as escalated,
+// so the hand-off to the next run does not hide the failure from band calibration.
 func closeOpenAttemptsTx(ctx context.Context, tx *Tx, taskID int64, outcome, now string) (int, error) {
 	type openRow struct {
 		id         int64
@@ -346,13 +349,13 @@ func closeOpenAttemptsTx(ctx context.Context, tx *Tx, taskID int64, outcome, now
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE task_attempts
-			SET outcome = ?,
+			SET outcome = CASE WHEN ? = 'released' AND escalated = 1 THEN 'escalated' ELSE ? END,
 			    ended_at = ?,
 			    duration_ms = ?,
 			    escalated = CASE WHEN ? = 'escalated' THEN 1 ELSE escalated END,
 			    updated_at = ?
 			WHERE id = ?
-		`, outcome, now, dur, outcome, now, r.id); err != nil {
+		`, outcome, outcome, now, dur, outcome, now, r.id); err != nil {
 			return 0, err
 		}
 	}

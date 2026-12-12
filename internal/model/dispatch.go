@@ -536,6 +536,10 @@ type LinkCapabilitiesReply struct {
 	Projects []LinkProject       `json:"projects,omitempty"`
 }
 
+// ErrCodeLinkUpdating answers script.run and runner.launch while ptm-link waits for its
+// running work before restarting into an update. It is retryable: send the command again.
+const ErrCodeLinkUpdating = "LINK_UPDATING"
+
 // IsDispatchCommand reports whether kind is a dispatch command (script.run, runner.*), which a
 // machine that opted out of dispatch refuses.
 func IsDispatchCommand(kind string) bool {

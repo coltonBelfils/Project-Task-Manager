@@ -57,6 +57,8 @@ type Daemon struct {
 	// NoProviderProbe stops the OpenAI-compatible runner from checking provider keys with
 	// GET /models; it then offers every provider whose key is present (tests, offline use).
 	NoProviderProbe bool
+	// DrainCap and DrainSettle tune how an update waits for running work (see Drain).
+	DrainCap, DrainSettle time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -64,7 +66,10 @@ type Daemon struct {
 	edits    []localEdit
 	online   bool
 
-	cmdMu       sync.Mutex
+	cmdMu sync.Mutex
+	// inflight and draining are guarded by cmdMu (see drain.go).
+	inflight    map[string]inflightCommand
+	draining    bool
 	cmdSem      chan struct{}
 	dispatchSem chan struct{}
 	cmdCache    map[string]cachedCommandResult

@@ -30,6 +30,9 @@ type Updater struct {
 	Exe string // the running program, symlinks resolved
 	// Refresh runs once the new program is in place, such as to let it set up its hooks.
 	Refresh func(ctx context.Context, exe string) error
+	// Drain, when set, runs after the program was replaced and before Done: it returns once
+	// restarting would lose no work.
+	Drain func(ctx context.Context)
 	// Done is called after the program was replaced: ptm-link should restart.
 	Done func()
 	Logf func(string, ...any)
@@ -79,12 +82,19 @@ func (u *Updater) Offer(ctx context.Context, c Client, b model.LinkBuild) {
 				break // only network trouble is worth another try
 			}
 		}
-		u.mu.Lock()
-		u.busy = false
-		u.mu.Unlock()
 		if err != nil {
+			u.mu.Lock()
+			u.busy = false
+			u.mu.Unlock()
 			u.Logf("update to %s failed: %v", short(b.SHA256), err)
 			return
+		}
+		// busy stays set: the restart is on its way, and a later build is offered again then.
+		if u.Drain != nil {
+			u.Drain(ctx)
+			if ctx.Err() != nil {
+				return // ptm-link is stopping anyway; it must not restart itself
+			}
 		}
 		u.Logf("updated %s from %s to %s; restarting", u.Exe, short(own), short(b.SHA256))
 		if u.Done != nil {

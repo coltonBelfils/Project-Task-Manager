@@ -149,8 +149,10 @@ func TestDispatchCommandsOverLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	var h model.RunnerHandle
+	workerTok := "ptm_w_" + strings.Repeat("ab", 32)
 	res := w.cmd(model.LinkCmdRunnerLaunch, tk.Key, run.ID, model.RunnerLaunchPayload{Agent: "cedar", Title: tk.Title,
-		ParentBranch: "main", TaskBranch: "tm-1", Provider: "claude", Model: "claude-haiku-5-5", Prompt: "do it"}, &h)
+		ParentBranch: "main", TaskBranch: "tm-1", Provider: "claude", Model: "claude-haiku-5-5", Prompt: "do it",
+		WorkerMCP: &model.WorkerMCP{Path: "/mcp?worker=" + tk.Key + "&agent=cedar", Token: workerTok}}, &h)
 	if !res.OK || h.SessionKey != "t3:th-dispatch" {
 		t.Fatalf("launch: %+v %+v", res, h)
 	}
@@ -159,6 +161,15 @@ func TestDispatchCommandsOverLink(t *testing.T) {
 	fake.mu.Unlock()
 	if spec.RepoPath != canonicalRoot(w.repo) || spec.TaskKey != tk.Key || spec.RunID != run.ID || spec.ProjectKey != "TM" {
 		t.Fatalf("launch spec: %+v", spec)
+	}
+	// The worker MCP path is resolved against the server ptm-link is connected to (PTM-494),
+	// and the finished command keeps no copy of the token.
+	if wm := spec.WorkerMCP; wm == nil || wm.Token != workerTok || wm.URL != w.d.Client.BaseURL()+"/mcp?worker="+tk.Key+"&agent=cedar" {
+		t.Fatalf("launch worker mcp: %+v", spec.WorkerMCP)
+	}
+	if stored, err := w.st.GetLinkCommand(ctx, res.CommandID); err != nil || strings.Contains(string(stored.Payload), workerTok) ||
+		!strings.Contains(string(stored.Payload), `"token":"[redacted]"`) {
+		t.Fatalf("stored runner.launch payload: %s (%v)", stored.Payload, err)
 	}
 	team, _ := w.st.TeamStatus(ctx, "TM")
 	agents := team.Agents

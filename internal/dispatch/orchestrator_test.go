@@ -685,3 +685,59 @@ func TestDispatchExploresBelowTheStartingBandUpToTheDailyCap(t *testing.T) {
 		t.Fatalf("next day's run: band %d, explore_from_band %d", r.Band, r.ExploreFromBand)
 	}
 }
+
+// An adapter that reports worker_mcp gets a run-bound worker token at launch (PTM-494); one
+// that does not gets none, and a failed mint fails the launch without starting a worker.
+func TestLaunchMintsWorkerTokenForWorkerMCPAdapters(t *testing.T) {
+	e := newEnv(t)
+	var minted []model.DispatchRun
+	mintErr := error(nil)
+	e.o.WorkerToken = func(_ context.Context, run model.DispatchRun) (model.WorkerMCP, error) {
+		minted = append(minted, run)
+		if mintErr != nil {
+			return model.WorkerMCP{}, mintErr
+		}
+		return model.WorkerMCP{Path: "/mcp?worker=" + run.TaskKey + "&agent=" + run.AgentName, Token: fmt.Sprintf("ptm_w_run%d", run.ID)}, nil
+	}
+
+	task := func(title, file string) model.Task {
+		tk, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, Difficulty: model.DifficultyMedium,
+			AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{file}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	e.dispatch(task("No worker mode", "a.go").Key)
+	if len(minted) != 0 || e.link.launched[0].WorkerMCP != nil {
+		t.Fatalf("minted for an adapter without worker_mcp: %v %+v", minted, e.link.launched[0].WorkerMCP)
+	}
+
+	if _, err := e.st.UpsertMachineCapabilities(e.ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop","worker_mcp":true,
+			"providers":[{"provider":"claude"}]}]`),
+		Repos: json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	r := e.dispatch(task("Worker mode", "b.go").Key)
+	if r.State != model.RunRunning || len(minted) != 1 || minted[0].ID != r.ID || minted[0].AgentName != r.AgentName {
+		t.Fatalf("run %+v, minted %+v", r, minted)
+	}
+	if w := e.link.launched[1].WorkerMCP; w == nil || w.Token != fmt.Sprintf("ptm_w_run%d", r.ID) ||
+		w.Path != "/mcp?worker="+r.TaskKey+"&agent="+r.AgentName {
+		t.Fatalf("launch worker_mcp: %+v", w)
+	}
+
+	mintErr = fmt.Errorf("no such task")
+	tk := task("Mint fails", "c.go")
+	if _, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key}); err != nil {
+		t.Logf("dispatch: %v", err)
+	}
+	if len(e.link.launched) != 2 {
+		t.Fatalf("a worker launched without its token: %d launches", len(e.link.launched))
+	}
+	runs := e.runs(tk.Key)
+	if len(runs) == 0 || runs[0].State != model.RunFailed || !strings.Contains(runs[0].StatusNote, "could not mint the worker token") {
+		t.Fatalf("failed mint run: %+v", runs)
+	}
+}

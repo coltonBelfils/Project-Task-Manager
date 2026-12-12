@@ -3,6 +3,8 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,7 +136,27 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 		LockTask:       func(project, task string) func() { return a.lockTask(user, project, task) },
 		ReconnectGrace: a.cfg.ReconnectGrace,
 		OrphanAfter:    a.cfg.OrphanAfter,
+		WorkerToken: func(ctx context.Context, run model.DispatchRun) (model.WorkerMCP, error) {
+			return a.mintRunWorkerToken(ctx, user, run)
+		},
 	}, nil
+}
+
+// mintRunWorkerToken issues a worker token for run, acting as the run's agent and bound to the
+// run, so it stops working when the run ends (PTM-494). It lives no longer than the longest a
+// worker token may.
+func (a *App) mintRunWorkerToken(ctx context.Context, user int64, run model.DispatchRun) (model.WorkerMCP, error) {
+	u, err := a.accounts.UserByID(ctx, user)
+	if err != nil {
+		return model.WorkerMCP{}, err
+	}
+	tok, err := a.accounts.CreateWorkerToken(ctx, u, store.WorkerTokenInput{TaskKey: run.TaskKey, Agent: run.AgentName,
+		RunID: run.ID, Name: fmt.Sprintf("dispatch run %d", run.ID), TTL: store.MaxWorkerTokenTTL})
+	if err != nil {
+		return model.WorkerMCP{}, err
+	}
+	return model.WorkerMCP{Token: tok.Token,
+		Path: "/mcp?worker=" + url.QueryEscape(tok.WorkerTask) + "&agent=" + url.QueryEscape(tok.WorkerAgent)}, nil
 }
 
 // Dispatch routes and starts one task for user: the entry point for the dispatch API (PTM-298).

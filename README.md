@@ -115,7 +115,7 @@ Worker mode on its own only narrows what a model sees: your own token still open
 - lasts 24h by default and 7d at most, and stops working (401) when it expires, is revoked, or its task is done, cancelled or deleted; one bound to a dispatch run also stops when that run ends;
 - is listed with your tokens (`worker_task`, `worker_agent`) and revoked like any other.
 
-T3 Code workers are not covered: they use the machine's normal ptm MCP entry and have a shell that can read your own token from disk, and T3 has no per-thread MCP config yet. They stay under the server-side dispatch guards. openai_compat workers never talk to the server, so they need no token.
+T3 Code workers are not covered: they use the machine's normal ptm MCP entry and have a shell that can read your own token from disk, and T3 has no per-thread MCP config yet. They stay under the server-side dispatch guards. openai_compat workers never talk to the server, so they need no token. A dispatch adapter that does connect to worker mode says so (`worker_mcp` in its ptm-link capabilities); its launch then gets a worker token minted for the run, acting as the run's agent and bound to the run, which ptm-link hands it with the `/mcp?worker=` URL and the server blanks from the stored launch command once it finishes (PTM-494). No adapter does yet.
 
 ### ptm-link: team messages on your machine
 

@@ -22,9 +22,13 @@ type Client struct {
 	Token  string
 }
 
+// BaseURL is the server's base URL, without a trailing / or /mcp.
+func (c Client) BaseURL() string {
+	return strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(c.Server), "/"), "/mcp")
+}
+
 func (c Client) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
-	base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(c.Server), "/"), "/mcp")
-	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL()+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

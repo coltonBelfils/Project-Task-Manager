@@ -61,15 +61,18 @@ var ErrUnknownHandle = errors.New("runner: unknown run handle")
 // Capabilities describes what an adapter on this machine can do. ptm-link reports it to
 // the Pi so the router can place work without hard-coding machine setups.
 type Capabilities struct {
-	Adapter          string             `json:"adapter"`
-	Available        bool               `json:"available"`
-	Version          string             `json:"version,omitempty"`
-	SupportsLaunch   bool               `json:"supports_launch"`
-	SupportsCancel   bool               `json:"supports_cancel"`
-	CancelMode       string             `json:"cancel_mode"`
-	SupportsWorktree bool               `json:"supports_worktree"`
-	LiveUI           bool               `json:"live_ui"`
-	Providers        []ProviderOffering `json:"providers,omitempty"`
+	Adapter          string `json:"adapter"`
+	Available        bool   `json:"available"`
+	Version          string `json:"version,omitempty"`
+	SupportsLaunch   bool   `json:"supports_launch"`
+	SupportsCancel   bool   `json:"supports_cancel"`
+	CancelMode       string `json:"cancel_mode"`
+	SupportsWorktree bool   `json:"supports_worktree"`
+	LiveUI           bool   `json:"live_ui"`
+	// WorkerMCP means the adapter connects its session to ptm's worker MCP profile with the
+	// run-bound token it gets in LaunchSpec.WorkerMCP, so the orchestrator mints one (PTM-494).
+	WorkerMCP bool               `json:"worker_mcp,omitempty"`
+	Providers []ProviderOffering `json:"providers,omitempty"`
 }
 
 // ProviderOffering is one provider (and its models) an adapter can launch.
@@ -105,6 +108,10 @@ type LaunchSpec struct {
 	Command    []string          `json:"command,omitempty"` // argv for ScriptRunner; never run through a shell
 	Env        map[string]string `json:"env,omitempty"`
 	TimeoutSec int               `json:"timeout_sec,omitempty"`
+	// WorkerMCP is the worker MCP URL and run-bound token, for an adapter that reports
+	// Capabilities.WorkerMCP; nil otherwise. It is never serialized, so a spec saved to disk
+	// or logged cannot leak the token.
+	WorkerMCP *model.WorkerMCP `json:"-"`
 }
 
 // Dir returns the directory the work runs in: the worktree when there is one, else the repo.

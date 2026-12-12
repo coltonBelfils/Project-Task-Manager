@@ -1370,14 +1370,39 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 			}
 		}
 		now := nowUTC()
-		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?
-			WHERE id = ? AND owner_id = ?`, status, res, clipRunes(Redact(errText), 4000), durationMS, now, id, tx.userID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?,
+			payload_json = ? WHERE id = ? AND owner_id = ?`, status, res, clipRunes(Redact(errText), 4000), durationMS, now,
+			string(scrubWorkerToken(c.Payload)), id, tx.userID); err != nil {
 			return err
 		}
 		out, err = scanLinkCommand(tx.QueryRowContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands WHERE id = ? AND owner_id = ?`, id, tx.userID))
 		return err
 	})
 	return out, err
+}
+
+// scrubWorkerToken blanks a runner.launch payload's worker token (PTM-494) once its command has
+// finished: nothing needs it again, and the stored command must not keep a live credential.
+func scrubWorkerToken(payload json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(payload, &m) != nil || len(m["worker_mcp"]) == 0 {
+		return payload
+	}
+	var w map[string]any
+	if json.Unmarshal(m["worker_mcp"], &w) != nil || w == nil {
+		return payload
+	}
+	w["token"] = "[redacted]"
+	b, err := json.Marshal(w)
+	if err != nil {
+		return payload
+	}
+	m["worker_mcp"] = b
+	out, err := json.Marshal(m)
+	if err != nil {
+		return payload
+	}
+	return out
 }
 
 // GetLinkCommand returns one of the user's commands.

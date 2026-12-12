@@ -124,6 +124,9 @@ type Orchestrator struct {
 	// SettleDelay is the pause between reads of a thread still running when its turn ended
 	// (TurnEnded); 0 = 2s.
 	SettleDelay time.Duration
+	// WorkerToken mints a worker token bound to run (PTM-494), for an adapter whose machine
+	// reports worker_mcp. nil: no adapter gets one.
+	WorkerToken func(ctx context.Context, run model.DispatchRun) (model.WorkerMCP, error)
 }
 
 // Request asks for one task to be dispatched.
@@ -629,6 +632,13 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	if run.RiskLevel == model.RiskR3 && run.ApprovalTaskKey != "" {
 		payload.ApprovedR3 = true
 	}
+	if !script && o.WorkerToken != nil && o.usesWorkerMCP(ctx, run.Machine, run.Adapter) {
+		w, err := o.WorkerToken(ctx, run)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not mint the worker token: " + err.Error()})
+		}
+		payload.WorkerMCP = &w
+	}
 	var h model.RunnerHandle
 	res, err := o.cmd(ctx, run, model.LinkCmdRunnerLaunch, payload, &h)
 	if err != nil {
@@ -660,6 +670,31 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		patch.WorktreePath = &worktree
 	}
 	return o.Store.UpdateRun(ctx, run.ID, patch)
+}
+
+// usesWorkerMCP reports whether adapter on machine connects its session to the worker MCP
+// profile (runner.Capabilities.WorkerMCP), so its launch needs a run-bound worker token.
+func (o *Orchestrator) usesWorkerMCP(ctx context.Context, machine, adapter string) bool {
+	machines, err := o.Store.Machines(ctx)
+	if err != nil {
+		return false
+	}
+	for _, m := range machines {
+		if m.Machine != machine {
+			continue
+		}
+		var caps []struct {
+			Adapter   string `json:"adapter"`
+			WorkerMCP bool   `json:"worker_mcp"`
+		}
+		_ = json.Unmarshal(m.Adapters, &caps)
+		for _, c := range caps {
+			if c.Adapter == adapter {
+				return c.WorkerMCP
+			}
+		}
+	}
+	return false
 }
 
 // createsOwnWorktree reports whether the adapter makes the task worktree itself at launch

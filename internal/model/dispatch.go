@@ -569,6 +569,17 @@ type ScriptRunPayload struct {
 	ApprovedR3 bool              `json:"approved_r3,omitempty"`
 }
 
+// WorkerMCP is how a dispatched session reaches ptm's worker MCP profile (PTM-335): a worker
+// token bound to the run, which stops working when the run ends. The orchestrator gives the
+// path; ptm-link resolves it against the server it is connected to and sets URL. Never log
+// or persist Token: the server scrubs it from the stored runner.launch command once it
+// finishes.
+type WorkerMCP struct {
+	Path  string `json:"path,omitempty"` // /mcp?worker=<task>&agent=<agent>
+	URL   string `json:"url,omitempty"`
+	Token string `json:"token"`
+}
+
 // RunnerLaunchPayload configures runner.launch on ptm-link.
 type RunnerLaunchPayload struct {
 	Adapter      string `json:"adapter,omitempty"`
@@ -593,6 +604,9 @@ type RunnerLaunchPayload struct {
 	Env        map[string]string `json:"env,omitempty"`
 	TimeoutSec int               `json:"timeout_sec,omitempty"`
 	ApprovedR3 bool              `json:"approved_r3,omitempty"`
+	// WorkerMCP is set only for an adapter that reports worker_mcp: the run-bound worker token
+	// its session connects to ptm with (PTM-494).
+	WorkerMCP *WorkerMCP `json:"worker_mcp,omitempty"`
 }
 
 // RunnerInspectPayload configures runner.inspect on ptm-link.

@@ -163,3 +163,40 @@ func TestWorkerTokenMinting(t *testing.T) {
 		t.Fatalf("worker tokens listed = %d: %+v", workers, list)
 	}
 }
+
+// The orchestrator's run-bound worker token (PTM-494) acts as the run's agent on its task's
+// worker profile and stops working when the run ends.
+func TestRunWorkerTokenEndsWithItsRun(t *testing.T) {
+	a, h, _ := workerTokenApp(t)
+	ctx := context.Background()
+	admin, err := a.accounts.Authenticate(ctx, tokA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.ForUser(a.conn, admin.ID)
+	running, failed := model.RunRunning, model.RunFailed
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "WT", TaskKey: "WT-2", Machine: "mac",
+		ExecutionMode: model.ExecScript, Adapter: "script", ParentBranch: "main", TaskBranch: "wt-2", AgentName: "d-wt-2-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run, err = st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &running}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := a.mintRunWorkerToken(ctx, admin.ID, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(w.Token, store.WorkerTokenPrefix) || w.Path != "/mcp?worker=WT-2&agent=d-wt-2-1" || w.URL != "" {
+		t.Fatalf("minted %+v", w)
+	}
+	if code, body := rpc(t, h, w.Token, w.Path, "tools/list", ""); code != http.StatusOK || !strings.Contains(body, `"ptm_task"`) {
+		t.Fatalf("run token while the run is active: %d %s", code, body)
+	}
+	if _, err := st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &failed}); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := rpc(t, h, w.Token, w.Path, "tools/list", ""); code != http.StatusUnauthorized {
+		t.Fatalf("run token after the run ended: %d %s", code, body)
+	}
+}

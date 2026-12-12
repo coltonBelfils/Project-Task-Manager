@@ -267,6 +267,13 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if spec.RunID == 0 {
 			spec.RunID = cmd.RunID
 		}
+		if w := p.WorkerMCP; w != nil && w.Token != "" {
+			wm := *w
+			if wm.URL == "" {
+				wm.URL = d.Client.BaseURL() + wm.Path
+			}
+			spec.WorkerMCP = &wm
+		}
 		if spec.RepoPath == "" && spec.WorktreePath == "" {
 			spec.RepoPath = d.projectRepo(spec.ProjectKey)
 		}

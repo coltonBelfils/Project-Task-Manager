@@ -1,12 +1,15 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 // Tests for the consolidated tool surface (PTM-130).
@@ -477,6 +480,91 @@ func TestGHWaitTargetValidationMCP(t *testing.T) {
 				"task":    task.Key,
 				"action":  "unblock",
 			}, nil)
+		}
+	}
+}
+
+func TestGHWaitTerminalFailureMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	prTask := addTask(t, srv, map[string]any{"title": "Wait on closed PR"})
+	runTask := addTask(t, srv, map[string]any{"title": "Wait on failed run"})
+
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":     "FB",
+		"task":        prTask.Key,
+		"action":      "block",
+		"wait_kind":   "gh_pr",
+		"wait_target": "owner/repo#77",
+	}, nil)
+	mustToolJSON(t, srv, "ptm_update", map[string]any{
+		"project":     "FB",
+		"task":        runTask.Key,
+		"action":      "block",
+		"wait_kind":   "gh_run",
+		"wait_target": "888",
+	}, nil)
+
+	srv.store.SetWaitChecker(store.LocalWaitChecker{
+		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
+			if len(args) < 3 {
+				return nil, errors.New("unexpected gh args")
+			}
+			switch args[0] {
+			case "pr":
+				if args[2] == "77" {
+					return []byte(`{"state":"CLOSED","mergedAt":""}`), nil
+				}
+			case "run":
+				if args[2] == "888" {
+					return []byte(`{"status":"completed","conclusion":"failure"}`), nil
+				}
+			}
+			return nil, errors.New("unexpected gh target")
+		},
+	})
+
+	type nextResp struct {
+		ReadyAgent   []model.CompactTask `json:"ready_agent"`
+		DueForReview []struct {
+			model.CompactTask
+			BlockedReason string `json:"blocked_reason,omitempty"`
+		} `json:"due_for_review"`
+	}
+
+	var next1 nextResp
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next1)
+	if len(next1.ReadyAgent) != 0 {
+		t.Fatalf("expected 0 ready_agent tasks, got %+v", next1.ReadyAgent)
+	}
+	if len(next1.DueForReview) != 2 {
+		t.Fatalf("expected 2 due_for_review tasks, got %+v", next1.DueForReview)
+	}
+	dueByKey := map[string]string{}
+	for _, d := range next1.DueForReview {
+		dueByKey[d.Key] = d.BlockedReason
+	}
+	if dueByKey[prTask.Key] != "GitHub PR owner/repo#77 closed without merging" {
+		t.Fatalf("PR blocked_reason=%q", dueByKey[prTask.Key])
+	}
+	if dueByKey[runTask.Key] != "GitHub Actions run 888 completed with conclusion failure" {
+		t.Fatalf("run blocked_reason=%q", dueByKey[runTask.Key])
+	}
+
+	// Second ptm_next call must not add duplicate comments.
+	var next2 nextResp
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next2)
+	if len(next2.DueForReview) != 2 {
+		t.Fatalf("expected 2 due_for_review tasks on second ptm_next, got %+v", next2.DueForReview)
+	}
+
+	for _, key := range []string{prTask.Key, runTask.Key} {
+		var d model.TaskDetail
+		mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": key}, &d)
+		if d.Status != model.StatusBlocked {
+			t.Fatalf("%s: expected blocked, got %s", key, d.Status)
+		}
+		if len(d.Comments) != 1 {
+			t.Fatalf("%s: expected 1 comment, got %+v", key, d.Comments)
 		}
 	}
 }

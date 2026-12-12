@@ -214,9 +214,9 @@ func TestCheckWaitRefusesInvalidStoredTargetWithoutRunningGH(t *testing.T) {
 	invalid := []string{"--web", "o/r#--help", "-1", "evil repo#1", "--repo/x#1", ""}
 	for _, kind := range []model.WaitKind{model.WaitGHPR, model.WaitGHRun} {
 		for _, target := range invalid {
-			cleared, _, err := checker.CheckWait(ctx, kind, target)
-			if cleared || err == nil {
-				t.Fatalf("CheckWait(%s, %q): got cleared=%v err=%v, want cleared=false non-nil err", kind, target, cleared, err)
+			outcome, _, err := checker.CheckWait(ctx, kind, target)
+			if outcome != WaitPending || err == nil {
+				t.Fatalf("CheckWait(%s, %q): got outcome=%q err=%v, want WaitPending + non-nil err", kind, target, outcome, err)
 			}
 		}
 	}
@@ -268,5 +268,232 @@ func TestCheckWaitRefusesInvalidStoredTargetWithoutRunningGH(t *testing.T) {
 		if d.Status != model.StatusBlocked {
 			t.Fatalf("expected %s to remain blocked, got %s", key, d.Status)
 		}
+	}
+}
+
+func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "waits_fail.db"))
+	s := NewLocal(conn)
+	ctx := context.Background()
+
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "WT", Name: "Waits"}); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate := func(title string) model.Task {
+		t.Helper()
+		tk, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "WT", Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+
+	closedPR := mustCreate("Closed PR default reason")
+	closedCustomPR := mustCreate("Closed PR custom reason")
+	failedRun := mustCreate("Failed Actions run")
+	cancelledRun := mustCreate("Cancelled Actions run")
+	mergedPR := mustCreate("Merged PR")
+	closedButMergedPR := mustCreate("Closed+merged payload PR")
+	passedRun := mustCreate("Passed Actions run")
+	inProgPR := mustCreate("In-progress closed PR")
+
+	if _, err := s.StartTask(ctx, "WT", inProgPR.Key, false, model.OwnerAgent, "agent"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", closedPR.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#42"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", closedCustomPR.Key, BlockOptions{
+		Reason:      "Upstream fix needed",
+		ReviewAfter: "2099-01-01",
+		WaitKind:    model.WaitGHPR,
+		WaitTarget:  "owner/repo#43",
+	}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", failedRun.Key, BlockOptions{WaitKind: model.WaitGHRun, WaitTarget: "999"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", cancelledRun.Key, BlockOptions{WaitKind: model.WaitGHRun, WaitTarget: "1000"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", mergedPR.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#44"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", closedButMergedPR.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#45"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", passedRun.Key, BlockOptions{WaitKind: model.WaitGHRun, WaitTarget: "1001"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", inProgPR.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#46"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	ghCalls := map[string]int{}
+	s.SetWaitChecker(LocalWaitChecker{
+		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
+			if len(args) < 3 {
+				return nil, errors.New("unexpected gh args")
+			}
+			id := args[2]
+			ghCalls[id]++
+			switch args[0] {
+			case "pr":
+				switch id {
+				case "42", "43", "46", "47":
+					return []byte(`{"state":"CLOSED","mergedAt":""}`), nil
+				case "44", "48":
+					return []byte(`{"state":"MERGED","mergedAt":"2026-12-02T00:00:00Z"}`), nil
+				case "45":
+					return []byte(`{"state":"CLOSED","mergedAt":"2026-12-02T00:00:00Z"}`), nil
+				}
+			case "run":
+				switch id {
+				case "999":
+					return []byte(`{"status":"completed","conclusion":"failure"}`), nil
+				case "1000":
+					return []byte(`{"status":"completed","conclusion":"cancelled"}`), nil
+				case "1001":
+					return []byte(`{"status":"completed","conclusion":"success"}`), nil
+				}
+			}
+			return nil, errors.New("unexpected gh target")
+		},
+	})
+
+	today := Today()
+	next1, err := s.GetNext(ctx, "WT", false, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var readyKeys []string
+	for _, r := range next1.ReadyAgent {
+		readyKeys = append(readyKeys, r.Key)
+	}
+	for _, want := range []string{mergedPR.Key, closedButMergedPR.Key, passedRun.Key} {
+		if !slices.Contains(readyKeys, want) {
+			t.Fatalf("expected %s in ready keys %v", want, readyKeys)
+		}
+	}
+	for _, notReady := range []string{closedPR.Key, closedCustomPR.Key, failedRun.Key, cancelledRun.Key, inProgPR.Key} {
+		if slices.Contains(readyKeys, notReady) {
+			t.Fatalf("expected %s to stay out of ready keys %v", notReady, readyKeys)
+		}
+	}
+
+	var dueKeys []string
+	for _, d := range next1.DueForReview {
+		dueKeys = append(dueKeys, d.Key)
+	}
+	failedKeys := []string{closedPR.Key, closedCustomPR.Key, failedRun.Key, cancelledRun.Key, inProgPR.Key}
+	for _, want := range failedKeys {
+		if !slices.Contains(dueKeys, want) {
+			t.Fatalf("expected %s in due_for_review %v", want, dueKeys)
+		}
+	}
+	if next1.Summary == nil || next1.Summary.DueForReview != len(failedKeys) {
+		t.Fatalf("expected Summary.DueForReview=%d, got %+v", len(failedKeys), next1.Summary)
+	}
+
+	wantReasons := map[string]string{
+		closedPR.Key:       "GitHub PR owner/repo#42 closed without merging",
+		closedCustomPR.Key: "GitHub PR owner/repo#43 closed without merging (was: Upstream fix needed)",
+		failedRun.Key:      "GitHub Actions run 999 completed with conclusion failure",
+		cancelledRun.Key:   "GitHub Actions run 1000 completed with conclusion cancelled",
+		inProgPR.Key:       "GitHub PR owner/repo#46 closed without merging",
+	}
+	for key, wantReason := range wantReasons {
+		d, err := s.GetTask(ctx, "WT", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Status != model.StatusBlocked {
+			t.Fatalf("%s: expected blocked, got %s", key, d.Status)
+		}
+		if d.WaitKind != "" || d.WaitTarget != "" {
+			t.Fatalf("%s: expected cleared wait_kind/wait_target, got (%q, %q)", key, d.WaitKind, d.WaitTarget)
+		}
+		if d.BlockedReason != wantReason {
+			t.Fatalf("%s: got blocked_reason=%q, want %q", key, d.BlockedReason, wantReason)
+		}
+		if d.ReviewAfter != today {
+			t.Fatalf("%s: got review_after=%q, want %q", key, d.ReviewAfter, today)
+		}
+		if len(d.Comments) != 1 || d.Comments[0].AuthorName != "ptm-wait" {
+			t.Fatalf("%s: expected 1 ptm-wait comment, got %+v", key, d.Comments)
+		}
+	}
+
+	// Repeated evaluations do not re-run gh or add duplicate comments.
+	if cleared, err := s.EvaluateWaits(ctx, "WT", false); err != nil || len(cleared) != 0 {
+		t.Fatalf("expected 0 cleared waits on repeat, got %+v err=%v", cleared, err)
+	}
+	if _, err := s.GetNext(ctx, "WT", false, 20); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"42", "43", "44", "45", "46", "999", "1000", "1001"} {
+		if ghCalls[id] != 1 {
+			t.Fatalf("expected 1 gh call for id %s, got %d", id, ghCalls[id])
+		}
+	}
+	for _, key := range failedKeys {
+		d, err := s.GetTask(ctx, "WT", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Comments) != 1 {
+			t.Fatalf("%s: expected 1 comment after repeated evaluations, got %d", key, len(d.Comments))
+		}
+	}
+
+	// Direct EvaluateWaits returns only cleared waits in ClearedWait slice (never failed waits).
+	directFail := mustCreate("Direct eval fail")
+	directMerge := mustCreate("Direct eval merge")
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", directFail.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#47"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(ctx, "WT", directMerge.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: "owner/repo#48"}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	directCleared, err := s.EvaluateWaits(ctx, "WT", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(directCleared) != 1 || directCleared[0].Key != directMerge.Key {
+		t.Fatalf("expected only %s in EvaluateWaits return, got %+v", directMerge.Key, directCleared)
+	}
+
+	// Manual unblock of a previously in_progress task still restores in_progress.
+	unblocked, err := s.UnblockTask(ctx, "WT", inProgPR.Key, model.OwnerAgent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unblocked.Status != model.StatusInProgress {
+		t.Fatalf("expected %s to restore to in_progress after manual unblock, got %s", inProgPR.Key, unblocked.Status)
+	}
+
+	// Pushing review_after into the future removes the task from due_for_review and stays future.
+	future := "2099-01-01"
+	if _, err := s.UpdateTask(ctx, "WT", closedPR.Key, UpdateTaskInput{ReviewAfter: &future}); err != nil {
+		t.Fatal(err)
+	}
+	next3, err := s.GetNext(ctx, "WT", false, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range next3.DueForReview {
+		if d.Key == closedPR.Key {
+			t.Fatalf("expected %s to leave due_for_review after pushing review_after", closedPR.Key)
+		}
+	}
+	dClosed, err := s.GetTask(ctx, "WT", closedPR.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dClosed.ReviewAfter != future {
+		t.Fatalf("expected %s review_after to remain %s, got %s", closedPR.Key, future, dClosed.ReviewAfter)
 	}
 }

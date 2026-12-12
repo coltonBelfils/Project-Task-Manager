@@ -17,19 +17,28 @@ var (
 	ghWaitRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$`)
 )
 
-// WaitChecker evaluates whether a task's external wait condition has cleared.
+// WaitOutcome classifies the result of checking an external wait condition.
+type WaitOutcome string
+
+const (
+	WaitPending WaitOutcome = ""        // condition has not reached a terminal state yet
+	WaitCleared WaitOutcome = "cleared" // condition succeeded; unblock the task
+	WaitFailed  WaitOutcome = "failed"  // terminal non-success; keep blocked, record once, surface for review
+)
+
+// WaitChecker evaluates whether a task's external wait condition has cleared or terminally failed.
 type WaitChecker interface {
-	CheckWait(ctx context.Context, kind model.WaitKind, target string) (cleared bool, note string, err error)
+	CheckWait(ctx context.Context, kind model.WaitKind, target string) (outcome WaitOutcome, note string, err error)
 }
 
 // DateOnlyWaitChecker evaluates date waits and leaves GitHub waits untouched (for hosted servers without `gh`).
 type DateOnlyWaitChecker struct{}
 
-func (DateOnlyWaitChecker) CheckWait(_ context.Context, kind model.WaitKind, target string) (bool, string, error) {
+func (DateOnlyWaitChecker) CheckWait(_ context.Context, kind model.WaitKind, target string) (WaitOutcome, string, error) {
 	if kind == model.WaitDate && target != "" && target <= Today() {
-		return true, fmt.Sprintf("Wait date %s reached", target), nil
+		return WaitCleared, fmt.Sprintf("Wait date %s reached", target), nil
 	}
-	return false, "", nil
+	return WaitPending, "", nil
 }
 
 // LocalWaitChecker evaluates date waits and queries GitHub PR / Actions run status via `gh`.
@@ -37,14 +46,14 @@ type LocalWaitChecker struct {
 	RunGH func(ctx context.Context, args ...string) ([]byte, error)
 }
 
-func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, target string) (bool, string, error) {
+func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, target string) (WaitOutcome, string, error) {
 	switch kind {
 	case model.WaitDate:
 		return DateOnlyWaitChecker{}.CheckWait(ctx, kind, target)
 	case model.WaitGHPR:
 		repo, num, ok := ParseGHTarget(target)
 		if !ok {
-			return false, "", fmt.Errorf("invalid gh_pr target %q", target)
+			return WaitPending, "", fmt.Errorf("invalid gh_pr target %q", target)
 		}
 		args := []string{"pr", "view", num}
 		if repo != "" {
@@ -53,23 +62,26 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 		args = append(args, "--json", "state,mergedAt")
 		out, err := c.execGH(ctx, args...)
 		if err != nil {
-			return false, "", err
+			return WaitPending, "", err
 		}
 		var res struct {
 			State    string `json:"state"`
 			MergedAt string `json:"mergedAt"`
 		}
 		if err := json.Unmarshal(out, &res); err != nil {
-			return false, "", err
+			return WaitPending, "", err
 		}
-		if strings.EqualFold(res.State, "MERGED") || strings.TrimSpace(res.MergedAt) != "" {
-			return true, fmt.Sprintf("GitHub PR %s merged", target), nil
+		if strings.EqualFold(strings.TrimSpace(res.State), "MERGED") || strings.TrimSpace(res.MergedAt) != "" {
+			return WaitCleared, fmt.Sprintf("GitHub PR %s merged", target), nil
 		}
-		return false, "", nil
+		if strings.EqualFold(strings.TrimSpace(res.State), "CLOSED") {
+			return WaitFailed, fmt.Sprintf("GitHub PR %s closed without merging", target), nil
+		}
+		return WaitPending, "", nil
 	case model.WaitGHRun:
 		repo, runID, ok := ParseGHTarget(target)
 		if !ok {
-			return false, "", fmt.Errorf("invalid gh_run target %q", target)
+			return WaitPending, "", fmt.Errorf("invalid gh_run target %q", target)
 		}
 		args := []string{"run", "view", runID}
 		if repo != "" {
@@ -78,21 +90,28 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 		args = append(args, "--json", "status,conclusion")
 		out, err := c.execGH(ctx, args...)
 		if err != nil {
-			return false, "", err
+			return WaitPending, "", err
 		}
 		var res struct {
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
 		}
 		if err := json.Unmarshal(out, &res); err != nil {
-			return false, "", err
+			return WaitPending, "", err
 		}
-		if strings.EqualFold(res.Status, "completed") && strings.EqualFold(res.Conclusion, "success") {
-			return true, fmt.Sprintf("GitHub Actions run %s passed", target), nil
+		if strings.EqualFold(strings.TrimSpace(res.Status), "completed") {
+			if strings.EqualFold(strings.TrimSpace(res.Conclusion), "success") {
+				return WaitCleared, fmt.Sprintf("GitHub Actions run %s passed", target), nil
+			}
+			conclusion := strings.ToLower(strings.TrimSpace(res.Conclusion))
+			if conclusion == "" {
+				return WaitFailed, fmt.Sprintf("GitHub Actions run %s completed without success", target), nil
+			}
+			return WaitFailed, fmt.Sprintf("GitHub Actions run %s completed with conclusion %s", target, conclusion), nil
 		}
-		return false, "", nil
+		return WaitPending, "", nil
 	default:
-		return false, "", nil
+		return WaitPending, "", nil
 	}
 }
 
@@ -168,12 +187,34 @@ func normalizeWait(kind model.WaitKind, target string) (model.WaitKind, string, 
 	return k, t, nil
 }
 
+func defaultWaitReason(kind model.WaitKind, target string) string {
+	switch kind {
+	case model.WaitDate:
+		return fmt.Sprintf("Waiting until %s", target)
+	case model.WaitGHPR:
+		return fmt.Sprintf("Waiting for GitHub PR %s to merge", target)
+	case model.WaitGHRun:
+		return fmt.Sprintf("Waiting for GitHub Actions run %s to pass", target)
+	default:
+		return ""
+	}
+}
+
+func failedWaitReason(existing string, kind model.WaitKind, target, note string) string {
+	cur := strings.TrimSpace(existing)
+	if cur == "" || cur == note || cur == defaultWaitReason(kind, target) {
+		return note
+	}
+	return fmt.Sprintf("%s (was: %s)", note, cur)
+}
+
 // SetWaitChecker overrides the WaitChecker used by EvaluateWaits (e.g. DateOnlyWaitChecker for hosted servers or mocks in tests).
 func (s *Store) SetWaitChecker(c WaitChecker) {
 	s.waitChecker = c
 }
 
-// EvaluateWaits checks active self-clearing waits in scope and unblocks any whose condition is met.
+// EvaluateWaits checks active self-clearing waits in scope, unblocking any whose condition cleared
+// and surfacing any whose wait reached a terminal non-success state (e.g., closed PR, failed CI run).
 // Checker errors (e.g. offline, missing `gh`, rate limits) are skipped without failing the caller.
 func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProjects bool) ([]model.ClearedWait, error) {
 	checker := s.waitChecker
@@ -182,12 +223,14 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 	}
 
 	type waitCandidate struct {
-		id         int64
-		projectID  int64
-		key        string
-		title      string
-		waitKind   model.WaitKind
-		waitTarget string
+		id            int64
+		projectID     int64
+		key           string
+		title         string
+		blockedReason string
+		reviewAfter   string
+		waitKind      model.WaitKind
+		waitTarget    string
 	}
 	var candidates []waitCandidate
 
@@ -211,7 +254,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 			where = append(where, "p.archived = 0")
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT t.id, t.project_id, t.key, t.title, t.wait_kind, t.wait_target
+			SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target
 			FROM tasks t
 			JOIN projects p ON p.id = t.project_id
 			WHERE `+strings.Join(where, " AND ")+`
@@ -224,7 +267,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		for rows.Next() {
 			var c waitCandidate
 			var wk string
-			if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &wk, &c.waitTarget); err != nil {
+			if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget); err != nil {
 				return err
 			}
 			c.waitKind = model.WaitKind(wk)
@@ -236,69 +279,120 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		return nil, err
 	}
 
-	type clearedCandidate struct {
+	type waitResolution struct {
 		waitCandidate
-		note string
+		outcome WaitOutcome
+		note    string
 	}
-	var readyToClear []clearedCandidate
+	var toApply []waitResolution
 	for _, c := range candidates {
-		cleared, note, err := checker.CheckWait(ctx, c.waitKind, c.waitTarget)
-		if err != nil || !cleared {
+		outcome, note, err := checker.CheckWait(ctx, c.waitKind, c.waitTarget)
+		if err != nil {
 			continue
 		}
-		if strings.TrimSpace(note) == "" {
-			note = fmt.Sprintf("Wait cleared (%s: %s)", c.waitKind, c.waitTarget)
+		note = strings.TrimSpace(note)
+		switch outcome {
+		case WaitCleared:
+			if note == "" {
+				note = fmt.Sprintf("Wait cleared (%s: %s)", c.waitKind, c.waitTarget)
+			}
+		case WaitFailed:
+			if note == "" {
+				note = fmt.Sprintf("Wait ended without clearing (%s: %s)", c.waitKind, c.waitTarget)
+			}
+		default:
+			continue
 		}
-		readyToClear = append(readyToClear, clearedCandidate{waitCandidate: c, note: note})
+		toApply = append(toApply, waitResolution{waitCandidate: c, outcome: outcome, note: note})
 	}
-	if len(readyToClear) == 0 {
+	if len(toApply) == 0 {
 		return nil, nil
 	}
 
 	var clearedOut []model.ClearedWait
 	err = s.withTx(ctx, func(tx *Tx) error {
 		now := nowUTC()
-		for _, c := range readyToClear {
-			res, err := tx.ExecContext(ctx, `
-				UPDATE tasks
-				SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
-				    version = version + 1, updated_at = ?
-				WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
-			`, now, c.id, string(c.waitKind), c.waitTarget)
-			if err != nil {
-				return err
+		today := Today()
+		for _, c := range toApply {
+			switch c.outcome {
+			case WaitCleared:
+				res, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
+					    version = version + 1, updated_at = ?
+					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
+				`, now, c.id, string(c.waitKind), c.waitTarget)
+				if err != nil {
+					return err
+				}
+				n, _ := res.RowsAffected()
+				if n == 0 {
+					continue
+				}
+				if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
+					return err
+				}
+				if err := restoreAfterUnblockTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+					VALUES (?, 'agent', 'ptm-wait', ?, ?)
+				`, c.id, c.note, now); err != nil {
+					return err
+				}
+				if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_cleared", map[string]any{
+					"key":         c.key,
+					"wait_kind":   c.waitKind,
+					"wait_target": c.waitTarget,
+					"note":        c.note,
+				}); err != nil {
+					return err
+				}
+				clearedOut = append(clearedOut, model.ClearedWait{
+					Key:        c.key,
+					Title:      c.title,
+					WaitKind:   c.waitKind,
+					WaitTarget: c.waitTarget,
+					Note:       c.note,
+				})
+			case WaitFailed:
+				newReason := failedWaitReason(c.blockedReason, c.waitKind, c.waitTarget, c.note)
+				reviewAfter := today
+				if c.reviewAfter != "" && c.reviewAfter < today {
+					reviewAfter = c.reviewAfter
+				}
+				res, err := tx.ExecContext(ctx, `
+					UPDATE tasks
+					SET blocked_reason = ?,
+					    review_after = CASE WHEN review_after = '' OR review_after > ? THEN ? ELSE review_after END,
+					    wait_kind = '', wait_target = '',
+					    version = version + 1, updated_at = ?
+					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
+				`, newReason, today, today, now, c.id, string(c.waitKind), c.waitTarget)
+				if err != nil {
+					return err
+				}
+				n, _ := res.RowsAffected()
+				if n == 0 {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+					VALUES (?, 'agent', 'ptm-wait', ?, ?)
+				`, c.id, c.note, now); err != nil {
+					return err
+				}
+				if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_failed", map[string]any{
+					"key":          c.key,
+					"wait_kind":    c.waitKind,
+					"wait_target":  c.waitTarget,
+					"note":         c.note,
+					"review_after": reviewAfter,
+				}); err != nil {
+					return err
+				}
 			}
-			n, _ := res.RowsAffected()
-			if n == 0 {
-				continue
-			}
-			if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
-				return err
-			}
-			if err := restoreAfterUnblockTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-				VALUES (?, 'agent', 'ptm-wait', ?, ?)
-			`, c.id, c.note, now); err != nil {
-				return err
-			}
-			if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_cleared", map[string]any{
-				"key":         c.key,
-				"wait_kind":   c.waitKind,
-				"wait_target": c.waitTarget,
-				"note":        c.note,
-			}); err != nil {
-				return err
-			}
-			clearedOut = append(clearedOut, model.ClearedWait{
-				Key:        c.key,
-				Title:      c.title,
-				WaitKind:   c.waitKind,
-				WaitTarget: c.waitTarget,
-				Note:       c.note,
-			})
 		}
 		return nil
 	})

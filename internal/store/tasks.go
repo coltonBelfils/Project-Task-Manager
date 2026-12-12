@@ -1707,14 +1707,7 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		return model.Task{}, err
 	}
 	if waitKind != "" && reason == "" {
-		switch waitKind {
-		case model.WaitDate:
-			reason = fmt.Sprintf("Waiting until %s", waitTarget)
-		case model.WaitGHPR:
-			reason = fmt.Sprintf("Waiting for GitHub PR %s to merge", waitTarget)
-		case model.WaitGHRun:
-			reason = fmt.Sprintf("Waiting for GitHub Actions run %s to pass", waitTarget)
-		}
+		reason = defaultWaitReason(waitKind, waitTarget)
 	}
 	if waitKind == model.WaitDate && reviewAfter == "" {
 		reviewAfter = waitTarget

@@ -3,10 +3,12 @@ package remote
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -76,20 +78,74 @@ func (a *App) linkReady() bool {
 	return false
 }
 
+// NormalizePublicURL validates and normalizes a configured public base URL. An empty input
+// returns "", nil. Non-empty inputs must be an http:// or https:// URL with a safe host[:port]
+// and no credentials, path (beyond optional trailing slashes), query, or fragment.
+func NormalizePublicURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("scheme must be http or https")
+	}
+	if u.User != nil {
+		return "", errors.New("must not include credentials")
+	}
+	if u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.TrimRight(u.Path, "/") != "" {
+		return "", errors.New("must be a base http(s)://host[:port] URL without a path, query, or fragment")
+	}
+	if !safeHost.MatchString(u.Host) {
+		return "", errors.New("invalid host")
+	}
+	return scheme + "://" + u.Host, nil
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (a *App) trustProxy(r *http.Request) bool {
+	return a.cfg.TrustProxy || isLoopbackRemote(r.RemoteAddr)
+}
+
 // publicURL is the server's address as the client reached it, or "" if it is not safe to
-// put in a script.
-func publicURL(r *http.Request) string {
-	proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
+// put in a script. A configured PublicURL wins; otherwise X-Forwarded-* headers are honored
+// only when the peer is loopback or TrustProxy is enabled.
+func (a *App) publicURL(r *http.Request) string {
+	if a.cfg.PublicURL != "" {
+		return a.cfg.PublicURL
+	}
+	trusted := a.trustProxy(r)
+	proto := ""
+	if trusted {
+		proto = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")))
+	}
 	switch {
 	case proto == "http" || proto == "https":
-	case r.TLS != nil, r.Header.Get("X-Forwarded-For") != "": // a TLS-terminating proxy such as Tailscale Serve
+	case r.TLS != nil:
+		proto = "https"
+	case trusted && r.Header.Get("X-Forwarded-For") != "": // a TLS-terminating proxy such as Tailscale Serve
 		proto = "https"
 	default:
 		proto = "http"
 	}
 	host := r.Host
-	if h := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); h != "" {
-		host = h
+	if trusted {
+		if h := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); h != "" {
+			host = h
+		}
 	}
 	if !safeHost.MatchString(host) {
 		return ""
@@ -98,17 +154,20 @@ func publicURL(r *http.Request) string {
 }
 
 // clientAddr is the network address of the computer that made the request.
-func clientAddr(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
-			return ip.String()
+func (a *App) clientAddr(r *http.Request) string {
+	if a.trustProxy(r) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+				return ip.String()
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
 	}
@@ -117,7 +176,7 @@ func clientAddr(r *http.Request) string {
 
 // installCommand is what a user runs to install ptm-link from this server, or "".
 func (a *App) installCommand(r *http.Request) string {
-	u := publicURL(r)
+	u := a.publicURL(r)
 	if u == "" || !a.linkReady() {
 		return ""
 	}
@@ -125,7 +184,7 @@ func (a *App) installCommand(r *http.Request) string {
 }
 
 func (a *App) serveInstallScript(w http.ResponseWriter, r *http.Request) {
-	u := publicURL(r)
+	u := a.publicURL(r)
 	if u == "" || !a.linkReady() {
 		http.NotFound(w, r)
 		return

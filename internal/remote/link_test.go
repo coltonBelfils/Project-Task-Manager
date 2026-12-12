@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +16,26 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
+
+func doFrom(t *testing.T, h http.Handler, remoteAddr, method, path string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, body)
+	if remoteAddr != "" {
+		req.RemoteAddr = remoteAddr
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
 
 func TestLinkInstallerAndNotice(t *testing.T) {
 	dir := t.TempDir()
@@ -38,7 +59,7 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 	next := func(hd map[string]string) string {
 		t.Helper()
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_next","arguments":{"project":"TM"}}}`
-		rec := do(t, h, "POST", "/mcp", strings.NewReader(body), hd)
+		rec := doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), hd)
 		if rec.Code != 200 {
 			t.Fatalf("ptm_next: %d %s", rec.Code, rec.Body)
 		}
@@ -59,11 +80,11 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(links, "ptm-link-darwin-arm64"), []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rec := do(t, h, "GET", "/link/install.sh", nil, map[string]string{"X-Forwarded-For": "100.64.0.1"})
+	rec := doFrom(t, h, "127.0.0.1:50000", "GET", "/link/install.sh", nil, map[string]string{"X-Forwarded-For": "100.64.0.1"})
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "server='https://example.com'") || !strings.Contains(rec.Body.String(), "setup --server") {
 		t.Fatalf("installer: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(t, h, "GET", "/link/install.sh", nil, map[string]string{"X-Forwarded-Host": "x;rm -rf ~"}); rec.Code != 404 {
+	if rec := doFrom(t, h, "127.0.0.1:50000", "GET", "/link/install.sh", nil, map[string]string{"X-Forwarded-Host": "x;rm -rf ~"}); rec.Code != 404 {
 		t.Fatalf("unsafe host: %d", rec.Code)
 	}
 	if rec := do(t, h, "GET", "/link/ptm-link-darwin-arm64", nil, nil); rec.Code != 200 || rec.Body.String() != "program" {
@@ -95,7 +116,7 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 	}
 	initialize := func(hd map[string]string) string {
 		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"t","version":"1"}}}`
-		return do(t, h, "POST", "/mcp", strings.NewReader(body), hd).Body.String()
+		return doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), hd).Body.String()
 	}
 	if !strings.Contains(initialize(from("100.64.0.1")), "install_link") {
 		t.Fatal("no notice in the server instructions")
@@ -109,7 +130,7 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 
 	// The user declines it on one computer.
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_team","arguments":{"project":"TM","action":"settings","link_notice":false}}}`
-	if rec := do(t, h, "POST", "/mcp", strings.NewReader(body), from("100.64.0.2")); rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+	if rec := doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), from("100.64.0.2")); rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
 		t.Fatalf("decline: %s", rec.Body)
 	}
 	if strings.Contains(next(from("100.64.0.2")), "install_link") || strings.Contains(initialize(from("100.64.0.2")), "install_link") {
@@ -132,7 +153,7 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 	}
 	ping := func() string {
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_team","arguments":{"action":"ping"}}}`
-		return do(t, h, "POST", "/mcp", strings.NewReader(body), from("100.64.0.3")).Body.String()
+		return doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), from("100.64.0.3")).Body.String()
 	}
 	if got := ping(); !strings.Contains(got, `link\":\"connected`) {
 		t.Fatalf("ping with ptm-link connected: %s", got)
@@ -158,18 +179,200 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 }
 
 func TestClientAddrAndPublicURL(t *testing.T) {
+	a := &App{}
 	r, _ := http.NewRequest("GET", "http://100.115.121.63:8788/mcp", nil)
 	r.RemoteAddr = "100.64.0.9:5555"
-	if got := clientAddr(r); got != "100.64.0.9" {
+	if got := a.clientAddr(r); got != "100.64.0.9" {
 		t.Fatalf("clientAddr = %q", got)
 	}
-	if got := publicURL(r); got != "http://100.115.121.63:8788" {
+	if got := a.publicURL(r); got != "http://100.115.121.63:8788" {
 		t.Fatalf("publicURL = %q", got)
 	}
+	// Non-loopback requests must ignore X-Forwarded-* unless TrustProxy is enabled.
 	r.Host = "music-pi.example.ts.net:8443"
 	r.Header.Set("X-Forwarded-For", "100.64.0.7")
-	if clientAddr(r) != "100.64.0.7" || publicURL(r) != "https://music-pi.example.ts.net:8443" {
-		t.Fatalf("behind a proxy: %q %q", clientAddr(r), publicURL(r))
+	r.Header.Set("X-Forwarded-Host", "evil.example")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if gotAddr, gotURL := a.clientAddr(r), a.publicURL(r); gotAddr != "100.64.0.9" || gotURL != "http://music-pi.example.ts.net:8443" {
+		t.Fatalf("untrusted X-Forwarded-*: addr=%q url=%q", gotAddr, gotURL)
+	}
+	// Loopback proxies (IPv4 and IPv6) honor X-Forwarded-*.
+	for _, peer := range []string{"127.0.0.1:5555", "[::1]:5555"} {
+		r.RemoteAddr = peer
+		if gotAddr, gotURL := a.clientAddr(r), a.publicURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
+			t.Fatalf("loopback proxy %s: addr=%q url=%q", peer, gotAddr, gotURL)
+		}
+	}
+	// TrustProxy allows X-Forwarded-* from non-loopback proxies too.
+	trustedApp := &App{cfg: Config{TrustProxy: true}}
+	r.RemoteAddr = "100.64.0.9:5555"
+	if gotAddr, gotURL := trustedApp.clientAddr(r), trustedApp.publicURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
+		t.Fatalf("TrustProxy: addr=%q url=%q", gotAddr, gotURL)
+	}
+	// Configured PublicURL overrides both direct Host and proxy headers.
+	configuredApp := &App{cfg: Config{PublicURL: "https://canonical.example:8443", TrustProxy: true}}
+	if got := configuredApp.publicURL(r); got != "https://canonical.example:8443" {
+		t.Fatalf("configured PublicURL = %q", got)
+	}
+	r.RemoteAddr = "127.0.0.1:5555"
+	if got := configuredApp.publicURL(r); got != "https://canonical.example:8443" {
+		t.Fatalf("configured PublicURL behind loopback = %q", got)
+	}
+}
+
+func TestInstallScriptProxyTrustAndPublicURL(t *testing.T) {
+	setupApp := func(t *testing.T, mutate func(*Config)) (*App, http.Handler) {
+		t.Helper()
+		dir := t.TempDir()
+		links := filepath.Join(dir, "link")
+		if err := os.MkdirAll(links, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(links, "ptm-link-darwin-arm64"), []byte("program"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		a := newApp(t, filepath.Join(dir, "ptm.db"), func(c *Config) {
+			c.LinkDir = links
+			if mutate != nil {
+				mutate(c)
+			}
+		})
+		return a, a.Handler()
+	}
+
+	// Non-loopback client spoofing X-Forwarded-Host/Proto/For gets the real Host, not evil.example.
+	_, h := setupApp(t, nil)
+	rec := doFrom(t, h, "198.51.100.20:54321", "GET", "/link/install.sh", nil, map[string]string{
+		"Host":              "real.example:8788",
+		"X-Forwarded-Host":  "evil.example",
+		"X-Forwarded-Proto": "https",
+		"X-Forwarded-For":   "100.64.0.1",
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "server='http://real.example:8788'") || strings.Contains(rec.Body.String(), "evil.example") {
+		t.Fatalf("non-loopback spoofed headers: %d %s", rec.Code, rec.Body)
+	}
+	if rec := doFrom(t, h, "198.51.100.20:54321", "GET", "/link/install.sh", nil, map[string]string{"Host": "x;rm -rf ~"}); rec.Code != 404 {
+		t.Fatalf("unsafe direct Host: %d", rec.Code)
+	}
+
+	// Loopback proxy (IPv4 and IPv6) honors X-Forwarded-Host/Proto and still rejects unsafe forwarded hosts.
+	for _, peer := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		rec := doFrom(t, h, peer, "GET", "/link/install.sh", nil, map[string]string{
+			"Host":              "127.0.0.1:8788",
+			"X-Forwarded-Host":  "proxy.example:8443",
+			"X-Forwarded-Proto": "https",
+		})
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "server='https://proxy.example:8443'") {
+			t.Fatalf("loopback %s: %d %s", peer, rec.Code, rec.Body)
+		}
+	}
+	for _, bad := range []string{"x;rm -rf ~", "a.example, b.example"} {
+		if rec := doFrom(t, h, "127.0.0.1:54321", "GET", "/link/install.sh", nil, map[string]string{"X-Forwarded-Host": bad}); rec.Code != 404 {
+			t.Fatalf("loopback unsafe X-Forwarded-Host %q: %d", bad, rec.Code)
+		}
+	}
+
+	// TrustProxy=true honors X-Forwarded-Host/Proto from a non-loopback proxy.
+	_, trustedH := setupApp(t, func(c *Config) { c.TrustProxy = true })
+	rec = doFrom(t, trustedH, "10.0.0.5:54321", "GET", "/link/install.sh", nil, map[string]string{
+		"Host":              "10.0.0.2:8788",
+		"X-Forwarded-Host":  "lb.example",
+		"X-Forwarded-Proto": "https",
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "server='https://lb.example'") {
+		t.Fatalf("TrustProxy=true: %d %s", rec.Code, rec.Body)
+	}
+
+	// Configured PublicURL overrides direct Host, loopback proxy headers, and TrustProxy headers,
+	// and is used for worker_token mcp_url as well.
+	_, pubH := setupApp(t, func(c *Config) {
+		c.PublicURL = "https://canonical.example:8443/"
+		c.TrustProxy = true
+	})
+	for _, peer := range []string{"198.51.100.20:54321", "127.0.0.1:54321"} {
+		rec := doFrom(t, pubH, peer, "GET", "/link/install.sh", nil, map[string]string{
+			"Host":              "other.example:8788",
+			"X-Forwarded-Host":  "proxy.example",
+			"X-Forwarded-Proto": "http",
+		})
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "server='https://canonical.example:8443'") {
+			t.Fatalf("PublicURL override from %s: %d %s", peer, rec.Code, rec.Body)
+		}
+	}
+	if _, isErr := mcpCall(t, pubH, tokA, "ptm_project", `{"action":"create","key":"PUB","name":"Pub"}`); isErr {
+		t.Fatal("create project")
+	}
+	if _, isErr := mcpCall(t, pubH, tokA, "ptm_add", `{"project":"PUB","title":"Leaf"}`); isErr {
+		t.Fatal("add task")
+	}
+	out, isErr := mcpCall(t, pubH, tokA, "ptm_team", `{"project":"PUB","action":"worker_token","task":"1"}`)
+	if isErr {
+		t.Fatalf("worker_token error: %s", out)
+	}
+	var wt struct {
+		Token  string `json:"token"`
+		MCPURL string `json:"mcp_url"`
+	}
+	if err := json.Unmarshal([]byte(out), &wt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(wt.Token, store.WorkerTokenPrefix) || wt.MCPURL != "https://canonical.example:8443/mcp?worker=PUB-1&agent=worker-pub-1" {
+		t.Fatalf("worker_token reply: %s", out)
+	}
+}
+
+func TestNormalizePublicURLAndEnv(t *testing.T) {
+	valid := map[string]string{
+		"":                               "",
+		"  ":                             "",
+		"https://ptm.example.com:8443":   "https://ptm.example.com:8443",
+		"HTTPS://ptm.example.com:8443/":  "https://ptm.example.com:8443",
+		"http://100.115.121.63:8788///":  "http://100.115.121.63:8788",
+		"https://[fd7a:115c:a1e0::1]:84": "https://[fd7a:115c:a1e0::1]:84",
+	}
+	for raw, want := range valid {
+		got, err := NormalizePublicURL(raw)
+		if err != nil || got != want {
+			t.Errorf("NormalizePublicURL(%q) = %q, %v; want %q, nil", raw, got, err, want)
+		}
+	}
+
+	invalid := []string{
+		"ptm.example.com:8443",
+		"ftp://ptm.example.com",
+		"https://user:pass@ptm.example.com",
+		"https://ptm.example.com/mcp",
+		"https://ptm.example.com?a=1",
+		"https://ptm.example.com?",
+		"https://ptm.example.com#frag",
+		"https://x;rm -rf ~",
+		"https://",
+	}
+	for _, raw := range invalid {
+		if got, err := NormalizePublicURL(raw); err == nil {
+			t.Errorf("NormalizePublicURL(%q) = %q, nil; want error", raw, got)
+		}
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "bad.db")
+	if _, err := New(Config{DBPath: dbPath, PublicURL: "https://ptm.example.com/mcp"}); err == nil {
+		t.Fatal("New accepted PublicURL with path")
+	}
+
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	if got := PublicURLFromEnv(env(map[string]string{"PTM_PUBLIC_URL": " https://a.example:8443/ "})); got != "https://a.example:8443/" {
+		t.Fatalf("PublicURLFromEnv = %q", got)
+	}
+	if v, err := TrustProxyFromEnv(env(nil)); err != nil || v {
+		t.Fatalf("unset TrustProxyFromEnv = %v, %v", v, err)
+	}
+	for raw, want := range map[string]bool{"1": true, "true": true, "0": false, "false": false} {
+		if v, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": " " + raw + " "})); err != nil || v != want {
+			t.Errorf("TrustProxyFromEnv(%q) = %v, %v; want %v", raw, v, err, want)
+		}
+	}
+	if _, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": "maybe"})); err == nil {
+		t.Fatal("TrustProxyFromEnv accepted invalid boolean")
 	}
 }
 
@@ -199,7 +402,7 @@ func TestLinkStreamOffersBuild(t *testing.T) {
 		hd := auth(tokA)
 		hd["X-Forwarded-For"] = addr
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_next","arguments":{"project":"TM"}}}`
-		return do(t, h, "POST", "/mcp", strings.NewReader(body), hd).Body.String()
+		return doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), hd).Body.String()
 	}
 	firstUpdate := func(lines <-chan model.StreamLine) *model.LinkBuild {
 		t.Helper()

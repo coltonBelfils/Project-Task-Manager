@@ -10,6 +10,8 @@
 //	                         and token are created on start if missing (see remote.Bootstrap)
 //	PTM_BOOTSTRAP_ADMIN      handle of that admin (default "admin")
 //	PTM_MCP_ALLOWED_ORIGINS  browser Origins allowed to call the server, comma separated
+//	PTM_PUBLIC_URL           canonical public base URL (http(s)://host[:port]) for install scripts and worker URLs
+//	PTM_TRUST_PROXY          set to 1/true to honor X-Forwarded-Host/Proto/For from non-loopback proxies
 //	PTM_PROJECT              default project key for tools called without project/cwd
 //	PTM_ACTOR, PTM_ACTOR_NAME  actor role (default agent) and display name (default: the
 //	                         authenticated user's handle)
@@ -55,11 +57,17 @@ func loadConfig(getenv func(string) string) (remote.Config, error) {
 	if err != nil {
 		return remote.Config{}, err
 	}
+	trustProxy, err := remote.TrustProxyFromEnv(getenv)
+	if err != nil {
+		return remote.Config{}, err
+	}
 	return remote.Config{
 		DBPath:         dbPath,
 		JournalMode:    journal,
 		Bootstrap:      bootstrap,
 		AllowedOrigins: remote.SplitList(getenv("PTM_MCP_ALLOWED_ORIGINS")),
+		PublicURL:      remote.PublicURLFromEnv(getenv),
+		TrustProxy:     trustProxy,
 		MCP: mcp.Options{
 			DefaultProject: strings.TrimSpace(getenv("PTM_PROJECT")),
 			ActorRole:      role,

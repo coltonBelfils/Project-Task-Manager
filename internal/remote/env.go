@@ -2,6 +2,8 @@ package remote
 
 import (
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -27,4 +29,22 @@ func BootstrapFromEnv(getenv func(string) string) (*Bootstrap, error) {
 		handle = DefaultBootstrapAdmin
 	}
 	return &Bootstrap{Handle: handle, TokenSHA256: sum}, nil
+}
+
+// PublicURLFromEnv reads PTM_PUBLIC_URL, returning "" when unset.
+func PublicURLFromEnv(getenv func(string) string) string {
+	return strings.TrimSpace(getenv("PTM_PUBLIC_URL"))
+}
+
+// TrustProxyFromEnv reads PTM_TRUST_PROXY as a boolean, returning false when unset.
+func TrustProxyFromEnv(getenv func(string) string) (bool, error) {
+	raw := strings.TrimSpace(getenv("PTM_TRUST_PROXY"))
+	if raw == "" {
+		return false, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("PTM_TRUST_PROXY must be a boolean (true/false/1/0), got %q", raw)
+	}
+	return v, nil
 }

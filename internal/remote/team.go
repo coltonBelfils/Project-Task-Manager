@@ -207,7 +207,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	// Agents calling from these addresses need no word about installing ptm-link.
-	addrs := append([]string{clientAddr(r)}, r.URL.Query()["addr"]...)
+	addrs := append([]string{a.clientAddr(r)}, r.URL.Query()["addr"]...)
 	a.mu.RLock()
 	err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs)
 	a.mu.RUnlock()

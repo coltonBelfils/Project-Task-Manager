@@ -20,9 +20,9 @@ import (
 )
 
 func (a *App) newMCPCmd() *cobra.Command {
-	var cwdFlag, httpAddr, worker string
+	var cwdFlag, httpAddr, worker, publicURL string
 	var allowOrigins []string
-	var noAuth bool
+	var noAuth, trustProxy bool
 
 	cmd := &cobra.Command{
 		Use:   "mcp",
@@ -40,6 +40,9 @@ using a per-user API token from the database (create one with ` + "`ptm token cr
 as that user, seeing only that user's projects. $PTM_BOOTSTRAP_TOKEN_SHA256 (and optionally
 $PTM_BOOTSTRAP_ADMIN, default "admin") creates a first admin holding the token with that SHA-256
 digest. --no-auth runs every request as the local user and is only allowed on a loopback address.
+--public-url ($PTM_PUBLIC_URL) sets the canonical base URL embedded in install scripts and worker
+URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopback proxies unless
+--trust-proxy ($PTM_TRUST_PROXY=1) is set.
 $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesystem.`,
 		Example: `  ptm mcp
   ptm mcp --cwd ~/Developer/Lowlight
@@ -64,8 +67,8 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 			}
 
 			if httpAddr == "" {
-				if noAuth || len(allowOrigins) > 0 {
-					return model.NewAppError(model.ErrCodeValidation, "--no-auth and --allow-origin require --http", "")
+				if noAuth || len(allowOrigins) > 0 || publicURL != "" || trustProxy {
+					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --allow-origin, --public-url and --trust-proxy require --http", "")
 				}
 				st, err := a.ensureStore()
 				if err != nil {
@@ -103,6 +106,18 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				}
 			}
 
+			pubURL := strings.TrimSpace(publicURL)
+			if pubURL == "" {
+				pubURL = remote.PublicURLFromEnv(os.Getenv)
+			}
+			if !cmd.Flags().Changed("trust-proxy") {
+				tp, err := remote.TrustProxyFromEnv(os.Getenv)
+				if err != nil {
+					return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
+				}
+				trustProxy = tp
+			}
+
 			dbPath, err := config.ResolveDBPath(a.DBPathFlag)
 			if err != nil {
 				return err
@@ -115,6 +130,8 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				AllowedOrigins: allowOrigins,
 				MCP:            opts,
 				LinkDir:        filepath.Join(filepath.Dir(dbPath), "link"),
+				PublicURL:      pubURL,
+				TrustProxy:     trustProxy,
 				Logger:         log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
 			})
 			if err != nil {
@@ -144,6 +161,8 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 	cmd.Flags().StringSliceVar(&allowOrigins, "allow-origin", nil, "Browser Origin allowed to call the HTTP server (repeatable)")
 	cmd.Flags().StringVar(&worker, "worker", "", "Serve worker mode for one task: only ptm_task and ptm_finish (agent name: $PTM_WORKER_AGENT or --actor-name)")
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Skip auth for --http and act as the local user (loopback addresses only)")
+	cmd.Flags().StringVar(&publicURL, "public-url", "", "Canonical public base URL for install scripts and worker URLs (or $PTM_PUBLIC_URL; e.g. https://ptm.example.com:8443)")
+	cmd.Flags().BoolVar(&trustProxy, "trust-proxy", false, "Trust X-Forwarded-Host/Proto/For headers from non-loopback proxies (or $PTM_TRUST_PROXY=1)")
 	return cmd
 }
 

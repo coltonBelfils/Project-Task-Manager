@@ -59,6 +59,14 @@ type Config struct {
 	// LinkDir holds the ptm-link programs the installer hands out (GET /link/...); empty or
 	// without programs, there is no installer and agents hear nothing about ptm-link.
 	LinkDir string
+	// PublicURL is the canonical public base URL (http(s)://host[:port]) used for
+	// /link/install.sh, the ptm-link install notice, and worker MCP URLs. When set, it
+	// overrides Host and X-Forwarded-* headers.
+	PublicURL string
+	// TrustProxy, when true, causes X-Forwarded-Host, X-Forwarded-Proto, and
+	// X-Forwarded-For headers to be honored from non-loopback peers as well as loopback
+	// proxies.
+	TrustProxy bool
 	// Logger receives one line per request and non-fatal errors; nil disables logging.
 	Logger *log.Logger
 	// DispatchTick is how often RunDispatch advances waiting dispatch runs (default
@@ -116,6 +124,11 @@ func New(cfg Config) (*App, error) {
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return nil, errors.New("remote: DBPath is required")
 	}
+	pubURL, err := NormalizePublicURL(cfg.PublicURL)
+	if err != nil {
+		return nil, fmt.Errorf("remote: public URL: %w", err)
+	}
+	cfg.PublicURL = pubURL
 	if b := cfg.Bootstrap; b != nil {
 		h, err := store.NormalizeHandle(b.Handle)
 		if err != nil {
@@ -411,7 +424,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore
-	opts.ClientAddr = clientAddr(r)
+	opts.ClientAddr = a.clientAddr(r)
 	addr := opts.ClientAddr
 	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }
 	opts.MachineLinked = func(machine string) bool { return a.machineLinked(user.ID, machine) }
@@ -429,7 +442,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
-	opts.PublicURL = publicURL(r)
+	opts.PublicURL = a.publicURL(r)
 	if workerScope(r.Context()) == nil { // a worker token never mints one
 		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
 			return a.accounts.CreateWorkerToken(ctx, user, in)

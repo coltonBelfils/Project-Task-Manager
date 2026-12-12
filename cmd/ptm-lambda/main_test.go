@@ -38,6 +38,8 @@ func TestLoadConfigOverrides(t *testing.T) {
 		"PTM_DB":                     "/tmp/x.db",
 		"PTM_JOURNAL_MODE":           "truncate",
 		"PTM_MCP_ALLOWED_ORIGINS":    "https://a.example,https://b.example",
+		"PTM_PUBLIC_URL":             "https://lambda.example",
+		"PTM_TRUST_PROXY":            "true",
 		"PTM_PROJECT":                "PTM",
 		"PTM_ACTOR":                  "user",
 		"PTM_ACTOR_NAME":             "me",
@@ -46,6 +48,7 @@ func TestLoadConfigOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.DBPath != "/tmp/x.db" || cfg.JournalMode != "truncate" || len(cfg.AllowedOrigins) != 2 ||
+		cfg.PublicURL != "https://lambda.example" || !cfg.TrustProxy ||
 		cfg.Bootstrap.Handle != "colt" || cfg.MCP.DefaultProject != "PTM" ||
 		cfg.MCP.ActorRole != model.OwnerUser || cfg.MCP.ActorName != "me" {
 		t.Fatalf("cfg = %+v", cfg)
@@ -54,10 +57,11 @@ func TestLoadConfigOverrides(t *testing.T) {
 
 func TestLoadConfigErrors(t *testing.T) {
 	cases := map[string]map[string]string{
-		"legacy tokens":      {"PTM_MCP_TOKENS": "token-aaaaaaaaaaaaaaaa"},
-		"invalid actor":      {"PTM_ACTOR": "robot"},
-		"plaintext as hash":  {"PTM_BOOTSTRAP_TOKEN_SHA256": "ptm_abc"},
-		"admin without hash": {"PTM_BOOTSTRAP_ADMIN": "colt"},
+		"legacy tokens":       {"PTM_MCP_TOKENS": "token-aaaaaaaaaaaaaaaa"},
+		"invalid actor":       {"PTM_ACTOR": "robot"},
+		"plaintext as hash":   {"PTM_BOOTSTRAP_TOKEN_SHA256": "ptm_abc"},
+		"admin without hash":  {"PTM_BOOTSTRAP_ADMIN": "colt"},
+		"invalid trust proxy": {"PTM_TRUST_PROXY": "maybe"},
 	}
 	for name, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil {

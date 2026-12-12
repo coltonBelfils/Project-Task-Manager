@@ -442,6 +442,45 @@ func TestSelfClearingWaitMCP(t *testing.T) {
 	}
 }
 
+func TestGHWaitTargetValidationMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	task := addTask(t, srv, map[string]any{"title": "Wait on GH"})
+
+	invalid := []string{"--web", "o/r#--help", "-1", "evil repo#1", "--repo/x#1"}
+	valid := []string{"123", "owner/repo#123"}
+
+	for _, kind := range []string{"gh_pr", "gh_run"} {
+		for _, target := range invalid {
+			expectToolAppError(t, srv, "ptm_update", map[string]any{
+				"project":     "FB",
+				"task":        task.Key,
+				"action":      "block",
+				"wait_kind":   kind,
+				"wait_target": target,
+			}, model.ErrCodeValidation)
+		}
+		for _, target := range valid {
+			mustToolJSON(t, srv, "ptm_update", map[string]any{
+				"project":     "FB",
+				"task":        task.Key,
+				"action":      "block",
+				"wait_kind":   kind,
+				"wait_target": target,
+			}, nil)
+			var d model.TaskDetail
+			mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": task.Key}, &d)
+			if d.Status != model.StatusBlocked || d.WaitKind != model.WaitKind(kind) || d.WaitTarget != target {
+				t.Fatalf("kind=%s target=%q: got status=%s wait=(%q,%q)", kind, target, d.Status, d.WaitKind, d.WaitTarget)
+			}
+			mustToolJSON(t, srv, "ptm_update", map[string]any{
+				"project": "FB",
+				"task":    task.Key,
+				"action":  "unblock",
+			}, nil)
+		}
+	}
+}
+
 func TestRollupMCP(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})

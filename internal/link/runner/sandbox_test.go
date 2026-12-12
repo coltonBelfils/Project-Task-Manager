@@ -317,3 +317,129 @@ func toJSON(v any) string {
 	}
 	return string(b)
 }
+
+// linkedWorktree makes a repository and a linked worktree of it, and returns the worktree.
+func linkedWorktree(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	wt := filepath.Join(t.TempDir(), "wt")
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"worktree", "add", "-q", wt},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	wt, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wt
+}
+
+// roBinds returns the destinations of the --ro-bind arguments in argv.
+func roBinds(argv []string) map[string]bool {
+	out := map[string]bool{}
+	for i := 0; i+2 < len(argv); i++ {
+		if argv[i] == "--ro-bind" {
+			out[argv[i+2]] = true
+			i += 2
+		}
+	}
+	return out
+}
+
+func TestWrapKeepsLinkedWorktreeGitFileReadOnly(t *testing.T) {
+	wt := linkedWorktree(t)
+	sb := &Sandbox{Bwrap: "bwrap"}
+	argv, _, err := sb.wrap([]string{"true"}, wt, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !roBinds(argv)[filepath.Join(wt, ".git")] {
+		t.Errorf("no --ro-bind for %s/.git: %v", wt, argv)
+	}
+	// Reached through a symlink, the worktree is bound twice: .git is read-only at both.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(wt, link); err != nil {
+		t.Fatal(err)
+	}
+	argv, _, err = sb.wrap([]string{"true"}, link, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro := roBinds(argv)
+	for _, p := range []string{filepath.Join(wt, ".git"), filepath.Join(link, ".git")} {
+		if !ro[p] {
+			t.Errorf("no --ro-bind for %s: %v", p, argv)
+		}
+	}
+	// The second mount comes after the --bind of the symlinked path, or it would be hidden.
+	bindAt, roAt := -1, -1
+	for i, a := range argv {
+		if a == "--bind" && i+2 < len(argv) && argv[i+2] == link {
+			bindAt = i
+		}
+		if a == "--ro-bind" && i+2 < len(argv) && argv[i+2] == filepath.Join(link, ".git") {
+			roAt = i
+		}
+	}
+	if bindAt < 0 || roAt < bindAt {
+		t.Errorf("--bind %s at %d, --ro-bind of its .git at %d", link, bindAt, roAt)
+	}
+}
+
+func TestWrapRefusesSymlinkedGit(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := (&Sandbox{Bwrap: "bwrap"}).wrap([]string{"true"}, dir, t.TempDir(), nil); err == nil {
+		t.Error("wrap accepted a .git that is a symbolic link")
+	}
+}
+
+func TestSandboxKeepsLinkedWorktreeGitFileReadOnly(t *testing.T) {
+	sb := testSandbox(t)
+	if sb.Bwrap == "" {
+		t.Skip("bubblewrap only")
+	}
+	wt := linkedWorktree(t)
+	before, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(wt, link); err != nil {
+		t.Fatal(err)
+	}
+	attacks := []string{
+		"echo x > .git",
+		"rm -f .git",
+		"mv .git moved",
+		"echo x > moved && mv -f moved .git",
+	}
+	for _, dir := range []string{wt, link} {
+		w := confinedTools(t, dir, sb)
+		for _, script := range append(attacks, "echo x > "+filepath.Join(dir, ".git")) {
+			out, _ := w.call(context.Background(), "run_command", toJSON(map[string]any{"argv": []string{"sh", "-c", script}}))
+			if strings.HasPrefix(out, "exit 0") {
+				t.Errorf("in %s, %q was allowed: %q", dir, script, out)
+			}
+			if after, err := os.ReadFile(filepath.Join(wt, ".git")); err != nil || string(after) != string(before) {
+				t.Fatalf("in %s, %q changed .git: %q, %v", dir, script, after, err)
+			}
+		}
+		// git still works in the worktree.
+		if out, _ := w.call(context.Background(), "run_command", `{"argv":["git","log","--oneline"]}`); !strings.Contains(out, "init") {
+			t.Errorf("git log in %s: %q", dir, out)
+		}
+	}
+}

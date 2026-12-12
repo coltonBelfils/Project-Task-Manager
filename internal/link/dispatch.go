@@ -300,7 +300,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 			if err != nil {
 				return nil, runnerError(err)
 			}
-			return st, nil
+			return withResumeAt(st, time.Now()), nil
 		case model.LinkCmdRunnerDeliver:
 			if strings.TrimSpace(p.Text) == "" {
 				return nil, newCmdError(model.ErrCodeValidation, "runner.deliver needs text", "")
@@ -324,6 +324,18 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		return d.ReportCapabilities(ctx)
 	}
 	return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
+}
+
+// withResumeAt reads a rate-limited run's reset time from what the provider said, when the
+// runner did not report one.
+func withResumeAt(st runner.RunStatus, now time.Time) runner.RunStatus {
+	if st.State != runner.StateRateLimited || st.ResumeAt != "" {
+		return st
+	}
+	if at, ok := parseResumeAt(st.Excerpt+"\n"+st.Error, now); ok {
+		st.ResumeAt = at.UTC().Format(time.RFC3339)
+	}
+	return st
 }
 
 // adoptRunnerWorktree records a worktree the runner created itself (T3 does, from the launch's

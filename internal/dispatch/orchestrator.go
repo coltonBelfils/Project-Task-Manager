@@ -101,6 +101,9 @@ type Orchestrator struct {
 	// ReconnectGrace and OrphanAfter default to DefaultReconnectGrace and DefaultOrphanAfter.
 	ReconnectGrace time.Duration
 	OrphanAfter    time.Duration
+	// SettleDelay is the pause between reads of a thread still running when its turn ended
+	// (TurnEnded); 0 = 2s.
+	SettleDelay time.Duration
 }
 
 // Request asks for one task to be dispatched.

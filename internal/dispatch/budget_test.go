@@ -87,3 +87,39 @@ func TestEstimateRunCostUnpriced(t *testing.T) {
 		t.Fatalf("unpriced estimate = %v %v %v", usd, priced, err)
 	}
 }
+
+// use records requests on provider/model today, by an agent holding no task.
+func (e *env) use(provider, slug string, requests int64) {
+	e.t.Helper()
+	if _, err := e.st.JoinTeam(e.ctx, model.JoinRequest{Project: "DSP", Name: "user1", Provider: "claude"}); err != nil &&
+		!strings.Contains(err.Error(), "already") {
+		e.t.Fatal(err)
+	}
+	if _, err := e.st.ReportAgent(e.ctx, model.TeamEvent{Agent: "user1", Quiet: true, Usage: []model.UsageDelta{
+		{Provider: provider, Model: slug, InputTokens: 10, Requests: requests}}}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// PTM-469: the orchestrator routes by real quota headroom: of two free band-1 pools, the one
+// with more of today's daily requests left goes first.
+func TestDispatchRoutesByQuotaHeadroom(t *testing.T) {
+	const groq, router = "openai/gpt-oss-20b", "openrouter/free" // rpd 100 and 50
+	for _, c := range []struct {
+		groqUsed, routerUsed int64
+		want                 string
+	}{
+		{95, 5, "openrouter"}, // groq 5% left, openrouter 90%
+		{10, 45, "groq"},      // groq 90% left, openrouter 10%
+	} {
+		e := newEnv(t)
+		e.freeMachine(false, "groq", "openrouter")
+		e.settings(model.DispatchSettingsPatch{ExploreRate: ptr(0.0)})
+		e.use("groq", groq, c.groqUsed)
+		e.use("openrouter", router, c.routerUsed)
+		r := e.dispatch(e.smallTask("Free work", model.DifficultyTrivial).Key)
+		if r.Provider != c.want {
+			t.Fatalf("groq used %d, openrouter %d: routed to %s/%s, want %s", c.groqUsed, c.routerUsed, r.Provider, r.Model, c.want)
+		}
+	}
+}

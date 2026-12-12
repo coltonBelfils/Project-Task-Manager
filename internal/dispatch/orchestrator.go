@@ -67,6 +67,9 @@ type Store interface {
 	Ready(ctx context.Context, project string) ([]model.Task, error)
 	// SpentUSD is the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC).
 	SpentUSD(ctx context.Context, day string) (float64, error)
+	// UsageOn totals the user's token and request usage on day (YYYY-MM-DD, UTC) per
+	// provider and model, across all their projects, for quota headroom (PTM-469).
+	UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error)
 	// EstimateRunCostUSD estimates one run's list-price cost on provider/model at band;
 	// priced is false when the model has no price.
 	EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (usd float64, priced bool, err error)
@@ -263,6 +266,9 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	if in.Profiles, err = o.Store.Profiles(ctx, t.ProjectKey); err != nil {
 		return Plan{}, err
 	}
+	if in.Headroom, err = o.headroom(ctx, in.Profiles); err != nil {
+		return Plan{}, err
+	}
 	if in.Explore && in.Settings.ExploreRate > 0 && in.Settings.ExploreDailyCap > 0 && ExploreSampled(t.Key, in.Settings.ExploreRate) {
 		if in.ExploredToday, err = o.exploredToday(ctx, t.ProjectKey); err != nil {
 			return Plan{}, err
@@ -303,6 +309,26 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 		in.ActiveRuns = append(in.ActiveRuns, ActiveRun{RunID: r.ID, TaskKey: r.TaskKey, Machine: r.Machine, Files: files})
 	}
 	return Select(in), nil
+}
+
+// headroom computes each quota pool's daily headroom from today's usage (PTM-469). It reads
+// usage only when some profile has a daily limit; otherwise every pool stays unknown.
+func (o *Orchestrator) headroom(ctx context.Context, profiles []model.ModelProfile) (Headroom, error) {
+	limited := false
+	for _, p := range profiles {
+		if q, ok := model.QuotaOf(p.Capabilities); ok && p.Enabled && (q.RPD > 0 || q.TPD > 0) {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		return nil, nil
+	}
+	usage, err := o.Store.UsageOn(ctx, o.now().Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	return ComputeHeadroom(profiles, usage), nil
 }
 
 // exploredToday counts the project's exploring runs (PTM-407) created since UTC midnight.

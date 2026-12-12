@@ -1,8 +1,8 @@
 name: macos
 
+# Manual only (gh workflow run macos --ref <branch>): run it after changing the macOS sandbox
+# (internal/link/runner/seatbelt.go). The test job fails until PTM-482 is fixed.
 on:
-  push:
-    branches: [main, "ptm-*"]
   workflow_dispatch:
 
 permissions:

@@ -24,9 +24,10 @@ type linkPlayer struct {
 	app *App
 	tok string
 
-	mu      sync.Mutex
-	kinds   []string
-	inspect map[string]string // thread id -> runner.inspect state (default running)
+	mu         sync.Mutex
+	kinds      []string
+	inspect    map[string]string // thread id -> runner.inspect state (default running)
+	verifyFail bool
 }
 
 // waitLimit is how long these tests wait for the orchestrator to act. It is generous because
@@ -62,7 +63,20 @@ func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
 		case model.LinkCmdGitCommit:
 			result = map[string]any{"commit_sha": "abc"}
 		case model.LinkCmdVerifyRun:
-			result = map[string]any{"status": "passed", "passed": true}
+			if p.verifyFail {
+				result = map[string]any{
+					"status": "failed",
+					"passed": false,
+					"commands": []map[string]any{{
+						"cmd":       "go test ./...",
+						"status":    "failed",
+						"exit_code": 1,
+						"excerpt":   "FAIL",
+					}},
+				}
+			} else {
+				result = map[string]any{"status": "passed", "passed": true}
+			}
 		case model.LinkCmdGitMerge, model.LinkCmdGitResume:
 			result = map[string]any{"status": "merged", "short_sha": "f00d"}
 		case model.LinkCmdRunnerLaunch:
@@ -410,5 +424,203 @@ func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no auto-dispatched run: %+v", rs)
 		}
+	}
+}
+
+// PTM-448: finishedTurn is dropped when a run reaches a terminal state (cancel, redirect,
+// succeed) without waiting for AgentIdle, and tickOnce sweeps any entry whose run ended outside
+// the orchestrator.
+func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	app := newApp(t, path, func(c *Config) {
+		c.JournalMode = db.JournalWAL
+		c.DispatchTick = time.Hour
+		c.DispatchRequestPoll = 20 * time.Millisecond
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = Serve(ctx, ln, app.Handler()) }()
+	go app.RunDispatch(ctx)
+	base := "http://" + ln.Addr().String()
+	h := app.Handler()
+
+	var me model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if _, err := st.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{ExploreRate: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop",
+			"providers":[{"provider":"claude"},{"provider":"antigravity"}]}]`),
+		Repos: json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	eventually := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(waitLimit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if cond() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	link := &linkPlayer{app: app, tok: tokA, inspect: map[string]string{}}
+	setVerifyFail := func(v bool) {
+		link.mu.Lock()
+		link.verifyFail = v
+		link.mu.Unlock()
+	}
+	lines, closeStream := openStream(t, base, tokA, "mac")
+	defer closeStream()
+	go link.serve(lines)
+	eventually("ptm-link to connect", func() bool { return app.machineLinked(me.ID, "mac") })
+
+	newTask := func(title string) model.Task {
+		t.Helper()
+		tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, Difficulty: model.DifficultyMedium,
+			AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."},
+			FileRefs: []string{strings.ToLower(strings.ReplaceAll(title, " ", "_")) + ".go"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	run := func(id int64) model.DispatchRun {
+		t.Helper()
+		r, err := st.GetDispatchRun(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	hasFinishedTurn := func(runID int64) bool {
+		d := app.disp()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.finishedTurn[runID]
+	}
+	callFinish := func(taskKey, agent string) {
+		t.Helper()
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_finish","arguments":{"outcome":"done","report":"done"}}}`
+		rec := do(t, h, "POST", "/mcp?worker="+taskKey+"&agent="+agent, strings.NewReader(body), auth(tokA))
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+			t.Fatalf("ptm_finish %s: %d %s", taskKey, rec.Code, rec.Body)
+		}
+	}
+	request := func(in model.NewDispatchRequest) model.DispatchRequest {
+		t.Helper()
+		q, err := st.EnqueueDispatchRequest(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got model.DispatchRequest
+		eventually(fmt.Sprintf("request %d (%s) to finish", q.ID, q.Action), func() bool {
+			got, _ = st.GetDispatchRequest(ctx, q.ID)
+			return got.State == model.RequestDone || got.State == model.RequestFailed
+		})
+		return got
+	}
+
+	// Subcase A: Cancel after ptm_finish with no AgentIdle.
+	setVerifyFail(true)
+	tk1 := newTask("Cancel after finish")
+	r1, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk1.Key})
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", tk1.Key, err)
+	}
+	callFinish(tk1.Key, r1.AgentName)
+	eventually("r1 verify attempt", func() bool {
+		g := run(r1.ID)
+		return g.VerifyAttempts == 1 && g.State == model.RunRunning
+	})
+	if !hasFinishedTurn(r1.ID) {
+		t.Fatalf("expected finishedTurn[%d] to remain set while run is active", r1.ID)
+	}
+	app.tickOnce(ctx)
+	if !hasFinishedTurn(r1.ID) {
+		t.Fatalf("tickOnce dropped finishedTurn[%d] while run is still active", r1.ID)
+	}
+	q := request(model.NewDispatchRequest{RunID: r1.ID, Action: model.RequestCancel, Payload: model.DispatchRequestPayload{Reason: "stop"}})
+	if q.State != model.RequestDone || run(r1.ID).State != model.RunCancelled {
+		t.Fatalf("cancel r1: %+v run=%+v", q, run(r1.ID))
+	}
+	if hasFinishedTurn(r1.ID) {
+		t.Fatalf("finishedTurn[%d] still present after cancel without AgentIdle", r1.ID)
+	}
+
+	// Subcase B: Redirect after ptm_finish with no AgentIdle.
+	tk2 := newTask("Redirect after finish")
+	r2, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk2.Key,
+		Target: dispatch.Target{Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "low"}})
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", tk2.Key, err)
+	}
+	callFinish(tk2.Key, r2.AgentName)
+	eventually("r2 verify attempt", func() bool {
+		g := run(r2.ID)
+		return g.VerifyAttempts == 1 && g.State == model.RunRunning
+	})
+	if !hasFinishedTurn(r2.ID) {
+		t.Fatalf("expected finishedTurn[%d] to be set", r2.ID)
+	}
+	q = request(model.NewDispatchRequest{RunID: r2.ID, Action: model.RequestRedirect, Payload: model.DispatchRequestPayload{Band: 3}})
+	if q.State != model.RequestDone || q.ResultRunID == nil || *q.ResultRunID == r2.ID || run(r2.ID).State != model.RunCancelled {
+		t.Fatalf("redirect r2: %+v run=%+v", q, run(r2.ID))
+	}
+	if hasFinishedTurn(r2.ID) {
+		t.Fatalf("finishedTurn[%d] still present after redirect without AgentIdle", r2.ID)
+	}
+	q = request(model.NewDispatchRequest{RunID: *q.ResultRunID, Action: model.RequestCancel, Payload: model.DispatchRequestPayload{Reason: "cleanup"}})
+	if q.State != model.RequestDone {
+		t.Fatalf("cleanup redirected run: %+v", q)
+	}
+
+	// Subcase C: Run reaches RunSucceeded after ptm_finish with no AgentIdle.
+	setVerifyFail(false)
+	tk3 := newTask("Succeed after finish")
+	r3, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk3.Key})
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", tk3.Key, err)
+	}
+	callFinish(tk3.Key, r3.AgentName)
+	eventually("r3 to succeed", func() bool { return run(r3.ID).State == model.RunSucceeded })
+	if hasFinishedTurn(r3.ID) {
+		t.Fatalf("finishedTurn[%d] still present after succeeding without AgentIdle", r3.ID)
+	}
+
+	// Subcase D: tickOnce sweeps a run ended outside Orchestrator even with zero active runs remaining.
+	setVerifyFail(true)
+	tk4 := newTask("Ended outside orchestrator")
+	r4, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk4.Key})
+	if err != nil {
+		t.Fatalf("dispatch %s: %v", tk4.Key, err)
+	}
+	callFinish(tk4.Key, r4.AgentName)
+	eventually("r4 verify attempt", func() bool {
+		g := run(r4.ID)
+		return g.VerifyAttempts == 1 && g.State == model.RunRunning
+	})
+	if !hasFinishedTurn(r4.ID) {
+		t.Fatalf("expected finishedTurn[%d] to be set", r4.ID)
+	}
+	cancelled := model.RunCancelled
+	if _, err := st.UpdateDispatchRun(ctx, r4.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+		t.Fatalf("direct cancel r4: %v", err)
+	}
+	if !hasFinishedTurn(r4.ID) {
+		t.Fatalf("expected finishedTurn[%d] before tickOnce", r4.ID)
+	}
+	app.tickOnce(ctx)
+	if hasFinishedTurn(r4.ID) {
+		t.Fatalf("tickOnce did not drop finishedTurn[%d] after run ended outside orchestrator", r4.ID)
 	}
 }

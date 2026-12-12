@@ -58,7 +58,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 ### Remember for the next session
 
 - **Resolutions** record what happened to a task.
-- **Notes** (`ptm_note {action: "add", title, body, tags, file_refs, pinned}`) record what is true about the project: conventions, gotchas, how to test or release, decisions that are not tied to one task. Pin the few that apply to every session. Archive a note when it stops being true.
+- **Notes** (`ptm_note {action: "add", title, summary, body, tags, file_refs, pinned}`) record what is true about the project: conventions, gotchas, how to test or release, decisions not tied to one task. Pin the few that apply to every session. Archive a note when it stops being true.
 
 ### The 16 tools
 
@@ -100,6 +100,7 @@ Details are in your tool list and `topic: "reference"`.
 
 - A note is for something that stays true across tasks. It is not work to do; that is a task.
   - Good notes: "Tests must use t.TempDir(); never touch ~/.local/share/ptm/ptm.db", "Release: make test && make install, then restart the MCP server", "The parser is hand-written; don't add a generator dependency".
+- Give each note a `summary`: one line, at most 160 characters, saying what an agent must do or know. A small worker sees only that line (or the title) for every note off its task's files and tags.
 - `pinned: true` puts a note in every `ptm_next`. Keep pinned notes few and short.
 - Pinned notes and team settings steer every session, so when an agent edits, archives or pins an existing note or changes a team setting (`git_flow`), ptm opens a non-blocking review task for the user (tag `agent-change-review`) with the before and after. The change still applies. Tell the user you made it; the activity log (`ptm_audit {include: ["activity"]}`) records which agent did it.
 - `tags` and `file_refs` surface a note when someone starts a task with a matching tag or file. Use them for area-specific gotchas.
@@ -187,7 +188,7 @@ ptm project merge LOWTEMP LOW           # move every task and note into another 
 ptm move TMP-3 --to-project LOW         # move one task with its subtasks (new keys, links kept)
 ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes to do it)
 ptm activity --limit 100                # activity log, newest first
-ptm note add "Tests use t.TempDir()" --body "..." --tag testing --pin
+ptm note add "Tests use t.TempDir()" --summary "Tests use t.TempDir(), never the real DB" --body "..." --tag testing --pin
 ptm dispatch plan LOW-2                 # how LOW-2 would be dispatched now; run/cancel/retry/redirect/settings need --actor user
 ptm feedback add "ptm next is long for hooks" --category efficiency --tool ptm_next --suggestion "..."
 ptm feedback list                       # open feedback (--status all, --tool, --since 7d)
@@ -233,7 +234,7 @@ Exit codes:
 
 For a small model doing one leaf task, the server can serve just that task: `POST /mcp?worker=PTM-12&agent=cedar` over HTTP, or `ptm mcp --worker PTM-12` over stdio (agent name from `$PTM_WORKER_AGENT` or `--actor-name`; without one it is `worker-<key>`). The connection lists two tools, with no notes list, planning tools or team docs:
 
-- `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag, and the stop instruction.
+- `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag in full, every other active note as one line (its `summary`, or its title; pinned first, then newest, within about 2 KB, `(+N more)` for the rest), and the stop instruction.
 - `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, the task stays claimed for the harness and `done` is recorded as a comment. Otherwise `done` completes the task and `escalate` returns it to `todo`. `escalate` does what `ptm_update {action: "escalate"}` does, with `evidence` as the failing output.
 
 Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.

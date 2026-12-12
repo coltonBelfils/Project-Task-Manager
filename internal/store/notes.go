@@ -334,9 +334,16 @@ func (s *Store) RelevantNotes(ctx context.Context, t model.Task) ([]model.Note, 
 }
 
 func relevantNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRefs []string) ([]model.Note, error) {
+	relevant, _, err := partitionNotesTx(ctx, tx, projectID, tags, fileRefs)
+	return relevant, err
+}
+
+// partitionNotesTx splits a project's active notes into those relevant to a task (pinned, or
+// sharing a tag or file) and the rest, each in ListNotes order.
+func partitionNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRefs []string) (relevant, other []model.Note, err error) {
 	all, err := listNotesTx(ctx, tx, projectID, NoteFilter{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tagSet := map[string]bool{}
 	for _, t := range tags {
@@ -352,9 +359,11 @@ func relevantNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRef
 		}
 		if match {
 			out = append(out, n)
+		} else {
+			other = append(other, n)
 		}
 	}
-	return out, nil
+	return out, other, nil
 }
 
 // NoteOverlapsTask reports whether a note shares a tag or a file path with a task, the

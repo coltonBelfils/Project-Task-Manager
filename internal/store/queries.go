@@ -540,11 +540,11 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		if tags == nil {
 			tags = t.Tags
 		}
-		notes, err := relevantNotesTx(ctx, tx, t.ProjectID, tags, t.FileRefs)
+		notes, other, err := partitionNotesTx(ctx, tx, t.ProjectID, tags, t.FileRefs)
 		if err != nil {
 			return err
 		}
-		dossier.Notes = notes
+		dossier.Notes, dossier.OtherNotes = notes, other
 		telemetry, err := loadTaskTelemetrySummaryTx(ctx, tx, t.ID)
 		if err != nil {
 			return err

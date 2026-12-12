@@ -606,8 +606,11 @@ type ContextDossier struct {
 	StaleWhen  []InvalidationRule `json:"stale_when,omitempty"`
 	MakesStale []InvalidationRule `json:"makes_stale,omitempty"`
 	// Notes are project notes relevant to the task: pinned, or sharing a tag or file.
-	Notes     []Note                `json:"notes,omitempty"`
-	Telemetry *TaskTelemetrySummary `json:"telemetry,omitempty"`
+	Notes []Note `json:"notes,omitempty"`
+	// OtherNotes are the project's remaining active notes, for the worker packet's one-line
+	// digest (PTM-336). Not serialized: dossier replies list only relevant notes.
+	OtherNotes []Note                `json:"-"`
+	Telemetry  *TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
 // NextReport summarizes what an AI agent should do right now.

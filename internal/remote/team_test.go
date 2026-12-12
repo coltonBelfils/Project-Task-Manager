@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"ptm/internal/db"
+	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -236,6 +237,53 @@ func TestTeamVerifySpecAndReport(t *testing.T) {
 		t.Fatal("other user read the spec")
 	}
 	api(t, h, other, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":false}`, 404, nil)
+}
+
+// TestTeamVerifyReportRecheck: a dispatched run's verify.run passes, then ptm-link's merge-time
+// re-verify reports a recheck; the attempt keeps verify_attempts = 1 and calibration counts it
+// first-pass (PTM-439).
+func TestTeamVerifyReportRecheck(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	h := app.Handler()
+	var me model.User
+	api(t, h, tokA, "GET", "/v1/me", "", 200, &me)
+	ctx := context.Background()
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "VR", Name: "Recheck"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "VR", Title: "Pass first time", VerifyCmds: []string{"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartTask(ctx, "VR", tk.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	api(t, h, tokA, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":true}`, 200, nil)
+	var sum model.TaskTelemetrySummary
+	api(t, h, tokA, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":true,"recheck":true}`, 200, &sum)
+	if sum.TotalVerifyAttempts != 1 || sum.VerifyPassed == nil || !*sum.VerifyPassed {
+		t.Fatalf("after recheck: %+v", sum)
+	}
+	if _, err := st.CompleteTask(ctx, "VR", tk.Key, "done", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := st.ListTaskAttempts(ctx, "VR", tk.Key)
+	if err != nil || len(attempts) != 1 {
+		t.Fatalf("attempts = %+v err=%v", attempts, err)
+	}
+	if a := attempts[0]; a.VerifyAttempts != 1 {
+		t.Fatalf("verify_attempts = %d, want 1", a.VerifyAttempts)
+	}
+	if firstPass, failed, counted := dispatch.AttemptOutcome(attempts[0]); !firstPass || failed || !counted {
+		t.Fatalf("AttemptOutcome = %v %v %v, want first-pass", firstPass, failed, counted)
+	}
+
+	// A failed recheck is a real failure and counts.
+	api(t, h, tokA, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":false,"recheck":true}`, 200, &sum)
+	if sum.TotalVerifyAttempts != 2 || sum.VerifyPassed == nil || *sum.VerifyPassed {
+		t.Fatalf("after failed recheck: %+v", sum)
+	}
 }
 
 func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {

@@ -172,3 +172,22 @@ func (s *Store) EscalateTask(ctx context.Context, project, ref string, in Escala
 	detail, err := s.GetTask(ctx, project, key)
 	return detail.Task, err
 }
+
+// MarkRunEscalated records that a dispatch run failed for its model's capability (failed
+// verification, a worker escalation, a rejected scope or review): its attempt gets escalated = 1
+// and reason, and closes as escalated rather than released when the orchestrator hands the task
+// on (PTM-440). A run with no attempt is left alone.
+func (s *Store) MarkRunEscalated(ctx context.Context, runID int64, reason string) error {
+	reason = cleanEscalationReason(clipBytes(strings.TrimSpace(Redact(reason)), escalationReasonBytes))
+	return s.withTx(ctx, func(tx *Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE task_attempts
+			SET escalated = 1,
+			    escalation_reason = CASE WHEN ? <> '' THEN ? ELSE escalation_reason END,
+			    outcome = CASE WHEN outcome = 'released' THEN 'escalated' ELSE outcome END,
+			    updated_at = ?
+			WHERE id = (SELECT id FROM task_attempts WHERE dispatch_run_id = ? ORDER BY id DESC LIMIT 1)
+		`, reason, reason, nowUTC(), runID)
+		return err
+	})
+}

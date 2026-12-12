@@ -259,10 +259,13 @@ type VerifySpec struct {
 }
 
 // VerifyReport is a finished verification run (POST /v1/team/verify-report). It counts as one
-// verify attempt in the task's telemetry.
+// verify attempt in the task's telemetry, unless Recheck is set: a recheck (the merge-time
+// re-verify of work already verified) that passes after a passing run is not counted again, so
+// a run that passed first time still counts as first-pass. Any other recheck counts as usual.
 type VerifyReport struct {
-	Task   string `json:"task"`
-	Passed bool   `json:"passed"`
+	Task    string `json:"task"`
+	Passed  bool   `json:"passed"`
+	Recheck bool   `json:"recheck,omitempty"`
 }
 
 // MergeStartRequest asks to acquire the merge turn for a branch (POST /v1/team/merge-start).

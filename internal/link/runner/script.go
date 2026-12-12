@@ -311,6 +311,7 @@ type scriptRun struct {
 	done     chan struct{}
 	result   ScriptResult
 	finished time.Time
+	reported bool // Inspect has returned the result
 }
 
 // NewScriptRunner returns a ready ScriptRunner.
@@ -392,6 +393,7 @@ func (r *ScriptRunner) Inspect(_ context.Context, h Handle) (RunStatus, error) {
 	}
 	r.mu.Lock()
 	res := run.result
+	run.reported = true
 	r.mu.Unlock()
 	return statusOf(res), nil
 }

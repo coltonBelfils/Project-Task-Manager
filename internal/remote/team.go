@@ -80,6 +80,9 @@ func teamVerifySpec(ctx context.Context, st *store.Store, in model.VerifyRequest
 
 // teamVerifyReport records a ptm-link verification run in the task's telemetry.
 func teamVerifyReport(ctx context.Context, st *store.Store, in model.VerifyReport) (any, error) {
+	if in.Recheck {
+		return st.RecordVerifyRecheck(ctx, "", strings.TrimSpace(in.Task), in.Passed)
+	}
 	return st.RecordVerifyRun(ctx, "", strings.TrimSpace(in.Task), in.Passed)
 }
 

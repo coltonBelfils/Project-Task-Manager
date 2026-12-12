@@ -179,6 +179,9 @@ type Action struct {
 	ParallelRuns     int
 	EstimatedCostUSD float64
 	SpentTodayUSD    float64
+	// CostUnknown: the run's model has no price, so its cost cannot be checked against the
+	// daily budget. A free model is never unknown: it costs nothing.
+	CostUnknown bool
 }
 
 // Decision is the policy's verdict on an action.
@@ -219,8 +222,15 @@ func (p *Policy) Evaluate(a Action) Decision {
 	} else if a.ParallelRuns > p.softPar {
 		consider(ClassParallelBatch, fmt.Sprintf("%d parallel runs exceed the soft cap of %d", a.ParallelRuns, p.softPar))
 	}
-	if p.budgetUSD > 0 && a.SpentTodayUSD+a.EstimatedCostUSD > p.budgetUSD {
-		consider(ClassHighCost, fmt.Sprintf("would exceed the daily budget of $%.2f", p.budgetUSD))
+	// The budget gates only actions that cost something: a free model or a script still runs
+	// once the day's budget is spent.
+	switch {
+	case p.budgetUSD <= 0:
+	case a.CostUnknown:
+		consider(ClassHighCost, fmt.Sprintf("the model has no price, so it cannot be checked against the daily budget of $%.2f", p.budgetUSD))
+	case a.EstimatedCostUSD > 0 && a.SpentTodayUSD+a.EstimatedCostUSD > p.budgetUSD:
+		consider(ClassHighCost, fmt.Sprintf("would exceed the daily budget of $%.2f ($%.2f spent today, about $%.2f for this run)",
+			p.budgetUSD, a.SpentTodayUSD, a.EstimatedCostUSD))
 	}
 	if reason == "" {
 		reason = class

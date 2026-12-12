@@ -217,7 +217,7 @@ func run(args []string) error {
 		if exe, why := updatable(); why != "" {
 			log.Printf("not updating itself: %s", why)
 		} else {
-			d.Update = &link.Updater{Exe: exe, Logf: log.Printf, Refresh: refreshHooks,
+			d.Update = &link.Updater{Exe: exe, Logf: log.Printf, Refresh: refreshHooks, Drain: d.Drain,
 				Done: func() { updated = true; stop() }}
 			log.Printf("build %.12s; updates itself from the server", d.Update.Build())
 		}

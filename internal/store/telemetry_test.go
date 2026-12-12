@@ -554,6 +554,55 @@ func TestRecordVerifyRun(t *testing.T) {
 	}
 }
 
+func TestRecordVerifyRecheck(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Recheck me"})
+	cur := func() model.TaskAttempt {
+		t.Helper()
+		as, err := s.ListTaskAttempts(ctx, "RV", tk.Key)
+		if err != nil || len(as) == 0 {
+			t.Fatalf("attempts %+v err=%v", as, err)
+		}
+		return as[len(as)-1]
+	}
+
+	// A recheck with no verify run yet counts as one.
+	if _, err := s.RecordVerifyRecheck(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	if a := cur(); a.VerifyAttempts != 1 || a.VerifyPassed == nil || !*a.VerifyPassed {
+		t.Fatalf("first recheck: %+v", a)
+	}
+
+	if _, err := s.StartTask(ctx, "RV", tk.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Open attempt: verify.run passes, then the merge re-verify passes: still 1.
+	if _, err := s.RecordVerifyRun(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordVerifyRecheck(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	if a := cur(); a.VerifyAttempts != 1 || !*a.VerifyPassed {
+		t.Fatalf("passed recheck counted: %+v", a)
+	}
+	// A failed recheck counts and clears verify_passed.
+	if _, err := s.RecordVerifyRecheck(ctx, "RV", tk.Key, false); err != nil {
+		t.Fatal(err)
+	}
+	if a := cur(); a.VerifyAttempts != 2 || *a.VerifyPassed {
+		t.Fatalf("failed recheck: %+v", a)
+	}
+	// A passing recheck after a failure is a new attempt (the fix was verified).
+	if _, err := s.RecordVerifyRecheck(ctx, "RV", tk.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	if a := cur(); a.VerifyAttempts != 3 || !*a.VerifyPassed {
+		t.Fatalf("recheck after failure: %+v", a)
+	}
+}
+
 func TestEfficiencyReport(t *testing.T) {
 	s, ctx := setupProject(t)
 	i64 := func(v int64) *int64 { return &v }

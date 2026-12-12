@@ -132,11 +132,19 @@ func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failur
 		return run, err
 	}
 	stage := o.stage(ctx, run)
-	switch stage {
-	case model.MovePlanRetry, model.MoveJump, model.MoveLateral:
+	moving := stage == model.MovePlanRetry || stage == model.MoveJump || stage == model.MoveLateral
+	triage := Triage(f)
+	if moving || triage != TriageFlaky || stage == model.MoveTriageRetry {
+		// Everything but a flaky failure's one same-band retry says the model fell short: its
+		// attempt counts as a failure for band calibration (PTM-440).
+		if err := o.Store.MarkEscalated(ctx, run.ID, f.Trigger+": "+f.Reason); err != nil {
+			return run, err
+		}
+	}
+	if moving {
 		return o.move(ctx, run, t, f, settings)
 	}
-	switch Triage(f) {
+	switch triage {
 	case TriageFlaky:
 		if stage != model.MoveTriageRetry {
 			return o.retry(ctx, run, t, model.MoveTriageRetry, false, "")

@@ -68,7 +68,20 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 		go d.postCommandResult(ctx, cached)
 		return
 	}
+	if d.draining && longDispatchCommand(cmd.Kind) {
+		d.cmdMu.Unlock()
+		// Not cached: nothing ran, so the same command may be sent again.
+		go d.postCommandResult(ctx, model.LinkCommandResult{CommandID: id, Status: model.CommandFailed,
+			ErrorCode: model.ErrCodeLinkUpdating, Error: fmt.Sprintf("ptm-link on %s is updating and takes no new work", d.Machine),
+			Hint: "Send it again in a few minutes."})
+		return
+	}
 	d.cmdCache[id] = cachedCommandResult{inFlight: true}
+	if d.inflight == nil {
+		d.inflight = map[string]inflightCommand{}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	d.inflight[id] = inflightCommand{what: strings.TrimSpace(cmd.Kind + " " + cmd.TaskKey), cancel: cancel}
 	d.cmdOrder = append(d.cmdOrder, id)
 	d.pruneCommandCacheLocked()
 	sem := d.cmdSem
@@ -77,7 +90,7 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 	}
 	d.cmdMu.Unlock()
 
-	go d.executeAndReportCommand(ctx, sem, cmd)
+	go d.executeAndReportCommand(ctx, runCtx, sem, cmd)
 }
 
 func (d *Daemon) pruneCommandCacheLocked() {
@@ -110,22 +123,34 @@ func (d *Daemon) finishCommandCache(id string, res model.LinkCommandResult) {
 	d.cmdMu.Unlock()
 }
 
-func (d *Daemon) executeAndReportCommand(ctx context.Context, sem chan struct{}, cmd model.LinkCommand) {
+// executeAndReportCommand runs cmd under runCtx, which a drain may cancel, and posts its
+// result under ctx.
+func (d *Daemon) executeAndReportCommand(ctx, runCtx context.Context, sem chan struct{}, cmd model.LinkCommand) {
+	defer func() {
+		d.cmdMu.Lock()
+		d.inflight[cmd.ID].cancel()
+		delete(d.inflight, cmd.ID)
+		d.cmdMu.Unlock()
+	}()
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
-	case <-ctx.Done():
-		d.finishCommandCache(cmd.ID, model.LinkCommandResult{
+	case <-runCtx.Done():
+		res := model.LinkCommandResult{
 			CommandID: cmd.ID,
 			OK:        false,
 			Status:    model.CommandCancelled,
 			ErrorCode: "CANCELLED",
 			Error:     "daemon stopped before command started",
-		})
+		}
+		d.finishCommandCache(cmd.ID, res)
+		if ctx.Err() == nil {
+			d.postCommandResult(ctx, res)
+		}
 		return
 	}
 
-	res := d.runCommand(ctx, cmd)
+	res := d.runCommand(runCtx, cmd)
 	d.finishCommandCache(cmd.ID, res)
 	d.postCommandResult(ctx, res)
 }

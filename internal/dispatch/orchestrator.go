@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +19,8 @@ import (
 // parent branch and ptm_done. It is event driven and keeps its state in dispatch_runs, so any
 // Pi process can drive a run: Dispatch starts one, WorkerFinished and RateLimited report what a
 // worker did, Reconnected reconciles a machine's runs, and Tick advances runs that wait on time
-// or on the user (approvals, merge turns, cooldowns, orphans).
+// or on the user (approvals, merge turns, cooldowns, orphans) and, in mode auto, starts ready
+// tasks.
 
 // Store is what the orchestrator reads and writes. store.Orchestration implements it.
 type Store interface {
@@ -56,6 +58,10 @@ type Store interface {
 	// Answer resolves an open decision the orchestrator raised with the user's answer, because
 	// the user acted on it through their own controls (a retry answers "how should it continue?").
 	Answer(ctx context.Context, project, key, answer string) error
+	// AutoProjects lists the keys of the projects whose dispatch mode is auto and not paused.
+	AutoProjects(ctx context.Context) ([]string, error)
+	// Ready lists a project's unblocked, unclaimed, up-to-date agent leaves, most urgent first.
+	Ready(ctx context.Context, project string) ([]model.Task, error)
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -101,6 +107,9 @@ type Orchestrator struct {
 	// ReconnectGrace and OrphanAfter default to DefaultReconnectGrace and DefaultOrphanAfter.
 	ReconnectGrace time.Duration
 	OrphanAfter    time.Duration
+	// LockTask, when set, serializes starting a task between Dispatch and auto-dispatch, which
+	// run concurrently in the server.
+	LockTask func(project, task string) (unlock func())
 }
 
 // Request asks for one task to be dispatched.
@@ -180,6 +189,7 @@ func ptr[T any](v T) *T { return &v }
 // Dispatch routes and starts one task. A run that needs the user's approval is created
 // awaiting_approval behind a for:user decision; Tick launches it once the user resolves it.
 func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.DispatchRun, error) {
+	defer o.lockTask(req.Project, req.Task)()
 	t, err := o.Store.Task(ctx, req.Project, req.Task)
 	if err != nil {
 		return model.DispatchRun{}, err
@@ -220,11 +230,13 @@ type routeOpts struct {
 	exclude []Exclusion
 	machine string // keep to this machine (where the committed work is)
 	explore bool   // a first dispatch: the plan may start below the starting band (PTM-407)
+	// freeOnly keeps to free models; onlineOnly to machines whose ptm-link is connected.
+	freeOnly, onlineOnly bool
 }
 
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
 	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude,
-		Explore: ro.explore && !ro.script && ro.band == 0}
+		Explore: ro.explore && !ro.script && ro.band == 0, FreeOnly: ro.freeOnly}
 	var err error
 	if o.Packet != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
 		if pkt, err := o.Packet(ctx, t.ProjectKey, t.Key); err == nil {
@@ -250,6 +262,9 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	}
 	if in.Machines, err = o.Store.Machines(ctx); err != nil {
 		return Plan{}, err
+	}
+	if ro.onlineOnly {
+		in.Machines = slices.DeleteFunc(in.Machines, func(m model.MachineCapabilities) bool { return !o.online(m.Machine) })
 	}
 	if ro.machine != "" {
 		ms := in.Machines[:0:0]
@@ -308,6 +323,8 @@ type startOpts struct {
 	// releaseAgent is the previous worker agent that holds the task; it hands the task over
 	// before the new run claims it (or waits for approval).
 	releaseAgent string
+	// unattended: nobody asked for this run, so return errNeedsUser rather than ask.
+	unattended bool
 }
 
 // start creates a run for candidate c and launches it, or parks it awaiting the user's approval.
@@ -346,6 +363,10 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	gated := c.NeedsApproval || d.Gate == GateUserApproval || (d.Gate == GateConfirm && settings.Mode == model.DispatchSupervised)
 	if c.NeedsApproval || d.Gate == GateUserApproval {
 		risk = model.RiskR3
+	}
+
+	if gated && so.unattended {
+		return model.DispatchRun{}, errNeedsUser
 	}
 
 	all, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)

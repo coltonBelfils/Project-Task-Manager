@@ -45,6 +45,8 @@ type RouteInput struct {
 
 	// Script asks for a zero-token script run (band 0) instead of a model.
 	Script bool
+	// FreeOnly keeps to free (expense tier E0) models, for runs nobody asked for (PTM-422).
+	FreeOnly bool
 	// MinBand is the escalation floor or the band a consult recommended; it only raises the band.
 	MinBand int
 	// Band, when 1..9, is used as is, skipping difficulty, readiness and MinBand: for a consult
@@ -334,7 +336,8 @@ func (in RouteInput) finish(plan *Plan) Plan {
 func (in RouteInput) excluded(ps []model.ModelProfile) []model.ModelProfile {
 	out := ps[:0:0]
 	for _, p := range ps {
-		drop := !TrainingAllowed(in.Settings, p.TrainsOnData) || in.overflowsTPM(p) > 0
+		drop := !TrainingAllowed(in.Settings, p.TrainsOnData) || in.overflowsTPM(p) > 0 ||
+			in.FreeOnly && (p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree)
 		for _, e := range in.Exclude {
 			if e.matches(p) {
 				drop = true

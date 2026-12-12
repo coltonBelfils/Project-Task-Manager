@@ -241,7 +241,7 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 
 // Tick advances runs that wait on the user or on time: approved runs launch, rejected ones are
 // cancelled, reviewed changes merge (or stop if the review was rejected), and merges waiting
-// for their turn retry.
+// for their turn retry. Then, in projects in mode auto, ready tasks start (auto.go).
 func (o *Orchestrator) Tick(ctx context.Context) error {
 	runs, err := o.Store.Runs(ctx, "", "", true)
 	if err != nil {
@@ -273,6 +273,9 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 		if err != nil {
 			errs = append(errs, err.Error())
 		}
+	}
+	if err := o.autoDispatch(ctx); err != nil {
+		errs = append(errs, err.Error())
 	}
 	if len(errs) > 0 {
 		return model.NewAppError(model.ErrCodeGeneral, "dispatch tick: "+strings.Join(errs, "; "), "")

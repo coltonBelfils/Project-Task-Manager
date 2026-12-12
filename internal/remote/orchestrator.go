@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,8 @@ type dispatcher struct {
 	finishedTurn map[int64]bool
 	// gone is when each machine's last ptm-link stream closed.
 	gone map[linkMachine]time.Time
+	// taskLocks serialize starting a task: a dispatch request and auto-dispatch may race.
+	taskLocks map[string]*runLock
 }
 
 type runLock struct {
@@ -69,8 +72,32 @@ func (a *App) disp() *dispatcher {
 		d.sweeping = map[int64]bool{}
 		d.finishedTurn = map[int64]bool{}
 		d.gone = map[linkMachine]time.Time{}
+		d.taskLocks = map[string]*runLock{}
 	})
 	return d
+}
+
+// lockTask holds user's task until the returned func is called (Orchestrator.LockTask).
+func (a *App) lockTask(user int64, project, task string) func() {
+	d := a.disp()
+	key := strconv.FormatInt(user, 10) + "/" + strings.ToUpper(strings.TrimSpace(project)) + "/" + strings.ToUpper(strings.TrimSpace(task))
+	d.mu.Lock()
+	l := d.taskLocks[key]
+	if l == nil {
+		l = &runLock{}
+		d.taskLocks[key] = l
+	}
+	l.refs++
+	d.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		d.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(d.taskLocks, key)
+		}
+		d.mu.Unlock()
+	}
 }
 
 // stopDispatch stops the background work and waits for it; Close calls it before it closes
@@ -104,6 +131,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 			return mcp.WorkerBrief(d), nil
 		},
 		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
+		LockTask:       func(project, task string) func() { return a.lockTask(user, project, task) },
 		ReconnectGrace: a.cfg.ReconnectGrace,
 		OrphanAfter:    a.cfg.OrphanAfter,
 	}, nil
@@ -336,15 +364,18 @@ func (a *App) tickOnce(ctx context.Context) {
 	}
 }
 
-// dispatchUsers lists the users that have a dispatch run that is not finished.
+// dispatchUsers lists the users that have a dispatch run that is not finished, or a live
+// project in dispatch mode auto, whose ready tasks Tick starts (PTM-422).
 func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.conn == nil {
 		return nil, nil
 	}
-	rows, err := a.conn.QueryContext(ctx, `SELECT DISTINCT owner_id FROM dispatch_runs
-		WHERE state NOT IN (?, ?, ?)`, model.RunSucceeded, model.RunFailed, model.RunCancelled)
+	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
+		UNION SELECT d.owner_id FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
+		WHERE d.mode = ? AND d.dispatch_paused = 0 AND p.archived = 0`,
+		model.RunSucceeded, model.RunFailed, model.RunCancelled, model.DispatchAuto)
 	if err != nil {
 		return nil, err
 	}

@@ -196,12 +196,12 @@ function settingsCard(project, ds, act) {
     for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
       if (f[k].value !== '') patch[k] = Number(f[k].value);
     }
-    if (patch.mode === 'auto' && ds.mode !== 'auto' && !window.confirm('Auto mode starts ready tasks without asking (R0/R1 work, up to the parallel caps). Turn it on?')) return;
+    if (patch.mode === 'auto' && ds.mode !== 'auto' && !window.confirm('Auto mode starts ready, worker-ready tasks by itself, on free (E0) models only, up to the hard parallel cap, and lets soft-gated (R2) steps go ahead without asking. Turn it on?')) return;
     act('save dispatch settings', () => api.patchDispatchSettings(project, patch));
   };
   return el('div', { class: 'card' }, [
     el('h4', { text: 'Settings' }),
-    el('div', { class: 'team-head' }, [el('label', { class: 'team-toggle' }, ['Mode', f.mode]), check('dispatch_paused', 'Paused (no new launches)'),
+    el('div', { class: 'team-head' }, [el('label', { class: 'team-toggle', title: 'manual: you start every run. supervised: you also confirm soft-gated (R2) steps. auto: ready, worker-ready tasks start by themselves on free models.' }, ['Mode', f.mode]), check('dispatch_paused', 'Paused (no new launches)'),
       check('allow_training_free_tiers', 'Allow models that train on the code they are sent')]),
     el('div', { class: 'team-head' }, [num('soft_parallel_runs', 'Soft parallel cap (R2)', 1, 50), num('max_parallel_runs', 'Hard parallel cap (R3)', 1, 50),
       num('approve_from_expense', 'Approve from tier', 0, 6)]),

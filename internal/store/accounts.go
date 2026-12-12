@@ -165,41 +165,16 @@ func (a *Accounts) targetUser(ctx context.Context, q queryRower, actor model.Use
 	return userByHandleTx(ctx, q, h)
 }
 
-// Authenticate resolves a bearer token to its active user. Any failure (unknown, malformed,
-// revoked or expired token, disabled user) is the same UNAUTHORIZED error.
+// Authenticate resolves a bearer user token to its active user. Any failure (unknown,
+// malformed, revoked or expired token, disabled user) is the same UNAUTHORIZED error. A worker
+// token is refused too: only callers that enforce its scope (AuthenticateScoped) accept one.
 func (a *Accounts) Authenticate(ctx context.Context, token string) (model.User, error) {
-	token = strings.TrimSpace(token)
-	if !strings.HasPrefix(token, TokenPrefix) || len(token) > maxTokenLength {
-		return model.User{}, errUnauthorized()
-	}
-	var tokenID int64
-	var expires, revoked, lastUsed string
-	var userID int64
-	err := a.db.QueryRowContext(ctx, `
-		SELECT id, user_id, COALESCE(expires_at, ''), COALESCE(revoked_at, ''), COALESCE(last_used_at, '')
-		FROM api_tokens WHERE token_hash = ?`, HashToken(token)).
-		Scan(&tokenID, &userID, &expires, &revoked, &lastUsed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.User{}, errUnauthorized()
-	}
+	user, scope, err := a.AuthenticateScoped(ctx, token)
 	if err != nil {
 		return model.User{}, err
 	}
-	now := a.now().UTC()
-	if revoked != "" || expiredAt(expires, now) {
+	if scope != nil {
 		return model.User{}, errUnauthorized()
-	}
-	user, err := userByIDTx(ctx, a.db, userID)
-	if err != nil || user.Disabled {
-		if err != nil && !isAppCode(err, model.ErrCodeNotFound) {
-			return model.User{}, err
-		}
-		return model.User{}, errUnauthorized()
-	}
-	if t, perr := time.Parse(time.RFC3339Nano, lastUsed); lastUsed == "" || perr != nil || now.Sub(t) >= lastUsedGranularity {
-		// Best effort: a failed bookkeeping write must not fail the request.
-		_, _ = a.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`,
-			now.Format(time.RFC3339Nano), tokenID)
 	}
 	return user, nil
 }
@@ -405,12 +380,13 @@ func (a *Accounts) insertToken(ctx context.Context, q execQuerier, userID int64,
 }
 
 const tokenColumns = `t.id, t.user_id, u.handle, t.name, t.token_prefix, t.created_at,
-	COALESCE(t.last_used_at, ''), COALESCE(t.expires_at, ''), COALESCE(t.revoked_at, '')`
+	COALESCE(t.last_used_at, ''), COALESCE(t.expires_at, ''), COALESCE(t.revoked_at, ''),
+	COALESCE((SELECT wt.key FROM tasks wt WHERE wt.id = t.worker_task_id), ''), t.worker_agent`
 
 func scanToken(sc rowScanner, now time.Time) (model.APIToken, error) {
 	var t model.APIToken
 	if err := sc.Scan(&t.ID, &t.UserID, &t.UserHandle, &t.Name, &t.Prefix, &t.CreatedAt,
-		&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt); err != nil {
+		&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt, &t.WorkerTask, &t.WorkerAgent); err != nil {
 		return model.APIToken{}, err
 	}
 	t.Active = t.RevokedAt == "" && !expiredAt(t.ExpiresAt, now.UTC())

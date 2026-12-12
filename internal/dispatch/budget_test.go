@@ -1,0 +1,89 @@
+package dispatch_test
+
+import (
+	"strings"
+	"testing"
+
+	"ptm/internal/model"
+)
+
+// spend records usage the provider charged at usd today, by an agent holding no task.
+func (e *env) spend(usd float64) {
+	e.t.Helper()
+	if _, err := e.st.JoinTeam(e.ctx, model.JoinRequest{Project: "DSP", Name: "spender", Provider: "claude"}); err != nil &&
+		!strings.Contains(err.Error(), "already") {
+		e.t.Fatal(err)
+	}
+	if _, err := e.st.ReportAgent(e.ctx, model.TeamEvent{Agent: "spender", Quiet: true, Usage: []model.UsageDelta{
+		{Provider: "claude", Model: "claude-opus-5-5", InputTokens: 1000, CostUSD: &usd}}}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// PTM-468: the daily budget gates a paid run whose estimate would pass it, never a free one.
+func TestDailyBudgetGatesPaidRuns(t *testing.T) {
+	cases := []struct {
+		name          string
+		budget, spent float64
+		wantGated     bool
+	}{
+		{"under budget", 1, 0.85, false},
+		{"over budget", 1, 0.95, true},
+		{"no budget", 0, 50, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.settings(model.DispatchSettingsPatch{ExploreRate: ptr(0.0), DailyBudgetUSD: ptr(c.budget)})
+			// Sonnet at $0.25/M input and nothing else: band 4's default 400K input tokens is $0.10.
+			if _, err := e.st.SaveModelPrice(e.ctx, model.ModelPrice{Model: "claude-sonnet-5-5", Input: 0.25}); err != nil {
+				t.Fatal(err)
+			}
+			if usd, priced, err := e.st.EstimateRunCostUSD(e.ctx, "claude", "claude-sonnet-5-5", 4); err != nil || !priced || usd < 0.0999 || usd > 0.1001 {
+				t.Fatalf("estimate = %v %v %v, want $0.10", usd, priced, err)
+			}
+			e.spend(c.spent)
+			if got, err := e.st.SpentUSD(e.ctx, e.now.Format("2006-01-02")); err != nil || got < c.spent-1e-9 || got > c.spent+1e-9 {
+				t.Fatalf("spent = %v %v, want %v", got, err, c.spent)
+			}
+			tk := e.task("Paid work", model.DifficultyMedium)
+			r := e.dispatch(tk.Key)
+			if r.Model != "claude-sonnet-5-5" {
+				t.Fatalf("routed to %s, want sonnet", r.Model)
+			}
+			gated := r.State == model.RunAwaitingApproval
+			if gated != c.wantGated {
+				t.Fatalf("gated = %v, want %v: %+v", gated, c.wantGated, r)
+			}
+			if gated {
+				if r.RiskLevel != model.RiskR3 || r.ApprovalTaskKey == "" || len(e.link.launched) != 0 {
+					t.Fatalf("over budget needs the user's approval (R3): %+v", r)
+				}
+				d, err := e.st.GetTask(e.ctx, "DSP", r.ApprovalTaskKey)
+				if err != nil || !strings.Contains(d.Task.Description+d.Task.Title, "daily budget") {
+					t.Fatalf("approval should name the daily budget: %v %+v", err, d.Task)
+				}
+			}
+		})
+	}
+}
+
+func TestDailyBudgetLetsFreeModelsRun(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(false, "nvidia", "zai")
+	e.settings(model.DispatchSettingsPatch{ExploreRate: ptr(0.0), DailyBudgetUSD: ptr(1.0)})
+	e.spend(5) // well past the budget
+	tk := e.smallTask("Free work", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	if !isFree(r) || r.State != model.RunRunning || r.ApprovalTaskKey != "" {
+		t.Fatalf("a free model still starts over budget: %+v", r)
+	}
+}
+
+// A model with no price has no estimate.
+func TestEstimateRunCostUnpriced(t *testing.T) {
+	e := newEnv(t)
+	if usd, priced, err := e.st.EstimateRunCostUSD(e.ctx, "claude", "mystery-9", 4); err != nil || priced || usd != 0 {
+		t.Fatalf("unpriced estimate = %v %v %v", usd, priced, err)
+	}
+}

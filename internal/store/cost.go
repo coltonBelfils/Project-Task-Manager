@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"math"
 	"regexp"
 	"strings"
@@ -220,4 +221,91 @@ func (s *Store) DeleteModelPrice(ctx context.Context, provider, name string) err
 		}
 		return notFoundErr("no price of your own for " + name)
 	})
+}
+
+// SpentUSD totals the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC)
+// across all their projects, for the daily budget gate (PTM-468). A provider's reported charge
+// counts as itself; usage on a model with no price counts nothing, since it cannot be priced.
+func (s *Store) SpentUSD(ctx context.Context, day string) (float64, error) {
+	var total float64
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT u.provider, u.model, SUM(u.input_tokens), SUM(u.output_tokens),
+			SUM(u.cached_tokens), SUM(u.cache_write_tokens), SUM(u.charge_usd)
+			FROM model_usage u JOIN projects p ON p.id = u.project_id WHERE `+ownedBy+` AND u.day = ?
+			GROUP BY u.provider, u.model, u.charge_usd IS NULL`, tx.userID, day)
+		if err != nil {
+			return err
+		}
+		var parts []model.UsageDelta
+		for rows.Next() {
+			var u model.UsageDelta
+			if err := rows.Scan(&u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
+				&u.CachedTokens, &u.CacheWriteTokens, &u.CostUSD); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			parts = append(parts, u)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		book, err := priceBookTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for i := range parts {
+			book.costUsage(&parts[i])
+			if parts[i].CostUSD != nil {
+				total += *parts[i].CostUSD
+			}
+		}
+		return nil
+	})
+	return total, err
+}
+
+// estimateMinSamples is how many finished dispatched attempts at a band its token history
+// needs before it replaces the default estimate.
+const estimateMinSamples = 3
+
+// DefaultRunTokens is the conservative token estimate for one dispatched run at band (1..9)
+// when the band has too little history: agent runs re-read their context, so input dominates.
+func DefaultRunTokens(band int) (input, output int64) {
+	band = max(1, min(band, 9))
+	return int64(band) * 100_000, int64(band) * 10_000
+}
+
+// EstimateRunCostUSD estimates the list-price cost of one run of provider/model at band, from
+// the mean tokens of the user's finished dispatched attempts at that band, or DefaultRunTokens
+// when there are fewer than estimateMinSamples. priced is false when the model has no price.
+func (s *Store) EstimateRunCostUSD(ctx context.Context, provider, name string, band int) (usd float64, priced bool, err error) {
+	err = s.withReadTx(ctx, func(tx *Tx) error {
+		var n int64
+		var in, out, cached, write float64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(AVG(a.input_tokens), 0), COALESCE(AVG(a.output_tokens), 0),
+			COALESCE(AVG(a.cached_tokens), 0), COALESCE(AVG(a.cache_write_tokens), 0)
+			FROM task_attempts a JOIN projects p ON p.id = a.project_id
+			WHERE `+ownedBy+` AND a.band = ? AND a.dispatch_run_id IS NOT NULL AND a.ended_at IS NOT NULL
+			AND a.input_tokens + a.output_tokens + a.cached_tokens + a.cache_write_tokens > 0`,
+			tx.userID, band).Scan(&n, &in, &out, &cached, &write); err != nil {
+			return err
+		}
+		u := model.UsageDelta{Provider: cleanProvider(provider), Model: cleanModel(name)}
+		if n >= estimateMinSamples {
+			u.InputTokens, u.OutputTokens = int64(math.Ceil(in)), int64(math.Ceil(out))
+			u.CachedTokens, u.CacheWriteTokens = int64(math.Ceil(cached)), int64(math.Ceil(write))
+		} else {
+			u.InputTokens, u.OutputTokens = DefaultRunTokens(band)
+		}
+		book, err := priceBookTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		book.costUsage(&u)
+		if u.CostUSD != nil {
+			usd, priced = *u.CostUSD, true
+		}
+		return nil
+	})
+	return usd, priced, err
 }

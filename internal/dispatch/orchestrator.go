@@ -47,6 +47,9 @@ type Store interface {
 	// Ask creates a for:user decision that Blocks wait on and returns its key.
 	Ask(ctx context.Context, project string, q Question) (string, error)
 	Comment(ctx context.Context, project, task, body string) error
+	// MarkEscalated records that run failed for its model's capability, so its attempt closes
+	// as escalated, not released, and counts against its band.
+	MarkEscalated(ctx context.Context, runID int64, reason string) error
 	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
 	CoolPool(ctx context.Context, pool, note, resumeAt string) error
 	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its
@@ -62,6 +65,11 @@ type Store interface {
 	AutoProjects(ctx context.Context) ([]string, error)
 	// Ready lists a project's unblocked, unclaimed, up-to-date agent leaves, most urgent first.
 	Ready(ctx context.Context, project string) ([]model.Task, error)
+	// SpentUSD is the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC).
+	SpentUSD(ctx context.Context, day string) (float64, error)
+	// EstimateRunCostUSD estimates one run's list-price cost on provider/model at band;
+	// priced is false when the model has no price.
+	EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (usd float64, priced bool, err error)
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -316,6 +324,29 @@ func (o *Orchestrator) exploredToday(ctx context.Context, project string) (int, 
 	return n, nil
 }
 
+// fillCost sets the action's cost context for the daily budget (PTM-468): what the user's
+// models cost today and what this run is estimated to cost. Scripts and free models cost
+// nothing, and with no budget set nothing is looked up.
+func (o *Orchestrator) fillCost(ctx context.Context, act *Action, settings model.DispatchSettings, plan Plan, c Candidate) error {
+	if settings.DailyBudgetUSD <= 0 || plan.ExecutionMode == model.ExecScript {
+		return nil
+	}
+	if p := c.Profile; p.ExpenseTier != nil && *p.ExpenseTier == model.ExpenseFree {
+		return nil
+	}
+	usd, priced, err := o.Store.EstimateRunCostUSD(ctx, c.Profile.Provider, c.Profile.ModelSlug, plan.Band)
+	if err != nil {
+		return err
+	}
+	if !priced {
+		act.CostUnknown = true
+		return nil
+	}
+	act.EstimatedCostUSD = usd
+	act.SpentTodayUSD, err = o.Store.SpentUSD(ctx, o.now().UTC().Format("2006-01-02"))
+	return err
+}
+
 // startOpts says how a new run relates to the work before it.
 type startOpts struct {
 	prev         *model.DispatchRun // the run this one follows (retry, move, failover, consult)
@@ -361,6 +392,9 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		if r.TaskKey != t.Key {
 			act.ParallelRuns++
 		}
+	}
+	if err := o.fillCost(ctx, &act, settings, plan, c); err != nil {
+		return model.DispatchRun{}, err
 	}
 	d := policy.Evaluate(act)
 	risk := d.Level

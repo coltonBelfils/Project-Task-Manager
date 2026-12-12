@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -199,4 +200,62 @@ func TestRunWorkerTokenEndsWithItsRun(t *testing.T) {
 	if code, body := rpc(t, h, w.Token, w.Path, "tools/list", ""); code != http.StatusUnauthorized {
 		t.Fatalf("run token after the run ended: %d %s", code, body)
 	}
+}
+
+// Over the full /mcp a user lists their tokens, worker tokens included, and revokes one by
+// prefix or ID (PTM-496). A worker token never reaches these actions: the worker profile has
+// no ptm_team at all.
+func TestMCPListAndRevokeTokens(t *testing.T) {
+	_, h, wtok := workerTokenApp(t)
+
+	var list struct {
+		Tokens []model.APIToken `json:"tokens"`
+		Count  int              `json:"count"`
+	}
+	out := callTool(t, h, "ptm_team", `{"action":"tokens"}`)
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var worker model.APIToken
+	for _, k := range list.Tokens {
+		if k.WorkerTask == "WT-1" {
+			worker = k
+		}
+	}
+	if list.Count != len(list.Tokens) || worker.ID == 0 || worker.WorkerAgent != "worker-wt-1" || !worker.Active ||
+		strings.Contains(out, wtok) {
+		t.Fatalf("tokens reply: %s", out)
+	}
+
+	var rev struct {
+		OK    bool           `json:"ok"`
+		Token model.APIToken `json:"token"`
+	}
+	out = callTool(t, h, "ptm_team", `{"action":"revoke_token","token":"`+worker.Prefix+`"}`)
+	if err := json.Unmarshal([]byte(out), &rev); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !rev.OK || rev.Token.ID != worker.ID || rev.Token.Active || rev.Token.RevokedAt == "" {
+		t.Fatalf("revoke reply: %s", out)
+	}
+	if code, body := rpc(t, h, wtok, "/mcp?worker=WT-1", "tools/list", ""); code != http.StatusUnauthorized {
+		t.Fatalf("revoked worker token: %d %s", code, body)
+	}
+	// By ID too (already revoked: a no-op that returns it); unknown and missing refs fail.
+	callTool(t, h, "ptm_team", fmt.Sprintf(`{"action":"revoke_token","token":"%d"}`, worker.ID))
+	if out, isErr := mcpCall(t, h, tokA, "ptm_team", `{"action":"revoke_token","token":"ptm_nope"}`); !isErr || !strings.Contains(out, model.ErrCodeNotFound) {
+		t.Fatalf("unknown token: %s", out)
+	}
+	if out, isErr := mcpCall(t, h, tokA, "ptm_team", `{"action":"revoke_token"}`); !isErr || !strings.Contains(out, "token is required") {
+		t.Fatalf("no token: %s", out)
+	}
+
+	// A live worker token cannot call ptm_team on its worker profile, nor reach /mcp.
+	_, h2, wtok2 := workerTokenApp(t)
+	code, body := rpc(t, h2, wtok2, "/mcp?worker=WT-1", "tools/call", `{"name":"ptm_team","arguments":{"action":"tokens"}}`)
+	if code != http.StatusOK || !strings.Contains(body, `unknown tool \"ptm_team\"`) {
+		t.Fatalf("worker token called ptm_team: %d %s", code, body)
+	}
+	code, body = rpc(t, h2, wtok2, "/mcp", "tools/call", `{"name":"ptm_team","arguments":{"action":"tokens"}}`)
+	wantDenied(t, "worker token on /mcp", code, body)
 }

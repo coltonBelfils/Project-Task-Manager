@@ -336,6 +336,8 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 		return "2030-01-01", true
 	case name == "ttl":
 		return "2h", true
+	case name == "token":
+		return "1", true // a token ID; tokens live in the account store, outside any tenant's tasks
 	case textProps[name]:
 		return "attacker " + name, true
 	}

@@ -434,6 +434,12 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
 			return a.accounts.CreateWorkerToken(ctx, user, in)
 		}
+		opts.ListTokens = func(ctx context.Context) ([]model.APIToken, error) {
+			return a.accounts.ListTokens(ctx, user, store.MeHandle)
+		}
+		opts.RevokeToken = func(ctx context.Context, ref string) (model.APIToken, error) {
+			return a.accounts.RevokeToken(ctx, user, store.MeHandle, ref)
+		}
 	}
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})

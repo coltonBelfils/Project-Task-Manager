@@ -84,6 +84,11 @@ type Options struct {
 	// WorkerTokens mints a worker token (PTM-335) for one of the caller's tasks, for
 	// ptm_team {action: "worker_token"}. nil (stdio): worker tokens need the ptm server.
 	WorkerTokens func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error)
+	// ListTokens and RevokeToken list and revoke the caller's API tokens (PTM-496), for
+	// ptm_team {action: "tokens"} and {action: "revoke_token", token}. RevokeToken takes a
+	// token ID or prefix. nil (stdio): tokens live on the ptm server.
+	ListTokens  func(ctx context.Context) ([]model.APIToken, error)
+	RevokeToken func(ctx context.Context, ref string) (model.APIToken, error)
 	// PublicURL is the server's base URL as the caller reached it, for the worker MCP URL.
 	PublicURL string
 }

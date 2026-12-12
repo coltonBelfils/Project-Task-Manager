@@ -492,10 +492,28 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	}
 	run, err := o.Store.CreateRun(ctx, in)
 	if err != nil {
-		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
+		if !o.agentHasActiveRun(ctx, t, agent) {
+			_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
+		}
 		return model.DispatchRun{}, err
 	}
 	return o.launch(ctx, run, t, so.prev)
+}
+
+// agentHasActiveRun reports whether an active worker run of t already uses agent. Two racing
+// starts of one task pick the same agent name, and the database lets only one create its run
+// (PTM-447): the loser must not release the claim, which is the winner's.
+func (o *Orchestrator) agentHasActiveRun(ctx context.Context, t model.Task, agent string) bool {
+	active, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, true)
+	if err != nil {
+		return false
+	}
+	for _, r := range active {
+		if r.Role == model.RoleWorker && r.AgentName == agent {
+			return true
+		}
+	}
+	return false
 }
 
 // join puts a run's agent on the team before launch, so the launched session binds to it: a

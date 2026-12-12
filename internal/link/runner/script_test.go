@@ -247,7 +247,7 @@ func TestScriptRunnerLifecycle(t *testing.T) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := r.Cancel(cctx, h3); err != nil {
+	if err := r.Cancel(cctx, h3, ""); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := r.Inspect(ctx, h3); st.State != StateCancelled {
@@ -265,7 +265,7 @@ func TestScriptRunnerLifecycle(t *testing.T) {
 	if st, _ := r.Inspect(ctx, Handle{Adapter: AdapterScript, ExternalID: "script-gone"}); st.State != StateMissing {
 		t.Fatalf("unknown handle state = %+v", st)
 	}
-	if err := r.Cancel(ctx, Handle{ExternalID: "script-gone"}); !errors.Is(err, ErrUnknownHandle) {
+	if err := r.Cancel(ctx, Handle{ExternalID: "script-gone"}, ""); !errors.Is(err, ErrUnknownHandle) {
 		t.Fatalf("cancel unknown = %v", err)
 	}
 }

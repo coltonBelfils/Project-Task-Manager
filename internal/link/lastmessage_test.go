@@ -59,3 +59,68 @@ func TestLastMessageOnlyForDispatchedSessions(t *testing.T) {
 		t.Fatalf("cut message: %d bytes, tail %q", len(got), got[len(got)-20:])
 	}
 }
+
+func TestAntigravityStopCarriesTranscriptPath(t *testing.T) {
+	raw := `{"hookEventName":"Stop","conversationId":"c1","cwd":"/tmp","terminationReason":"MODEL_STOPPED","transcriptPath":"/x/transcript_full.jsonl"}`
+	req, _, ok := parseHookAt("antigravity", "TM", []byte(raw), time.Now())
+	if !ok || req.Event != evStop || req.Transcript != "/x/transcript_full.jsonl" {
+		t.Fatalf("stop: %+v ok=%v", req, ok)
+	}
+}
+
+// Record shapes as Antigravity writes them to transcript_full.jsonl.
+const (
+	agyUser     = `{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"go"}`
+	agyOldReply = `{"source":"MODEL","type":"PLANNER_RESPONSE","content":"earlier turn","thinking":"t"}`
+	agyNarrate  = `{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Looking.","tool_calls":[{"name":"view_file"}]}`
+	agyCall     = `{"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"private","tool_calls":[{"name":"view_file"}]}`
+	agyResult   = `{"source":"MODEL","type":"GENERIC","content":"file contents PLANNER_RESPONSE"}`
+	agyReply    = `{"source":"MODEL","type":"PLANNER_RESPONSE","content":"{\"band\":5}","thinking":"private"}`
+	agyNotice   = `{"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"notice"}`
+)
+
+func agyTranscript(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLastAgyText(t *testing.T) {
+	before := []string{agyUser, agyOldReply, agyUser, agyNarrate, agyResult, agyCall, agyResult}
+	for name, c := range map[string]struct {
+		lines []string
+		text  string
+		done  bool
+	}{
+		"final reply":           {append(before[:len(before):len(before)], agyReply, agyNotice), `{"band":5}`, true},
+		"reply not written yet": {before, "Looking.", false},
+		"nothing said yet":      {[]string{agyUser, agyOldReply, agyUser}, "", false},
+	} {
+		if text, done := lastAgyText(agyTranscript(t, c.lines...)); text != c.text || done != c.done {
+			t.Errorf("%s: %q %v", name, text, done)
+		}
+	}
+	if text, done := lastAgyText(filepath.Join(t.TempDir(), "missing.jsonl")); text != "" || done {
+		t.Errorf("missing transcript: %q %v", text, done)
+	}
+}
+
+func TestAntigravityLastMessageWaitsForTheReply(t *testing.T) {
+	d := &Daemon{}
+	s := &session{dispatch: &model.AgentDispatch{}}
+	path := agyTranscript(t, agyUser, agyCall, agyResult)
+	written := make(chan error, 1)
+	time.AfterFunc(150*time.Millisecond, func() {
+		written <- os.WriteFile(path, []byte(agyUser+"\n"+agyCall+"\n"+agyResult+"\n"+agyReply+"\n"), 0o600)
+	})
+	got := d.lastMessage(s, Request{Event: evStop, Provider: "antigravity", Transcript: path})
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if got != `{"band":5}` {
+		t.Fatalf("message: %q", got)
+	}
+}

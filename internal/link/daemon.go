@@ -881,8 +881,13 @@ func (d *Daemon) lastMessage(s *session, req Request) string {
 		return ""
 	}
 	last := req.LastMessage
-	if strings.TrimSpace(last) == "" && req.Provider == "claude" {
-		last = lastClaudeText(req.Transcript)
+	if strings.TrimSpace(last) == "" {
+		switch req.Provider {
+		case "claude":
+			last = lastClaudeText(req.Transcript)
+		case "antigravity":
+			last = awaitAgyText(req.Transcript)
+		}
 	}
 	if strings.TrimSpace(last) == "" {
 		return ""
@@ -890,29 +895,85 @@ func (d *Daemon) lastMessage(s *session, req Request) string {
 	return runner.TailExcerpt(last, maxLastMessage)
 }
 
-// transcriptTail is how much of a Claude transcript's end lastClaudeText reads.
+// transcriptTail is how much of a transcript's end is read for the last message.
 const transcriptTail = 2 << 20
+
+// agyReplyWait bounds the wait for Antigravity to write a finished turn's reply; the hook
+// gives up on ptm-link after 2 seconds.
+const agyReplyWait = time.Second
+
+// awaitAgyText is lastAgyText, read again while the turn's final reply is not on disk yet.
+func awaitAgyText(path string) string {
+	for deadline := time.Now().Add(agyReplyWait); ; time.Sleep(100 * time.Millisecond) {
+		text, done := lastAgyText(path)
+		if done || path == "" || time.Now().After(deadline) {
+			return text
+		}
+	}
+}
+
+// openTail opens a .jsonl transcript at its last transcriptTail bytes and scans its lines.
+func openTail(path string) (*bufio.Scanner, func() error, bool) {
+	if filepath.Ext(path) != ".jsonl" {
+		return nil, nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, false
+	}
+	if info, err := f.Stat(); err == nil && info.Size() > transcriptTail {
+		if _, err := f.Seek(info.Size()-transcriptTail, 0); err != nil {
+			f.Close()
+			return nil, nil, false
+		}
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), transcriptTail)
+	return sc, f.Close, true
+}
+
+// lastAgyText returns the text of the last reply in an Antigravity transcript's current turn
+// (JSONL, the hook's transcriptPath), or "". done reports that the turn's last model response
+// is that reply: text with no tool calls still to run.
+func lastAgyText(path string) (text string, done bool) {
+	sc, closeFile, ok := openTail(path)
+	if !ok {
+		return "", false
+	}
+	defer closeFile()
+	for sc.Scan() {
+		var e struct {
+			Type      string            `json:"type"`
+			Content   string            `json:"content"`
+			ToolCalls []json.RawMessage `json:"tool_calls"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil {
+			continue
+		}
+		switch e.Type {
+		case "USER_INPUT":
+			text, done = "", false
+		case "PLANNER_RESPONSE":
+			said := strings.TrimSpace(e.Content) != ""
+			if said {
+				text = e.Content
+			}
+			done = said && len(e.ToolCalls) == 0
+		}
+	}
+	return text, done
+}
 
 // lastClaudeText returns the text of the last assistant message in a Claude transcript
 // (JSONL; one message's content blocks may span several lines sharing its id), or "".
 func lastClaudeText(path string) string {
-	if filepath.Ext(path) != ".jsonl" {
+	sc, closeFile, ok := openTail(path)
+	if !ok {
 		return ""
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err == nil && info.Size() > transcriptTail {
-		if _, err := f.Seek(info.Size()-transcriptTail, 0); err != nil {
-			return ""
-		}
-	}
+	defer closeFile()
 	var id string
 	var parts []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), transcriptTail)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if !strings.Contains(string(line), `"assistant"`) {

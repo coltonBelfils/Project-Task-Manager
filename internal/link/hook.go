@@ -91,6 +91,7 @@ type hookInput struct {
 	AgySession string   `json:"conversationId"`
 	Workspaces []string `json:"workspacePaths"`
 	Ended      string   `json:"terminationReason"`
+	AgyLog     string   `json:"transcriptPath"`
 	ToolCall   struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
@@ -117,6 +118,7 @@ func parseHookAt(provider, project string, raw []byte, now time.Time) (req Reque
 	req = Request{Provider: provider, Project: project, Session: in.Session, Subagent: in.AgentID != ""}
 	if provider == "antigravity" {
 		event, args, req.Session = in.AgyEvent, in.ToolCall.Args, in.AgySession
+		in.Transcript = in.AgyLog
 		if in.CWD == "" && len(in.Workspaces) > 0 {
 			in.CWD = in.Workspaces[0]
 		}

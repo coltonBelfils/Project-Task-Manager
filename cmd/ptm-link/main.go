@@ -197,7 +197,8 @@ func run(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
-			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf}}
+			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf},
+			RunStateDir: runner.DefaultRunStateDir()}
 		if home, err := os.UserHomeDir(); err == nil {
 			d.UsageState = filepath.Join(home, ".config", "ptm", "link-usage.json")
 		}

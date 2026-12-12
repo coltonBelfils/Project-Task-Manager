@@ -67,12 +67,18 @@ type OpenAICompatRunner struct {
 	ProbeRetry    time.Duration
 	ProbeTimeout  time.Duration
 
+	// StateDir, when set, keeps each run's state on disk so a runner opened later on the
+	// same directory (after a ptm-link restart or crash) can report and resume it; see
+	// openai_state.go. ptm-link uses DefaultRunStateDir.
+	StateDir string
+
 	probeMu sync.Mutex
 	probes  map[string]probeEntry
 
-	mu   sync.Mutex
-	runs map[string]*openaiRun
-	now  func() time.Time
+	loadOnce sync.Once
+	mu       sync.Mutex
+	runs     map[string]*openaiRun
+	now      func() time.Time
 }
 
 // OpenAIProvider is one OpenAI-compatible endpoint.
@@ -113,6 +119,8 @@ const finishNudge = "You have not called finish. Continue the task, or call fini
 // (worker) so a later Deliver, such as a verify failure, resumes it as a new leg under the
 // same handle. cancel and done belong to the current leg and change only under mu.
 type openaiRun struct {
+	id        string
+	saveMu    sync.Mutex // serializes saves of this run (openai_state.go)
 	mu        sync.Mutex
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -121,16 +129,20 @@ type openaiRun struct {
 	inbox     []string
 	cancelled bool
 	finished  time.Time
-	reported  bool // Inspect has returned the finished leg's status
-	worker    *workerConversation
+	reported  bool                // Inspect has returned the finished leg's status
+	worker    *workerConversation // set while the run can resume with Deliver
+	conv      *workerConversation // a worker run's conversation, going or not (nil in chat mode)
+	closing   bool                // Close stopped the run: keep its file as it was
 }
 
 // workerConversation is what a finished worker run needs to go on: its settings, its
-// worktree tools and the messages so far.
+// worktree tools and the messages so far. msgs and changed change only under the run's mu,
+// at whole turns.
 type workerConversation struct {
 	cfg      callConfig
 	tools    *worktreeTools
 	msgs     []chatMessage
+	changed  []string // tools' changed files as of msgs
 	maxTurns int
 	timeout  time.Duration
 }
@@ -322,8 +334,9 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 		timeout = time.Duration(spec.TimeoutSec) * time.Second
 	}
 
+	r.loadSaved()
 	id := newOpenAIRunID(spec.RunID)
-	run := &openaiRun{}
+	run := &openaiRun{id: id}
 	run.usage = model.UsageDelta{Provider: spec.Provider, Model: spec.Model, Effort: cfg.effort}
 	var w *workerConversation
 	if !chat {
@@ -331,6 +344,7 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 			{Role: "system", Content: text(workerSystemPrompt)},
 			{Role: "user", Content: text(spec.Prompt)},
 		}}
+		run.conv = w
 	}
 	r.mu.Lock()
 	if r.runs == nil {
@@ -347,6 +361,7 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 		r.startLegLocked(run, cfg, timeout, w, func(ctx context.Context) RunStatus { return r.workerLoop(ctx, run, w) })
 	}
 	run.mu.Unlock()
+	r.save(run)
 	return Handle{Adapter: r.adapter(), ExternalID: id, WorktreePath: spec.WorktreePath, Branch: spec.TaskBranch, CancelMode: CancelHardKill}, nil
 }
 
@@ -379,6 +394,7 @@ func (r *OpenAICompatRunner) startLegLocked(run *openaiRun, cfg callConfig, time
 			run.worker = w
 		}
 		run.mu.Unlock()
+		r.save(run) // keeps a resumable worker's file, removes any other's
 		close(done)
 	}()
 }
@@ -393,7 +409,8 @@ func (c callConfig) scrub(s string) string {
 
 // Inspect implements Runner. A rate-limited run has stopped: StateRateLimited (with
 // ResumeAt when known) tells the orchestrator to fail over or retry later. A handle this
-// process does not know (for example after a ptm-link restart) reports StateMissing.
+// process does not know reports StateMissing; one reloaded from StateDir that was going when
+// ptm-link stopped reports StateMissing with Interrupted and the usage counted so far.
 func (r *OpenAICompatRunner) Inspect(_ context.Context, h Handle) (RunStatus, error) {
 	run := r.lookup(h)
 	if run == nil {
@@ -429,7 +446,8 @@ func (r *OpenAICompatRunner) Wait(ctx context.Context, h Handle) (RunStatus, err
 // run that already called finish "done" (as every run has by the time ptm verifies it)
 // resumes: the model gets its conversation back with text as a new user message, in the same
 // worktree and under the same handle, so Inspect reports it running again. Other finished
-// runs (failed, cancelled, timed out, chat mode) refuse.
+// runs (failed, cancelled, timed out, chat mode) refuse. A run reloaded from StateDir as
+// interrupted resumes the same way, from its last whole turn.
 func (r *OpenAICompatRunner) Deliver(_ context.Context, h Handle, msg string) error {
 	run := r.lookup(h)
 	if run == nil {
@@ -445,11 +463,17 @@ func (r *OpenAICompatRunner) Deliver(_ context.Context, h Handle, msg string) er
 		return nil
 	}
 	w := run.worker
-	if w == nil || run.status.State != StateSucceeded {
+	if w == nil || (run.status.State != StateSucceeded && !run.status.Interrupted) {
 		return errors.New("openai runner: the run has finished")
 	}
-	run.inbox = []string{msg}
+	cfg, err := r.resumeConfig(w.cfg)
+	if err != nil {
+		return err
+	}
+	w.cfg = cfg
+	run.inbox = append(run.inbox, msg)
 	r.startLegLocked(run, w.cfg, w.timeout, w, func(ctx context.Context) RunStatus { return r.workerLoop(ctx, run, w) })
+	go r.save(run)
 	return nil
 }
 
@@ -463,6 +487,14 @@ func (r *OpenAICompatRunner) Cancel(ctx context.Context, h Handle, _ string) err
 	run.mu.Lock()
 	done, cancel := run.done, run.cancel
 	if closed(done) {
+		if run.status.Interrupted {
+			// A reloaded run nobody will resume: end it and drop its file.
+			run.status = RunStatus{State: StateCancelled, Error: "cancelled"}
+			run.worker = nil
+			run.mu.Unlock()
+			r.save(run)
+			return nil
+		}
 		run.mu.Unlock()
 		return nil
 	}
@@ -481,6 +513,7 @@ func (r *OpenAICompatRunner) lookup(h Handle) *openaiRun {
 	if h.Adapter != r.adapter() {
 		return nil
 	}
+	r.loadSaved()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.runs[h.ExternalID]
@@ -494,6 +527,9 @@ func (r *OpenAICompatRunner) pruneLocked() {
 		run.mu.Unlock()
 		if old {
 			delete(r.runs, id)
+			if p := r.statePath(id); p != "" {
+				_ = os.Remove(p)
+			}
 		}
 	}
 }
@@ -557,8 +593,14 @@ func (r *OpenAICompatRunner) chatOnce(ctx context.Context, run *openaiRun, cfg c
 // run can be resumed with a new user message.
 func (r *OpenAICompatRunner) workerLoop(ctx context.Context, run *openaiRun, w *workerConversation) RunStatus {
 	cfg, tools, maxTurns := w.cfg, w.tools, w.maxTurns
+	run.mu.Lock()
 	msgs := w.msgs
-	defer func() { w.msgs = msgs }()
+	run.mu.Unlock()
+	defer func() {
+		run.mu.Lock()
+		w.commitLocked(msgs)
+		run.mu.Unlock()
+	}()
 	defs := tools.definitions()
 	nudges := 0
 	for turn := 0; turn < maxTurns; turn++ {
@@ -570,12 +612,15 @@ func (r *OpenAICompatRunner) workerLoop(ctx context.Context, run *openaiRun, w *
 			msgs = append(msgs, chatMessage{Role: "user", Content: text(m)})
 		}
 		run.inbox = nil
+		w.commitLocked(msgs) // a whole turn: every tool call answered
 		run.mu.Unlock()
+		r.save(run)
 
 		reply, err := r.complete(ctx, run, cfg, msgs, defs)
 		if err != nil {
 			return errorStatus(err, r.clock())
 		}
+		r.save(run) // the usage of this request
 		am := chatMessage{Role: "assistant", ToolCalls: reply.toolCalls}
 		if reply.content != "" || len(reply.toolCalls) == 0 {
 			am.Content = text(reply.content)

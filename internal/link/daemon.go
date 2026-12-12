@@ -57,6 +57,9 @@ type Daemon struct {
 	// NoProviderProbe stops the OpenAI-compatible runner from checking provider keys with
 	// GET /models; it then offers every provider whose key is present (tests, offline use).
 	NoProviderProbe bool
+	// RunStateDir keeps in-flight OpenAI-compatible runs on disk so a restart can report and
+	// resume them (runner.DefaultRunStateDir in ptm-link; "" keeps them in memory only).
+	RunStateDir string
 	// DrainCap and DrainSettle tune how an update waits for running work (see Drain).
 	DrainCap, DrainSettle time.Duration
 

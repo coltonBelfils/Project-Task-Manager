@@ -140,6 +140,10 @@ type RunStatus struct {
 	ResumeAt string `json:"resume_at,omitempty"`
 	// Usage is the run's token usage, for adapters that can count it exactly.
 	Usage *model.UsageDelta `json:"usage,omitempty"`
+	// Interrupted marks a StateMissing run that ptm-link stopped mid-run (a restart or
+	// crash) and reloaded from disk: Usage holds what it counted, and Deliver resumes it
+	// from its last whole turn instead of starting over (openai_compat, PTM-471).
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // Terminal reports whether the run has finished and will not change state again.

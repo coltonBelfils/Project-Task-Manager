@@ -154,6 +154,7 @@ An edit is blocked when another agent has claimed the file, or has edited it in 
 - It lists the files the checkout changed (commits since the branch left its parent branch, from the ptm-link worktree record or the default branch, or `--base REF`, plus staged, unstaged and untracked files) and compares them with the task's `file_refs` (paths, directories, globs; `:symbol` and `#anchor` suffixes are ignored). Under `file_scope_policy` `warn` (or unset) files outside them are listed; under `strict` they fail the run; `off` skips the check.
 - It prints a compact report: one line per passing command, a redacted output excerpt (at most 4 KiB) for a failing one, and the out-of-scope files. `--json` prints it as JSON.
 - It records the run as one verify attempt (`verify_attempts`, `verify_passed`) in the task's telemetry (`--no-report` skips this) and exits with status 1 when a check fails.
+- The verification `git_merge` runs before it lands a branch is reported as a recheck: when it passes and the attempt's last verify run passed too, it is not counted again, so a dispatched run whose `verify.run` passed first time keeps `verify_attempts = 1` and counts as first-pass. A failed recheck counts as an attempt.
 
 `--cmd`, `--ref` and `--policy` replace the task's values; with them and no task key it checks without the server.
 

@@ -809,6 +809,23 @@ func (s *Store) ListProjectAttempts(ctx context.Context, projectKey string, allP
 // attempt: the open one, else the latest. It adds 1 to verify_attempts and sets verify_passed.
 // With no attempt yet it records one, as RecordTaskTelemetry does.
 func (s *Store) RecordVerifyRun(ctx context.Context, projectKey, ref string, passed bool) (*model.TaskTelemetrySummary, error) {
+	return s.recordVerify(ctx, projectKey, ref, passed, false)
+}
+
+// RecordVerifyRecheck records a re-verification of work already verified, such as ptm-link's
+// merge-time verify after the orchestrator's verify.run. When it passes and the current attempt's
+// last verify run also passed, it changes nothing, so a run that passed first time keeps
+// verify_attempts = 1 and calibration counts it as first-pass (PTM-439). Otherwise (it fails,
+// the last run failed, or there was none) it counts as RecordVerifyRun does.
+func (s *Store) RecordVerifyRecheck(ctx context.Context, projectKey, ref string, passed bool) (*model.TaskTelemetrySummary, error) {
+	return s.recordVerify(ctx, projectKey, ref, passed, true)
+}
+
+func (s *Store) recordVerify(ctx context.Context, projectKey, ref string, passed, recheck bool) (*model.TaskTelemetrySummary, error) {
+	inc := "verify_attempts + 1"
+	if recheck && passed {
+		inc = "CASE WHEN verify_attempts > 0 AND verify_passed = 1 THEN verify_attempts ELSE verify_attempts + 1 END"
+	}
 	updated := false
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
@@ -817,7 +834,7 @@ func (s *Store) RecordVerifyRun(ctx context.Context, projectKey, ref string, pas
 		}
 		res, err := tx.ExecContext(ctx, `
 			UPDATE task_attempts
-			SET verify_attempts = verify_attempts + 1, verify_passed = ?, updated_at = ?
+			SET verify_attempts = `+inc+`, verify_passed = ?, updated_at = ?
 			WHERE id = (
 				SELECT id FROM task_attempts WHERE task_id = ?
 				ORDER BY (ended_at IS NULL) DESC, attempt_num DESC LIMIT 1

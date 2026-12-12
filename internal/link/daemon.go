@@ -1705,7 +1705,9 @@ func (d *Daemon) verifyForMerge(ctx context.Context, taskKey, dir, baseSHA strin
 		Base:     baseSHA,
 	}, linkverify.ShellExec, d.gitEngine())
 	if res.Ran() {
-		_, _ = d.Client.ReportVerify(ctx, spec.Key, res.Passed)
+		// A recheck: a dispatched run was already verified by verify.run, and counting this
+		// one too would leave no merged run first-pass in calibration (PTM-439).
+		_, _ = d.Client.ReportVerifyRecheck(ctx, spec.Key, res.Passed)
 	}
 	out := &linkgit.VerifyOutcome{
 		Status:     res.Status,

@@ -128,6 +128,18 @@ func (c Client) ReportVerify(ctx context.Context, task string, passed bool) (mod
 	return s, err
 }
 
+// ReportVerifyRecheck records a re-verification of work already verified (the merge-time
+// verify): passing after a passing run, it is not counted as another attempt. A server too old to
+// know the recheck field rejects it; the report is then sent as an ordinary run.
+func (c Client) ReportVerifyRecheck(ctx context.Context, task string, passed bool) (model.TaskTelemetrySummary, error) {
+	var s model.TaskTelemetrySummary
+	err := c.call(ctx, "/v1/team/verify-report", 15*time.Second, model.VerifyReport{Task: task, Passed: passed, Recheck: true}, &s)
+	if err != nil && strings.Contains(err.Error(), "unknown field") {
+		return c.ReportVerify(ctx, task, passed)
+	}
+	return s, err
+}
+
 // MergeStart acquires or queues a merge turn for agent on branch.
 func (c Client) MergeStart(ctx context.Context, agent, branch string) (model.MergeStartReply, error) {
 	var r model.MergeStartReply

@@ -154,11 +154,13 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 	}
 	if isReview(run) {
 		w, err := o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")")
-		o.finishFailed(ctx, run, what+": "+note)
+		_, _ = o.finishFailed(ctx, run, what+": "+note) // the worker has moved on either way
 		return w, err
 	}
 	if run.Role == model.RoleConsult {
-		o.finishFailed(ctx, run, what+": "+note)
+		if run, err = o.finishFailed(ctx, run, what+": "+note); err != nil {
+			return run, err
+		}
 		o.leaveConsult(ctx, run)
 		if run.ParentRunID == nil {
 			return run, nil
@@ -184,7 +186,7 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		code = ErrCodeTooLarge
 	}
 	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr(code),
-		StatusNote: ptr(what + ": " + note)})
+		StatusNote: ptr(what + ": " + note), ExpectState: run.State})
 	if err != nil {
 		return run, err
 	}
@@ -223,7 +225,8 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 			}
 			until := orDefault(plan.ResumeAt, "the earliest cooldown ends")
 			return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunPausedRateLimit),
-				StatusNote: ptr("every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + until)})
+				StatusNote:  ptr("every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + until),
+				ExpectState: run.State})
 		}
 		return o.giveUp(ctx, run, Failure{Trigger: "rate_limited", Reason: "no candidate to fail over to: " + plan.DeferReason}, o.history(ctx, t))
 	}
@@ -236,7 +239,9 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 			Reason: fmt.Sprintf("rate limits and provider errors forced %d provider switches (max_failovers %d)", switches, settings.MaxFailovers)}, o.history(ctx, t))
 	}
 	holder := o.holder(ctx, t, run)
-	o.finishFailed(ctx, run, orDefault(run.StatusNote, "rate limited")+"; continued by a "+move+" run")
+	if run, err = o.finishFailed(ctx, run, orDefault(run.StatusNote, "rate limited")+"; continued by a "+move+" run"); err != nil {
+		return run, err
+	}
 	next, err := o.start(ctx, t, plan, c, startOpts{prev: &run, role: model.RoleWorker, move: move, failover: true, releaseAgent: holder})
 	if err != nil {
 		return o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not start the " + move + " run: " + err.Error()}, o.history(ctx, t))
@@ -254,35 +259,7 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 	}
 	var errs []string
 	for _, r := range runs {
-		var err error
-		switch {
-		case liveOnMachine(r.State):
-			if err = o.checkOffline(ctx, r); err == nil && r.State == model.RunRunning && hookless(r) && o.online(r.Machine) {
-				err = o.poll(ctx, r)
-			}
-		case r.State == model.RunAwaitingApproval:
-			err = o.checkApproval(ctx, r)
-		case r.State == model.RunQueued && r.ErrorCode == model.ErrCodeLinkUpdating && o.online(r.Machine):
-			var t model.Task
-			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
-				_, err = o.launch(ctx, r, t, o.previousRun(ctx, r))
-			}
-		case r.State == model.RunPausedRateLimit:
-			var t model.Task
-			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
-				_, err = o.failover(ctx, r, t)
-			}
-		case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
-			err = o.checkReview(ctx, r)
-		case r.State == model.RunVerifying && r.ErrorCode == ErrCodeReviewing:
-			err = o.checkReviewer(ctx, r)
-		case r.State == model.RunMerging && r.ErrorCode == ErrCodeMergeQueued:
-			var t model.Task
-			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
-				_, err = o.merge(ctx, r, t)
-			}
-		}
-		if err != nil {
+		if err := o.tickRun(ctx, r.ID); err != nil && !moved(err) {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -293,6 +270,44 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 		return model.NewAppError(model.ErrCodeGeneral, "dispatch tick: "+strings.Join(errs, "; "), "")
 	}
 	return nil
+}
+
+// tickRun is Tick for one run. It holds the run (LockRun) and reads it again first, so it acts
+// on the run as it is after any event that changed it since Tick listed the runs.
+func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
+	defer o.lockRun(id)()
+	r, err := o.Store.Run(ctx, id)
+	if err != nil || model.RunStateTerminal(r.State) {
+		return err
+	}
+	switch {
+	case liveOnMachine(r.State):
+		if err = o.checkOffline(ctx, r); err == nil && r.State == model.RunRunning && hookless(r) && o.online(r.Machine) {
+			err = o.poll(ctx, r)
+		}
+	case r.State == model.RunAwaitingApproval:
+		err = o.checkApproval(ctx, r)
+	case r.State == model.RunQueued && r.ErrorCode == model.ErrCodeLinkUpdating && o.online(r.Machine):
+		var t model.Task
+		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+			_, err = o.launch(ctx, r, t, o.previousRun(ctx, r))
+		}
+	case r.State == model.RunPausedRateLimit:
+		var t model.Task
+		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+			_, err = o.failover(ctx, r, t)
+		}
+	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
+		err = o.checkReview(ctx, r)
+	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeReviewing:
+		err = o.checkReviewer(ctx, r)
+	case r.State == model.RunMerging && r.ErrorCode == ErrCodeMergeQueued:
+		var t model.Task
+		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+			_, err = o.merge(ctx, r, t)
+		}
+	}
+	return err
 }
 
 // checkApproval launches a run once the user resolved its approval, and cancels it if they
@@ -308,7 +323,7 @@ func (o *Orchestrator) checkApproval(ctx context.Context, run model.DispatchRun)
 	switch at.Status {
 	case model.StatusCancelled:
 		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
-			StatusNote: ptr("the user rejected the run (" + at.Key + " cancelled)")})
+			StatusNote: ptr("the user rejected the run (" + at.Key + " cancelled)"), ExpectState: model.RunAwaitingApproval})
 		return err
 	case model.StatusDone:
 		_, err := o.Approved(ctx, run.ID)
@@ -410,7 +425,8 @@ func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.Dispatch
 	if err := o.deliver(ctx, run, resumeText); err != nil {
 		return false, nil // the saved conversation cannot continue: relaunch as before
 	}
-	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr(resumedNote)})
+	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr(resumedNote),
+		ExpectState: run.State})
 	return true, err
 }
 
@@ -522,7 +538,7 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 		if r.Machine != machine || !liveOnMachine(r.State) || r.ThreadID == "" {
 			continue
 		}
-		if err := o.reconcile(ctx, r); err != nil {
+		if err := o.reconcile(ctx, machine, r.ID); err != nil && !moved(err) {
 			errs = append(errs, fmt.Sprintf("run %d: %v", r.ID, err))
 		}
 	}
@@ -532,7 +548,13 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 	return nil
 }
 
-func (o *Orchestrator) reconcile(ctx context.Context, run model.DispatchRun) error {
+// reconcile is Reconnected for one run: like tickRun it holds the run and reads it again first.
+func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) error {
+	defer o.lockRun(id)()
+	run, err := o.Store.Run(ctx, id)
+	if err != nil || run.Machine != machine || !liveOnMachine(run.State) || run.ThreadID == "" {
+		return err
+	}
 	st, err := o.inspect(ctx, run)
 	if err != nil {
 		return err
@@ -545,7 +567,8 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 	if hookless(run) && st.State != "missing" && st.State != runner.StateCancelled {
 		// A script or API worker that ended while the machine was away has its result.
 		if run.State == model.RunOrphaned {
-			if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected")}); err != nil {
+			if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected"),
+				ExpectState: model.RunOrphaned}); err != nil {
 				return err
 			}
 		}
@@ -556,9 +579,10 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 	switch st.State {
 	case "running", "idle", "launching":
 		if run.State == model.RunOrphaned {
-			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected")})
+			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected"),
+				ExpectState: model.RunOrphaned})
 		} else if run.StatusNote != "" && strings.HasPrefix(run.StatusNote, "machine offline") {
-			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("")})
+			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr(""), ExpectState: run.State})
 		}
 		return err
 	case "rate_limited":
@@ -575,7 +599,7 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		return err
 	}
 	if run.State == model.RunOrphaned {
-		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning)}); err != nil {
+		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), ExpectState: model.RunOrphaned}); err != nil {
 			return err
 		}
 	}
@@ -592,7 +616,7 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		return err
 	}
 	_ = o.checkpoint(ctx, run, t, "WIP before relaunch")
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), StatusNote: ptr(reason)})
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), StatusNote: ptr(reason), ExpectState: run.State})
 	if err != nil {
 		return err
 	}
@@ -612,7 +636,9 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		return err
 	}
 	holder := o.holder(ctx, t, run)
-	o.finishFailed(ctx, run, reason+"; relaunched")
+	if run, err = o.finishFailed(ctx, run, reason+"; relaunched"); err != nil {
+		return err
+	}
 	_, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder})
 	return err
 }
@@ -640,14 +666,15 @@ func (o *Orchestrator) checkOffline(ctx context.Context, run model.DispatchRun) 
 	case away >= orphan:
 		note := fmt.Sprintf("orphaned: %s offline since %s; waiting for it to reconnect (its worktree may hold unpushed work)",
 			run.Machine, since.UTC().Format(time.RFC3339))
-		if _, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunOrphaned), StatusNote: &note}); err != nil {
+		if _, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunOrphaned), StatusNote: &note, ExpectState: run.State}); err != nil {
 			return err
 		}
 		return o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d is orphaned: %s has been offline since %s. "+
 			"ptm waits for it to reconnect rather than redo the work elsewhere, since its worktree may hold unpushed commits.",
 			run.ID, run.Machine, since.UTC().Format(time.RFC3339)))
 	case away >= grace && !strings.HasPrefix(run.StatusNote, "machine offline"):
-		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("machine offline since " + since.UTC().Format(time.RFC3339))})
+		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("machine offline since " + since.UTC().Format(time.RFC3339)),
+			ExpectState: run.State})
 		return err
 	}
 	return nil

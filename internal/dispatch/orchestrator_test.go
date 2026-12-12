@@ -53,9 +53,15 @@ type fakeLink struct {
 	// runner (against a mock API) in apiDir, as ptm-link would.
 	api    runner.Runner
 	apiDir string
+	// hook, when set, sees each command before the fake takes its lock, so a test can hold one
+	// command back while others go on.
+	hook func(model.LinkCommand)
 }
 
 func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+	if f.hook != nil {
+		f.hook(cmd)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cmds = append(f.cmds, cmd)

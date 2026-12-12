@@ -484,6 +484,10 @@ type DispatchRunPatch struct {
 	ErrorCode       *string `json:"error_code,omitempty"`
 	// ExpectState, when set, makes the update fail with CONFLICT unless the run is in that state.
 	ExpectState string `json:"expect_state,omitempty"`
+	// ExpectErrorCode, when set, makes the update fail with CONFLICT unless the run's error code
+	// is that value ("" included): a verifying run's error code says what it waits on (a review,
+	// a reviewer, a merge turn), so moving it on is a compare-and-set on both.
+	ExpectErrorCode *string `json:"expect_error_code,omitempty"`
 }
 
 // LinkCommand is one queued command for a ptm-link machine, as stored and as sent down the

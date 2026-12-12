@@ -101,7 +101,8 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 		note += ": " + r
 	}
 	if run.State == model.RunAwaitingApproval {
-		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note})
+		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note,
+			ExpectState: model.RunAwaitingApproval})
 		if err != nil {
 			return run, err
 		}
@@ -119,7 +120,8 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	}
 	if run.Role == model.RoleConsult {
 		// The task stays with the failed worker: escalation moves on without the advice.
-		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr("")})
+		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr(""),
+			ExpectState: run.State})
 		if err != nil {
 			return run, err
 		}
@@ -134,7 +136,8 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 		review = run.ApprovalTaskKey
 	}
 	reviewing := run.ErrorCode == ErrCodeReviewing
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr("")})
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr(""),
+		ExpectState: run.State})
 	if err != nil {
 		return run, err
 	}
@@ -282,7 +285,7 @@ func (o *Orchestrator) Redirect(ctx context.Context, runID int64, tg Target, rea
 	if r := strings.TrimSpace(reason); r != "" {
 		note += ": " + r
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note})
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ExpectState: run.State})
 	if err != nil {
 		return run, err
 	}

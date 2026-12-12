@@ -197,7 +197,8 @@ func (o *Orchestrator) startReview(ctx context.Context, worker model.DispatchRun
 	}
 	// Mark the worker first: a reviewer whose launch fails falls back to the user at once.
 	worker, err = o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeReviewing),
-		StatusNote: ptr("checks passed; no verify_cmds, so a reviewer model reviews the diff")})
+		StatusNote:  ptr("checks passed; no verify_cmds, so a reviewer model reviews the diff"),
+		ExpectState: worker.State, ExpectErrorCode: &worker.ErrorCode})
 	if err != nil {
 		return worker, err
 	}
@@ -213,7 +214,8 @@ func (o *Orchestrator) startReview(ctx context.Context, worker model.DispatchRun
 		return cur, err
 	}
 	return o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{StatusNote: ptr(fmt.Sprintf(
-		"checks passed; no verify_cmds, so reviewer run %d (%s/%s, band %d) reviews the diff", rv.ID, rv.Provider, rv.Model, rv.Band))})
+		"checks passed; no verify_cmds, so reviewer run %d (%s/%s, band %d) reviews the diff", rv.ID, rv.Provider, rv.Model, rv.Band)),
+		ExpectState: cur.State, ExpectErrorCode: ptr(ErrCodeReviewing)})
 }
 
 // reviewedWorker is the worker run a reviewer reviews, if it still waits on that review.
@@ -244,7 +246,8 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 		summary, note = string(raw), "verdict: "+v.Verdict
 	}
 	defer func() {
-		_, _ = o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: &summary, StatusNote: &note})
+		_, _ = o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: &summary, StatusNote: &note,
+			ExpectState: rv.State})
 		o.leaveConsult(ctx, rv)
 	}()
 	w, ok := o.reviewedWorker(ctx, rv)
@@ -266,7 +269,8 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 		if r := strings.TrimSpace(string(v.Reasons)); r != "" {
 			s += ": " + r
 		}
-		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{Summary: &s, ErrorCode: ptr("")}); err != nil {
+		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{Summary: &s, ErrorCode: ptr(""),
+			ExpectState: w.State, ExpectErrorCode: ptr(ErrCodeReviewing)}); err != nil {
 			return w, err
 		}
 		return o.merge(ctx, w, t)
@@ -279,7 +283,8 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 		if r := strings.TrimSpace(string(v.Reasons)); r != "" && r != changes {
 			text += "\n\nIts reasons: " + r
 		}
-		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{ErrorCode: ptr("")}); err != nil {
+		if w, err = o.Store.UpdateRun(ctx, w.ID, model.DispatchRunPatch{ErrorCode: ptr(""),
+			ExpectState: w.State, ExpectErrorCode: ptr(ErrCodeReviewing)}); err != nil {
 			return w, err
 		}
 		return o.verifyFailed(ctx, w, text, false, "")
@@ -352,7 +357,7 @@ func (o *Orchestrator) withdrawReviewers(ctx context.Context, w model.DispatchRu
 			_ = o.Store.Withdraw(ctx, r.ProjectKey, r.ApprovalTaskKey, "dispatch run "+itoa(w.ID)+" was cancelled")
 		}
 		_, _ = o.Store.UpdateRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
-			StatusNote: ptr("withdrawn: the reviewed run was " + note)})
+			StatusNote: ptr("withdrawn: the reviewed run was " + note), ExpectState: r.State})
 		o.leaveConsult(ctx, r)
 	}
 }

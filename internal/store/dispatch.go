@@ -1118,6 +1118,9 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 		if patch.ExpectState != "" && r.State != patch.ExpectState {
 			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d is %s, not %s", id, r.State, patch.ExpectState), "Re-read the run and retry.")
 		}
+		if patch.ExpectErrorCode != nil && r.ErrorCode != *patch.ExpectErrorCode {
+			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d has error code %q, not %q", id, r.ErrorCode, *patch.ExpectErrorCode), "Re-read the run and retry.")
+		}
 		sets := []string{}
 		args := []any{}
 		set := func(col string, v any) { sets = append(sets, col+" = ?"); args = append(args, v) }

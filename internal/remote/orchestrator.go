@@ -33,7 +33,9 @@ import (
 //     inside ptm-link with no hooks: Tick asks ptm-link about them with runner.inspect)
 //
 // Events run in the background, one at a time per run, so the hook or tool call that reported
-// them returns at once; Tick and Reconnected run one at a time per user. ptm serve (the web UI)
+// them returns at once; Tick and Reconnected run one at a time per user, and take the same
+// per-run lock (Orchestrator.LockRun) for each run they handle, so a sweep and an event never
+// change one run at once (PTM-446). ptm serve (the web UI)
 // is another process and does none of this: what it writes (an approval resolved, say) reaches
 // the orchestrator through the database on the next tick.
 
@@ -134,6 +136,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 		},
 		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
 		LockTask:       func(project, task string) func() { return a.lockTask(user, project, task) },
+		LockRun:        a.lockRun,
 		ReconnectGrace: a.cfg.ReconnectGrace,
 		OrphanAfter:    a.cfg.OrphanAfter,
 		WorkerToken: func(ctx context.Context, run model.DispatchRun) (model.WorkerMCP, error) {
@@ -229,25 +232,44 @@ func (a *App) background(user int64, what string, f func(context.Context, *dispa
 	}()
 }
 
-// runEvent handles one event for a run in the background, after any earlier event for it.
-func (a *App) runEvent(user, runID int64, what string, f func(context.Context, *dispatch.Orchestrator) error) {
+// lockRun holds a run until the returned func is called: runEvent holds it for each event, and
+// Tick and Reconnected for each run they handle (Orchestrator.LockRun). Run IDs are unique
+// across users, so one map serves them all.
+func (a *App) lockRun(runID int64) func() {
+	l := a.runLockRef(runID)
+	l.mu.Lock()
+	return func() { a.runUnlock(runID, l) }
+}
+
+// runLockRef returns run's lock with a reference taken, so it stays in the map until released.
+func (a *App) runLockRef(runID int64) *runLock {
 	d := a.disp()
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	l := d.runLocks[runID]
 	if l == nil {
 		l = &runLock{}
 		d.runLocks[runID] = l
 	}
 	l.refs++
+	return l
+}
+
+// runUnlock releases a lock and the reference runLockRef took.
+func (a *App) runUnlock(runID int64, l *runLock) {
+	d := a.disp()
+	l.mu.Unlock()
+	d.mu.Lock()
+	if l.refs--; l.refs == 0 {
+		delete(d.runLocks, runID)
+	}
 	d.mu.Unlock()
-	a.background(user, what, f, l.mu.Lock, func() {
-		l.mu.Unlock()
-		d.mu.Lock()
-		if l.refs--; l.refs == 0 {
-			delete(d.runLocks, runID)
-		}
-		d.mu.Unlock()
-	})
+}
+
+// runEvent handles one event for a run in the background, after any earlier event for it.
+func (a *App) runEvent(user, runID int64, what string, f func(context.Context, *dispatch.Orchestrator) error) {
+	l := a.runLockRef(runID)
+	a.background(user, what, f, l.mu.Lock, func() { a.runUnlock(runID, l) })
 }
 
 // sweep runs Tick or Reconnected for user in the background, one at a time; a tick that finds

@@ -54,7 +54,9 @@ type dispatcher struct {
 	runLocks map[int64]*runLock
 	sweeping map[int64]bool // users whose Tick or Reconnected is running
 	// finishedTurn marks runs whose worker called ptm_finish in its current turn, so the idle
-	// that ends that turn is not taken as a second report.
+	// that ends that turn is not taken as a second report. Entries are dropped when AgentIdle
+	// arrives, when the run reaches a terminal state, or on Tick when the run is no longer
+	// active (PTM-448).
 	finishedTurn map[int64]bool
 	// gone is when each machine's last ptm-link stream closed.
 	gone map[linkMachine]time.Time
@@ -123,7 +125,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 	st := store.ForUser(conn, user)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	return &dispatch.Orchestrator{
-		Store: store.Orchestration{S: st},
+		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, onTerminal: a.clearFinishedTurn},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return a.RunLinkCommand(ctx, user, machine, cmd)
 		}),
@@ -315,6 +317,28 @@ func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, 
 	}, release)
 }
 
+// orchestratorStore wraps store.Orchestration so any run that reaches a terminal state
+// drops its finishedTurn entry at once (PTM-448).
+type orchestratorStore struct {
+	store.Orchestration
+	onTerminal func(runID int64)
+}
+
+func (s orchestratorStore) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
+	r, err := s.Orchestration.UpdateRun(ctx, id, p)
+	if err == nil && model.RunStateTerminal(r.State) && s.onTerminal != nil {
+		s.onTerminal(id)
+	}
+	return r, err
+}
+
+func (a *App) clearFinishedTurn(runID int64) {
+	d := a.disp()
+	d.mu.Lock()
+	delete(d.finishedTurn, runID)
+	d.mu.Unlock()
+}
+
 // workerFinished is mcp.Options.WorkerFinished: a dispatched worker called ptm_finish.
 func (a *App) workerFinished(user, runID int64, rep dispatch.Report) {
 	d := a.disp()
@@ -322,9 +346,17 @@ func (a *App) workerFinished(user, runID int64, rep dispatch.Report) {
 	d.finishedTurn[runID] = true
 	d.mu.Unlock()
 	a.runEvent(user, runID, "worker finished", func(ctx context.Context, o *dispatch.Orchestrator) error {
-		_, err := o.WorkerFinished(ctx, runID, rep)
+		r, err := o.WorkerFinished(ctx, runID, rep)
+		if (err == nil && r.ID == runID && model.RunStateTerminal(r.State)) || isNotFound(err) {
+			a.clearFinishedTurn(runID)
+		}
 		return err
 	})
+}
+
+func isNotFound(err error) bool {
+	var ae *model.AppError
+	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound
 }
 
 // agentEvent passes on what ptm-link reported about a dispatched session's agent: a rate limit
@@ -390,8 +422,10 @@ func (a *App) RunDispatch(ctx context.Context) {
 	}
 }
 
-// tickOnce starts Tick for each user with an active dispatch run.
+// tickOnce starts Tick for each user with an active dispatch run, and prunes stale
+// finishedTurn entries for runs that are no longer active.
 func (a *App) tickOnce(ctx context.Context) {
+	a.pruneFinishedTurns(ctx)
 	users, err := a.dispatchUsers(ctx)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
@@ -402,6 +436,75 @@ func (a *App) tickOnce(ctx context.Context) {
 	for _, u := range users {
 		a.sweep(u, false, "tick", func(ctx context.Context, o *dispatch.Orchestrator) error { return o.Tick(ctx) })
 	}
+}
+
+// pruneFinishedTurns drops finishedTurn entries for runs that are no longer active.
+func (a *App) pruneFinishedTurns(ctx context.Context) {
+	d := a.disp()
+	d.mu.Lock()
+	if len(d.finishedTurn) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	ids := make([]int64, 0, len(d.finishedTurn))
+	for id := range d.finishedTurn {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+
+	active, err := a.activeRunIDs(ctx, ids)
+	if err != nil {
+		return
+	}
+
+	d.mu.Lock()
+	for _, id := range ids {
+		if !active[id] {
+			delete(d.finishedTurn, id)
+		}
+	}
+	d.mu.Unlock()
+}
+
+// activeRunIDs returns the subset of ids that exist in dispatch_runs in a non-terminal state.
+func (a *App) activeRunIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.conn == nil {
+		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
+	}
+	active := make(map[int64]bool, len(ids))
+	const chunkSize = 500
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		chunk := ids[start:end]
+		args := make([]any, 0, 3+len(chunk))
+		args = append(args, model.RunSucceeded, model.RunFailed, model.RunCancelled)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := "SELECT id FROM dispatch_runs WHERE state NOT IN (?, ?, ?) AND id IN (" + strings.Join(placeholders, ",") + ")"
+		rows, err := a.conn.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			active[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return active, nil
 }
 
 // dispatchUsers lists the users that have a dispatch run that is not finished, or a live

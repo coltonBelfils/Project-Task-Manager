@@ -129,3 +129,144 @@ func TestSelfClearingWaitsDateAndGH(t *testing.T) {
 		t.Fatalf("DateOnlyWaitChecker should not clear gh waits or future dates, got cleared=%+v err=%v", cleared, err)
 	}
 }
+
+func TestGHWaitTargetValidation(t *testing.T) {
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "waits_val.db"))
+	s := NewLocal(conn)
+	ctx := context.Background()
+
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "WT", Name: "Waits"}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "WT", Title: "Validate target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invalid := []string{
+		"--web",
+		"o/r#--help",
+		"-1",
+		"evil repo#1",
+		"--repo/x#1",
+		"-o/r#1",
+		"onlyowner#1",
+		"a/b/c#1",
+		"owner/#1",
+		"/repo#1",
+		"owner/repo#",
+		"#",
+		"owner/repo #1",
+		"owner/repo# 1",
+		"./repo#1",
+		"../repo#1",
+		"owner/..#1",
+		"123#456",
+	}
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "123", want: "123"},
+		{raw: "#123", want: "123"},
+		{raw: "owner/repo#123", want: "owner/repo#123"},
+		{raw: "my-org/my.repo_1#42", want: "my-org/my.repo_1#42"},
+		{raw: "org/.github#7", want: "org/.github#7"},
+	}
+
+	for _, kind := range []model.WaitKind{model.WaitGHPR, model.WaitGHRun} {
+		for _, target := range invalid {
+			_, err := s.BlockTaskWithOptions(ctx, "WT", task.Key, BlockOptions{
+				WaitKind:   kind,
+				WaitTarget: target,
+			}, model.OwnerAgent, "")
+			if appCode(err) != model.ErrCodeValidation {
+				t.Fatalf("kind=%s target=%q: expected ErrCodeValidation, got %v", kind, target, err)
+			}
+		}
+		for _, tc := range valid {
+			got, err := s.BlockTaskWithOptions(ctx, "WT", task.Key, BlockOptions{
+				WaitKind:   kind,
+				WaitTarget: tc.raw,
+			}, model.OwnerAgent, "")
+			if err != nil {
+				t.Fatalf("kind=%s target=%q: unexpected error: %v", kind, tc.raw, err)
+			}
+			if got.WaitKind != kind || got.WaitTarget != tc.want {
+				t.Fatalf("kind=%s target=%q: got (%q, %q), want (%q, %q)", kind, tc.raw, got.WaitKind, got.WaitTarget, kind, tc.want)
+			}
+			if _, err := s.UnblockTask(ctx, "WT", task.Key, model.OwnerAgent, ""); err != nil {
+				t.Fatalf("unblock %s: %v", task.Key, err)
+			}
+		}
+	}
+}
+
+func TestCheckWaitRefusesInvalidStoredTargetWithoutRunningGH(t *testing.T) {
+	ctx := context.Background()
+	checker := LocalWaitChecker{
+		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
+			t.Fatalf("gh must not be called, got args %v", args)
+			return nil, nil
+		},
+	}
+
+	invalid := []string{"--web", "o/r#--help", "-1", "evil repo#1", "--repo/x#1", ""}
+	for _, kind := range []model.WaitKind{model.WaitGHPR, model.WaitGHRun} {
+		for _, target := range invalid {
+			cleared, _, err := checker.CheckWait(ctx, kind, target)
+			if cleared || err == nil {
+				t.Fatalf("CheckWait(%s, %q): got cleared=%v err=%v, want cleared=false non-nil err", kind, target, cleared, err)
+			}
+		}
+	}
+
+	// Simulate pre-fix invalid rows already stored in SQLite.
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "waits_stored.db"))
+	s := NewLocal(conn)
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "WT", Name: "Waits"}); err != nil {
+		t.Fatal(err)
+	}
+	t1, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "WT", Title: "Stored PR injection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "WT", Title: "Stored run injection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE tasks SET status = 'blocked', wait_kind = 'gh_pr', wait_target = '--web' WHERE key = ?`, t1.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE tasks SET status = 'blocked', wait_kind = 'gh_run', wait_target = 'o/r#--help' WHERE key = ?`, t2.Key); err != nil {
+		t.Fatal(err)
+	}
+
+	ghCalls := 0
+	s.SetWaitChecker(LocalWaitChecker{
+		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
+			ghCalls++
+			return nil, errors.New("should not run gh")
+		},
+	})
+
+	cleared, err := s.EvaluateWaits(ctx, "WT", false)
+	if err != nil {
+		t.Fatalf("EvaluateWaits failed: %v", err)
+	}
+	if len(cleared) != 0 {
+		t.Fatalf("expected 0 cleared waits, got %+v", cleared)
+	}
+	if ghCalls != 0 {
+		t.Fatalf("expected 0 gh invocations for invalid stored targets, got %d", ghCalls)
+	}
+	for _, key := range []string{t1.Key, t2.Key} {
+		d, err := s.GetTask(ctx, "WT", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Status != model.StatusBlocked {
+			t.Fatalf("expected %s to remain blocked, got %s", key, d.Status)
+		}
+	}
+}

@@ -5,10 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"ptm/internal/model"
+)
+
+var (
+	ghWaitIDRe   = regexp.MustCompile(`^[0-9]+$`)
+	ghWaitRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$`)
 )
 
 // WaitChecker evaluates whether a task's external wait condition has cleared.
@@ -36,8 +42,8 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 	case model.WaitDate:
 		return DateOnlyWaitChecker{}.CheckWait(ctx, kind, target)
 	case model.WaitGHPR:
-		repo, num := parseGHTarget(target)
-		if num == "" {
+		repo, num, ok := ParseGHTarget(target)
+		if !ok {
 			return false, "", fmt.Errorf("invalid gh_pr target %q", target)
 		}
 		args := []string{"pr", "view", num}
@@ -61,8 +67,8 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 		}
 		return false, "", nil
 	case model.WaitGHRun:
-		repo, runID := parseGHTarget(target)
-		if runID == "" {
+		repo, runID, ok := ParseGHTarget(target)
+		if !ok {
 			return false, "", fmt.Errorf("invalid gh_run target %q", target)
 		}
 		args := []string{"run", "view", runID}
@@ -99,14 +105,32 @@ func (c LocalWaitChecker) execGH(ctx context.Context, args ...string) ([]byte, e
 	return exec.CommandContext(runCtx, "gh", args...).Output()
 }
 
-func parseGHTarget(target string) (repo, id string) {
+// ParseGHTarget splits and strictly validates a GitHub PR/run wait target
+// ("<num>", "#<num>", or "<owner>/<repo>#<num>") so neither argument can inject flags into `gh`.
+func ParseGHTarget(target string) (repo, id string, ok bool) {
 	t := strings.TrimSpace(target)
-	if idx := strings.IndexByte(t, '#'); idx >= 0 {
-		repo = strings.TrimSpace(t[:idx])
-		id = strings.TrimSpace(t[idx+1:])
-		return repo, id
+	if t == "" {
+		return "", "", false
 	}
-	return "", strings.TrimPrefix(t, "#")
+	if idx := strings.IndexByte(t, '#'); idx >= 0 {
+		repo = t[:idx]
+		id = t[idx+1:]
+	} else {
+		id = t
+	}
+	if !ghWaitIDRe.MatchString(id) {
+		return "", "", false
+	}
+	if repo != "" {
+		if !ghWaitRepoRe.MatchString(repo) {
+			return "", "", false
+		}
+		owner, name, _ := strings.Cut(repo, "/")
+		if owner == "." || owner == ".." || name == "." || name == ".." {
+			return "", "", false
+		}
+	}
+	return repo, id, true
 }
 
 func normalizeWait(kind model.WaitKind, target string) (model.WaitKind, string, error) {
@@ -132,8 +156,8 @@ func normalizeWait(kind model.WaitKind, target string) (model.WaitKind, string, 
 		}
 		return k, norm, nil
 	case model.WaitGHPR, model.WaitGHRun:
-		repo, id := parseGHTarget(t)
-		if id == "" || strings.ContainsAny(id, " \t\n") {
+		repo, id, ok := ParseGHTarget(t)
+		if !ok {
 			return "", "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid %s target %q", k, target), "Use a numeric ID or owner/repo#<id>.")
 		}
 		if repo != "" {

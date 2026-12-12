@@ -503,3 +503,20 @@ func TestLaunchGivesUpAfterOneRegistration(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// Antigravity's quota stop: the thread error names the quota, and only the final message says
+// when it resets, so the runner returns that message (PTM-425).
+func TestInspectReturnsTheFinalMessageOfAQuotaStoppedThread(t *testing.T) {
+	r, dir := newRunner(t)
+	h := runner.Handle{Adapter: "t3", ExternalID: "th-1", SessionKey: "t3:th-1"}
+	put(t, dir, "thread-show.json", `{"thread":{"status":"failed","activeRunId":null},
+		"messages":[{"role":"assistant","text":"⚠ Individual quota reached. Resets in 29h16m."}],
+		"error":"You have reached your Antigravity quota for this period."}`)
+	st, err := r.Inspect(context.Background(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != runner.StateRateLimited || !strings.Contains(st.Excerpt, "Resets in 29h16m") {
+		t.Fatalf("status: %+v", st)
+	}
+}

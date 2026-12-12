@@ -138,6 +138,11 @@ type threadView struct {
 		PendingRequestCount int     `json:"pendingRequestCount"`
 		Archived            bool    `json:"archived"`
 	} `json:"thread"`
+	// Messages are the latest ones show asked for (the last).
+	Messages []struct {
+		Role string `json:"role"`
+		Text string `json:"text"`
+	} `json:"messages"`
 	Error *string `json:"error"`
 }
 
@@ -421,6 +426,11 @@ func statusOf(v threadView, cancelled bool) runner.RunStatus {
 		st.State = runner.StateFailed
 		if rateLimitText.MatchString(errText) {
 			st.State = runner.StateRateLimited
+			// Antigravity's thread error names the quota but not the reset time: its final
+			// message has it ("Resets in 29h16m").
+			if n := len(v.Messages); n > 0 && v.Messages[n-1].Role == "assistant" {
+				st.Excerpt = runner.TailExcerpt(v.Messages[n-1].Text, 1000)
+			}
 		}
 	case strings.Contains(status, "interrupt") || strings.Contains(status, "cancel"):
 		st.State = runner.StateCancelled

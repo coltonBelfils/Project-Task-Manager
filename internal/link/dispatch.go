@@ -85,6 +85,7 @@ func (d *Daemon) initRunnersLocked() {
 	if d.runners[runner.AdapterOpenAICompat] == nil {
 		r := newOpenAICompatRunner()
 		r.ProbeModels = !d.NoProviderProbe
+		r.StateDir = d.RunStateDir
 		d.runners[runner.AdapterOpenAICompat] = r
 	}
 }

@@ -144,6 +144,8 @@ func validResumeWindow(t, now time.Time) bool {
 var (
 	rfc3339Pattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})\b`)
 	relCuePattern  = regexp.MustCompile(`(?i)(?:\b(?:resets?|try again|retry|available|refresh(?:es)?|wait)\b[^.\n;]{0,30}?\b(?:in|after)\b|\bretry[- ]after\b|\bwait\b)\s*[:\s]*((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b(?:\s*(?:and|,)?\s*)?)+)`)
+	// compactDur splits "29h16m" into parts: a unit followed by a digit has no word boundary.
+	compactDur     = regexp.MustCompile(`(\d\s?[dhms])(\d)`)
 	durPartPattern = regexp.MustCompile(`(?i)(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b`)
 	clockCueRe     = regexp.MustCompile(`(?i)\b(?:resets?|try again|retry|available|refresh(?:es)?)\b(?:\s*(?:on|at))?\s*(?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?(?:,?\s*(?:at\s+)?)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b(?:\s*(?:\(([^)]+)\)|\b(UTC|GMT|Z|EST|EDT|CST|CDT|MST|MDT|PST|PDT|[A-Z][a-zA-Z0-9_+-]+/[A-Z][a-zA-Z0-9_+-]+)\b))?`)
 )
@@ -161,7 +163,7 @@ func parseResumeAt(rawText string, now time.Time) (time.Time, bool) {
 	}
 
 	// Strategy 2: relative duration after reset/retry cue.
-	for _, m := range relCuePattern.FindAllStringSubmatch(rawText, -1) {
+	for _, m := range relCuePattern.FindAllStringSubmatch(compactDur.ReplaceAllString(rawText, "$1 $2"), -1) {
 		if d, ok := parseDurationPhrase(m[1]); ok && d > 0 {
 			cand := now.Add(d)
 			if validResumeWindow(cand, now) {

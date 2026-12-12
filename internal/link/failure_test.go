@@ -138,6 +138,8 @@ func TestParseResumeAtStrategies(t *testing.T) {
 	}{
 		{"rfc3339", "Quota exhausted until 2026-12-10T01:15:00Z", true, "2026-12-10T01:15:00Z"},
 		{"rfc3339_offset", "Resets at 2026-12-09T20:00:00-05:00", true, "2026-12-10T01:00:00Z"},
+		{"rel_compact_hours_mins", "Individual quota reached. Resets in 29h16m.", true, "2026-12-11T02:16:00Z"},
+		{"rel_compact_mins_secs", "Resets in 36m30s.", true, "2026-12-09T21:36:30Z"},
 		{"rel_seconds", "Try again in 20s", true, "2026-12-09T21:00:20Z"},
 		{"rel_hours_mins", "Rate limit resets in 2h 30m", true, "2026-12-09T23:30:00Z"},
 		{"rel_retry_after", "Retry after 45 minutes", true, "2026-12-09T21:45:00Z"},

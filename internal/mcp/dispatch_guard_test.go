@@ -69,4 +69,51 @@ func TestDispatchedTaskGuards(t *testing.T) {
 	mustToolJSON(t, full, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "finished by hand"}, nil)
 }
 
+// PTM-424: the hidden legacy status tools are still callable and cannot identify the caller, so
+// they refuse any status change on a dispatched task, whoever calls.
+func TestDispatchedTaskLegacyStatusTools(t *testing.T) {
+	s, _ := feedbackServer(t)
+	task := addTask(t, s, map[string]any{"title": "dispatched"})
+	mustToolJSON(t, s, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": "cedar"}, nil)
+	mustToolJSON(t, s, "ptm_start", map[string]any{"project": "FB", "task": task.Key, "agent": "cedar"}, nil)
+	run, err := s.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: task.Key,
+		AgentName: "cedar", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tool := range []string{"ptm_block", "ptm_unblock", "ptm_cancel", "ptm_reopen"} {
+		args := map[string]any{"project": "FB", "task": task.Key}
+		if tool == "ptm_block" || tool == "ptm_cancel" {
+			args["reason"] = "r"
+		}
+		expectToolAppError(t, s, tool, args, model.ErrCodeConflict)
+	}
+	// ptm_batch_update has no status fields: a status change is not accepted at all.
+	for _, field := range []string{"action", "status"} {
+		callTool(t, s, 1, "ptm_batch_update", map[string]any{"project": "FB", "items": []map[string]any{{"task": task.Key, field: "cancel"}}})
+	}
+	if d := taskNow(t, s, task.Key); d.Task.Status != model.StatusInProgress || d.Task.ClaimedBy != "cedar" {
+		t.Fatalf("task after refused calls: %+v", d.Task)
+	}
+
+	// Without a run (here, one that ended) the same calls work.
+	if _, err := s.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunFailed)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tool string
+		want model.Status
+	}{{"ptm_block", model.StatusBlocked}, {"ptm_unblock", model.StatusInProgress}, {"ptm_cancel", model.StatusCancelled}, {"ptm_reopen", model.StatusTodo}} {
+		args := map[string]any{"project": "FB", "task": task.Key}
+		if c.tool == "ptm_block" {
+			args["reason"] = "r"
+		}
+		mustToolJSON(t, s, c.tool, args, nil)
+		if d := taskNow(t, s, task.Key); d.Task.Status != c.want {
+			t.Fatalf("after %s: status %s, want %s", c.tool, d.Task.Status, c.want)
+		}
+	}
+}
+
 func ptrTo[T any](v T) *T { return &v }

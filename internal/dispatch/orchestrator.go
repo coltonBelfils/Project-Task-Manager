@@ -110,6 +110,9 @@ type Orchestrator struct {
 	// LockTask, when set, serializes starting a task between Dispatch and auto-dispatch, which
 	// run concurrently in the server.
 	LockTask func(project, task string) (unlock func())
+	// SettleDelay is the pause between reads of a thread still running when its turn ended
+	// (TurnEnded); 0 = 2s.
+	SettleDelay time.Duration
 }
 
 // Request asks for one task to be dispatched.

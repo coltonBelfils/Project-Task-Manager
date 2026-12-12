@@ -28,8 +28,9 @@ func (s *Server) activeRun(ctx context.Context, projKey, ref string) (*model.Dis
 	return &runs[0], key, nil
 }
 
-// refuseDispatchedDone refuses ptm_done on a task a dispatch run is working.
-func (s *Server) refuseDispatchedDone(ctx context.Context, projKey, ref string) error {
+// refuseDispatched refuses a task a dispatch run is working: ptm_done, and the hidden legacy
+// status tools, which cannot identify the caller and so refuse everyone (PTM-424).
+func (s *Server) refuseDispatched(ctx context.Context, projKey, ref string) error {
 	run, key, err := s.activeRun(ctx, projKey, ref)
 	if err != nil || run == nil {
 		return err

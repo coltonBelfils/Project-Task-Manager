@@ -1368,7 +1368,7 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatchedDone(ctx, projKey, in.Task); err != nil {
+			if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
 				return writeOutcome{}, err
 			}
 			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
@@ -1403,6 +1403,9 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
+				return writeOutcome{}, err
+			}
 			t, err := s.store.BlockTaskWithOptions(ctx, projKey, in.Task, store.BlockOptions{Reason: in.Reason, ReviewAfter: in.ReviewAfter}, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: t}, err
 		})
@@ -1431,6 +1434,9 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
+				return writeOutcome{}, err
+			}
 			t, err := s.store.UnblockTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: t}, err
 		})
@@ -1463,6 +1469,9 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
+				return writeOutcome{}, err
+			}
 			t, impacted, err := s.store.CancelTask(ctx, projKey, in.Task, in.Reason, in.FlagDependents, s.opts.ActorRole, s.opts.ActorName)
 			if err != nil {
 				return writeOutcome{}, err
@@ -1502,6 +1511,9 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
+				return writeOutcome{}, err
+			}
 			t, err := s.store.ReopenTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: t}, err
 		})

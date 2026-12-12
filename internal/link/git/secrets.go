@@ -47,6 +47,7 @@ var secretBasenames = map[string]bool{
 	".secrets":             true,
 	"service-account.json": true,
 	"service_account.json": true,
+	"providers.env":        true,
 }
 
 type secretPattern struct {
@@ -60,7 +61,10 @@ var secretPatterns = []secretPattern{
 	{rule: "github_token", re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`)},
 	{rule: "aws_access_key", re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{rule: "anthropic_key", re: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{20,}\b`)},
-	{rule: "openai_key", re: regexp.MustCompile(`\bsk-proj-[A-Za-z0-9_-]{20,}\b`)},
+	{rule: "openai_key", re: regexp.MustCompile(`\bsk-(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,}\b)`)},
+	{rule: "openrouter_key", re: regexp.MustCompile(`\bsk-or-v1-[0-9a-fA-F]{48,}\b`)},
+	{rule: "groq_key", re: regexp.MustCompile(`\bgsk_[A-Za-z0-9]{48,}\b`)},
+	{rule: "nvidia_key", re: regexp.MustCompile(`\bnvapi-[A-Za-z0-9_-]{48,}`)},
 	{rule: "stripe_live_key", re: regexp.MustCompile(`\b[sr]k_live_[A-Za-z0-9]{20,}\b`)},
 	{rule: "slack_token", re: regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`)},
 	{rule: "google_api_key", re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},

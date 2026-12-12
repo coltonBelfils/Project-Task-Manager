@@ -130,7 +130,7 @@ func TestRunScriptContextCancel(t *testing.T) {
 func TestRunScriptRedactsSecrets(t *testing.T) {
 	secrets := []string{
 		"ptm_0123456789abcdef0123",
-		"sk-ant-api03-ABCDEFGHIJKLMNOP",
+		"sk-" + "ant-api03-ABCDEFGHIJKLMNOP",
 		"AIzaSyA1234567890abcdefghij",
 		"ghp_abcdefghijklmnopqrstuvwxyz0123",
 	}

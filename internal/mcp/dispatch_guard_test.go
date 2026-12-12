@@ -39,9 +39,24 @@ func TestDispatchedTaskGuards(t *testing.T) {
 		expectToolAppError(t, full, "ptm_done", args, model.ErrCodeConflict)
 	}
 	expectToolAppError(t, full, "ptm_resolve", map[string]any{"project": "FB", "task": task.Key, "resolution": "x", "agent": "cedar"}, model.ErrCodeConflict)
-	for _, action := range []string{"release", "cancel", "block", "reopen"} {
-		expectToolAppError(t, full, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": action, "reason": "r", "agent": "cedar"}, model.ErrCodeConflict)
-		expectToolAppError(t, full, "ptm_update", map[string]any{"project": "FB", "items": []map[string]any{{"task": task.Key, "action": action, "reason": "r"}}, "agent": "cedar"}, model.ErrCodeConflict)
+	// PTM-452: the refusal does not trust the self-reported agent name: the run's agent, another
+	// agent and a caller without one are all refused.
+	for _, action := range []string{"release", "cancel", "block", "reopen", "unblock"} {
+		for _, agent := range []string{"cedar", "oak", ""} {
+			one := map[string]any{"project": "FB", "task": task.Key, "action": action, "reason": "r"}
+			many := map[string]any{"project": "FB", "items": []map[string]any{{"task": task.Key, "action": action, "reason": "r"}}}
+			if agent != "" {
+				one["agent"], many["agent"] = agent, agent
+			}
+			expectToolAppError(t, full, "ptm_update", one, model.ErrCodeConflict)
+			expectToolAppError(t, full, "ptm_update", many, model.ErrCodeConflict)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"project": "FB", "task": task.Key},
+		{"project": "FB", "task": task.Key, "force": true, "agent": "cedar"},
+	} {
+		expectToolAppError(t, full, "ptm_delete", args, model.ErrCodeConflict)
 	}
 	if d := taskNow(t, full, task.Key); d.Task.Status != model.StatusInProgress || d.Task.ClaimedBy != "cedar" {
 		t.Fatalf("task after refused calls: %+v", d.Task)
@@ -114,6 +129,30 @@ func TestDispatchedTaskLegacyStatusTools(t *testing.T) {
 			t.Fatalf("after %s: status %s, want %s", c.tool, d.Task.Status, c.want)
 		}
 	}
+}
+
+// PTM-452: a cascading delete, a cancel or a done with complete_children of a parent is refused
+// while a run works one of its descendants, and works again once the run ends.
+func TestDispatchedTaskSubtree(t *testing.T) {
+	s, _ := feedbackServer(t)
+	parent := addTask(t, s, map[string]any{"title": "parent"})
+	child := addTask(t, s, map[string]any{"title": "dispatched child", "parent": parent.Key})
+	run, err := s.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: child.Key,
+		AgentName: "cedar", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectToolAppError(t, s, "ptm_delete", map[string]any{"project": "FB", "task": parent.Key, "cascade": true}, model.ErrCodeConflict)
+	expectToolAppError(t, s, "ptm_update", map[string]any{"project": "FB", "task": parent.Key, "action": "cancel", "reason": "r"}, model.ErrCodeConflict)
+	expectToolAppError(t, s, "ptm_cancel", map[string]any{"project": "FB", "task": parent.Key, "reason": "r"}, model.ErrCodeConflict)
+	expectToolAppError(t, s, "ptm_done", map[string]any{"project": "FB", "task": parent.Key, "resolution": "r", "complete_children": true}, model.ErrCodeConflict)
+	if d := taskNow(t, s, child.Key); d.Task.Status != model.StatusTodo {
+		t.Fatalf("child after refused calls: %+v", d.Task)
+	}
+	if _, err := s.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunCancelled)}); err != nil {
+		t.Fatal(err)
+	}
+	mustToolJSON(t, s, "ptm_delete", map[string]any{"project": "FB", "task": parent.Key, "cascade": true}, nil)
 }
 
 func ptrTo[T any](v T) *T { return &v }

@@ -57,7 +57,9 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		case "remove":
 			err = st.LeaveTeam(r.Context(), in.Agent)
 		case "release-task":
-			err = st.ReleaseClaim(r.Context(), project, in.Task)
+			if err = st.RefuseActiveDispatch(r.Context(), project, in.Task, false); err == nil {
+				err = st.ReleaseClaim(r.Context(), project, in.Task)
+			}
 		case "release-turn":
 			err = st.ReleaseMergeTurn(r.Context(), in.Agent, in.Branch)
 		default:

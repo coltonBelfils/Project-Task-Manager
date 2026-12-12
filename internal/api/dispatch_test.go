@@ -187,3 +187,61 @@ func TestDispatchAPIRefusesAgents(t *testing.T) {
 	dispatchCall(t, ts, "agent", "GET", "/api/v1/projects/DSP/dispatch/runs", nil, 200)
 	dispatchCall(t, ts, "agent", "GET", "/api/v1/dispatch/models", nil, 200)
 }
+
+// PTM-452: no REST caller completes, deletes, releases or changes the status of a task (or, for a
+// cascading delete or cancel, a parent of one) while a dispatch run works it. The user stops
+// the run through the dispatch controls; once it has ended, the same calls work.
+func TestTaskWritesRefusedUnderActiveRun(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := context.Background()
+	parent, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf", ParentRef: parent.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: tk.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", Machine: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := []struct{ method, path string }{
+		{"POST", "/api/v1/tasks/" + tk.Key + "/done"},
+		{"POST", "/api/v1/tasks/" + tk.Key + "/resolve"},
+		{"POST", "/api/v1/tasks/" + tk.Key + "/block"},
+		{"POST", "/api/v1/tasks/" + tk.Key + "/unblock"},
+		{"POST", "/api/v1/tasks/" + tk.Key + "/cancel"},
+		{"POST", "/api/v1/tasks/" + tk.Key + "/reopen"},
+		{"DELETE", "/api/v1/tasks/" + tk.Key + "?force=1"},
+		{"POST", "/api/v1/tasks/" + parent.Key + "/cancel"},
+		{"DELETE", "/api/v1/tasks/" + parent.Key + "?cascade=1"},
+		{"POST", "/api/v1/projects/DSP/team/release-task"},
+	}
+	body := map[string]any{"resolution": "done by hand", "reason": "r", "task": tk.Key}
+	for _, c := range refused {
+		for _, actor := range []string{"", "agent"} {
+			if actor == "agent" && strings.Contains(c.path, "/team/") {
+				continue // agents are refused the team page outright
+			}
+			out := dispatchCall(t, ts, actor, c.method, c.path, body, 409)
+			if !strings.Contains(fmt.Sprint(out), "dispatch run") {
+				t.Fatalf("%s %s: %v", c.method, c.path, out)
+			}
+		}
+	}
+	got, err := st.GetTask(ctx, "DSP", tk.Key)
+	if err != nil || got.Task.Status != model.StatusTodo {
+		t.Fatalf("task after refused calls: %+v %v", got.Task, err)
+	}
+
+	// Cancelling the run through the dispatch API is still accepted; once the run has ended the
+	// task is free again.
+	dispatchCall(t, ts, "", "POST", fmt.Sprintf("/api/v1/dispatch/runs/%d/cancel", run.ID), map[string]any{"reason": "stop"}, 202)
+	cancelled := model.RunCancelled
+	if _, err := st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+		t.Fatal(err)
+	}
+	dispatchCall(t, ts, "", "POST", "/api/v1/tasks/"+tk.Key+"/done", body, 200)
+	dispatchCall(t, ts, "", "DELETE", "/api/v1/tasks/"+parent.Key+"?cascade=1", nil, 200)
+}

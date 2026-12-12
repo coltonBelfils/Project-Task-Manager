@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"ptm/internal/dispatch"
@@ -15,30 +14,11 @@ import (
 // harness session has the full ptm MCP, so these guards keep it from completing or dropping
 // its own task, and route its escalation to the run.
 
-// activeRun returns the task's open dispatch run, or nil.
-func (s *Server) activeRun(ctx context.Context, projKey, ref string) (*model.DispatchRun, string, error) {
-	_, key, err := s.store.ResolveTaskRef(ctx, projKey, ref)
-	if err != nil {
-		return nil, "", err
-	}
-	runs, err := s.store.ListDispatchRuns(ctx, store.DispatchRunFilter{TaskKey: key, ActiveOnly: true, Limit: 1})
-	if err != nil || len(runs) == 0 {
-		return nil, key, err
-	}
-	return &runs[0], key, nil
-}
-
-// refuseDispatched refuses a task a dispatch run is working: ptm_done, and the hidden legacy
-// status tools, which cannot identify the caller and so refuse everyone (PTM-424).
-func (s *Server) refuseDispatched(ctx context.Context, projKey, ref string) error {
-	run, key, err := s.activeRun(ctx, projKey, ref)
-	if err != nil || run == nil {
-		return err
-	}
-	return model.NewAppError(model.ErrCodeConflict,
-		fmt.Sprintf("%s is being worked by dispatch run %d (%s): ptm verifies, merges and completes it", key, run.ID, run.State),
-		"If you are its worker, end your turn with a short report; to give up, ptm_update {action: \"escalate\", reason}. "+
-			"Only the user can stop a dispatch run (web UI).")
+// refuseDispatched refuses a change to a task a dispatch run is working, whoever calls: ptm_done,
+// ptm_resolve, ptm_delete and the hidden legacy status tools (PTM-424, PTM-452). With subtree it
+// also refuses when a run works any descendant (a cascading delete or cancel).
+func (s *Server) refuseDispatched(ctx context.Context, projKey, ref string, subtree bool) error {
+	return s.store.RefuseActiveDispatch(ctx, projKey, ref, subtree)
 }
 
 // isRunAgent reports whether the caller is the run's worker.
@@ -47,25 +27,25 @@ func isRunAgent(ctx context.Context, run *model.DispatchRun) bool {
 	return a != "" && strings.EqualFold(a, run.AgentName)
 }
 
-// dispatchedUpdate checks a ptm_update change set against the task's dispatch run. The run's
-// worker may not release, cancel, block, reopen or unblock its task; its escalate is passed to
-// the run after the update commits (the returned run). Everyone else is unaffected.
+// dispatchedUpdate checks a ptm_update change set against the task's dispatch run. Nobody may
+// release, cancel, block, reopen or unblock a task under an open run: the self-reported agent
+// name is no proof of who calls, so the refusal does not depend on it (PTM-452), and the user
+// stops a run through the dispatch controls. A cancel also checks the subtree it cancels. The
+// run's worker's escalate is passed to the run after the update commits (the returned run);
+// anyone else's escalate stays an ordinary one, which the store refuses while the run's agent
+// holds the task.
 func (s *Server) dispatchedUpdate(ctx context.Context, projKey string, it coreUpdateItem) (*model.DispatchRun, error) {
 	switch it.Action {
-	case "release", "cancel", "block", "reopen", "unblock", "escalate":
-	default:
-		return nil, nil
-	}
-	run, key, err := s.activeRun(ctx, projKey, it.Task)
-	if err != nil || run == nil || !isRunAgent(ctx, run) {
-		return nil, err
-	}
-	if it.Action == "escalate" {
+	case "release", "cancel", "block", "reopen", "unblock":
+		return nil, s.refuseDispatched(ctx, projKey, it.Task, it.Action == "cancel")
+	case "escalate":
+		run, _, err := s.store.ActiveDispatchRun(ctx, projKey, it.Task, false)
+		if err != nil || run == nil || !isRunAgent(ctx, run) {
+			return nil, err
+		}
 		return run, nil
 	}
-	return nil, model.NewAppError(model.ErrCodeConflict,
-		fmt.Sprintf("%s is your dispatched task (run %d): you cannot %s it", key, run.ID, it.Action),
-		"End your turn with a short report when you are done; to give up, ptm_update {action: \"escalate\", reason}.")
+	return nil, nil
 }
 
 // reportEscalations hands the escalations of dispatched workers to their runs.

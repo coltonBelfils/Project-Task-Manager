@@ -1064,6 +1064,55 @@ func (s *Store) GetDispatchRun(ctx context.Context, id int64) (model.DispatchRun
 	return out, err
 }
 
+// ActiveDispatchRun returns the newest open dispatch run on the task ref names, or, with
+// subtree, on it or any of its descendants, with the key of the task that run works (nil when
+// none). Callers refuse status changes and deletes under a live run (PTM-452).
+func (s *Store) ActiveDispatchRun(ctx context.Context, projectKey, ref string, subtree bool) (*model.DispatchRun, string, error) {
+	var out *model.DispatchRun
+	var key string
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		key = t.Key
+		ids := `SELECT ?`
+		if subtree {
+			ids = `WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT c.id FROM tasks c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub`
+		}
+		var id int64
+		err = tx.QueryRowContext(ctx, `SELECT r.id FROM dispatch_runs r WHERE r.owner_id = ? AND r.task_id IN (`+ids+`)
+			AND r.state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY r.id DESC LIMIT 1`, tx.userID, t.ID).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		r, err := getDispatchRunTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		out, key = &r, r.TaskKey
+		return nil
+	})
+	return out, key, err
+}
+
+// RefuseActiveDispatch is ActiveDispatchRun as a CONFLICT error for any caller: a dispatched
+// task belongs to its run until the run ends, and the user ends it through the dispatch
+// controls (cancel run), not by changing the task.
+func (s *Store) RefuseActiveDispatch(ctx context.Context, projectKey, ref string, subtree bool) error {
+	run, key, err := s.ActiveDispatchRun(ctx, projectKey, ref, subtree)
+	if err != nil || run == nil {
+		return err
+	}
+	return model.NewAppError(model.ErrCodeConflict,
+		fmt.Sprintf("%s is being worked by dispatch run %d (%s): ptm verifies, merges and completes it", key, run.ID, run.State),
+		"If you are its worker, end your turn with a short report; to give up, ptm_update {action: \"escalate\", reason}. "+
+			"To stop it, the user cancels the run (web UI Dispatch tab), which hands the task back.")
+}
+
 // DispatchRunFilter narrows ListDispatchRuns.
 type DispatchRunFilter struct {
 	ProjectKey string // "" = all the user's projects

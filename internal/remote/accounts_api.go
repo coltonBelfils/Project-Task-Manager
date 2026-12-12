@@ -101,7 +101,7 @@ func (a *App) serveCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, err := a.accounts.CreateToken(r.Context(), principal(r.Context()), r.PathValue("user"),
-		store.CreateTokenInput{Name: in.Name, TTL: ttl})
+		store.CreateTokenInput{Name: in.Name, TTL: ttl, WorkerTask: in.WorkerTask, WorkerAgent: in.Agent})
 	if err != nil {
 		a.writeErr(w, err)
 		return

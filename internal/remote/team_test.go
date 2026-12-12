@@ -185,7 +185,7 @@ func TestTeamStreamEndsWithTheToken(t *testing.T) {
 	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
 	req, _ := http.NewRequest("GET", "/v1/team/stream?machine=pi", nil)
 	req.Header.Set("Authorization", "Bearer "+tokA)
-	u, err := app.authenticate(req)
+	u, _, err := app.authenticate(req)
 	if err != nil {
 		t.Fatal(err)
 	}

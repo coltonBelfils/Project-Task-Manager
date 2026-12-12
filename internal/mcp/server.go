@@ -81,6 +81,11 @@ type Options struct {
 	// orchestrator, which verifies, merges and completes the task (remote.App). It must return
 	// at once. nil: the report is only left as a comment on the task.
 	WorkerFinished func(runID int64, rep dispatch.Report)
+	// WorkerTokens mints a worker token (PTM-335) for one of the caller's tasks, for
+	// ptm_team {action: "worker_token"}. nil (stdio): worker tokens need the ptm server.
+	WorkerTokens func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error)
+	// PublicURL is the server's base URL as the caller reached it, for the worker MCP URL.
+	PublicURL string
 }
 
 type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)

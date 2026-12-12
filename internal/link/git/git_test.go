@@ -626,6 +626,7 @@ func TestCommitSecretRejection(t *testing.T) {
 	}{
 		{"pem.txt", "-----BEGIN " + "PRIVATE KEY-----\nABC\n", "private_key"},
 		{"ptm.txt", "token = \"" + "ptm_" + strings.Repeat("a", 64) + "\"\n", "ptm_token"},
+		{"ptmw.txt", "token = \"" + "ptm_" + "w_" + strings.Repeat("a", 64) + "\"\n", "ptm_token"},
 		{"aws.txt", "key=" + "AKIA" + "IOSFODNN7EXAMPLE\n", "aws_access_key"},
 		{"gh.txt", "tok=" + "ghp_" + strings.Repeat("A1b2", 9) + "\n", "github_token"},
 		{"ant.txt", "key=" + "sk-" + "ant-" + strings.Repeat("x9", 12) + "\n", "anthropic_key"},

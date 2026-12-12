@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -329,22 +330,23 @@ func mergeSteps(agent, branch string) []string {
 func (s *Server) registerTeamTool() {
 	def := Tool{
 		Name:        "ptm_team",
-		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
+		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); worker_token (token for one task's worker mode); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
 		InputSchema: objSchema(map[string]any{
 			"action": strProp("What to do (default status).", "status", "join", "leave", "send", "read", "wait", "claim_files", "release_files",
-				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping"),
-			"name":            strProp("join: the name you had before, if any."),
+				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping", "worker_token"),
+			"name":            strProp("join: your previous name, if any. worker_token: worker's agent name."),
+			"ttl":             strProp("worker_token: default 24h, max 7d."),
 			"to":              strProp("send: agent name; leave out for everyone in the project."),
 			"message":         strProp("send, git_commit: message text."),
 			"needs_reply":     boolProp("send: you need an answer. Wakes the agent if it is idle."),
-			"task":            strProp("send, merge_done, git_branch, git_commit, git_merge, git_resume: the task this is about."),
-			"timeout_seconds": intProp("wait: how long to wait (default and maximum 50).", intPtr(1), intPtr(50)),
+			"task":            strProp("send, merge_done, git_*, worker_token: the task this is about."),
+			"timeout_seconds": intProp("wait: seconds (default and max 50).", intPtr(1), intPtr(50)),
 			"files":           strArrayProp("claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths."),
-			"branch":          strProp("merge_start, merge_done, git_branch, git_merge, git_resume: branch name."),
-			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: current or recorded parent)."),
-			"worktree":        strProp("git_branch, git_commit, git_merge, git_resume: worktree/checkout path (optional)."),
+			"branch":          strProp("merge_start, merge_done, git_*: branch name."),
+			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: current/recorded)."),
+			"worktree":        strProp("git_*: worktree path (optional)."),
 			"commit":          strProp("merge_done: the commit the branch is now at."),
-			"gave_up":         boolProp("merge_done, git_resume: abort/yield without merging."),
+			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),
 			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out)."),
 			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),
@@ -410,6 +412,8 @@ func (s *Server) registerTeamTool() {
 			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, s.opts.ActorRole, s.opts.ActorName)
 		case "ping":
 			return s.ping(ctx)
+		case "worker_token":
+			return s.workerToken(ctx, in)
 		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume":
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "")
@@ -673,6 +677,7 @@ type teamActionInput struct {
 	GaveUp       bool     `json:"gave_up"`
 	GitFlow      *bool    `json:"git_flow"`
 	LinkNotice   *bool    `json:"link_notice"`
+	TTL          string   `json:"ttl"`
 	Project      string   `json:"project"`
 	CWD          string   `json:"cwd"`
 }
@@ -963,4 +968,42 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 			return map[string]any{"ok": true, "status": mr.Status}, nil
 		}
 	}
+}
+
+// workerToken mints a worker token for one of the caller's leaf tasks (PTM-335). The reply
+// carries the token once, with the MCP URL a hand-set-up worker connects to.
+func (s *Server) workerToken(ctx context.Context, in teamActionInput) (any, error) {
+	if s.opts.WorkerTokens == nil {
+		return nil, model.NewAppError(model.ErrCodeValidation, "worker tokens need the ptm server",
+			"Connect to the hosted ptm server's /mcp and ask again.")
+	}
+	if strings.TrimSpace(in.Task) == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "task is required for worker_token", "")
+	}
+	project := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+	_, key, err := s.store.ResolveTaskRef(ctx, project, in.Task)
+	if err != nil {
+		return nil, err
+	}
+	ttl, err := store.ParseTTL(in.TTL)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := s.opts.WorkerTokens(ctx, store.WorkerTokenInput{TaskKey: key, Agent: in.Name, TTL: ttl})
+	if err != nil {
+		return nil, err
+	}
+	path := "/mcp?worker=" + url.QueryEscape(tok.WorkerTask) + "&agent=" + url.QueryEscape(tok.WorkerAgent)
+	return map[string]any{
+		"token":      tok.Token,
+		"id":         tok.ID,
+		"prefix":     tok.Prefix,
+		"task":       tok.WorkerTask,
+		"agent":      tok.WorkerAgent,
+		"expires_at": tok.ExpiresAt,
+		"mcp_url":    strings.TrimRight(s.opts.PublicURL, "/") + path,
+		"note": "Shown only once. Give the worker this token as \"Authorization: Bearer <token>\" and the mcp_url: " +
+			"it opens only this task's ptm_task and ptm_finish, as this agent, and stops working when it expires or the task is done, cancelled or deleted. " +
+			"It is listed with your API tokens and can be revoked there by its prefix.",
+	}, nil
 }

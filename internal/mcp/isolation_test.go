@@ -334,6 +334,8 @@ func genValue(t *testing.T, tool, name string, prop map[string]any, tg target, i
 		return "classified", true // the victim's tag and title word; never the leak marker
 	case name == "review_after", name == "wait_target":
 		return "2030-01-01", true
+	case name == "ttl":
+		return "2h", true
 	case textProps[name]:
 		return "attacker " + name, true
 	}

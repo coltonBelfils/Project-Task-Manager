@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
@@ -234,11 +233,7 @@ func TestTelemetryTakeOverBlockCancelReleaseClaimAndUserTasks(t *testing.T) {
 }
 
 func TestRecordTaskTelemetryValidationRedactionIsolationAndArchive(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "isolation.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "isolation.db"))
 
 	acc := NewAccounts(conn)
 	ctx := context.Background()

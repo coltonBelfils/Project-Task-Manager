@@ -6,16 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func TestRollupFinishedWorkAndHiding(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "rollup.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "rollup.db"))
 	s := NewLocal(conn)
 	ctx := context.Background()
 

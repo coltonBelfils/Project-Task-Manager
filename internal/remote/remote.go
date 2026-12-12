@@ -247,7 +247,7 @@ func (a *App) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
 	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
-	mux.Handle("/mcp", a.guard(false, a.serveMCP))
+	mux.Handle("/mcp", a.guardScoped(false, true, a.serveMCP))
 	mux.Handle("GET /v1/me", a.guard(false, a.serveMe))
 	mux.Handle("GET /v1/users", a.guard(false, a.serveListUsers))
 	mux.Handle("POST /v1/users", a.guard(false, a.serveCreateUser))
@@ -286,6 +286,20 @@ func (a *App) Handler() http.Handler {
 
 type principalKey struct{}
 
+type workerScopeKey struct{}
+
+// workerScope returns the scope of the worker token a guarded request authenticated with,
+// or nil for a user token.
+func workerScope(ctx context.Context) *store.WorkerScope {
+	s, _ := ctx.Value(workerScopeKey{}).(*store.WorkerScope)
+	return s
+}
+
+func errWorkerTokenScope(msg string) error {
+	return model.NewAppError(model.ErrCodeAccessDenied, msg,
+		"A worker token opens only /mcp?worker=<its task>, as its own agent; use your own token for anything else.")
+}
+
 // principal returns the user a guarded request runs as.
 func principal(ctx context.Context) model.User {
 	u, _ := ctx.Value(principalKey{}).(model.User)
@@ -305,7 +319,14 @@ func bearerToken(r *http.Request) string {
 // authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
 // request uses the same database it authenticated against; an exclusive handler (the
 // restore, the team stream) takes the locks it needs itself.
+//
+// A worker token (PTM-335) is refused on every route; guardScoped lets one through where
+// the handler enforces its scope itself (only /mcp).
 func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
+	return a.guardScoped(exclusive, false, next)
+}
+
+func (a *App) guardScoped(exclusive, allowWorker bool, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
 			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
@@ -323,7 +344,7 @@ func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
 				a.mu.RUnlock()
 			}
 		}()
-		user, err := a.authenticate(r)
+		user, scope, err := a.authenticate(r)
 		if err != nil {
 			if isCode(err, model.ErrCodeUnauthorized) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="ptm"`)
@@ -331,10 +352,18 @@ func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
 			a.writeErr(w, err)
 			return
 		}
+		if scope != nil && !allowWorker {
+			a.writeErr(w, errWorkerTokenScope("worker tokens can only open their task's worker profile"))
+			return
+		}
 		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
 			*who = user.Handle
 		}
-		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, user))
+		ctx := context.WithValue(r.Context(), principalKey{}, user)
+		if scope != nil {
+			ctx = context.WithValue(ctx, workerScopeKey{}, scope)
+		}
+		r = r.WithContext(ctx)
 		if exclusive {
 			a.mu.RUnlock()
 			locked = false
@@ -343,16 +372,18 @@ func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
 	})
 }
 
-func (a *App) authenticate(r *http.Request) (model.User, error) {
+// authenticate returns the caller and, for a worker token, its scope.
+func (a *App) authenticate(r *http.Request) (model.User, *store.WorkerScope, error) {
 	if a.cfg.AllowNoAuth {
-		return a.accounts.UserByID(r.Context(), store.LocalUserID)
+		u, err := a.accounts.UserByID(r.Context(), store.LocalUserID)
+		return u, nil, err
 	}
 	tok := bearerToken(r)
 	if tok == "" {
-		return model.User{}, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
+		return model.User{}, nil, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
 			`send "Authorization: Bearer ptm_..."`)
 	}
-	return a.accounts.Authenticate(r.Context(), tok)
+	return a.accounts.AuthenticateScoped(r.Context(), tok)
 }
 
 // serveMCP runs the MCP request as the authenticated user, with a server scoped to them.
@@ -362,9 +393,21 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(opts.ActorName) == "" {
 		opts.ActorName = user.Handle
 	}
-	// ?worker=KEY&agent=NAME serves the narrow worker profile for one task (PTM-255).
-	opts.WorkerTask = r.URL.Query().Get("worker")
-	opts.WorkerAgent = r.URL.Query().Get("agent")
+	// ?worker=KEY&agent=NAME serves the narrow worker profile for one task (PTM-255). A
+	// worker token (PTM-335) gets only its own task's profile, as its own agent.
+	opts.WorkerTask = strings.TrimSpace(r.URL.Query().Get("worker"))
+	opts.WorkerAgent = strings.TrimSpace(r.URL.Query().Get("agent"))
+	if scope := workerScope(r.Context()); scope != nil {
+		if !strings.EqualFold(opts.WorkerTask, scope.TaskKey) {
+			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token opens only /mcp?worker=%s", scope.TaskKey)))
+			return
+		}
+		if opts.WorkerAgent != "" && !strings.EqualFold(opts.WorkerAgent, scope.Agent) {
+			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token acts only as agent %q", scope.Agent)))
+			return
+		}
+		opts.WorkerTask, opts.WorkerAgent = scope.TaskKey, scope.Agent
+	}
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore
@@ -386,6 +429,12 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
+	opts.PublicURL = publicURL(r)
+	if workerScope(r.Context()) == nil { // a worker token never mints one
+		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
+			return a.accounts.CreateWorkerToken(ctx, user, in)
+		}
+	}
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)

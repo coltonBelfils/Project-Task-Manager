@@ -76,6 +76,21 @@ func TestCLIUserAndTokenLocal(t *testing.T) {
 		t.Fatalf("stderr = %q", errOut.String())
 	}
 
+	// A worker token (PTM-335): printed with the worker URL it opens.
+	mustCLI(t, dbPath, "project", "create", "Workers", "--key", "WK")
+	mustCLI(t, dbPath, "add", "Leaf", "-p", "WK")
+	out.Reset()
+	errOut.Reset()
+	if code := Execute([]string{"--db", dbPath, "token", "create", "--worker", "WK-1"}, &out, &errOut, nil); code != 0 {
+		t.Fatalf("worker token create: %d %s", code, errOut.String())
+	}
+	if s := strings.TrimSpace(out.String()); !strings.HasPrefix(s, store.WorkerTokenPrefix) {
+		t.Fatalf("worker stdout = %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "/mcp?worker=WK-1&agent=worker-wk-1") {
+		t.Fatalf("worker stderr = %q", errOut.String())
+	}
+
 	cases := []struct {
 		args []string
 		code int
@@ -87,6 +102,9 @@ func TestCLIUserAndTokenLocal(t *testing.T) {
 		{[]string{"user", "update", "alice", "--disable", "--enable"}, model.ExitValidation},
 		{[]string{"user", "update", "me", "--admin=false"}, model.ExitValidation},
 		{[]string{"token", "create", "--ttl", "never"}, model.ExitValidation},
+		{[]string{"token", "create", "--worker", "WK-1", "--ttl", "8d"}, model.ExitValidation},
+		{[]string{"token", "create", "--worker", "WK-1", "--user", "alice"}, model.ExitValidation},
+		{[]string{"token", "create", "--agent", "fern"}, model.ExitValidation},
 		{[]string{"token", "revoke", "999"}, model.ExitNotFound},
 		{[]string{"token", "list", "--token-file", "/nope"}, model.ExitValidation},
 	}

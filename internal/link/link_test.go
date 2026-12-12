@@ -124,7 +124,9 @@ func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 
 func (w *world) until(what string, f func() bool) {
 	w.t.Helper()
-	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	// Generous: a loaded machine (the Pi at load ~37) can take many seconds per round trip, and
+	// a condition that holds returns at once (PTM-479).
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if f() {
 			return
 		}
@@ -781,8 +783,16 @@ func TestDaemonGitLifecycle(t *testing.T) {
 	if !slices.Equal(commitRes.Remaining, []string{"stray.txt"}) {
 		t.Fatalf("remaining = %v, want [stray.txt]", commitRes.Remaining)
 	}
-	if rem := w.d.SessionEditedFiles(a, wt.WorktreePath); len(rem) != 0 {
-		t.Fatalf("expected SessionEditedFiles cleared after commit, got %v", rem)
+	// Check the session's own record: SessionEditedFiles falls back to the server's snapshot of
+	// the agent's files, which may or may not have caught up with the edits yet (PTM-479).
+	w.d.mu.Lock()
+	var rem map[string]struct{}
+	if s := w.d.sessionByAgentLocked(a); s != nil {
+		rem = s.edited[canonicalRoot(wt.WorktreePath)]
+	}
+	w.d.mu.Unlock()
+	if len(rem) != 0 {
+		t.Fatalf("expected session edits cleared after commit, got %v", rem)
 	}
 
 	// Remove stray file, fast-forward main, and tear down through Daemon.

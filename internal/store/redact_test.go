@@ -8,6 +8,7 @@ import (
 func TestRedactCommonTokenFormats(t *testing.T) {
 	for _, c := range []struct{ name, secret string }{
 		{"ptm", "ptm_" + "0123456789abcdef0123"},
+		{"ptm worker", "ptm_" + "w_0123456789abcdef0123"},
 		{"openai", "sk-" + "proj-abcdefghij0123"},
 		{"google", "AIza" + "SyAbcdefghijklmnop1234"},
 		{"groq", "gsk_abcdefghijklmnopqrstuv"},

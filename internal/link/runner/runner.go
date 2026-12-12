@@ -168,7 +168,7 @@ type Runner interface {
 // secretPatterns match credentials that must never leave the machine in excerpts, errors
 // or status notes. Kept in step with store.cleanStatusNote and link.hookSecretPatterns.
 var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`ptm_[0-9a-fA-F]{16,}`),
+	regexp.MustCompile(`ptm_(?:w_)?[0-9a-fA-F]{16,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
 	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
 	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),

@@ -7,16 +7,11 @@ import (
 	"slices"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func TestSelfClearingWaitsDateAndGH(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "waits.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "waits.db"))
 	s := NewLocal(conn)
 	ctx := context.Background()
 

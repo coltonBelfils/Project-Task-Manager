@@ -122,6 +122,20 @@ func TestTokenCandidates(t *testing.T) {
 	}
 }
 
+// A worker token (PTM-335) is never offered as the user's token, even from a file naming
+// the server.
+func TestTokenCandidatesSkipWorkerTokens(t *testing.T) {
+	home := t.TempDir()
+	worker := "ptm_" + "w_" + strings.Repeat("d", 64)
+	body := `{"mcpServers":{"ptm":{"url":"https://pi.example.ts.net:8443/mcp?worker=LOW-1","headers":{"Authorization":"Bearer ` + worker + `"}}}}`
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := TokenCandidates(home, "https://pi.example.ts.net:8443", func(string) string { return "" }); len(got) != 0 {
+		t.Fatalf("candidates: %+v", got)
+	}
+}
+
 func TestProjectFromAgentsMD(t *testing.T) {
 	dir := t.TempDir()
 	for body, want := range map[string]string{

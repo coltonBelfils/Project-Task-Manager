@@ -56,7 +56,7 @@ type secretPattern struct {
 
 var secretPatterns = []secretPattern{
 	{rule: "private_key", re: regexp.MustCompile(`-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`)},
-	{rule: "ptm_token", re: regexp.MustCompile(`\bptm_[0-9a-f]{64}\b`)},
+	{rule: "ptm_token", re: regexp.MustCompile(`\bptm_(?:w_)?[0-9a-f]{64}\b`)},
 	{rule: "github_token", re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`)},
 	{rule: "aws_access_key", re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{rule: "anthropic_key", re: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{20,}\b`)},

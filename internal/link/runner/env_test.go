@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,7 @@ func TestCleanEnvAllowlist(t *testing.T) {
 	want := map[string]string{
 		"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C", "TMPDIR": "/tmp/x",
 		"GOFLAGS": "-mod=mod", "GOPROXY": "https://proxy.golang.org", "HOME": "/tmp/fresh-home",
-		"GOPATH": filepath.Join(realHome, "go"), "GOCACHE": filepath.Join(realHome, ".cache", "go-build"),
+		"GOPATH": filepath.Join(realHome, "go"), "GOCACHE": filepath.Join(goCacheBase(runtime.GOOS, realHome, ""), "go-build"),
 		"CARGO_HOME": filepath.Join(realHome, ".cargo"),
 	}
 	for k, v := range want {
@@ -92,5 +93,22 @@ func TestRunScriptCleanEnvHidesSecrets(t *testing.T) {
 	}
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Errorf("temporary HOME %s not removed after the run: %v", home, err)
+	}
+}
+
+// Go's default cache and config folders differ by OS (os.UserCacheDir, os.UserConfigDir).
+func TestGoCacheAndConfigBase(t *testing.T) {
+	for _, c := range []struct{ goos, xdg, cache, config string }{
+		{"linux", "", "/h/.cache", "/h/.config"},
+		{"linux", "/x", "/x", "/x"},
+		{"darwin", "", "/h/Library/Caches", "/h/Library/Application Support"},
+		{"darwin", "/x", "/h/Library/Caches", "/h/Library/Application Support"},
+	} {
+		if got := goCacheBase(c.goos, "/h", c.xdg); got != c.cache {
+			t.Errorf("goCacheBase(%s, xdg=%q) = %q, want %q", c.goos, c.xdg, got, c.cache)
+		}
+		if got := goConfigBase(c.goos, "/h", c.xdg); got != c.config {
+			t.Errorf("goConfigBase(%s, xdg=%q) = %q, want %q", c.goos, c.xdg, got, c.config)
+		}
 	}
 }

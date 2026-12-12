@@ -3,6 +3,7 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -36,14 +37,8 @@ func CleanEnv(parent []string, home string) []string {
 	if realHome == "" {
 		realHome, _ = os.UserHomeDir()
 	}
-	cacheDir := vals["XDG_CACHE_HOME"]
-	if cacheDir == "" && realHome != "" {
-		cacheDir = filepath.Join(realHome, ".cache")
-	}
-	configDir := vals["XDG_CONFIG_HOME"]
-	if configDir == "" && realHome != "" {
-		configDir = filepath.Join(realHome, ".config")
-	}
+	cacheDir := goCacheBase(runtime.GOOS, realHome, vals["XDG_CACHE_HOME"])
+	configDir := goConfigBase(runtime.GOOS, realHome, vals["XDG_CONFIG_HOME"])
 
 	out := make([]string, 0, 24)
 	seen := map[string]bool{}
@@ -94,4 +89,31 @@ func cleanEnvAllowed(name string) bool {
 		}
 	}
 	return false
+}
+
+// goCacheBase is os.UserCacheDir for another HOME: where Go puts go-build by default.
+// On macOS that is ~/Library/Caches, whatever XDG_CACHE_HOME says.
+func goCacheBase(goos, home, xdg string) string {
+	switch {
+	case goos == "darwin" && home != "":
+		return filepath.Join(home, "Library", "Caches")
+	case goos != "darwin" && xdg != "":
+		return xdg
+	case home != "":
+		return filepath.Join(home, ".cache")
+	}
+	return ""
+}
+
+// goConfigBase is os.UserConfigDir for another HOME: where Go keeps go/env by default.
+func goConfigBase(goos, home, xdg string) string {
+	switch {
+	case goos == "darwin" && home != "":
+		return filepath.Join(home, "Library", "Application Support")
+	case goos != "darwin" && xdg != "":
+		return xdg
+	case home != "":
+		return filepath.Join(home, ".config")
+	}
+	return ""
 }

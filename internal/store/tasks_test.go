@@ -8,17 +8,12 @@ import (
 	"slices"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "test.db"))
 	return NewLocal(conn)
 }
 

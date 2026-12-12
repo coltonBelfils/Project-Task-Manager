@@ -7,17 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func newAccounts(t *testing.T) (*Accounts, model.User) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "accounts.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "accounts.db"))
 	acc := NewAccounts(conn)
 	local, err := acc.UserByID(context.Background(), LocalUserID)
 	if err != nil {

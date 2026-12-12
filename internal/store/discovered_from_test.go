@@ -5,16 +5,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func TestDiscoveredFromAutoAndExplicit(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "df.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "df.db"))
 	s := NewLocal(conn)
 	ctx := context.Background()
 

@@ -8,16 +8,11 @@ import (
 	"slices"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func TestExportImportRoundTripByteIdentical(t *testing.T) {
-	conn1, err := db.Open(filepath.Join(t.TempDir(), "src.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn1.Close()
+	conn1 := openTestDB(t, filepath.Join(t.TempDir(), "src.db"))
 	s1 := NewLocal(conn1)
 	ctx := context.Background()
 
@@ -131,11 +126,7 @@ func TestExportImportRoundTripByteIdentical(t *testing.T) {
 	}
 
 	// Import into a fresh temp DB.
-	conn2, err := db.Open(filepath.Join(t.TempDir(), "dst.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn2.Close()
+	conn2 := openTestDB(t, filepath.Join(t.TempDir(), "dst.db"))
 	s2 := NewLocal(conn2)
 
 	readBack, err := ReadExportDir(dir1)
@@ -237,11 +228,7 @@ func boolPtr(b bool) *bool    { return &b }
 func strPtr(s string) *string { return &s }
 
 func TestImportDryRunAndReplacedSummary(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := openTestDB(t, filepath.Join(t.TempDir(), "p.db"))
 	s := NewLocal(conn)
 	ctx := context.Background()
 
@@ -327,11 +314,7 @@ func TestImportDryRunAndReplacedSummary(t *testing.T) {
 	}
 
 	// Dry run into an empty DB: nothing replaced, nothing created.
-	conn2, err := db.Open(filepath.Join(t.TempDir(), "q.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn2.Close()
+	conn2 := openTestDB(t, filepath.Join(t.TempDir(), "q.db"))
 	s2 := NewLocal(conn2)
 	res, err = s2.ImportProject(ctx, exp, ImportOptions{DryRun: true})
 	if err != nil || len(res.Replaced) != 0 || res.RequiresForce || res.Imported.Tasks != 2 {

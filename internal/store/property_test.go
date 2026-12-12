@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ptm/internal/db"
 	"ptm/internal/model"
@@ -169,6 +171,22 @@ func FuzzSearch(f *testing.F) {
 	})
 }
 
+// retryBusy retries fn while SQLite reports the database locked. SQLite's busy handler is not
+// fair: with six connections contending on a slow machine (a macOS CI runner with -race, where
+// one transaction takes ~50ms), one connection can lose every retry for the whole 5s
+// busy_timeout (PTM-483). A failed write transaction commits nothing, so retrying it is what a
+// separate ptm process would do; what these tests check is that no write is lost or doubled.
+func retryBusy(fn func() error) error {
+	deadline := time.Now().Add(time.Minute)
+	for {
+		err := fn()
+		if err == nil || time.Now().After(deadline) || !strings.Contains(err.Error(), "SQLITE_BUSY") {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestConcurrentConnections has several connections (like separate ptm processes) create,
 // start and complete tasks in one database at the same time.
 func TestConcurrentConnections(t *testing.T) {
@@ -193,12 +211,19 @@ func TestConcurrentConnections(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < each; i++ {
-				tk, err := s.CreateTask(t.Context(), CreateTaskInput{ProjectKey: "CC", Title: fmt.Sprintf("needle w%d i%d", w, i)})
+				var tk model.Task
+				err := retryBusy(func() (err error) {
+					tk, err = s.CreateTask(t.Context(), CreateTaskInput{ProjectKey: "CC", Title: fmt.Sprintf("needle w%d i%d", w, i)})
+					return err
+				})
 				if err == nil {
-					_, err = s.StartTask(t.Context(), "", tk.Key, false, agent, "")
+					err = retryBusy(func() error { _, err := s.StartTask(t.Context(), "", tk.Key, false, agent, ""); return err })
 				}
 				if err == nil {
-					_, err = s.CompleteTask(t.Context(), "", tk.Key, "ok", false, false, false, agent, "")
+					err = retryBusy(func() error {
+						_, err := s.CompleteTask(t.Context(), "", tk.Key, "ok", false, false, false, agent, "")
+						return err
+					})
 				}
 				if err != nil {
 					t.Errorf("worker %d: %v", w, err)

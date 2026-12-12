@@ -9,18 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 // twoOwners returns stores for two users, alice and bob, sharing one database.
 func twoOwners(t *testing.T) (conn *sql.DB, alice, bob *Store) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "owners.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn = openTestDB(t, filepath.Join(t.TempDir(), "owners.db"))
 	if _, err := conn.Exec(`INSERT INTO users(id, handle, created_at, updated_at) VALUES (2, 'alice', 'n', 'n'), (3, 'bob', 'n', 'n')`); err != nil {
 		t.Fatal(err)
 	}

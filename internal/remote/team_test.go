@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -553,5 +554,88 @@ func TestTeamStreamLinkCommands(t *testing.T) {
 	rdOut := <-redeliverDone
 	if rdOut.err != nil || !rdOut.res.OK {
 		t.Fatalf("redelivered command failed: %+v err=%v", rdOut.res, rdOut.err)
+	}
+}
+
+func TestTeamStreamSurvivesAgentLeaving(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = Serve(ctx, ln, app.Handler()) }()
+	base := "http://" + ln.Addr().String()
+
+	var me model.User
+	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "TM", Name: "Team"}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Contended"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a1", "a2", "a3", "a4"} {
+		if _, err := st.JoinTeam(ctx, model.JoinRequest{Project: "TM", Name: name, Machine: "mac"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lines, closeStream := openStream(t, base, tokA, "mac")
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for range lines {
+		}
+	}()
+	for deadline := time.Now().Add(5 * time.Second); !app.machineLinked(me.ID, "mac"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("ptm-link did not connect")
+		}
+	}
+
+	for i := range 60 {
+		tmp, err := st.JoinTeam(ctx, model.JoinRequest{Project: "TM", Machine: "mac"})
+		if err != nil {
+			t.Fatalf("iter %d join: %v", i, err)
+		}
+		if _, err := st.StartTask(store.WithAgent(ctx, tmp.Name), "TM", tk.Key, false, model.OwnerAgent, tmp.Name); err != nil {
+			t.Fatalf("iter %d start: %v", i, err)
+		}
+		if _, err := st.ReleaseTask(store.WithAgent(ctx, tmp.Name), "TM", tk.Key, "done", model.OwnerAgent, tmp.Name); err != nil {
+			t.Fatalf("iter %d release: %v", i, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			app.wakeLinkStreams(me.ID, "mac")
+		}()
+		go func() {
+			defer wg.Done()
+			if err := st.LeaveTeam(ctx, tmp.Name); err != nil {
+				t.Errorf("iter %d leave: %v", i, err)
+			}
+		}()
+		wg.Wait()
+		select {
+		case <-closed:
+			t.Fatalf("iter %d: team stream closed unexpectedly", i)
+		default:
+		}
+		if !app.machineLinked(me.ID, "mac") {
+			t.Fatalf("iter %d: machineLinked became false", i)
+		}
+	}
+
+	closeStream()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream did not close after closeStream")
 	}
 }

@@ -429,6 +429,12 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
+	opts.PublicURL = publicURL(r)
+	if workerScope(r.Context()) == nil { // a worker token never mints one
+		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
+			return a.accounts.CreateWorkerToken(ctx, user, in)
+		}
+	}
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(store.DateOnlyWaitChecker{})
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)

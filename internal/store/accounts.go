@@ -330,11 +330,25 @@ type CreateTokenInput struct {
 	Name string
 	// TTL, when positive, makes the token expire that long after creation.
 	TTL time.Duration
+	// WorkerTask, when set, makes a worker token for that task of the actor's (see
+	// CreateWorkerToken), acting as WorkerAgent.
+	WorkerTask  string
+	WorkerAgent string
 }
 
 // CreateToken issues a token for the user named by handle ("me" for the actor). Users can
 // create their own tokens; admins can create anyone's. The plaintext is returned only here.
 func (a *Accounts) CreateToken(ctx context.Context, actor model.User, handle string, in CreateTokenInput) (model.NewAPIToken, error) {
+	if strings.TrimSpace(in.WorkerTask) != "" {
+		if h := strings.TrimSpace(handle); h != "" && !strings.EqualFold(h, MeHandle) && !strings.EqualFold(h, actor.Handle) {
+			return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation,
+				"worker tokens are made only for your own tasks", "Leave out the user, or pass me.")
+		}
+		return a.CreateWorkerToken(ctx, actor, WorkerTokenInput{TaskKey: in.WorkerTask, Agent: in.WorkerAgent, Name: in.Name, TTL: in.TTL})
+	}
+	if strings.TrimSpace(in.WorkerAgent) != "" {
+		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "an agent name needs a worker task", "")
+	}
 	if in.TTL < 0 {
 		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "token lifetime must be positive", "")
 	}

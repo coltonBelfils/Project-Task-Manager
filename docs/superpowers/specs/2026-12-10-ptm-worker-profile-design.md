@@ -58,7 +58,7 @@ A call on a task the agent no longer holds is refused. A dispatched run accepts 
 since the harness sends verify failures back to the same worker to fix.
 
 ## Later
-- A real security boundary for workers (PTM-335).
+- A real security boundary for workers: done in PTM-335 (worker tokens, `2026-12-12-ptm-worker-token-design.md`).
 - A summary of all project notes in about 2 KB for the packet (PTM-336).
 
 ## Tests and docs

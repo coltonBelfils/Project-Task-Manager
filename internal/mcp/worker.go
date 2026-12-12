@@ -13,7 +13,8 @@ import (
 )
 
 // Worker mode (PTM-255): one connection, one leaf task, two tools. It narrows what a small
-// model sees; it is not a security boundary, since the same token opens the full server.
+// model sees. On its own it is not a security boundary, since a user token also opens the full
+// server; a worker token (PTM-335, store.CreateWorkerToken) opens only this profile.
 const workerInstructions = "You are working on one task. Call ptm_task to read it, do it, then call ptm_finish once and stop."
 
 func (s *Server) registerWorkerTools() {

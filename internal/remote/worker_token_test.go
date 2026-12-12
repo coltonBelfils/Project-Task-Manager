@@ -119,3 +119,47 @@ func TestWorkerTokenBoundary(t *testing.T) {
 		t.Fatalf("user token on /mcp: %d %s", code, body)
 	}
 }
+
+func TestWorkerTokenMinting(t *testing.T) {
+	_, h, wtok := workerTokenApp(t)
+
+	var tok model.NewAPIToken
+	api(t, h, tokA, http.MethodPost, "/v1/users/me/tokens", `{"worker_task":"wt-2","agent":"fern","ttl":"2h"}`, http.StatusCreated, &tok)
+	if !strings.HasPrefix(tok.Token, store.WorkerTokenPrefix) || tok.WorkerTask != "WT-2" || tok.WorkerAgent != "fern" {
+		t.Fatalf("minted %+v", tok)
+	}
+	api(t, h, tokA, http.MethodPost, "/v1/users/me/tokens", `{"worker_task":"WT-2","ttl":"8d"}`, http.StatusBadRequest, nil)
+	// A worker token can never mint one, nor list tokens.
+	rec := do(t, h, http.MethodPost, "/v1/users/me/tokens", strings.NewReader(`{"worker_task":"WT-1"}`), auth(wtok))
+	wantDenied(t, "mint with a worker token", rec.Code, rec.Body.String())
+
+	// Over MCP, as the user: the reply carries the token once and the worker URL.
+	out := callTool(t, h, "ptm_team", `{"project":"WT","action":"worker_token","task":"2"}`)
+	var r struct {
+		Token  string `json:"token"`
+		Agent  string `json:"agent"`
+		MCPURL string `json:"mcp_url"`
+	}
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !strings.HasPrefix(r.Token, store.WorkerTokenPrefix) || r.Agent != "worker-wt-2" || !strings.HasSuffix(r.MCPURL, "/mcp?worker=WT-2&agent=worker-wt-2") {
+		t.Fatalf("worker_token reply: %s", out)
+	}
+	// The minted token works on its own worker URL.
+	path := r.MCPURL[strings.Index(r.MCPURL, "/mcp"):]
+	if code, body := rpc(t, h, r.Token, path, "tools/list", ""); code != http.StatusOK || !strings.Contains(body, `"ptm_task"`) {
+		t.Fatalf("minted token on %s: %d %s", path, code, body)
+	}
+	var list []model.APIToken
+	api(t, h, tokA, http.MethodGet, "/v1/users/me/tokens", "", http.StatusOK, &list)
+	workers := 0
+	for _, k := range list {
+		if k.WorkerTask != "" {
+			workers++
+		}
+	}
+	if workers != 3 {
+		t.Fatalf("worker tokens listed = %d: %+v", workers, list)
+	}
+}

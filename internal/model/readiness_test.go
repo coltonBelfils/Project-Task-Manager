@@ -29,10 +29,24 @@ func TestReadinessGaps(t *testing.T) {
 	if gaps := ReadinessGaps(concrete); gaps != nil {
 		t.Fatalf("symbol ref + concrete criteria should be ready, got %v", gaps)
 	}
-	for _, ref := range []string{"Makefile", "cmd/ptm/main.go:42", "docs/AGENT_GUIDE.md#team"} {
+	for _, ref := range []string{"Makefile", "cmd/ptm/main.go:42", "docs/AGENT_GUIDE.md#team",
+		"VERSION", "README", "CHANGELOG", "NOTICE", "AUTHORS", "CODEOWNERS", "COPYING", ".github/CODEOWNERS",
+		"Vagrantfile", "Brewfile", "Containerfile"} {
 		if !hasSpecificFileRef([]string{ref}) {
 			t.Errorf("%q should count as specific", ref)
 		}
+	}
+	for _, ref := range []string{"internal/store", "cmd", "docs/", "A", "Docs"} {
+		if hasSpecificFileRef([]string{ref}) {
+			t.Errorf("%q should not count as specific", ref)
+		}
+	}
+
+	// PTM-441: a trivial task whose only file_ref is VERSION is worker-ready.
+	version := Task{Kind: KindChore, Status: StatusTodo, OwnerRole: OwnerAgent, IsLeaf: true, Difficulty: DifficultyTrivial,
+		Description: "Bump the version.", FileRefs: []string{"VERSION"}, AcceptanceCriteria: "VERSION reads 1.2.3 and make test passes"}
+	if gaps := ReadinessGaps(version); gaps != nil || !WorkerReady(version) {
+		t.Fatalf("VERSION-only task should be worker ready, got gaps %v", gaps)
 	}
 
 	ineligible := []func(*Task){

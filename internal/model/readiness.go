@@ -72,10 +72,11 @@ func hasSpecificFileRef(refs []string) bool {
 		if i := strings.LastIndex(base, "/"); i >= 0 {
 			base = base[i+1:]
 		}
-		// A file has an extension or a known extensionless name; a symbol
-		// pointer carries ':' or '#' or a dotted name. Plain directory paths
-		// such as "internal/store" carry none of these.
-		if strings.ContainsAny(base, ".:#") || knownExtensionless[base] {
+		// A file has an extension, a known extensionless name or an all-caps
+		// name (VERSION, README, CHANGELOG); a symbol pointer carries ':' or
+		// '#' or a dotted name. Plain directory paths such as "internal/store"
+		// carry none of these.
+		if strings.ContainsAny(base, ".:#") || knownExtensionless[base] || allCapsName(base) {
 			return true
 		}
 	}
@@ -83,8 +84,28 @@ func hasSpecificFileRef(refs []string) bool {
 }
 
 var knownExtensionless = map[string]bool{
-	"Makefile": true, "Dockerfile": true, "Justfile": true, "Rakefile": true,
-	"Gemfile": true, "Procfile": true, "LICENSE": true, "go.mod": true,
+	"Makefile": true, "GNUmakefile": true, "Dockerfile": true, "Containerfile": true,
+	"Justfile": true, "Rakefile": true, "Gemfile": true, "Procfile": true,
+	"Vagrantfile": true, "Brewfile": true, "Jenkinsfile": true, "Caddyfile": true,
+	"LICENSE": true, "go.mod": true,
+}
+
+// allCapsName reports whether base is an upper-case file name such as VERSION,
+// README, CHANGELOG, CODEOWNERS or LICENSE_APACHE: at least two letters, all
+// upper case, and otherwise only digits, '_' or '-'. Directories are almost
+// never named this way, so such a ref counts as a file.
+func allCapsName(base string) bool {
+	letters := 0
+	for _, r := range base {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			letters++
+		case r >= '0' && r <= '9', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return letters >= 2
 }
 
 // ReadinessHint renders the gaps as one actionable sentence fragment.

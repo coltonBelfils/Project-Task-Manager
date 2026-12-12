@@ -75,6 +75,8 @@ func profileIDs(p Plan) []int64 {
 func TestSelectBandFromDifficultyReadinessAndFloor(t *testing.T) {
 	notReady := readyTask(model.DifficultyEasy)
 	notReady.VerifyCmds, notReady.AcceptanceCriteria = nil, "works"
+	versionOnly := readyTask(model.DifficultyTrivial)
+	versionOnly.FileRefs = []string{"VERSION"}
 	cases := []struct {
 		name     string
 		task     model.Task
@@ -89,6 +91,7 @@ func TestSelectBandFromDifficultyReadinessAndFloor(t *testing.T) {
 		{"hard", readyTask(model.DifficultyHard), 0, 5, "difficulty hard"},
 		{"expert", readyTask(model.DifficultyExpert), 0, 6, "difficulty expert"},
 		{"not worker-ready goes to band 4", notReady, 0, 4, "not worker-ready"},
+		{"VERSION-only file_ref stays at its band", versionOnly, 0, 1, "difficulty trivial"},
 		{"escalation floor raises", readyTask(model.DifficultyEasy), 5, 5, "escalation floor"},
 		{"floor never lowers", readyTask(model.DifficultyHard), 2, 5, "difficulty hard"},
 	}

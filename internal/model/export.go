@@ -97,6 +97,7 @@ type ExportComment struct {
 // ExportNote captures a durable project note.
 type ExportNote struct {
 	Title      string   `json:"title"`
+	Summary    string   `json:"summary,omitempty"`
 	Body       string   `json:"body,omitempty"`
 	Tags       []string `json:"tags,omitempty"`
 	FileRefs   []string `json:"file_refs,omitempty"`

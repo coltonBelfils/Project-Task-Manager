@@ -102,6 +102,7 @@ func TestExportImportRoundTripByteIdentical(t *testing.T) {
 	if _, err := s1.AddNote(ctx, NoteInput{
 		ProjectKey: "EXP",
 		Title:      strPtr("Run make test"),
+		Summary:    strPtr("make test before every merge"),
 		Body:       strPtr("Always use temp DB"),
 		Tags:       &[]string{"testing", "ci"},
 		FileRefs:   &[]string{"Makefile"},

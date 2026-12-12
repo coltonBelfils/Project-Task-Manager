@@ -16,6 +16,7 @@ import (
 type NoteInput struct {
 	ProjectKey string
 	Title      *string
+	Summary    *string // one line, at most MaxNoteSummaryRunes; "" clears it
 	Body       *string
 	Tags       *[]string
 	FileRefs   *[]string
@@ -25,20 +26,20 @@ type NoteInput struct {
 // NoteFilter selects notes in one project.
 type NoteFilter struct {
 	ProjectKey      string
-	Query           string // case-insensitive substring over title, body and tags
+	Query           string // case-insensitive substring over title, summary, body and tags
 	Tag             string
 	PinnedOnly      bool
 	IncludeArchived bool
 	Limit           int
 }
 
-const noteCols = `n.id, p.key, n.title, n.body, n.tags, n.file_refs, n.pinned, n.archived, n.author_role, n.created_at, n.updated_at`
+const noteCols = `n.id, p.key, n.title, n.summary, n.body, n.tags, n.file_refs, n.pinned, n.archived, n.author_role, n.created_at, n.updated_at`
 
 func scanNote(sc interface{ Scan(...any) error }) (model.Note, error) {
 	var n model.Note
 	var tags, refs string
 	var pinned, archived int
-	if err := sc.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt); err != nil {
+	if err := sc.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Summary, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt); err != nil {
 		return model.Note{}, err
 	}
 	_ = json.Unmarshal([]byte(tags), &n.Tags)
@@ -46,6 +47,23 @@ func scanNote(sc interface{ Scan(...any) error }) (model.Note, error) {
 	n.Pinned = pinned != 0
 	n.Archived = archived != 0
 	return n, nil
+}
+
+// MaxNoteSummaryRunes caps a note's one-line summary, so a worker packet can list every note
+// in about 2 KB (PTM-336).
+const MaxNoteSummaryRunes = 160
+
+// noteSummary trims a summary and checks it is one line of at most MaxNoteSummaryRunes.
+func noteSummary(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if strings.ContainsAny(s, "\r\n") {
+		return "", model.NewAppError(model.ErrCodeValidation, "a note summary must be one line", "Put the detail in body.")
+	}
+	if n := len([]rune(s)); n > MaxNoteSummaryRunes {
+		return "", model.NewAppError(model.ErrCodeValidation,
+			fmt.Sprintf("a note summary is at most %d characters (got %d)", MaxNoteSummaryRunes, n), "Shorten it; put the detail in body.")
+	}
+	return s, nil
 }
 
 func normalizeNoteTags(tags []string) string {
@@ -79,7 +97,7 @@ func getNoteTx(ctx context.Context, tx *Tx, projectKey string, id int64) (model.
 	var tags, refs string
 	var pinned, archived int
 	var projectID int64
-	err := row.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt, &projectID)
+	err := row.Scan(&n.ID, &n.ProjectKey, &n.Title, &n.Summary, &n.Body, &tags, &refs, &pinned, &archived, &n.AuthorRole, &n.CreatedAt, &n.UpdatedAt, &projectID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Note{}, 0, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("note %d not found", id), "List notes with ptm_note (action: list).")
 	}
@@ -96,6 +114,13 @@ func getNoteTx(ctx context.Context, tx *Tx, projectKey string, id int64) (model.
 func (s *Store) AddNote(ctx context.Context, in NoteInput, actorRole model.OwnerRole, actorName string) (model.Note, error) {
 	if in.Title == nil || strings.TrimSpace(*in.Title) == "" {
 		return model.Note{}, model.NewAppError(model.ErrCodeValidation, "a note needs a title", "Give it a short, searchable title.")
+	}
+	summary := ""
+	if in.Summary != nil {
+		var err error
+		if summary, err = noteSummary(*in.Summary); err != nil {
+			return model.Note{}, err
+		}
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var id int64
@@ -119,9 +144,9 @@ func (s *Store) AddNote(ctx context.Context, in NoteInput, actorRole model.Owner
 		}
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO notes(project_id, title, body, tags, file_refs, pinned, user_id, author_role, author_name, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			proj.ID, strings.TrimSpace(*in.Title), body, tags, refs, pinned, tx.userID, roleStr, nameStr, now, now)
+			INSERT INTO notes(project_id, title, summary, body, tags, file_refs, pinned, user_id, author_role, author_name, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			proj.ID, strings.TrimSpace(*in.Title), summary, body, tags, refs, pinned, tx.userID, roleStr, nameStr, now, now)
 		if err != nil {
 			return err
 		}
@@ -166,6 +191,13 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 			}
 			sets, args = append(sets, "title = ?"), append(args, strings.TrimSpace(*in.Title))
 		}
+		if in.Summary != nil {
+			summary, err := noteSummary(*in.Summary)
+			if err != nil {
+				return err
+			}
+			sets, args = append(sets, "summary = ?"), append(args, summary)
+		}
 		if in.Body != nil {
 			sets, args = append(sets, "body = ?"), append(args, strings.TrimSpace(*in.Body))
 		}
@@ -183,7 +215,7 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 			sets, args = append(sets, "pinned = ?"), append(args, v)
 		}
 		if len(sets) == 0 {
-			return model.NewAppError(model.ErrCodeValidation, "nothing to update", "Pass title, body, tags, file_refs or pinned.")
+			return model.NewAppError(model.ErrCodeValidation, "nothing to update", "Pass title, summary, body, tags, file_refs or pinned.")
 		}
 		sets, args = append(sets, "updated_at = ?"), append(args, nowUTC())
 		args = append(args, id)
@@ -261,8 +293,8 @@ func listNotesTx(ctx context.Context, tx *Tx, projectID int64, f NoteFilter) ([]
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := "%" + escapeLike(strings.ToLower(q)) + "%"
-		where = append(where, `(LOWER(n.title) LIKE ? ESCAPE '\' OR LOWER(n.body) LIKE ? ESCAPE '\' OR LOWER(n.tags) LIKE ? ESCAPE '\')`)
-		args = append(args, like, like, like)
+		where = append(where, `(LOWER(n.title) LIKE ? ESCAPE '\' OR LOWER(n.summary) LIKE ? ESCAPE '\' OR LOWER(n.body) LIKE ? ESCAPE '\' OR LOWER(n.tags) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like)
 	}
 	if tag := strings.ToLower(strings.TrimSpace(f.Tag)); tag != "" {
 		where = append(where, `EXISTS (SELECT 1 FROM json_each(n.tags) WHERE json_each.value = ?)`)

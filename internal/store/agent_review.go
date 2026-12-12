@@ -80,7 +80,11 @@ func noteReviewDetail(action string, before, after *model.Note) string {
 		if n.Archived {
 			state = " (archived)"
 		}
-		fmt.Fprintf(&b, "\n**%s%s:** %s\n\n%s\n", label, state, n.Title, clip(n.Body, reviewBodyLimit))
+		fmt.Fprintf(&b, "\n**%s%s:** %s\n", label, state, n.Title)
+		if n.Summary != "" {
+			fmt.Fprintf(&b, "\n_Summary:_ %s\n", n.Summary)
+		}
+		fmt.Fprintf(&b, "\n%s\n", clip(n.Body, reviewBodyLimit))
 	}
 	show("Before", before)
 	show("After", after)

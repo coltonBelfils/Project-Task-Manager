@@ -215,6 +215,7 @@ func (s *Store) ExportProject(ctx context.Context, projectKey string) (model.Pro
 			fileRefs := append([]string(nil), n.FileRefs...)
 			exp.Notes = append(exp.Notes, model.ExportNote{
 				Title:      n.Title,
+				Summary:    n.Summary,
 				Body:       n.Body,
 				Tags:       tags,
 				FileRefs:   fileRefs,
@@ -581,9 +582,9 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			nCreated := nonEmptyOr(n.CreatedAt, now)
 			nUpdated := nonEmptyOr(n.UpdatedAt, nCreated)
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO notes(project_id, title, body, tags, file_refs, pinned, archived, user_id, author_role, author_name, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
-			`, projID, n.Title, n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
+				INSERT INTO notes(project_id, title, summary, body, tags, file_refs, pinned, archived, user_id, author_role, author_name, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+			`, projID, n.Title, strings.TrimSpace(n.Summary), n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
 				return err
 			}
 		}

@@ -809,11 +809,12 @@ func (s *Server) registerCoreWriteTools() {
 			"action":           strProp("add, update, archive, list (default) or show.", "add", "update", "archive", "list", "show"),
 			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),
 			"title":            strProp("Short, searchable title."),
+			"summary":          strProp("One line, ≤160 chars. Workers see only this (or the title) for notes off their task."),
 			"body":             strProp("The note (Markdown)."),
 			"tags":             strArrayProp("Tags (match task tags to surface the note on those tasks)."),
 			"file_refs":        strArrayProp("Files or directories the note is about."),
 			"pinned":           boolProp("Show the note in every ptm_next."),
-			"query":            strProp("list: text to look for in title, body or tags."),
+			"query":            strProp("list: text to look for in title, summary, body or tags."),
 			"tag":              strProp("list: only notes with this tag."),
 			"pinned_only":      boolProp("list: only pinned notes."),
 			"include_archived": boolProp("list: include archived notes."),
@@ -828,6 +829,7 @@ func (s *Server) registerCoreWriteTools() {
 			Action          string    `json:"action"`
 			ID              int64     `json:"id"`
 			Title           *string   `json:"title"`
+			Summary         *string   `json:"summary"`
 			Body            *string   `json:"body"`
 			Tags            *[]string `json:"tags"`
 			FileRefs        *[]string `json:"file_refs"`
@@ -850,7 +852,7 @@ func (s *Server) registerCoreWriteTools() {
 			}
 			return nil
 		}
-		input := store.NoteInput{Title: in.Title, Body: in.Body, Tags: in.Tags, FileRefs: in.FileRefs, Pinned: in.Pinned}
+		input := store.NoteInput{Title: in.Title, Summary: in.Summary, Body: in.Body, Tags: in.Tags, FileRefs: in.FileRefs, Pinned: in.Pinned}
 		switch in.Action {
 		case "", "list":
 			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)

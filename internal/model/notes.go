@@ -6,6 +6,7 @@ type Note struct {
 	ID         int64    `json:"id"`
 	ProjectKey string   `json:"project_key"`
 	Title      string   `json:"title"`
+	Summary    string   `json:"summary,omitempty"`
 	Body       string   `json:"body,omitempty"`
 	Tags       []string `json:"tags,omitempty"`
 	FileRefs   []string `json:"file_refs,omitempty"`

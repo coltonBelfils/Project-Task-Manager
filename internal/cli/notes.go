@@ -47,6 +47,9 @@ func (a *App) printNote(n model.Note) error {
 		pin += " [archived]"
 	}
 	fmt.Fprintf(a.Out, "#%d %s%s\n", n.ID, n.Title, pin)
+	if n.Summary != "" {
+		fmt.Fprintf(a.Out, "Summary: %s\n", n.Summary)
+	}
 	if len(n.Tags) > 0 {
 		fmt.Fprintf(a.Out, "Tags: %s\n", strings.Join(n.Tags, ", "))
 	}
@@ -62,10 +65,11 @@ func (a *App) printNote(n model.Note) error {
 // noteFlags registers the editable note fields on cmd and returns a function that builds a
 // NoteInput holding only the flags that were set.
 func noteFlags(cmd *cobra.Command) func() store.NoteInput {
-	var title, body string
+	var title, summary, body string
 	var tags, files []string
 	var pin, unpin bool
 	cmd.Flags().StringVar(&title, "title", "", "Note title")
+	cmd.Flags().StringVar(&summary, "summary", "", "One-line summary, at most 160 characters (what a worker sees for notes off its task)")
 	cmd.Flags().StringVar(&body, "body", "", "Note text (Markdown)")
 	cmd.Flags().StringArrayVar(&tags, "tag", nil, "Tag (repeatable)")
 	cmd.Flags().StringArrayVar(&files, "file", nil, "File or directory the note is about (repeatable)")
@@ -76,6 +80,9 @@ func noteFlags(cmd *cobra.Command) func() store.NoteInput {
 		f := cmd.Flags()
 		if f.Changed("title") {
 			in.Title = &title
+		}
+		if f.Changed("summary") {
+			in.Summary = &summary
 		}
 		if f.Changed("body") {
 			in.Body = &body
@@ -203,7 +210,7 @@ func (a *App) newNoteShowCmd() *cobra.Command {
 func (a *App) newNoteEditCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "edit <id>",
-		Short:   "Change a note's title, body, tags, files or pin",
+		Short:   "Change a note's title, summary, body, tags, files or pin",
 		Example: `  ptm note edit 3 --body "Updated after the v2 release." --unpin`,
 		Args:    cobra.ExactArgs(1),
 	}

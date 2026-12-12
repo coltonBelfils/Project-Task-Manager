@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +61,31 @@ func TestNotesCRUD(t *testing.T) {
 	}
 	if _, err := s.GetNote(ctx, "RV", 9999); appCode(err) != model.ErrCodeNotFound {
 		t.Fatalf("missing note: %v", err)
+	}
+}
+
+func TestNoteSummary(t *testing.T) {
+	s, ctx := setupProject(t)
+	n, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: strp("Release"), Summary: strp("  make install, then restart  "), Body: strp("Details.")}, agent, "")
+	if err != nil || n.Summary != "make install, then restart" {
+		t.Fatalf("add: %+v %v", n, err)
+	}
+	if hits, _ := s.ListNotes(ctx, NoteFilter{ProjectKey: "RV", Query: "RESTART"}); len(hits) != 1 {
+		t.Fatalf("query should match the summary: %v", noteTitles(hits))
+	}
+	long := strings.Repeat("é", MaxNoteSummaryRunes+1)
+	if _, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: strp("x"), Summary: &long}, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("long summary: want validation, got %v", err)
+	}
+	if _, err := s.UpdateNote(ctx, "RV", n.ID, NoteInput{Summary: strp("two\nlines")}, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("multi-line summary: want validation, got %v", err)
+	}
+	fits := strings.Repeat("é", MaxNoteSummaryRunes)
+	if up, err := s.UpdateNote(ctx, "RV", n.ID, NoteInput{Summary: &fits}, agent, ""); err != nil || up.Summary != fits || up.Body != "Details." {
+		t.Fatalf("update to the limit: %+v %v", up, err)
+	}
+	if up, err := s.UpdateNote(ctx, "RV", n.ID, NoteInput{Summary: strp("")}, agent, ""); err != nil || up.Summary != "" {
+		t.Fatalf("clear: %+v %v", up, err)
 	}
 }
 

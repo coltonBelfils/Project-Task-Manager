@@ -451,9 +451,13 @@ func TestHooksFindTheirProject(t *testing.T) {
 	if name := w.name("t-wt"); name == "" {
 		t.Fatal("no name")
 	}
+	realWT, err := filepath.EvalSymlinks(wt) // the session keeps the real path (/private/var on macOS)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w.d.mu.Lock()
 	defer w.d.mu.Unlock()
-	if s := w.d.sessions["t3:t-wt"]; s.project != "TM" || s.root != wt {
+	if s := w.d.sessions["t3:t-wt"]; s.project != "TM" || s.root != realWT {
 		t.Fatalf("session %+v", s)
 	}
 }

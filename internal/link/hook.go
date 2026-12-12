@@ -420,7 +420,9 @@ func editedFiles(cwd string, args json.RawMessage) []FileRef {
 			dir, rest = filepath.Dir(dir), filepath.Join(filepath.Base(dir), rest)
 		}
 		fileRoot, fileRepo := checkout(dir)
-		if root == "" || fileRepo != repo {
+		// A linked worktree's .git file may name the repository through a symlink (on macOS
+		// /var is /private/var), so compare the real paths.
+		if root == "" || (fileRepo != repo && canonicalRoot(fileRepo) != canonicalRoot(repo)) {
 			continue
 		}
 		if rel, err := filepath.Rel(fileRoot, filepath.Join(dir, rest)); err == nil {

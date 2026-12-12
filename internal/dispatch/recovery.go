@@ -262,6 +262,11 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 			}
 		case r.State == model.RunAwaitingApproval:
 			err = o.checkApproval(ctx, r)
+		case r.State == model.RunQueued && r.ErrorCode == model.ErrCodeLinkUpdating && o.online(r.Machine):
+			var t model.Task
+			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+				_, err = o.launch(ctx, r, t, o.previousRun(ctx, r))
+			}
 		case r.State == model.RunPausedRateLimit:
 			var t model.Task
 			if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
@@ -330,15 +335,7 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 	if err != nil {
 		return run, err
 	}
-	var prev *model.DispatchRun
-	for _, id := range []*int64{run.FailoverFromRunID, run.ParentRunID} {
-		if id != nil {
-			if p, err := o.Store.Run(ctx, *id); err == nil {
-				prev = &p
-				break
-			}
-		}
-	}
+	prev := o.previousRun(ctx, run)
 	if run.Role != model.RoleConsult && prev != nil && prev.AgentName != run.AgentName {
 		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, prev.AgentName, "handed to dispatch run "+itoa(run.ID))
 	}
@@ -349,6 +346,18 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 		return o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not claim the task: " + err.Error()}, "")
 	}
 	return o.launch(ctx, run, t, prev)
+}
+
+// previousRun is the run that run fails over from or retries, or nil.
+func (o *Orchestrator) previousRun(ctx context.Context, run model.DispatchRun) *model.DispatchRun {
+	for _, id := range []*int64{run.FailoverFromRunID, run.ParentRunID} {
+		if id != nil {
+			if p, err := o.Store.Run(ctx, *id); err == nil {
+				return &p
+			}
+		}
+	}
+	return nil
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

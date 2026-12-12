@@ -121,6 +121,7 @@ type openaiRun struct {
 	inbox     []string
 	cancelled bool
 	finished  time.Time
+	reported  bool // Inspect has returned the finished leg's status
 	worker    *workerConversation
 }
 
@@ -357,7 +358,7 @@ func (r *OpenAICompatRunner) startLegLocked(run *openaiRun, cfg callConfig, time
 	done := make(chan struct{})
 	run.cancel, run.done = cancel, done
 	run.status = RunStatus{State: StateRunning}
-	run.cancelled, run.finished, run.worker = false, time.Time{}, nil
+	run.cancelled, run.reported, run.finished, run.worker = false, false, time.Time{}, nil
 	go func() {
 		start := r.clock()
 		st := body(ctx)
@@ -403,6 +404,7 @@ func (r *OpenAICompatRunner) Inspect(_ context.Context, h Handle) (RunStatus, er
 	}
 	run.mu.Lock()
 	st := run.status
+	run.reported = true
 	run.mu.Unlock()
 	st.Usage = run.usageSnapshot()
 	return st, nil

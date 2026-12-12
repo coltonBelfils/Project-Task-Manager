@@ -25,7 +25,9 @@ type fakeLink struct {
 	verify    []string // queued verify.run outcomes: pass, fail, scope
 	merge     []string // queued git.merge / git.resume statuses
 	launchErr map[string]string
-	inspect   map[string]string // thread id -> runner state
+	// updating is how many runner.launch commands ptm-link refuses while it updates itself.
+	updating int
+	inspect  map[string]string // thread id -> runner state
 	// inspectOut is a stopped worker's output (excerpt) and, for "failed", exit status 2.
 	inspectOut map[string]string
 	// inspectErr is a stopped API worker's error, as the OpenAI-compatible runner reports it
@@ -97,6 +99,10 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 	case model.LinkCmdRunnerLaunch:
 		var p model.RunnerLaunchPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
+		if f.updating > 0 {
+			f.updating--
+			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: model.ErrCodeLinkUpdating, Error: "ptm-link is updating"}, nil
+		}
 		f.launched = append(f.launched, p)
 		if f.api != nil && p.Adapter == runner.AdapterOpenAICompat {
 			h, err := f.api.Launch(context.Background(), runner.LaunchSpec{RunID: p.RunID, WorktreePath: f.apiDir, TaskBranch: p.TaskBranch,
@@ -478,6 +484,33 @@ func TestQueuedMergeRetriesOnTick(t *testing.T) {
 	}
 	if r, _ = e.st.GetDispatchRun(e.ctx, r.ID); r.State != model.RunSucceeded {
 		t.Fatalf("after tick: %+v", r)
+	}
+}
+
+// PTM-449: ptm-link refuses launches while it drains before restarting into an update. The
+// run waits and is launched again; it is not a failed attempt.
+func TestLaunchRefusedByUpdatingLinkIsRetriedOnTick(t *testing.T) {
+	e := newEnv(t)
+	tk := e.task("Launch during an update", model.DifficultyMedium)
+	e.link.updating = 2
+	r := e.dispatch(tk.Key)
+	if r.State != model.RunQueued || r.ErrorCode != model.ErrCodeLinkUpdating {
+		t.Fatalf("refused launch: %+v", r)
+	}
+	for range 2 {
+		if err := e.o.Tick(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := e.st.GetDispatchRun(e.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != model.RunRunning || got.ErrorCode != "" || got.ThreadID == "" || len(e.link.launched) != 1 {
+		t.Fatalf("after the update: %+v launched=%d", got, len(e.link.launched))
+	}
+	if rs := e.runs(tk.Key); len(rs) != 1 {
+		t.Fatalf("runs: %+v", rs)
 	}
 }
 

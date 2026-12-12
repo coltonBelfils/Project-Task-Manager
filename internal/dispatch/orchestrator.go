@@ -512,7 +512,7 @@ func (o *Orchestrator) machineRepo(ctx context.Context, project, machine string)
 // except on an adapter that makes its own worktree (T3), where every run gets a new one
 // started from the latest earlier run's branch (ownWorktreeBranch).
 func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t model.Task, prev *model.DispatchRun) (model.DispatchRun, error) {
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunLaunching), StatusNote: ptr("")})
+	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunLaunching), StatusNote: ptr(""), ErrorCode: ptr("")})
 	if err != nil {
 		return run, err
 	}
@@ -575,6 +575,11 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: err.Error()})
 	}
 	if !res.OK {
+		if res.ErrorCode == model.ErrCodeLinkUpdating {
+			// Nothing started: the run waits, and Tick launches it once ptm-link has restarted.
+			return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunQueued), TaskBranch: &run.TaskBranch,
+				ErrorCode: ptr(model.ErrCodeLinkUpdating), StatusNote: ptr("waiting for ptm-link on " + run.Machine + " to finish updating")})
+		}
 		if IsRateLimitError(res.ErrorCode, res.Error) || IsTooLargeError(res.ErrorCode, res.Error) {
 			return o.RateLimited(ctx, run.ID, res.Error, "")
 		}

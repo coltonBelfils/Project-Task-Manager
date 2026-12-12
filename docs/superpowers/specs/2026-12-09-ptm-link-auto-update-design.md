@@ -42,3 +42,12 @@ build. ptm-link should keep itself current with what the server publishes.
 ## Left to the builder
 
 Log wording, retry timing, and the size cap on downloads (128 MiB).
+
+## Draining before the restart (PTM-449)
+
+The restart execs the new program, which drops in-memory API worker conversations and
+uncollected results and would orphan script processes. So after the download, `ptm-link`
+refuses `script.run` and `runner.launch` with `LINK_UPDATING`, and restarts only once no link
+command is in flight and its in-process runners have nothing running or uncollected. After 35
+minutes it cancels what is left first. The orchestrator keeps a refused run `queued` and
+launches it on a later tick; it is not a failed attempt.

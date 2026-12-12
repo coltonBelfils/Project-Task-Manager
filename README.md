@@ -84,6 +84,7 @@ Because your AI host spawns `ptm mcp` outside per-command terminal sandboxes, ag
 ptm user add alice --name "Alice"            # admins only
 ptm token create --user alice --name laptop  # prints the token once; store it safely
 ptm token create --name my-laptop            # a token for yourself ("local" on a local DB)
+ptm token create --worker PTM-12             # a worker token: opens only /mcp?worker=PTM-12 (24h)
 ptm token list --user alice
 ptm token revoke ptm_1a2b3c4d --user alice   # by prefix or ID
 ptm user update alice --disable              # rejects all of alice's tokens at once
@@ -108,7 +109,13 @@ For a small model doing one leaf task, the server can serve just that task: `POS
 - `ptm_task` claims the task and returns its packet: spec, file refs, verify commands, prerequisite results, notes sharing a file or tag in full, every other active note as one line (its `summary`, or its title; pinned first, then newest, within about 2 KB, `(+N more)` for the rest), and the stop instruction.
 - `ptm_finish {outcome: "done"|"escalate", report, file_refs?, evidence?}` ends the work. While the task has an open dispatch run, the task stays claimed for the harness and `done` is recorded as a comment. Otherwise `done` completes the task and `escalate` returns it to `todo`. `escalate` does what `ptm_update {action: "escalate"}` does, with `evidence` as the failing output.
 
-Worker mode narrows what a model sees. It is **not** a security boundary: the same token can still open the full server.
+Worker mode on its own only narrows what a model sees: your own token still opens the full server. For a real boundary, give the worker a **worker token** (PTM-335) instead of your own. Mint one with `ptm_team {action: "worker_token", task, name?, ttl?}` (on the hosted server; `name` is the worker's agent name, default `worker-<key>`), or `ptm token create --worker PTM-12 [--agent cedar] [--ttl 2h]`, or `POST /v1/users/me/tokens {"worker_task": "PTM-12", "agent"?, "ttl"?}`. The task must be one of your leaf tasks that is not done or cancelled. The reply shows the `ptm_w_...` token once, with the `mcp_url` to connect to. A worker token:
+
+- opens only `/mcp?worker=<its task>` (the key in any case), as its own agent: a different `?agent=`, another task, the full `/mcp` and every `/v1` route are refused with 403 `ACCESS_DENIED`, so it can never mint, list or revoke tokens;
+- lasts 24h by default and 7d at most, and stops working (401) when it expires, is revoked, or its task is done, cancelled or deleted; one bound to a dispatch run also stops when that run ends;
+- is listed with your tokens (`worker_task`, `worker_agent`) and revoked like any other.
+
+T3 Code workers are not covered: they use the machine's normal ptm MCP entry and have a shell that can read your own token from disk, and T3 has no per-thread MCP config yet. They stay under the server-side dispatch guards. openai_compat workers never talk to the server, so they need no token.
 
 ### ptm-link: team messages on your machine
 

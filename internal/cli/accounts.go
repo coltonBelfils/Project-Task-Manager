@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -265,25 +266,31 @@ when it is created. Use one token per machine or agent so each can be revoked on
 			tw := tabwriter.NewWriter(a.Out, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "ID\tPREFIX\tNAME\tSTATUS\tCREATED\tLAST USED\tEXPIRES")
 			for _, t := range tokens {
-				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.Prefix, dash(t.Name), tokenStatus(t),
+				label := dash(t.Name)
+				if t.WorkerTask != "" {
+					label += " (worker " + t.WorkerTask + " as " + t.WorkerAgent + ")"
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.Prefix, label, tokenStatus(t),
 					shortTime(t.CreatedAt), dash(shortTime(t.LastUsedAt)), dash(shortTime(t.ExpiresAt)))
 			}
 			return tw.Flush()
 		},
 	}
 
-	var name, ttl string
+	var name, ttl, workerTask, workerAgent string
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Create a token and print it once",
-		Long:  "Creates an API token and prints it. It cannot be shown again: store it in a password manager or a file only you can read. --ttl accepts days (30d) or a duration (720h); tokens do not expire by default.",
-		Args:  cobra.NoArgs,
+		Long: "Creates an API token and prints it. It cannot be shown again: store it in a password manager or a file only you can read. --ttl accepts days (30d) or a duration (720h); tokens do not expire by default.\n\n" +
+			"--worker KEY makes a worker token instead: it opens only /mcp?worker=KEY on the server, as one agent (--agent, default worker-<key>), and nothing else. " +
+			"It lasts 24h by default (at most 7d) and stops working when the task is done, cancelled or deleted. Use it for a worker you set up by hand.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := a.accountsService(&rf)
 			if err != nil {
 				return err
 			}
-			tok, err := svc.CreateToken(cmd.Context(), user, accounts.CreateTokenRequest{Name: name, TTL: ttl})
+			tok, err := svc.CreateToken(cmd.Context(), user, accounts.CreateTokenRequest{Name: name, TTL: ttl, WorkerTask: workerTask, Agent: workerAgent})
 			if err != nil {
 				return err
 			}
@@ -296,11 +303,17 @@ when it is created. Use one token per machine or agent so each can be revoked on
 			}
 			fmt.Fprintln(a.Out, tok.Token)
 			fmt.Fprintf(a.ErrOut, "Created token %d (%s) for %s. This is the only time it is shown.\n", tok.ID, tok.Prefix, tok.UserHandle)
+			if tok.WorkerTask != "" {
+				fmt.Fprintf(a.ErrOut, "It opens only the worker profile of %s, as agent %s: %s\n", tok.WorkerTask, tok.WorkerAgent,
+					workerMCPURL(rf.url, tok.WorkerTask, tok.WorkerAgent))
+			}
 			return nil
 		},
 	}
 	create.Flags().StringVar(&name, "name", "", "Label, e.g. the machine or agent that will use it")
-	create.Flags().StringVar(&ttl, "ttl", "", "Lifetime, e.g. 90d or 720h (default: no expiry)")
+	create.Flags().StringVar(&ttl, "ttl", "", "Lifetime, e.g. 90d or 720h (default: no expiry; 24h for --worker)")
+	create.Flags().StringVar(&workerTask, "worker", "", "Make a worker token that opens only this task's worker profile (e.g. LOW-12)")
+	create.Flags().StringVar(&workerAgent, "agent", "", "With --worker: the worker's agent name (default worker-<key>)")
 
 	revoke := &cobra.Command{
 		Use:   "revoke <id|prefix>",
@@ -377,4 +390,14 @@ func dash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// workerMCPURL is the worker-mode MCP URL for task on the server at base (the --remote URL or
+// $PTM_REMOTE_URL); a bare path when there is none.
+func workerMCPURL(base, task, agent string) string {
+	if strings.TrimSpace(base) == "" {
+		base = os.Getenv("PTM_REMOTE_URL")
+	}
+	base = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(base), "/"), "/mcp")
+	return base + "/mcp?worker=" + url.QueryEscape(task) + "&agent=" + url.QueryEscape(agent)
 }

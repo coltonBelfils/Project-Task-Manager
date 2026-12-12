@@ -28,9 +28,14 @@ type UpdateUserRequest struct {
 
 // CreateTokenRequest is the body of POST /v1/users/{user}/tokens. TTL is "30d", "720h" or
 // empty for a token that does not expire.
+//
+// WorkerTask makes a worker token (PTM-335) for that task of the caller's: it opens only
+// /mcp?worker=<task>, as Agent (default worker-<task>), and lives 24h by default, 7d at most.
 type CreateTokenRequest struct {
-	Name string `json:"name,omitempty"`
-	TTL  string `json:"ttl,omitempty"`
+	Name       string `json:"name,omitempty"`
+	TTL        string `json:"ttl,omitempty"`
+	WorkerTask string `json:"worker_task,omitempty"`
+	Agent      string `json:"agent,omitempty"`
 }
 
 // Service manages users and tokens as some acting user. A handle of "" or "me" means the
@@ -114,7 +119,7 @@ func (l *Local) CreateToken(ctx context.Context, handle string, in CreateTokenRe
 	if err != nil {
 		return model.NewAPIToken{}, err
 	}
-	return l.acc.CreateToken(ctx, actor, handle, store.CreateTokenInput{Name: in.Name, TTL: ttl})
+	return l.acc.CreateToken(ctx, actor, handle, store.CreateTokenInput{Name: in.Name, TTL: ttl, WorkerTask: in.WorkerTask, WorkerAgent: in.Agent})
 }
 
 func (l *Local) RevokeToken(ctx context.Context, handle, ref string) (model.APIToken, error) {

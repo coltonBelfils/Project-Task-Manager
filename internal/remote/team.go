@@ -302,9 +302,9 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	now := time.Now()
 	var lines []model.StreamLine
 	if now.Sub(s.pingAt) >= teamPing {
-		if u, err := a.authenticate(s.req); err != nil {
+		if u, scope, err := a.authenticate(s.req); err != nil {
 			return nil, err
-		} else if u.ID != s.user {
+		} else if u.ID != s.user || scope != nil {
 			return nil, fmt.Errorf("the token changed hands")
 		}
 		s.pingAt = now

@@ -27,6 +27,10 @@ type APIToken struct {
 	ExpiresAt  string `json:"expires_at,omitempty"`
 	RevokedAt  string `json:"revoked_at,omitempty"`
 	Active     bool   `json:"active"`
+	// WorkerTask and WorkerAgent are set on a worker token (PTM-335): it opens only that
+	// task's worker profile, as that agent.
+	WorkerTask  string `json:"worker_task,omitempty"`
+	WorkerAgent string `json:"worker_agent,omitempty"`
 }
 
 // NewAPIToken is the result of creating a token: its metadata plus the plaintext secret,

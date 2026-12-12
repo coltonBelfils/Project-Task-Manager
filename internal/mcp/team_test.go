@@ -632,3 +632,37 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	srv.opts.MachineLinked = func(string) bool { return false }
 	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, model.ErrCodeConflict)
 }
+
+// ptm_team worker_token (PTM-335) needs the server's minting hook; stdio has none.
+func TestTeamWorkerToken(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	leaf := addTask(t, srv, map[string]any{"title": "Leaf"})
+	if got := allText(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "worker_token", "task": leaf.Key}); !strings.Contains(got, "worker tokens need the ptm server") {
+		t.Fatalf("stdio worker_token: %s", got)
+	}
+
+	var gotIn store.WorkerTokenInput
+	srv.opts.PublicURL = "https://pi.example:8443/"
+	srv.opts.WorkerTokens = func(_ context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
+		gotIn = in
+		return model.NewAPIToken{Token: store.WorkerTokenPrefix + "abc", APIToken: model.APIToken{ID: 7, Prefix: "ptm_w_abc",
+			WorkerTask: in.TaskKey, WorkerAgent: "fern", ExpiresAt: "2026-12-13T00:00:00Z"}}, nil
+	}
+	var r struct {
+		Token, Agent, Task string
+		ExpiresAt          string `json:"expires_at"`
+		MCPURL             string `json:"mcp_url"`
+	}
+	n := strings.TrimPrefix(leaf.Key, "FB-")
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "worker_token", "task": n, "name": "fern", "ttl": "2h"}, &r)
+	if gotIn.TaskKey != leaf.Key || gotIn.Agent != "fern" || gotIn.TTL != 2*time.Hour {
+		t.Fatalf("minted with %+v", gotIn)
+	}
+	if r.Token != "ptm_w_abc" || r.Agent != "fern" || r.Task != leaf.Key || r.ExpiresAt == "" ||
+		r.MCPURL != "https://pi.example:8443/mcp?worker="+leaf.Key+"&agent=fern" {
+		t.Fatalf("reply = %+v", r)
+	}
+	if got := allText(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "worker_token"}); !strings.Contains(got, "task is required") {
+		t.Fatalf("no task: %s", got)
+	}
+}

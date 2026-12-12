@@ -1,0 +1,165 @@
+package remote
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"ptm/internal/model"
+	"ptm/internal/store"
+)
+
+// workerTokenApp is an App whose admin owns project WT with leaf tasks WT-1 and WT-2, and a
+// worker token for WT-1.
+func workerTokenApp(t *testing.T) (*App, http.Handler, string) {
+	t.Helper()
+	a := newApp(t, filepath.Join(t.TempDir(), "wt.db"))
+	h := a.Handler()
+	callTool(t, h, "ptm_project", `{"action":"create","key":"WT","name":"Worker tokens"}`)
+	callTool(t, h, "ptm_add", `{"project":"WT","title":"Leaf one"}`)
+	callTool(t, h, "ptm_add", `{"project":"WT","title":"Leaf two"}`)
+	admin, err := a.accounts.Authenticate(context.Background(), tokA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := a.accounts.CreateWorkerToken(context.Background(), admin, store.WorkerTokenInput{TaskKey: "WT-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, h, tok.Token
+}
+
+// rpc posts one JSON-RPC request to target as tok.
+func rpc(t *testing.T, h http.Handler, tok, target, method, params string) (int, string) {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"` + method + `"`
+	if params != "" {
+		body += `,"params":` + params
+	}
+	rec := do(t, h, http.MethodPost, target, strings.NewReader(body+"}"), auth(tok))
+	return rec.Code, rec.Body.String()
+}
+
+func wantDenied(t *testing.T, what string, code int, body string) {
+	t.Helper()
+	if code != http.StatusForbidden || !strings.Contains(body, model.ErrCodeAccessDenied) {
+		t.Fatalf("%s: status %d, body %s; want 403 %s", what, code, body, model.ErrCodeAccessDenied)
+	}
+}
+
+func TestWorkerTokenBoundary(t *testing.T) {
+	_, h, wtok := workerTokenApp(t)
+
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/me"},
+		{http.MethodGet, "/v1/users/me/tokens"},
+		{http.MethodGet, "/v1/projects/WT/export"},
+		{http.MethodPost, "/v1/team/join"},
+		{http.MethodGet, "/v1/feedback"},
+	} {
+		rec := do(t, h, route.method, route.path, strings.NewReader(`{}`), auth(wtok))
+		wantDenied(t, route.method+" "+route.path, rec.Code, rec.Body.String())
+	}
+	code, body := rpc(t, h, wtok, "/mcp", "tools/list", "")
+	wantDenied(t, "/mcp without worker", code, body)
+	code, body = rpc(t, h, wtok, "/mcp?worker=WT-2", "tools/list", "")
+	wantDenied(t, "another task's worker profile", code, body)
+	code, body = rpc(t, h, wtok, "/mcp?worker=WT-1&agent=cedar", "tools/list", "")
+	wantDenied(t, "another agent name", code, body)
+
+	code, body = rpc(t, h, wtok, "/mcp?worker=wt-1", "tools/list", "")
+	if code != http.StatusOK {
+		t.Fatalf("tools/list: %d %s", code, body)
+	}
+	var list struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range list.Result.Tools {
+		names = append(names, tool.Name)
+	}
+	if strings.Join(names, ",") != "ptm_task,ptm_finish" {
+		t.Fatalf("worker tools = %v", names)
+	}
+
+	call := func(target, name, args string) string {
+		t.Helper()
+		code, body := rpc(t, h, wtok, target, "tools/call", `{"name":"`+name+`","arguments":`+args+`}`)
+		if code != http.StatusOK || strings.Contains(body, `"isError":true`) {
+			t.Fatalf("%s: %d %s", name, code, body)
+		}
+		return body
+	}
+	call("/mcp?worker=WT-1&agent=worker-wt-1", "ptm_task", `{}`)
+	show := callTool(t, h, "ptm_show", `{"project":"WT","task":"WT-1"}`)
+	if !strings.Contains(show, `"claimed_by":"worker-wt-1"`) {
+		t.Fatalf("WT-1 not claimed by the token's agent: %s", show)
+	}
+	call("/mcp?worker=WT-1", "ptm_finish", `{"outcome":"done","report":"did it"}`)
+	if show := callTool(t, h, "ptm_show", `{"project":"WT","task":"WT-1"}`); !strings.Contains(show, `"status":"done"`) {
+		t.Fatalf("WT-1 not done: %s", show)
+	}
+	// The task is closed, so the token is dead.
+	if code, body := rpc(t, h, wtok, "/mcp?worker=WT-1", "tools/list", ""); code != http.StatusUnauthorized {
+		t.Fatalf("token after its task closed: %d %s", code, body)
+	}
+
+	// The user's own token still opens the full server.
+	if code, body := rpc(t, h, tokA, "/mcp", "tools/list", ""); code != http.StatusOK || !strings.Contains(body, `"ptm_next"`) {
+		t.Fatalf("user token on /mcp: %d %s", code, body)
+	}
+}
+
+func TestWorkerTokenMinting(t *testing.T) {
+	_, h, wtok := workerTokenApp(t)
+
+	var tok model.NewAPIToken
+	api(t, h, tokA, http.MethodPost, "/v1/users/me/tokens", `{"worker_task":"wt-2","agent":"fern","ttl":"2h"}`, http.StatusCreated, &tok)
+	if !strings.HasPrefix(tok.Token, store.WorkerTokenPrefix) || tok.WorkerTask != "WT-2" || tok.WorkerAgent != "fern" {
+		t.Fatalf("minted %+v", tok)
+	}
+	api(t, h, tokA, http.MethodPost, "/v1/users/me/tokens", `{"worker_task":"WT-2","ttl":"8d"}`, http.StatusBadRequest, nil)
+	// A worker token can never mint one, nor list tokens.
+	rec := do(t, h, http.MethodPost, "/v1/users/me/tokens", strings.NewReader(`{"worker_task":"WT-1"}`), auth(wtok))
+	wantDenied(t, "mint with a worker token", rec.Code, rec.Body.String())
+
+	// Over MCP, as the user: the reply carries the token once and the worker URL.
+	out := callTool(t, h, "ptm_team", `{"project":"WT","action":"worker_token","task":"2"}`)
+	var r struct {
+		Token  string `json:"token"`
+		Agent  string `json:"agent"`
+		MCPURL string `json:"mcp_url"`
+	}
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !strings.HasPrefix(r.Token, store.WorkerTokenPrefix) || r.Agent != "worker-wt-2" || !strings.HasSuffix(r.MCPURL, "/mcp?worker=WT-2&agent=worker-wt-2") {
+		t.Fatalf("worker_token reply: %s", out)
+	}
+	// The minted token works on its own worker URL.
+	path := r.MCPURL[strings.Index(r.MCPURL, "/mcp"):]
+	if code, body := rpc(t, h, r.Token, path, "tools/list", ""); code != http.StatusOK || !strings.Contains(body, `"ptm_task"`) {
+		t.Fatalf("minted token on %s: %d %s", path, code, body)
+	}
+	var list []model.APIToken
+	api(t, h, tokA, http.MethodGet, "/v1/users/me/tokens", "", http.StatusOK, &list)
+	workers := 0
+	for _, k := range list {
+		if k.WorkerTask != "" {
+			workers++
+		}
+	}
+	if workers != 3 {
+		t.Fatalf("worker tokens listed = %d: %+v", workers, list)
+	}
+}

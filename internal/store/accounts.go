@@ -165,41 +165,16 @@ func (a *Accounts) targetUser(ctx context.Context, q queryRower, actor model.Use
 	return userByHandleTx(ctx, q, h)
 }
 
-// Authenticate resolves a bearer token to its active user. Any failure (unknown, malformed,
-// revoked or expired token, disabled user) is the same UNAUTHORIZED error.
+// Authenticate resolves a bearer user token to its active user. Any failure (unknown,
+// malformed, revoked or expired token, disabled user) is the same UNAUTHORIZED error. A worker
+// token is refused too: only callers that enforce its scope (AuthenticateScoped) accept one.
 func (a *Accounts) Authenticate(ctx context.Context, token string) (model.User, error) {
-	token = strings.TrimSpace(token)
-	if !strings.HasPrefix(token, TokenPrefix) || len(token) > maxTokenLength {
-		return model.User{}, errUnauthorized()
-	}
-	var tokenID int64
-	var expires, revoked, lastUsed string
-	var userID int64
-	err := a.db.QueryRowContext(ctx, `
-		SELECT id, user_id, COALESCE(expires_at, ''), COALESCE(revoked_at, ''), COALESCE(last_used_at, '')
-		FROM api_tokens WHERE token_hash = ?`, HashToken(token)).
-		Scan(&tokenID, &userID, &expires, &revoked, &lastUsed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return model.User{}, errUnauthorized()
-	}
+	user, scope, err := a.AuthenticateScoped(ctx, token)
 	if err != nil {
 		return model.User{}, err
 	}
-	now := a.now().UTC()
-	if revoked != "" || expiredAt(expires, now) {
+	if scope != nil {
 		return model.User{}, errUnauthorized()
-	}
-	user, err := userByIDTx(ctx, a.db, userID)
-	if err != nil || user.Disabled {
-		if err != nil && !isAppCode(err, model.ErrCodeNotFound) {
-			return model.User{}, err
-		}
-		return model.User{}, errUnauthorized()
-	}
-	if t, perr := time.Parse(time.RFC3339Nano, lastUsed); lastUsed == "" || perr != nil || now.Sub(t) >= lastUsedGranularity {
-		// Best effort: a failed bookkeeping write must not fail the request.
-		_, _ = a.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`,
-			now.Format(time.RFC3339Nano), tokenID)
 	}
 	return user, nil
 }
@@ -355,11 +330,25 @@ type CreateTokenInput struct {
 	Name string
 	// TTL, when positive, makes the token expire that long after creation.
 	TTL time.Duration
+	// WorkerTask, when set, makes a worker token for that task of the actor's (see
+	// CreateWorkerToken), acting as WorkerAgent.
+	WorkerTask  string
+	WorkerAgent string
 }
 
 // CreateToken issues a token for the user named by handle ("me" for the actor). Users can
 // create their own tokens; admins can create anyone's. The plaintext is returned only here.
 func (a *Accounts) CreateToken(ctx context.Context, actor model.User, handle string, in CreateTokenInput) (model.NewAPIToken, error) {
+	if strings.TrimSpace(in.WorkerTask) != "" {
+		if h := strings.TrimSpace(handle); h != "" && !strings.EqualFold(h, MeHandle) && !strings.EqualFold(h, actor.Handle) {
+			return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation,
+				"worker tokens are made only for your own tasks", "Leave out the user, or pass me.")
+		}
+		return a.CreateWorkerToken(ctx, actor, WorkerTokenInput{TaskKey: in.WorkerTask, Agent: in.WorkerAgent, Name: in.Name, TTL: in.TTL})
+	}
+	if strings.TrimSpace(in.WorkerAgent) != "" {
+		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "an agent name needs a worker task", "")
+	}
 	if in.TTL < 0 {
 		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "token lifetime must be positive", "")
 	}
@@ -405,12 +394,13 @@ func (a *Accounts) insertToken(ctx context.Context, q execQuerier, userID int64,
 }
 
 const tokenColumns = `t.id, t.user_id, u.handle, t.name, t.token_prefix, t.created_at,
-	COALESCE(t.last_used_at, ''), COALESCE(t.expires_at, ''), COALESCE(t.revoked_at, '')`
+	COALESCE(t.last_used_at, ''), COALESCE(t.expires_at, ''), COALESCE(t.revoked_at, ''),
+	COALESCE((SELECT wt.key FROM tasks wt WHERE wt.id = t.worker_task_id), ''), t.worker_agent`
 
 func scanToken(sc rowScanner, now time.Time) (model.APIToken, error) {
 	var t model.APIToken
 	if err := sc.Scan(&t.ID, &t.UserID, &t.UserHandle, &t.Name, &t.Prefix, &t.CreatedAt,
-		&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt); err != nil {
+		&t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt, &t.WorkerTask, &t.WorkerAgent); err != nil {
 		return model.APIToken{}, err
 	}
 	t.Active = t.RevokedAt == "" && !expiredAt(t.ExpiresAt, now.UTC())

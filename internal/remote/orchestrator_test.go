@@ -342,6 +342,10 @@ func TestBindLaunchedSessionIgnoresAMainCheckoutHandle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		cancelled := model.RunCancelled // one active worker run per task
+		if _, err := st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+			t.Fatal(err)
+		}
 		return got
 	}
 	if got := bind(model.RunnerHandle{Adapter: "t3", ExternalID: "th-bad", WorktreePath: "/repo", Branch: "main"}); got.TaskBranch != "drl-1" ||

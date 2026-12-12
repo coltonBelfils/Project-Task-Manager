@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -350,7 +352,10 @@ func TestDispatchRunR3NeedsUserApproval(t *testing.T) {
 		t.Fatalf("approved launch: %+v %v", r, err)
 	}
 
-	// Cancelling an awaiting R3 run never needs approval.
+	// Cancelling an awaiting R3 run never needs approval. (End the first: one active worker per task.)
+	if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
+		t.Fatal(err)
+	}
 	r3, _ := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, RiskLevel: model.RiskR3, State: model.RunAwaitingApproval})
 	if _, err := s.UpdateDispatchRun(ctx, r3.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
 		t.Fatal(err)
@@ -485,9 +490,14 @@ func TestExpensiveRunsNeedApproval(t *testing.T) {
 	if ds.ApproveFromExpense != 5 || ds.ConsultBand != 6 {
 		t.Fatalf("defaults = %+v", ds)
 	}
+	// Each run is cancelled once created, since a task has one active worker run at a time.
 	run := func(provider, slug, effort, state string, band int) (model.DispatchRun, error) {
-		return s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(band),
+		r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(band),
 			Provider: provider, Model: slug, Effort: effort, State: state, RiskLevel: model.RiskR1})
+		if err == nil {
+			_, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)})
+		}
+		return r, err
 	}
 	// Below E5 runs without approval, whatever its band. These are also the first runs, so
 	// the default profiles are seeded on demand.
@@ -522,8 +532,10 @@ func TestExpensiveRunsNeedApproval(t *testing.T) {
 		}
 	}
 	// A script run uses no model, so it has no expense.
-	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript}); err != nil {
+	if sr, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript}); err != nil {
 		t.Fatalf("script: %v", err)
+	} else if _, err := s.UpdateDispatchRun(ctx, sr.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
+		t.Fatal(err)
 	}
 
 	// A custom profile with no tier asks; once it has one, it follows the line. A project
@@ -648,11 +660,18 @@ func TestDispatchRunRoleAndMove(t *testing.T) {
 	if err != nil || got.Role != model.RoleConsult || got.Move != model.MoveConsult || *got.ParentRunID != first.ID {
 		t.Fatalf("consult run: %+v %v", got, err)
 	}
+	failed := model.RunFailed
+	if _, err := s.UpdateDispatchRun(ctx, first.ID, model.DispatchRunPatch{State: &failed}); err != nil {
+		t.Fatal(err)
+	}
 	for _, mv := range []string{model.MoveTriageRetry, model.MovePlanRetry, model.MoveJump, model.MoveLateral, model.MoveFailover, model.MoveResume} {
 		r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, ParentRunID: &first.ID, Move: mv,
 			Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
 		if err != nil || r.Move != mv {
 			t.Fatalf("move %s: %+v %v", mv, r, err)
+		}
+		if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: &failed}); err != nil { // one active worker per task (PTM-447)
+			t.Fatal(err)
 		}
 	}
 	for _, bad := range []model.NewDispatchRun{
@@ -824,4 +843,83 @@ func TestSeededGroqQuota(t *testing.T) {
 		return
 	}
 	t.Fatal("no seeded groq profile")
+}
+
+// PTM-447: a task has at most one active worker run. A second one is a CONFLICT naming the
+// first; consult runs (failure diagnosis, reviews) may run beside it; once the worker ends, a
+// new worker may start.
+func TestOneActiveWorkerRunPerTask(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	newRun := func(role string) model.NewDispatchRun {
+		in := model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Role: role, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}
+		if role == model.RoleConsult {
+			in.Move = model.MoveConsult
+		}
+		return in
+	}
+	first, err := s.CreateDispatchRun(ctx, newRun(model.RoleWorker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateDispatchRun(ctx, newRun(model.RoleWorker))
+	if appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), fmt.Sprintf("already has dispatch run %d (queued)", first.ID)) {
+		t.Fatalf("second active worker: want CONFLICT naming run %d, got %v", first.ID, err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, newRun(model.RoleConsult)); err != nil {
+		t.Fatalf("consult beside the worker: %v", err)
+	}
+	review := newRun(model.RoleConsult)
+	review.Purpose = model.PurposeReview
+	if _, err := s.CreateDispatchRun(ctx, review); err != nil {
+		t.Fatalf("review beside the worker: %v", err)
+	}
+	cancelled := model.RunCancelled
+	if _, err := s.UpdateDispatchRun(ctx, first.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, newRun(model.RoleWorker)); err != nil {
+		t.Fatalf("worker after the first ended: %v", err)
+	}
+}
+
+// PTM-447: concurrent inserts of a worker run for one task create exactly one, whatever the
+// caller checked beforehand; the rest fail with CONFLICT.
+func TestConcurrentWorkerRunsCreateOne(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	const n = 8
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	ok := 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case appCode(err) != model.ErrCodeConflict:
+			t.Errorf("want CONFLICT, got %v", err)
+		}
+	}
+	runs, err := s.ListDispatchRuns(ctx, DispatchRunFilter{TaskKey: task.Key, ActiveOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok != 1 || len(runs) != 1 {
+		t.Fatalf("created %d runs (%d active), want exactly 1", ok, len(runs))
+	}
 }

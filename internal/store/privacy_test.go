@@ -25,9 +25,12 @@ func TestTrainingProfilesNeedProjectOptIn(t *testing.T) {
 	if err != nil || !p.TrainsOnData || p.NonCommercialOnly || p.ZeroDataRetention {
 		t.Fatalf("save: %+v %v", p, err)
 	}
-	run := func(state string) error {
-		_, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(2),
+	run := func(state string) error { // cancelled once created: one active worker run per task
+		r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Band: ptr(2),
 			Provider: "gemini", Model: "gemini-3.5-flash-lite", State: state})
+		if err == nil {
+			_, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)})
+		}
 		return err
 	}
 	// Refused outright, even with the user's approval for cost.

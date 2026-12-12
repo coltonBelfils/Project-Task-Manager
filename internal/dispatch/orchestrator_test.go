@@ -751,3 +751,59 @@ func TestLaunchMintsWorkerTokenForWorkerMCPAdapters(t *testing.T) {
 		t.Fatalf("failed mint run: %+v", runs)
 	}
 }
+
+// PTM-447: two orchestrators that share no in-process task lock (as two server processes
+// would) dispatch one task at the same moment: the database lets exactly one run exist, the
+// other call gets CONFLICT, and the winner keeps its claim on the task.
+func TestConcurrentDispatchOfOneTaskCreatesOneRun(t *testing.T) {
+	for _, gated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gated=%v", gated), func(t *testing.T) {
+			e := newEnv(t)
+			if gated {
+				e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(3)})
+			}
+			tk := e.task("Raced", model.DifficultyMedium)
+			other := *e.o // same store and link, separate (nil) task lock
+			orchs := []*dispatch.Orchestrator{e.o, &other}
+			errs := make([]error, len(orchs))
+			runs := make([]model.DispatchRun, len(orchs))
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i, o := range orchs {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					runs[i], errs[i] = o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key})
+				}()
+			}
+			close(start)
+			wg.Wait()
+			won := -1
+			for i, err := range errs {
+				if err == nil {
+					if won >= 0 {
+						t.Fatalf("both dispatches succeeded: %+v / %+v", runs[won], runs[i])
+					}
+					won = i
+				} else if !strings.Contains(err.Error(), "already") {
+					t.Errorf("loser: want a conflict, got %v", err)
+				}
+			}
+			if won < 0 {
+				t.Fatalf("no dispatch succeeded: %v", errs)
+			}
+			if rs := e.runs(tk.Key); len(rs) != 1 {
+				t.Fatalf("want exactly one run, got %d: %+v", len(rs), rs)
+			}
+			got := e.taskState(tk.Key)
+			if gated {
+				if got.Status != model.StatusTodo || len(e.userTasks()) != 1 {
+					t.Fatalf("gated: task %s, %d approval tasks", got.Status, len(e.userTasks()))
+				}
+			} else if got.Status != model.StatusInProgress || got.ClaimedBy != runs[won].AgentName {
+				t.Fatalf("the winner lost its claim: status %s claimed by %q, run agent %q", got.Status, got.ClaimedBy, runs[won].AgentName)
+			}
+		})
+	}
+}

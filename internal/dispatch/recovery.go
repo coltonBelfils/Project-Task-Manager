@@ -388,6 +388,30 @@ type runnerStatus struct {
 	Excerpt  string `json:"excerpt"`
 	// Usage is the run's token usage so far, from runners that count it (openai_compat).
 	Usage *model.UsageDelta `json:"usage"`
+	// Interrupted marks a missing run that ptm-link saved and reloaded after a restart: a
+	// runner.deliver resumes it from its last whole turn (openai_compat, PTM-471).
+	Interrupted bool `json:"interrupted"`
+}
+
+// resumedNote marks a run the orchestrator resumed after a ptm-link restart, so an
+// interruption that comes back is relaunched instead of resumed again.
+const resumedNote = "resumed after ptm-link restarted"
+
+// resumeText is what an interrupted API worker is told when it is resumed.
+const resumeText = "ptm-link restarted and your run was interrupted. Your conversation and the worktree are as you left them: continue the task from where you were."
+
+// resumeInterrupted resumes an interrupted hookless run with runner.deliver, once per run.
+// It reports false when the run must take the relaunch path instead: it is not interrupted,
+// it was resumed before, or the delivery failed.
+func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.DispatchRun, st runnerStatus) (bool, error) {
+	if !st.Interrupted || !hookless(run) || strings.HasPrefix(run.StatusNote, resumedNote) {
+		return false, nil
+	}
+	if err := o.deliver(ctx, run, resumeText); err != nil {
+		return false, nil // the saved conversation cannot continue: relaunch as before
+	}
+	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr(resumedNote)})
+	return true, err
 }
 
 // hookless reports whether run's worker lives inside ptm-link (a script, or a model called
@@ -437,7 +461,7 @@ func (o *Orchestrator) poll(ctx context.Context, run model.DispatchRun) error {
 	if err != nil {
 		return err
 	}
-	if st.State == "missing" { // ptm-link restarted and lost it: relaunch once, as on reconnect
+	if st.State == "missing" { // ptm-link restarted: resume an interrupted run, else relaunch once
 		return o.reconcileStatus(ctx, run, st)
 	}
 	_, _, err = o.stopped(ctx, run, st)
@@ -539,6 +563,10 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		return err
 	case "rate_limited":
 		_, err = o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited while the machine was away"), st.ResumeAt)
+		return err
+	}
+	// An API worker ptm-link saved before restarting keeps its conversation: resume it.
+	if resumed, err := o.resumeInterrupted(ctx, run, st); resumed || err != nil {
 		return err
 	}
 	// The worker is gone (missing, failed, cancelled, timed out): relaunch it once in place.

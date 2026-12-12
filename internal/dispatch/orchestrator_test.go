@@ -39,12 +39,16 @@ type fakeLink struct {
 	// before inspect's, one per runner.inspect.
 	inspectResume map[string]string
 	inspectSeq    []string
-	delivered     []string
-	launched      []model.RunnerLaunchPayload
-	cancelled     []string
-	cancelWhy     []string // runner.cancel reasons, in step with cancelled
-	tornDown      []string
-	offline       map[string]bool
+	// interrupted marks a missing thread as one ptm-link saved before restarting (PTM-490);
+	// deliverErr makes runner.deliver to a thread fail with that error.
+	interrupted map[string]bool
+	deliverErr  map[string]string
+	delivered   []string
+	launched    []model.RunnerLaunchPayload
+	cancelled   []string
+	cancelWhy   []string // runner.cancel reasons, in step with cancelled
+	tornDown    []string
+	offline     map[string]bool
 	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
 	// runner (against a mock API) in apiDir, as ptm-link would.
 	api    runner.Runner
@@ -133,6 +137,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.RunnerDeliverPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.delivered = append(f.delivered, p.Handle.ExternalID+": "+p.Text)
+		if msg := f.deliverErr[p.Handle.ExternalID]; msg != "" {
+			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: msg}, nil
+		}
 		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
 			if err := f.api.Deliver(context.Background(), runner.Handle(p.Handle), p.Text); err != nil {
 				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: err.Error()}, nil
@@ -159,6 +166,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		}
 		if u := f.inspectUsage[p.Handle.ExternalID]; u != nil {
 			out["usage"] = u
+		}
+		if st == "missing" && f.interrupted[p.Handle.ExternalID] {
+			out["interrupted"] = true
 		}
 		if msg := f.inspectErr[p.Handle.ExternalID]; msg != "" {
 			out["error"] = msg
@@ -238,7 +248,7 @@ func newEnv(t *testing.T, machines ...string) *env {
 			t.Fatal(err)
 		}
 	}
-	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, inspectUsage: map[string]*model.UsageDelta{}, inspectResume: map[string]string{}, offline: map[string]bool{}},
+	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, inspectUsage: map[string]*model.UsageDelta{}, inspectResume: map[string]string{}, interrupted: map[string]bool{}, deliverErr: map[string]string{}, offline: map[string]bool{}},
 		now: time.Now().UTC()}
 	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
 		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}

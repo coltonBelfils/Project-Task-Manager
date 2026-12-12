@@ -1,0 +1,173 @@
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// The macOS half of Sandbox: a Seatbelt profile for sandbox-exec, which denies everything
+// it does not allow. It mirrors the bubblewrap sandbox as far as Seatbelt can:
+//
+//   - nothing of /Users, /Volumes, the temporary folders or the system keychains can be
+//     read, except the worktree, the temporary HOME, the sandbox's Go build cache, the
+//     repository's git directories, directories on PATH and the Go and Rust toolchains;
+//   - only the worktree, the temporary HOME (TMPDIR is inside it) and the Go build cache
+//     can be written, and never the git directories;
+//   - the network is loopback only, so tests can serve on localhost. Unlike bubblewrap,
+//     Seatbelt has no private loopback: services listening on this computer are reachable.
+//   - no Mach services except the user database, so a command cannot ask another process
+//     (launchd, LaunchServices, Apple events, the keychain) to act outside the sandbox.
+
+// sandboxExec is fixed: a sandbox-exec found on PATH could be anything.
+const sandboxExec = "/usr/bin/sandbox-exec"
+
+const seatbeltBase = `(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow pseudo-tty)
+(allow ipc-posix-sem)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow file-read*)
+(allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow system-socket (socket-domain AF_UNIX))
+`
+
+// seatbeltHidden hold other users' and other processes' files; the home is added to them.
+var seatbeltHidden = []string{"/Users", "/Volumes", "/private/tmp", "/private/var/folders", "/Library/Keychains"}
+
+func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) ([]string, []string, error) {
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Seatbelt matches resolved paths, and /tmp and /var are links on macOS.
+	realHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmp := filepath.Join(realHome, "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return nil, nil, err
+	}
+	cache := ""
+	if s.GoCache != "" {
+		if err := os.MkdirAll(s.GoCache, 0o700); err == nil {
+			if cache, err = filepath.EvalSymlinks(s.GoCache); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	ro := s.readPaths(env, realDir)
+	for _, p := range filepath.SplitList(envValues(env)["PATH"]) {
+		// A toolchain installed under the home (bin next to VERSION, as Go is) needs
+		// more than its bin directory.
+		if filepath.Base(p) == "bin" {
+			if _, err := os.Stat(filepath.Join(p, "..", "VERSION")); err == nil {
+				ro = append(ro, filepath.Dir(filepath.Clean(p)))
+			}
+		}
+	}
+	var allowed []string
+	seen := map[string]bool{}
+	add := func(p string) bool {
+		if p == "" || !filepath.IsAbs(p) || s.private(filepath.Clean(p)) {
+			return false
+		}
+		p = filepath.Clean(p)
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil || s.private(real) { // missing, or a link into a private folder
+			return false
+		}
+		for _, q := range []string{p, real} {
+			if !seen[q] {
+				seen[q] = true
+				allowed = append(allowed, q)
+			}
+		}
+		return true
+	}
+	for _, p := range ro {
+		add(p)
+	}
+
+	rw := []string{realDir, realHome}
+	if cache != "" {
+		rw = append(rw, cache)
+	}
+
+	var b strings.Builder
+	b.WriteString(seatbeltBase)
+	rule := func(head, filter string, paths []string) {
+		for _, p := range paths {
+			b.WriteString(head + " (" + filter + " " + seatbeltString(p) + "))\n")
+		}
+	}
+	hidden := append([]string(nil), seatbeltHidden...)
+	var private []string
+	if s.home != "" {
+		homes := []string{s.home}
+		if real, err := filepath.EvalSymlinks(s.home); err == nil && real != s.home {
+			homes = append(homes, real)
+		}
+		for _, h := range homes {
+			hidden = append(hidden, h)
+			for _, f := range sandboxPrivateHome {
+				private = append(private, filepath.Join(h, f))
+			}
+		}
+	}
+	rule("(deny file-read*", "subpath", hidden)
+	rule("(allow file-read*", "subpath", allowed)
+	// An allowed directory may contain a private folder (~/.local holds .local/share).
+	rule("(deny file-read*", "subpath", private)
+	rule("(allow file-read* file-write*", "subpath", rw)
+	// Path lookups stat every parent directory; that shows nothing of what they hold.
+	var parents []string
+	for _, p := range append(append([]string(nil), allowed...), rw...) {
+		for d := filepath.Dir(p); !seen[d] && d != filepath.Dir(d); d = filepath.Dir(d) {
+			seen[d] = true
+			parents = append(parents, d)
+		}
+	}
+	rule("(allow file-read-metadata", "literal", parents)
+	// Hooks or config written in a git directory would run outside the sandbox.
+	denied := gitDirs(realDir)
+	if dotgit := filepath.Join(realDir, ".git"); !slices.Contains(denied, dotgit) {
+		denied = append(denied, dotgit)
+	}
+	rule("(deny file-write*", "subpath", denied)
+	for _, p := range rw {
+		q := seatbeltString(p)
+		b.WriteString("(allow network-bind (local unix-socket (subpath " + q + ")))\n")
+		b.WriteString("(allow network-outbound (remote unix-socket (subpath " + q + ")))\n")
+	}
+
+	out := make([]string, 0, len(env)+4)
+	for _, kv := range env {
+		switch k, _, _ := strings.Cut(kv, "="); k {
+		case "TMPDIR", "GOCACHE", "GOPROXY", "XDG_CACHE_HOME", "PWD":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "TMPDIR="+tmp, "GOPROXY=off", "PWD="+realDir)
+	if cache != "" {
+		out = append(out, "GOCACHE="+cache)
+	}
+	return append([]string{s.Seatbelt, "-p", b.String()}, inner...), out, nil
+}
+
+// seatbeltString quotes a path as a profile string literal.
+func seatbeltString(p string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(p) + `"`
+}

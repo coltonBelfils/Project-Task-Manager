@@ -16,7 +16,7 @@ var sandboxFor = runner.DetectSandbox
 // ShellExec runs a verify command with sh -c through runner.RunScript: in its own process
 // group, killed with its children on timeout, with a redacted output excerpt. It runs code
 // the model just wrote, so it gets an allowlisted environment (runner.CleanEnv): none of
-// ptm-link's tokens or provider API keys reach it. Where bubblewrap works it also runs in
+// ptm-link's tokens or provider API keys reach it. Where a sandbox works it also runs in
 // the runner.Sandbox that confines run_command: no network (GOPROXY=off), nothing of the
 // user's home, and only the checkout, a temporary HOME, /tmp and a Go build cache kept apart
 // from the user's writable. Without one it still runs, and the outcome says so

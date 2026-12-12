@@ -61,7 +61,7 @@ type Outcome struct {
 
 // Confinement values for Outcome and CmdResult.
 const (
-	ConfinementSandbox = "sandbox" // bubblewrap: no network, nothing writable outside the checkout
+	ConfinementSandbox = "sandbox" // bubblewrap or Seatbelt: no network, nothing writable outside the checkout
 	ConfinementNone    = "none"    // no working sandbox on this machine: the command ran unconfined
 )
 
@@ -284,10 +284,10 @@ func (r Result) Text() string {
 		}
 	}
 	if sandboxFailed {
-		b.WriteString("note: verify commands run sandboxed: no network (GOPROXY=off, so missing modules fail), only the checkout, HOME and /tmp writable\n")
+		b.WriteString("note: verify commands run sandboxed: no network (GOPROXY=off, so missing modules fail), only the checkout, HOME and the temporary directory writable\n")
 	}
 	if unconfined {
-		b.WriteString("warning: no working bubblewrap sandbox on this computer: verify commands ran unconfined (network and files outside the checkout reachable)\n")
+		b.WriteString("warning: no working sandbox on this computer: verify commands ran unconfined (network and files outside the checkout reachable)\n")
 	}
 	s := r.Scope
 	switch s.Status {

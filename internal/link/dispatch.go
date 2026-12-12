@@ -110,7 +110,7 @@ func newOpenAICompatRunner() *runner.OpenAICompatRunner {
 		return keys.Get(env)
 	}
 	r.CommandGuard = func(argv []string) error { return guardRisk(argv, "", false) }
-	// Without a working bubblewrap sandbox the model gets no run_command: its commands could
+	// Without a working sandbox (bubblewrap or Seatbelt) the model gets no run_command: its commands could
 	// otherwise reach the network or read ptm's keys and token.
 	r.Sandbox = runner.DetectSandbox()
 	return r

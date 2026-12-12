@@ -11,11 +11,16 @@ permissions:
 jobs:
   test:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: make vet
-      - run: make test
+      - name: Sandbox tests
+        run: go test -v -run 'Sandbox|Seatbelt|RunCommand|ShellExec' ./internal/link/runner ./internal/link/verify
+        env:
+          PTM_SANDBOX_REPO_TEST: "1"
+      - if: always()
+        run: make test

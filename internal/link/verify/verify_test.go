@@ -348,7 +348,7 @@ func TestShellExecFlagsUnconfinedRun(t *testing.T) {
 	if !r.Passed || r.Commands[0].Confinement != ConfinementNone {
 		t.Fatalf("unconfined run: %+v", r)
 	}
-	if text := r.Text(); !strings.Contains(text, "warning: no working bubblewrap sandbox on this computer: verify commands ran unconfined") {
+	if text := r.Text(); !strings.Contains(text, "warning: no working sandbox on this computer: verify commands ran unconfined") {
 		t.Errorf("text:\n%s", text)
 	}
 	// Results from an Exec that says nothing about confinement get neither line.

@@ -13,7 +13,8 @@ import (
 	"time"
 )
 
-// Sandbox runs a command a model chose inside bubblewrap (bwrap): no network, no view of
+// Sandbox confines a command a model chose: with bubblewrap (bwrap) on Linux, and with
+// sandbox-exec on macOS (see seatbelt.go). On Linux it has no network, no view of
 // the user's home or of ptm's configuration, and nothing writable but the command's
 // working directory, a fresh HOME, /tmp and a Go build cache kept apart from the user's.
 // The filesystem it sees is built from an allowlist:
@@ -31,6 +32,8 @@ import (
 type Sandbox struct {
 	// Bwrap is the bubblewrap executable.
 	Bwrap string
+	// Seatbelt is the sandbox-exec executable, set instead of Bwrap on macOS.
+	Seatbelt string
 	// GoCache is the writable Go build cache inside the sandbox ("" = no Go cache).
 	GoCache string
 	// home is the real home directory, whose private folders are never bound.
@@ -43,32 +46,62 @@ var (
 )
 
 // DetectSandbox returns a working Sandbox, or nil when this machine cannot confine a command
-// (not Linux, no bwrap on PATH, or user namespaces unavailable). The probe runs once.
+// (Linux without bwrap or user namespaces, macOS where sandbox-exec cannot apply a profile,
+// as inside another sandbox, or another OS). The probe runs once.
 func DetectSandbox() *Sandbox {
 	sandboxOnce.Do(func() { sandboxVal = detectSandbox() })
 	return sandboxVal
 }
 
 func detectSandbox() *Sandbox {
-	if runtime.GOOS != "linux" {
-		return nil
-	}
-	bwrap, err := exec.LookPath("bwrap")
-	if err != nil {
+	var s Sandbox
+	var probe []string
+	switch runtime.GOOS {
+	case "linux":
+		bwrap, err := exec.LookPath("bwrap")
+		if err != nil {
+			return nil
+		}
+		s.Bwrap = bwrap
+		probe = []string{bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "true"}
+	case "darwin":
+		s.Seatbelt = sandboxExec
+		probe = []string{sandboxExec, "-p", "(version 1)(allow default)", "/usr/bin/true"}
+	default:
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	probe := exec.CommandContext(ctx, bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "true")
-	if err := probe.Run(); err != nil {
+	if err := exec.CommandContext(ctx, probe[0], probe[1:]...).Run(); err != nil {
 		return nil
 	}
-	home, _ := os.UserHomeDir()
-	s := &Sandbox{Bwrap: bwrap, home: home}
+	s.home, _ = os.UserHomeDir()
 	if dir, err := os.UserCacheDir(); err == nil {
 		s.GoCache = filepath.Join(dir, "ptm", "sandbox", "go-build")
 	}
-	return s
+	return &s
+}
+
+// envValues indexes an environment in os.Environ() form.
+func envValues(env []string) map[string]string {
+	vals := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			vals[k] = v
+		}
+	}
+	return vals
+}
+
+// readPaths are the toolchain and git directories a command in dir may read.
+func (s *Sandbox) readPaths(env []string, dir string) []string {
+	vals := envValues(env)
+	ro := filepath.SplitList(vals["PATH"])
+	ro = append(ro, filepath.SplitList(vals["GOPATH"])...)
+	for _, k := range []string{"GOROOT", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME", "GOENV"} {
+		ro = append(ro, vals[k])
+	}
+	return append(ro, gitDirs(dir)...)
 }
 
 // sandboxSystemDirs are bound read-only when they exist.
@@ -101,17 +134,13 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	if err != nil {
 		return nil, nil, err
 	}
+	if s.Seatbelt != "" {
+		return s.wrapSeatbelt(inner, dir, home, env)
+	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	vals := map[string]string{}
-	for _, kv := range env {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			vals[k] = v
-		}
-	}
-
 	var ro []string
 	for _, d := range sandboxSystemDirs {
 		ro = append(ro, d)
@@ -119,17 +148,7 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	for _, e := range sandboxEtc {
 		ro = append(ro, filepath.Join("/etc", e))
 	}
-	for _, p := range filepath.SplitList(vals["PATH"]) {
-		ro = append(ro, p)
-	}
-	gopath := vals["GOPATH"]
-	for _, p := range filepath.SplitList(gopath) {
-		ro = append(ro, p)
-	}
-	for _, k := range []string{"GOROOT", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME", "GOENV"} {
-		ro = append(ro, vals[k])
-	}
-	ro = append(ro, gitDirs(realDir)...)
+	ro = append(ro, s.readPaths(env, realDir)...)
 
 	args := []string{"--unshare-all", "--die-with-parent", "--new-session",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"}

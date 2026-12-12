@@ -58,7 +58,7 @@ func (r *editRunner) Inspect(context.Context, runner.Handle) (runner.RunStatus, 
 	return runner.RunStatus{State: runner.StateIdle}, nil
 }
 func (r *editRunner) Deliver(context.Context, runner.Handle, string) error { return nil }
-func (r *editRunner) Cancel(context.Context, runner.Handle) error          { return nil }
+func (r *editRunner) Cancel(context.Context, runner.Handle, string) error  { return nil }
 
 // TestOrchestratorMergesThroughRealLink drives dispatch runs end to end: the Pi app's command
 // channel, a real ptm-link daemon, real git worktrees, verify and merge into a temporary bare

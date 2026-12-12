@@ -411,7 +411,7 @@ func (r *ScriptRunner) Deliver(context.Context, Handle, string) error { return E
 
 // Cancel kills the run's process group and waits (up to ctx) for it to stop. Cancelling a
 // finished run is a no-op.
-func (r *ScriptRunner) Cancel(ctx context.Context, h Handle) error {
+func (r *ScriptRunner) Cancel(ctx context.Context, h Handle, _ string) error {
 	r.mu.Lock()
 	run, ok := r.runs[h.ExternalID]
 	r.mu.Unlock()

@@ -50,8 +50,8 @@ func TestCancelStopsTheWorkerKeepsItsWorkAndFreesTheTask(t *testing.T) {
 	if err != nil || got.State != model.RunCancelled || !strings.Contains(got.StatusNote, "wrong approach") {
 		t.Fatalf("cancelled = %+v, %v", got, err)
 	}
-	if len(e.link.cancelled) != 1 || e.link.cancelled[0] != r.ThreadID {
-		t.Fatalf("runner.cancel = %v", e.link.cancelled)
+	if len(e.link.cancelled) != 1 || e.link.cancelled[0] != r.ThreadID || e.link.cancelWhy[0] != model.StopUser {
+		t.Fatalf("runner.cancel = %v %v", e.link.cancelled, e.link.cancelWhy)
 	}
 	if k := strings.Join(e.link.kinds(), ","); !strings.HasSuffix(k, "runner.cancel,git.status,git.commit") {
 		t.Fatalf("commands %s", k)
@@ -164,6 +164,9 @@ func TestRedirectMovesTheWorkToAnotherModelInTheSameWorktree(t *testing.T) {
 	if next.ID == r.ID || next.Move != model.MoveResume || next.ParentRunID == nil || *next.ParentRunID != r.ID ||
 		next.Provider != "antigravity" || !e.continues(next, r) || next.State != model.RunRunning {
 		t.Fatalf("redirected run = %+v (old %+v)", next, r)
+	}
+	if n := len(e.link.cancelWhy); n == 0 || e.link.cancelWhy[n-1] != model.StopRedirect {
+		t.Fatalf("redirect stop reasons = %v", e.link.cancelWhy)
 	}
 	old, _ := e.st.GetDispatchRun(e.ctx, r.ID)
 	if old.State != model.RunCancelled || !strings.Contains(old.StatusNote, "redirected") {

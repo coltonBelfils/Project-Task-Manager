@@ -146,7 +146,11 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		}
 	}
 	if run.ThreadID != "" { // a T3 thread may resume by itself later: stop it editing the worktree
-		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run)}, nil)
+		why := model.StopRateLimit
+		if providerErr {
+			why = model.StopProviderError
+		}
+		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: why}, nil)
 	}
 	if run.Role == model.RoleConsult {
 		o.finishFailed(ctx, run, what+": "+note)

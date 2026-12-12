@@ -114,7 +114,7 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	if err != nil {
 		return run, err
 	}
-	if run, err = o.stop(ctx, run, t, "WIP before cancel"); err != nil {
+	if run, err = o.stop(ctx, run, t, model.StopUser, "WIP before cancel"); err != nil {
 		return run, err
 	}
 	if run.Role == model.RoleConsult {
@@ -147,11 +147,11 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	return run, nil
 }
 
-// stop halts a launched worker and commits what it has done; it reports trouble on the run
-// rather than failing, since the run ends either way.
-func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.Task, why string) (model.DispatchRun, error) {
+// stop halts a launched worker, telling it why (reason, a model.Stop* value), and commits what
+// it has done; it reports trouble on the run rather than failing, since the run ends either way.
+func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.Task, reason, why string) (model.DispatchRun, error) {
 	if run.ThreadID != "" {
-		if res, err := o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run)}, nil); err != nil || !res.OK {
+		if res, err := o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: reason}, nil); err != nil || !res.OK {
 			msg := ""
 			if err != nil {
 				msg = err.Error()
@@ -269,7 +269,7 @@ func (o *Orchestrator) Redirect(ctx context.Context, runID int64, tg Target, rea
 		}
 		return o.Dispatch(ctx, Request{Project: run.ProjectKey, Task: run.TaskKey, ParentBranch: run.ParentBranch, Target: tg})
 	}
-	if run, err = o.stop(ctx, run, t, "WIP before redirect"); err != nil {
+	if run, err = o.stop(ctx, run, t, model.StopRedirect, "WIP before redirect"); err != nil {
 		return run, err
 	}
 	holder := o.holder(ctx, t, run)

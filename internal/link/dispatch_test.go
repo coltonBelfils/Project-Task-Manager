@@ -47,7 +47,7 @@ func (f *fakeRunner) Deliver(_ context.Context, h runner.Handle, text string) er
 	return nil
 }
 
-func (f *fakeRunner) Cancel(_ context.Context, h runner.Handle) error {
+func (f *fakeRunner) Cancel(_ context.Context, h runner.Handle, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelled = append(f.cancelled, h.ExternalID)

@@ -264,7 +264,7 @@ func (r *Runner) Launch(ctx context.Context, spec runner.LaunchSpec) (runner.Han
 		if bad := CheckWorktreeHandle(spec, h, err); bad != "" {
 			// The agent may already be working in the wrong checkout: deny its edits and tell it
 			// to stop before failing the launch.
-			if cerr := r.Cancel(ctx, h); cerr != nil {
+			if cerr := r.Cancel(ctx, h, runner.StopSetupFailed); cerr != nil {
 				bad += " (stopping the thread also failed: " + cerr.Error() + ")"
 			}
 			return runner.Handle{}, fmt.Errorf("t3 runner: thread %s %s; it was stopped", started.ThreadID, bad)
@@ -456,9 +456,10 @@ func (r *Runner) Deliver(ctx context.Context, h runner.Handle, text string) erro
 }
 
 // Cancel soft-stops the run: the session's further edits are denied by ptm-link hooks, and
-// the thread is told to stop. The registry is written first, so a failed send still leaves
-// the edits denied.
-func (r *Runner) Cancel(ctx context.Context, h runner.Handle) error {
+// the thread is told to stop, in words that name reason (runner.StopText). The registry is
+// written first, so a failed send still leaves the edits denied; it keeps the reason so the
+// hooks' stop text matches.
+func (r *Runner) Cancel(ctx context.Context, h runner.Handle, reason string) error {
 	if h.ExternalID == "" {
 		return runner.ErrUnknownHandle
 	}
@@ -466,10 +467,13 @@ func (r *Runner) Cancel(ctx context.Context, h runner.Handle) error {
 	if key == "" {
 		key = SessionKey(h.ExternalID)
 	}
-	if err := r.cancels().Mark(key, "dispatch run cancelled"); err != nil {
+	if reason == "" {
+		reason = runner.StopUser
+	}
+	if err := r.cancels().Mark(key, reason); err != nil {
 		return fmt.Errorf("t3 runner: record cancel: %w", err)
 	}
-	if _, err := r.exec(ctx, r.callTimeout(), runner.CancelStopText, "thread", "send", h.ExternalID, "-"); err != nil {
+	if _, err := r.exec(ctx, r.callTimeout(), runner.StopText(reason), "thread", "send", h.ExternalID, "-"); err != nil {
 		return fmt.Errorf("t3 runner: edits are denied, but the stop message failed: %w", err)
 	}
 	return nil

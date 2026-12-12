@@ -475,13 +475,13 @@ func RunHook(provider, project, socket string, stdin io.Reader, stdout io.Writer
 	raw, _ := io.ReadAll(io.LimitReader(stdin, 32<<20))
 	req, event, ok := parseHook(provider, project, raw)
 	req.Thread, req.T3Home, req.PID = os.Getenv("T3CODE_THREAD_ID"), os.Getenv("T3CODE_HOME"), os.Getpid()
-	stopped := softStopped(req)
+	stopped, stopText := softStopped(req)
 	var reply Reply
 	if ok && !(stopped && req.Event == evEdit) {
 		reply, _ = Ask(socket, req, hookTimeout(req.Event))
 	}
 	if stopped {
-		reply = softStopReply(req.Event, reply)
+		reply = softStopReply(req.Event, stopText, reply)
 	}
 	_ = json.NewEncoder(stdout).Encode(formatReply(provider, event, reply))
 }
@@ -491,10 +491,11 @@ func RunHook(provider, project, socket string, stdin io.Reader, stdout io.Writer
 // ptm-link daemon is not running.
 var hookCancels = runner.NewCancelRegistry("")
 
-// softStopped reports whether the hook's session belongs to a cancelled dispatch run.
-func softStopped(req Request) bool {
+// softStopped reports whether the hook's session belongs to a cancelled dispatch run, and
+// the stop text that names why it was stopped.
+func softStopped(req Request) (bool, string) {
 	if req.Event == "" {
-		return false
+		return false, ""
 	}
 	var keys []string
 	if req.Thread != "" {
@@ -504,22 +505,22 @@ func softStopped(req Request) bool {
 		keys = append(keys, req.Provider+":"+req.Session)
 	}
 	for _, k := range keys {
-		if ok, _ := hookCancels.Cancelled(k); ok {
-			return true
+		if ok, why := hookCancels.Cancelled(k); ok {
+			return true, runner.StopText(why)
 		}
 	}
-	return false
+	return false, ""
 }
 
 // softStopReply denies edits, lets the turn end, and tells the agent to stop otherwise.
-func softStopReply(event string, r Reply) Reply {
+func softStopReply(event, text string, r Reply) Reply {
 	switch event {
 	case evEdit:
-		return Reply{Deny: runner.CancelStopText}
+		return Reply{Deny: text}
 	case evStop:
 		return Reply{Status: r.Status}
 	}
-	return Reply{Text: runner.CancelStopText, Status: r.Status}
+	return Reply{Text: text, Status: r.Status}
 }
 
 // Ask sends one request to the running ptm-link.

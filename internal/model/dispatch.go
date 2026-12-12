@@ -589,9 +589,22 @@ type RunnerDeliverResult struct {
 	Delivered bool `json:"delivered"`
 }
 
+// Why ptm stops a dispatch run (RunnerCancelPayload.Reason). runner.Stop* are these; runner.StopText words each one.
+const (
+	StopUser          = "user"
+	StopRateLimit     = "rate_limit"
+	StopProviderError = "provider_error"
+	StopRedirect      = "redirect"
+	StopEscalation    = "escalation"
+	StopSetupFailed   = "setup_failed"
+)
+
 // RunnerCancelPayload configures runner.cancel on ptm-link.
 type RunnerCancelPayload struct {
 	Handle RunnerHandle `json:"handle"`
+	// Reason says why ptm stops the run (runner.Stop*: user, rate_limit, provider_error,
+	// redirect, escalation, setup_failed), so the worker is told the truth; empty means user.
+	Reason string `json:"reason,omitempty"`
 }
 
 // RunnerCancelResult is the command result payload of runner.cancel.

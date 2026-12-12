@@ -36,6 +36,7 @@ type fakeLink struct {
 	delivered    []string
 	launched     []model.RunnerLaunchPayload
 	cancelled    []string
+	cancelWhy    []string // runner.cancel reasons, in step with cancelled
 	tornDown     []string
 	offline      map[string]bool
 	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
@@ -156,8 +157,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.RunnerCancelPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.cancelled = append(f.cancelled, p.Handle.ExternalID)
+		f.cancelWhy = append(f.cancelWhy, p.Reason)
 		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
-			_ = f.api.Cancel(context.Background(), runner.Handle(p.Handle))
+			_ = f.api.Cancel(context.Background(), runner.Handle(p.Handle), p.Reason)
 		}
 		return ok(model.RunnerCancelResult{Cancelled: true})
 	}

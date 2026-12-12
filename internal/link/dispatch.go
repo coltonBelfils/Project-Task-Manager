@@ -279,7 +279,10 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		return model.RunnerHandle(h), nil
 
 	case model.LinkCmdRunnerInspect, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerCancel:
-		var p model.RunnerDeliverPayload // the widest of the three: {handle, text}
+		var p struct { // the widest of the three: {handle, text, reason}
+			model.RunnerDeliverPayload
+			Reason string `json:"reason"`
+		}
 		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
 			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid %s payload: %v", cmd.Kind, err), "")
 		}
@@ -307,7 +310,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 			}
 			return model.RunnerDeliverResult{Delivered: true}, nil
 		default:
-			if err := r.Cancel(ctx, h); err != nil {
+			if err := r.Cancel(ctx, h, p.Reason); err != nil {
 				return nil, runnerError(err)
 			}
 			mode := h.CancelMode
@@ -339,7 +342,7 @@ func (d *Daemon) adoptRunnerWorktree(ctx context.Context, r runner.Runner, agent
 		return nil
 	}
 	msg := fmt.Sprintf("could not adopt the runner's worktree %s on %s: %v", h.WorktreePath, h.Branch, err)
-	if cerr := r.Cancel(ctx, h); cerr != nil {
+	if cerr := r.Cancel(ctx, h, runner.StopSetupFailed); cerr != nil {
 		msg += " (stopping the run also failed: " + cerr.Error() + ")"
 	} else {
 		msg += "; the run was stopped"

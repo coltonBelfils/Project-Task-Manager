@@ -287,7 +287,7 @@ func TestDeliverAndSoftHookStopCancel(t *testing.T) {
 		t.Fatal("empty deliver accepted")
 	}
 
-	if err := r.Cancel(ctx, h); err != nil {
+	if err := r.Cancel(ctx, h, ""); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := r.Cancels.Cancelled("t3:th-1"); !ok {
@@ -307,11 +307,27 @@ func TestDeliverAndSoftHookStopCancel(t *testing.T) {
 	// The registry is written before the stop message, so a failed send still denies edits.
 	h2 := runner.Handle{Adapter: "t3", ExternalID: "th-2"}
 	put(t, dir, "thread-send.err", "service down")
-	if err := r.Cancel(ctx, h2); err == nil || !strings.Contains(err.Error(), "edits are denied") {
+	if err := r.Cancel(ctx, h2, ""); err == nil || !strings.Contains(err.Error(), "edits are denied") {
 		t.Fatalf("cancel with failed send: %v", err)
 	}
 	if ok, _ := r.Cancels.Cancelled("t3:th-2"); !ok {
 		t.Fatal("failed send left the session editable")
+	}
+
+	// A failover stop tells the thread why, not that the user cancelled it (PTM-427).
+	os.Remove(filepath.Join(dir, "thread-send.err"))
+	h3 := runner.Handle{Adapter: "t3", ExternalID: "th-3"}
+	if err := r.Cancel(ctx, h3, runner.StopRateLimit); err != nil {
+		t.Fatal(err)
+	}
+	if log := calls(t, dir); !strings.Contains(log, "STDIN "+runner.StopText(runner.StopRateLimit)) {
+		t.Fatalf("failover stop message:\n%s", log)
+	}
+	if ok, why := r.Cancels.Cancelled("t3:th-3"); !ok || why != runner.StopRateLimit {
+		t.Fatalf("failover stop recorded as %v %q", ok, why)
+	}
+	if ok, why := r.Cancels.Cancelled("t3:th-1"); !ok || why != runner.StopUser {
+		t.Fatalf("user cancel recorded as %v %q", ok, why)
 	}
 
 	// Relaunching into a thread id clears its old cancel.

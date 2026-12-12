@@ -39,6 +39,9 @@ func TestRateLimitFailsOverOnTheSameWorktree(t *testing.T) {
 	if len(e.link.cancelled) != 1 || e.link.cancelled[0] != first.ThreadID {
 		t.Fatalf("the old thread must be stopped: %v", e.link.cancelled)
 	}
+	if e.link.cancelWhy[0] != model.StopRateLimit { // not "cancelled by the user" (PTM-427)
+		t.Fatalf("stop reason = %q", e.link.cancelWhy[0])
+	}
 	kinds := strings.Join(e.link.kinds(), ",")
 	if !strings.Contains(kinds, "runner.cancel,git.status,git.commit,runner.launch") || strings.Contains(kinds, "git.branch") {
 		t.Fatalf("WIP checkpoint and worktree reuse: %s", kinds)

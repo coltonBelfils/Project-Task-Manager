@@ -453,7 +453,7 @@ func (r *OpenAICompatRunner) Deliver(_ context.Context, h Handle, msg string) er
 
 // Cancel aborts the in-flight request and any running command, and waits (up to ctx) for
 // the run to stop. Cancelling a finished run is a no-op.
-func (r *OpenAICompatRunner) Cancel(ctx context.Context, h Handle) error {
+func (r *OpenAICompatRunner) Cancel(ctx context.Context, h Handle, _ string) error {
 	run := r.lookup(h)
 	if run == nil {
 		return ErrUnknownHandle

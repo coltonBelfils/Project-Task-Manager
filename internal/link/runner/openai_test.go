@@ -428,7 +428,7 @@ func TestOpenAIHardCancelAndTimeout(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := r.Cancel(ctx, h); err != nil {
+	if err := r.Cancel(ctx, h, ""); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	if time.Since(start) > 2*time.Second {

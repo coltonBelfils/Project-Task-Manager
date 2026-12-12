@@ -157,7 +157,8 @@ type Runner interface {
 	Launch(ctx context.Context, spec LaunchSpec) (Handle, error)
 	Inspect(ctx context.Context, h Handle) (RunStatus, error)
 	Deliver(ctx context.Context, h Handle, text string) error
-	Cancel(ctx context.Context, h Handle) error
+	// Cancel stops the run; reason is one of the Stop* constants (empty means StopUser).
+	Cancel(ctx context.Context, h Handle, reason string) error
 }
 
 // secretPatterns match credentials that must never leave the machine in excerpts, errors

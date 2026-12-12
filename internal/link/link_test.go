@@ -1024,6 +1024,9 @@ func TestHooksDenyEditsOfCancelledDispatchRuns(t *testing.T) {
 	if err := hookCancels.Mark("claude:sess-x", "user"); err != nil {
 		t.Fatal(err)
 	}
+	if err := hookCancels.Mark("t3:th-failover", runner.StopRateLimit); err != nil {
+		t.Fatal(err)
+	}
 	sock := filepath.Join(t.TempDir(), "none.sock")
 	dir := t.TempDir()
 	run := func(provider, thread, in string) map[string]any {
@@ -1051,6 +1054,10 @@ func TestHooksDenyEditsOfCancelledDispatchRuns(t *testing.T) {
 	}
 	if got := deny(run("claude", "", strings.Replace(claudeEdit, `"s1"`, `"sess-x"`, 1))); got == "" {
 		t.Fatal("cancelled provider session edit not denied")
+	}
+	// A run ptm stopped for a failover is not told the user cancelled it (PTM-427).
+	if got := deny(run("claude", "th-failover", claudeEdit)); got != runner.StopText(runner.StopRateLimit) || strings.Contains(got, "by the user") {
+		t.Fatalf("failover-stopped thread edit: %q", got)
 	}
 	if got := deny(run("claude", "th-live", claudeEdit)); got != "" {
 		t.Fatalf("live thread denied: %q", got)

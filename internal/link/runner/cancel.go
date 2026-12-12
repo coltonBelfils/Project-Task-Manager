@@ -8,10 +8,45 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"ptm/internal/model"
 )
 
-// CancelStopText is what an agent in a soft-stopped session is told.
-const CancelStopText = "Dispatch run cancelled by the user. Stop work immediately: make no further edits and end your turn."
+// Why a dispatch run is stopped (runner.cancel's reason, PTM-427). The stop message an agent
+// gets names it, so a worker never reports a failover as the user's cancel.
+const (
+	StopUser          = model.StopUser          // the user cancelled the run
+	StopRateLimit     = model.StopRateLimit     // ptm fails over: the model hit a rate limit
+	StopProviderError = model.StopProviderError // ptm fails over: the provider returned an error
+	StopRedirect      = model.StopRedirect      // the user sent the task to another band or model
+	StopEscalation    = model.StopEscalation    // ptm moves the task to a stronger model
+	StopSetupFailed   = model.StopSetupFailed   // ptm could not set the run up (its worktree)
+)
+
+// stopTail ends every stop message.
+const stopTail = " Stop work immediately: make no further edits and end your turn."
+
+// CancelStopText is what an agent in a session the user cancelled is told.
+const CancelStopText = "Dispatch run cancelled by the user." + stopTail
+
+// StopText is what an agent in a soft-stopped session is told, for one of the Stop* reasons.
+// An empty or unknown reason (such as one recorded before reasons existed) reads as the
+// user's cancel.
+func StopText(reason string) string {
+	switch reason {
+	case StopRateLimit:
+		return "ptm stopped this dispatch run: the model hit a rate limit, and ptm is failing over to another model, which continues from your committed work." + stopTail
+	case StopProviderError:
+		return "ptm stopped this dispatch run: the model's provider returned an error, and ptm is failing over to another model, which continues from your committed work." + stopTail
+	case StopRedirect:
+		return "ptm stopped this dispatch run: the user redirected the task to another model, which continues from your committed work." + stopTail
+	case StopSetupFailed:
+		return "ptm stopped this dispatch run: it could not set up the run's worktree (a missing or wrong checkout), so this work could never merge." + stopTail
+	case StopEscalation:
+		return "ptm stopped this dispatch run: the task was escalated to a stronger model, which continues from your committed work." + stopTail
+	}
+	return CancelStopText
+}
 
 // cancelRetention bounds how long a cancelled session is remembered.
 const cancelRetention = 7 * 24 * time.Hour

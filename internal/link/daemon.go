@@ -92,6 +92,7 @@ type session struct {
 	target                 Target
 	name                   string // "" until the server has registered it, and after it went dormant
 	prevName               string // the name it had before it went dormant
+	threadURL              string
 	root                   string
 	repo                   string // the main checkout of root's repository
 	state                  string
@@ -220,7 +221,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 			s := d.sessions[a.SessionKey]
 			if s == nil { // ptm-link was restarted
 				s = &session{key: a.SessionKey, provider: a.Provider, model: a.Model, reportedModel: a.Model,
-					project: a.ProjectKey, root: a.Worktree, name: a.Name, state: a.State,
+					project: a.ProjectKey, root: a.Worktree, name: a.Name, threadURL: a.ThreadURL, state: a.State,
 					statusNote: a.StatusNote, synced: true,
 					target: Target{Thread: a.Thread, Dir: a.Worktree}, warned: map[string]bool{}, active: time.Now()}
 				if a.ResumeAt != "" {
@@ -236,10 +237,13 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				}
 				d.sessions[a.SessionKey] = s
 			}
+			if a.ThreadURL != "" && s.threadURL == "" {
+				s.threadURL = a.ThreadURL
+			}
 			switch {
-			case s.name == "":
-				// Its join reply is still on the way, or the user's message brought it back from
-				// dormancy. Keep only the messages meant for it.
+			case s.name == "" && s.joining == nil:
+				// The user's message brought this dormant session back, or a restart synced it.
+				// Wait for any running join to finish so it keeps prevName and finishes setup first.
 				s.name, s.prevName = a.Name, ""
 				s.inbox = slices.DeleteFunc(s.inbox, func(m model.TeamMessage) bool { return m.To != "" && m.To != a.Name })
 			case s.name != a.Name && s.joining == nil:
@@ -386,6 +390,9 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	d.mu.Lock()
 	joined := s.name != ""
 	if !joined && s.joining == nil && time.Now().After(s.retryJoin) {
+		if req.Event != evStop && req.Event != evAbort && req.Event != evFail {
+			s.state = model.AgentBusy
+		}
 		s.joining = make(chan struct{})
 		go d.join(ctx, s, s.joining)
 	}
@@ -491,6 +498,9 @@ const usageLag = 3 * time.Second
 // reportUsage sends what the session's model calls used since the last hook.
 func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
 	read := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		usage := d.usage.collect(req.Provider, req.Transcript, req.Session)
 		if len(usage) == 0 {
 			return
@@ -561,7 +571,7 @@ func ingestTelemetryLocked(s *session, t *HookTelemetry) (modelChanged string, d
 
 func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	d.mu.Lock()
-	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Model: s.model, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread}
+	in := model.JoinRequest{Project: s.project, SessionKey: s.key, Provider: s.provider, Model: s.model, Machine: d.Machine, Worktree: s.root, Thread: s.target.Thread, ThreadURL: s.threadURL}
 	if in.Project == "" {
 		in.Paths = slices.DeleteFunc([]string{s.root, s.repo}, func(p string) bool { return p == "" })
 	}
@@ -573,12 +583,15 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	s.joining = nil
 	var app *model.AppError
 	var flushEv *model.TeamEvent
+	var needURL bool
 	switch {
 	case err != nil && in.Project == "" && errors.As(err, &app) && app.Code == model.ErrCodeNotFound:
 		s.retryJoin = time.Now().Add(noProjectRetry) // a repository that does not use ptm
 	case err != nil:
 		s.retryJoin = time.Now().Add(time.Minute)
-		d.Logf("join %s as %s: %v", in.Project, s.key, err)
+		if ctx.Err() == nil {
+			d.Logf("join %s as %s: %v", in.Project, s.key, err)
+		}
 	default:
 		s.project = a.ProjectKey
 		if s.prevName != "" && s.prevName != a.Name {
@@ -586,6 +599,10 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 		}
 		s.name, s.prevName, s.reported = a.Name, "", time.Now()
 		s.dispatch = a.Dispatch
+		if a.ThreadURL != "" {
+			s.threadURL = a.ThreadURL
+		}
+		s.synced = a.State == s.state
 		if a.Model != "" {
 			s.reportedModel = a.Model
 		} else if in.Model != "" {
@@ -598,6 +615,8 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 				ev.ResumeAt = s.resumeAt.UTC().Format(time.RFC3339)
 			}
 			flushEv = &ev
+		} else if s.state != "" && s.state != model.AgentBusy {
+			flushEv = &model.TeamEvent{Agent: a.Name, State: s.state}
 		}
 		if s.model != "" && s.model != s.reportedModel {
 			if flushEv == nil {
@@ -624,16 +643,33 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 			}
 			flushEv.Usage, s.pendingUsage = s.pendingUsage, nil
 		}
-		d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
+		needURL = conn != nil && a.ThreadURL == "" && s.threadURL == ""
+		if ctx.Err() == nil {
+			d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
+		}
 	}
 	d.mu.Unlock()
 	if flushEv != nil {
 		d.report(ctx, s, *flushEv)
 	}
 	close(done)
-	if err == nil && conn != nil && a.ThreadURL == "" {
-		if in.ThreadURL = conn.Open(ctx, target); in.ThreadURL != "" {
-			_ = d.Client.call(ctx, "/v1/team/join", 10*time.Second, in, &a)
+	if needURL && ctx.Err() == nil {
+		if url := conn.Open(ctx, target); url != "" {
+			d.mu.Lock()
+			s.threadURL = url
+			name := s.name
+			d.mu.Unlock()
+			if name != "" {
+				// Use a quiet event rather than /v1/team/join: if the session already went
+				// dormant, a second join would revive it back to busy (PTM-390).
+				var out model.Agent
+				_ = d.Client.call(ctx, "/v1/team/event", 10*time.Second, model.TeamEvent{
+					Agent:      name,
+					SessionKey: s.key,
+					ThreadURL:  url,
+					Quiet:      true,
+				}, &out)
+			}
 		}
 	}
 }
@@ -772,6 +808,9 @@ func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
 				}
 				return
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			var app *model.AppError
 			if errors.As(err, &app) {
 				return
@@ -780,7 +819,11 @@ func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
 				d.Logf("report %s: %v", ev.Agent, err)
 				return
 			}
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}()
 }
@@ -1237,11 +1280,13 @@ func (d *Daemon) wake(ctx context.Context, s *session) {
 		d.gone(ctx, s, err)
 		return
 	default:
-		s.nextWake = time.Now().Add(wakeRetry)
-		d.Logf("cannot wake %s: %v", s.name, err)
-		if msg := err.Error(); msg != s.lastWakeErr {
-			s.lastWakeErr = msg
-			wakeErr, name = msg, s.name
+		if ctx.Err() == nil {
+			s.nextWake = time.Now().Add(wakeRetry)
+			d.Logf("cannot wake %s: %v", s.name, err)
+			if msg := err.Error(); msg != s.lastWakeErr {
+				s.lastWakeErr = msg
+				wakeErr, name = msg, s.name
+			}
 		}
 	}
 	d.mu.Unlock()

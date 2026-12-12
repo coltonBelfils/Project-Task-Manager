@@ -194,6 +194,7 @@ type TeamEvent struct {
 	Agent     string `json:"agent"`
 	State     string `json:"state,omitempty"`
 	Model     string `json:"model,omitempty"`
+	ThreadURL string `json:"thread_url,omitempty"`
 	Edited    string `json:"edited,omitempty"`
 	ReadTo    int64  `json:"read_to,omitempty"`
 	WakeError string `json:"wake_error,omitempty"`

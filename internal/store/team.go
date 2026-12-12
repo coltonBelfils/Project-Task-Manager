@@ -488,9 +488,10 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		// A read position only moves forward, and never past a message that exists.
 		if _, err := tx.ExecContext(ctx, `UPDATE agents SET last_active_at = ?, state = COALESCE(NULLIF(?, ''), state),
 			model = COALESCE(NULLIF(?, ''), model),
+			thread_url = COALESCE(NULLIF(?, ''), thread_url),
 			read_pos = MAX(read_pos, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM team_messages))),
 			wake_error = ?, wake_error_at = ?, status_note = ?, resume_at = ? WHERE id = ?`,
-			active, ev.State, modelIn, ev.ReadTo, wakeErr, wakeErrAt, statusNote, resumeAt, a.ID); err != nil {
+			active, ev.State, modelIn, strings.TrimSpace(ev.ThreadURL), ev.ReadTo, wakeErr, wakeErrAt, statusNote, resumeAt, a.ID); err != nil {
 			return err
 		}
 		if p := cleanFile(ev.Edited); p != "" {

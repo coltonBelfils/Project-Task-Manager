@@ -467,7 +467,7 @@ func formatReply(provider, event string, r Reply) any {
 // hookTimeout is how long an agent's step may wait for ptm-link. Starting and stopping may
 // need an answer from the server.
 func hookTimeout(event string) time.Duration {
-	if event == evStart || event == evStop {
+	if event == evStart || event == evPrompt || event == evStop {
 		return 2 * time.Second
 	}
 	return 400 * time.Millisecond

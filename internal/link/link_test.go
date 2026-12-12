@@ -32,6 +32,7 @@ type fakeConnector struct {
 	state     string
 	err       error
 	delivered []string
+	onOpen    func() string
 }
 
 func (f *fakeConnector) State(context.Context, Target) (string, error) {
@@ -45,7 +46,15 @@ func (f *fakeConnector) Deliver(_ context.Context, t Target, text string) error 
 	f.delivered = append(f.delivered, t.Thread+": "+text)
 	return f.err
 }
-func (f *fakeConnector) Open(context.Context, Target) string { return "https://example.com/thread" }
+func (f *fakeConnector) Open(context.Context, Target) string {
+	f.mu.Lock()
+	fn := f.onOpen
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return "https://example.com/thread"
+}
 func (f *fakeConnector) set(state string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -98,7 +107,16 @@ func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 	if err := os.MkdirAll(filepath.Join(w.repo, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	w.d = &Daemon{Client: Client{Server: srv.URL + "/mcp", Token: tok}, Machine: "pi", T3: w.t3, Logf: t.Logf,
+	var logMu sync.Mutex
+	logClosed := false
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if !logClosed {
+			t.Logf(format, args...)
+		}
+	}
+	w.d = &Daemon{Client: Client{Server: srv.URL + "/mcp", Token: tok}, Machine: "pi", T3: w.t3, Logf: logf,
 		NoProviderProbe: true} // never call real model providers from tests
 	for _, o := range opts {
 		o(w.d)
@@ -113,7 +131,9 @@ func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 		}
 		srv.CloseClientConnections()
 		srv.Close()
-		time.Sleep(50 * time.Millisecond) // reports still on the way log through t
+		logMu.Lock()
+		logClosed = true
+		logMu.Unlock()
 		_ = app.Close()
 		_ = conn.Close()
 		_ = os.RemoveAll(sock)
@@ -1503,8 +1523,13 @@ func TestMCPRemoteProgrammaticGitE2E(t *testing.T) {
 
 func TestSessionWithoutWorkGoesDormantAndRejoins(t *testing.T) {
 	w := newWorld(t)
-	w.claude("one", "SessionStart", "")
+	start := w.claude("one", "SessionStart", "")
 	a := w.name("one")
+	if !strings.Contains(start, a) {
+		// Under heavy load, SessionStart's join wait can expire before join completes; drain
+		// the initial intro before ending the turn so rejoin does not emit it as a re-intro.
+		w.claude("one", "PostToolUse", "")
+	}
 
 	// Its turn ends with nothing held: it leaves the team, and ptm-link forgets the name.
 	w.claude("one", "Stop", "")
@@ -1528,6 +1553,86 @@ func TestSessionWithoutWorkGoesDormantAndRejoins(t *testing.T) {
 		t.Fatalf("re-introduced under the same name: %s", got)
 	}
 	if ag, err := w.st.GetAgent(context.Background(), a); err != nil || ag.State != model.AgentBusy {
+		t.Fatalf("after rejoin: %+v err=%v", ag, err)
+	}
+}
+
+func TestDelayedThreadURLDoesNotReviveDormantSession(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+
+	// Phase 1: a live session receives its ThreadURL via the quiet event after join.
+	w.claude("live", "SessionStart", "")
+	live := w.name("live")
+	w.until("live thread_url persisted", func() bool {
+		ag, err := w.st.GetAgent(ctx, live)
+		return err == nil && ag.ThreadURL == "https://example.com/thread"
+	})
+
+	// Phase 2: Open completes only after Stop has already made the session dormant.
+	openStarted := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseOpen) }) })
+	w.t3.mu.Lock()
+	w.t3.onOpen = func() string {
+		startOnce.Do(func() { close(openStarted) })
+		<-releaseOpen
+		return "https://example.com/delayed"
+	}
+	w.t3.mu.Unlock()
+
+	w.claude("one", "SessionStart", "")
+	a := w.name("one")
+	select {
+	case <-openStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Open to start")
+	}
+
+	w.claude("one", "Stop", "")
+	w.until("it has left", func() bool {
+		_, err := w.st.GetAgent(ctx, a)
+		return err != nil
+	})
+	w.until("ptm-link forgot its name", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:one"]
+		return s != nil && s.name == ""
+	})
+
+	releaseOnce.Do(func() { close(releaseOpen) })
+	w.until("cached threadURL after delayed Open", func() bool {
+		w.d.mu.Lock()
+		defer w.d.mu.Unlock()
+		s := w.d.sessions["t3:one"]
+		return s != nil && s.threadURL == "https://example.com/delayed"
+	})
+	if ag, err := w.st.GetAgent(ctx, a); err == nil {
+		t.Fatalf("delayed ThreadURL revived dormant agent: %+v", ag)
+	}
+
+	// Even if a quiet ThreadURL event reaches the server after dormancy, it must not revive.
+	var out model.Agent
+	if err := w.d.Client.call(ctx, "/v1/team/event", 5*time.Second, model.TeamEvent{
+		Agent:      a,
+		SessionKey: "t3:one",
+		ThreadURL:  "https://example.com/late",
+		Quiet:      true,
+	}, &out); err == nil {
+		t.Fatalf("expected error from quiet ThreadURL event for dormant agent, got %+v", out)
+	}
+	if ag, err := w.st.GetAgent(ctx, a); err == nil {
+		t.Fatalf("direct quiet ThreadURL event revived dormant agent: %+v", ag)
+	}
+
+	// Rejoining sends the cached ThreadURL on JoinRequest without reviving prematurely.
+	w.claude("one", "UserPromptSubmit", "")
+	if b := w.name("one"); b != a {
+		t.Fatalf("rejoined as %q, want %q", b, a)
+	}
+	if ag, err := w.st.GetAgent(ctx, a); err != nil || ag.State != model.AgentBusy || ag.ThreadURL != "https://example.com/delayed" {
 		t.Fatalf("after rejoin: %+v err=%v", ag, err)
 	}
 }

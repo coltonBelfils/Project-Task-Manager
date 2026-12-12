@@ -221,3 +221,44 @@ func TestTeamStatusListsFinishedSessions(t *testing.T) {
 		t.Fatalf("after the user's message: finished %+v agents %+v", st.Finished, st.Agents)
 	}
 }
+
+func TestQuietThreadURLReportUpdatesLiveAndNeverRevivesDormant(t *testing.T) {
+	s, ctx := setupProject(t)
+	a, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:url"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.ReportAgent(ctx, model.TeamEvent{
+		Agent:      a.Name,
+		SessionKey: "t3:url",
+		ThreadURL:  "https://example.com/t/1",
+		Quiet:      true,
+	})
+	if err != nil {
+		t.Fatalf("quiet ThreadURL update failed: %v", err)
+	}
+	if got.ThreadURL != "https://example.com/t/1" {
+		t.Fatalf("ThreadURL = %q, want %q", got.ThreadURL, "https://example.com/t/1")
+	}
+	if got.LastActiveAt != a.LastActiveAt {
+		t.Fatalf("quiet ThreadURL update bumped LastActiveAt from %q to %q", a.LastActiveAt, got.LastActiveAt)
+	}
+
+	idle(t, s, a.Name)
+	if onTeam(t, s, a.Name) {
+		t.Fatalf("%s stayed on team after idle without work", a.Name)
+	}
+
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{
+		Agent:      a.Name,
+		SessionKey: "t3:url",
+		ThreadURL:  "https://example.com/t/2",
+		Quiet:      true,
+	}); err == nil {
+		t.Fatal("expected error reporting ThreadURL for dormant agent, got nil")
+	}
+	if onTeam(t, s, a.Name) {
+		t.Fatalf("quiet ThreadURL report revived dormant agent %s", a.Name)
+	}
+}

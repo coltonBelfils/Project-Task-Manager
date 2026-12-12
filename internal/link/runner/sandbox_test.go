@@ -152,7 +152,8 @@ func TestSandboxConfinesCommands(t *testing.T) {
 			t.Errorf("network reachable: %q", out)
 		}
 		// A server on this computer's own network address: reachable unconfined, not here.
-		if url := serveOnNetworkAddress(t); url != "" && exec.Command("curl", "-sS", "-m", "5", url).Run() == nil {
+		// (Seatbelt cannot tell it from loopback: on macOS this computer stays reachable.)
+		if url := serveOnNetworkAddress(t); runtime.GOOS == "linux" && url != "" && exec.Command("curl", "-sS", "-m", "5", url).Run() == nil {
 			if out := run("curl -sS -m 5 " + url + " >/dev/null 2>&1 && echo REACHED || echo OFFLINE"); !strings.Contains(out, "OFFLINE") {
 				t.Errorf("%s reachable: %q", url, out)
 			}
@@ -269,7 +270,7 @@ func TestSeatbeltEscapes(t *testing.T) {
 		"link out of the tree":    "ln -s " + outside + " out && touch out/planted",
 		"the real home":           `ls /Users`,
 		"launchd":                 "launchctl submit -l ptm.escape -- /usr/bin/touch " + filepath.Join(outside, "launched"),
-		"Apple events":            `osascript -e 'tell application "Finder" to get name'`,
+		"Apple events":            `osascript -e 'tell application "Finder" to get name of startup disk'`,
 		"the keychain":            "security find-generic-password -s ptm",
 	} {
 		if out := run(script); strings.HasPrefix(out, "exit 0") {

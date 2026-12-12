@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -294,10 +295,11 @@ func TestShellExecRunsInSandbox(t *testing.T) {
 	if o := run("touch " + filepath.Join(filepath.Dir(outside), "planted")); o.ExitCode == 0 {
 		t.Errorf("write outside the checkout: %+v", o)
 	}
-	// Only the loopback interface exists: no route anywhere.
-	o := run(`awk -F: 'NR>2 {gsub(/ /, "", $1); if ($1 != "lo") {print "iface " $1; bad=1}} END {exit bad}' /proc/net/dev`)
-	if o.ExitCode != 0 {
-		t.Errorf("network interface visible: %+v", o)
+	if runtime.GOOS == "linux" {
+		// Only the loopback interface exists: no route anywhere.
+		if o := run(`awk -F: 'NR>2 {gsub(/ /, "", $1); if ($1 != "lo") {print "iface " $1; bad=1}} END {exit bad}' /proc/net/dev`); o.ExitCode != 0 {
+			t.Errorf("network interface visible: %+v", o)
+		}
 	}
 	if _, err := exec.LookPath("curl"); err == nil {
 		if o := run("curl -sS -m 5 http://1.1.1.1/ >/dev/null"); o.ExitCode == 0 {
@@ -310,7 +312,7 @@ func TestShellExecRunsInSandbox(t *testing.T) {
 		"sample.go":      "package sample\n\nfunc Add(a, b int) int { return a + b }\n",
 		"sample_test.go": "package sample\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n",
 	})
-	o = run("go test ./... && go env GOCACHE")
+	o := run("go test ./... && go env GOCACHE")
 	if o.ExitCode != 0 || o.Confinement != ConfinementSandbox {
 		t.Fatalf("sandboxed go test failed: %+v", o)
 	}

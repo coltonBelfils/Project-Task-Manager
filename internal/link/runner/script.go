@@ -104,7 +104,13 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 	home := ""
 	if s.CleanEnv || s.Sandbox != nil {
 		var err error
-		if home, err = os.MkdirTemp("", "ptm-verify-home-"); err != nil {
+		// macOS caps a unix socket path at 104 bytes; under /var/folders a socket a test
+		// makes in TMPDIR (inside this HOME) would not fit.
+		base := ""
+		if s.Sandbox != nil && s.Sandbox.Seatbelt != "" {
+			base = "/private/tmp"
+		}
+		if home, err = os.MkdirTemp(base, "ptm-verify-home-"); err != nil {
 			res.Err = TailExcerpt("temporary HOME: "+err.Error(), 240)
 			res.Excerpt = res.Err
 			return finish()

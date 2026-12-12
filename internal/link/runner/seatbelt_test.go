@@ -75,7 +75,7 @@ func TestSeatbeltWrap(t *testing.T) {
 	if fi, err := os.Stat(tmp); err != nil || !fi.IsDir() {
 		t.Errorf("TMPDIR was not made: %v", err)
 	}
-	if !strings.HasPrefix(profile, "(version 1)\n(deny default)\n") {
+	if !strings.HasPrefix(profile, "(version 1)\n(deny default)\n(deny appleevent-send)\n") {
 		t.Errorf("profile does not deny by default:\n%s", profile)
 	}
 }

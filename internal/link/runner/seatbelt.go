@@ -15,8 +15,9 @@ import (
 //     repository's git directories, directories on PATH and the Go and Rust toolchains;
 //   - only the worktree, the temporary HOME (TMPDIR is inside it) and the Go build cache
 //     can be written, and never the git directories;
-//   - the network is loopback only, so tests can serve on localhost. Unlike bubblewrap,
-//     Seatbelt has no private loopback: services listening on this computer are reachable.
+//   - the network reaches only this computer, so tests can serve on localhost. Seatbelt
+//     cannot name 127.0.0.1: its "localhost" is every address of this computer, and unlike
+//     bubblewrap there is no private loopback, so services listening on it are reachable.
 //   - no Mach services except the user database, so a command cannot ask another process
 //     (launchd, LaunchServices, Apple events, the keychain) to act outside the sandbox.
 
@@ -25,6 +26,7 @@ const sandboxExec = "/usr/bin/sandbox-exec"
 
 const seatbeltBase = `(version 1)
 (deny default)
+(deny appleevent-send)
 (allow process-exec)
 (allow process-fork)
 (allow signal (target same-sandbox))
@@ -162,7 +164,7 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 	}
 	out = append(out, "TMPDIR="+tmp, "GOPROXY=off", "PWD="+realDir)
 	if cache != "" {
-		out = append(out, "GOCACHE="+cache)
+		out = append(out, "GOCACHE="+s.GoCache)
 	}
 	return append([]string{s.Seatbelt, "-p", b.String()}, inner...), out, nil
 }

@@ -666,3 +666,41 @@ func TestTeamWorkerToken(t *testing.T) {
 		t.Fatalf("no task: %s", got)
 	}
 }
+
+// ptm_team tokens and revoke_token (PTM-496) need the server's account hooks; stdio has none.
+func TestTeamTokens(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	for _, args := range []map[string]any{{"action": "tokens"}, {"action": "revoke_token", "token": "1"}} {
+		if got := allText(t, srv, "ptm_team", args); !strings.Contains(got, "API tokens live on the ptm server") || !strings.Contains(got, model.ErrCodeValidation) {
+			t.Fatalf("stdio %v: %s", args["action"], got)
+		}
+	}
+
+	srv.opts.ListTokens = func(context.Context) ([]model.APIToken, error) {
+		return []model.APIToken{{ID: 7, Prefix: "ptm_w_abc", Active: true, WorkerTask: "FB-1", WorkerAgent: "fern"}}, nil
+	}
+	var gotRef string
+	srv.opts.RevokeToken = func(_ context.Context, ref string) (model.APIToken, error) {
+		gotRef = ref
+		return model.APIToken{ID: 7, Prefix: "ptm_w_abc", RevokedAt: "2026-12-12T00:00:00Z"}, nil
+	}
+	var l struct {
+		Tokens []model.APIToken
+		Count  int
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "tokens"}, &l)
+	if l.Count != 1 || l.Tokens[0].WorkerTask != "FB-1" || l.Tokens[0].WorkerAgent != "fern" {
+		t.Fatalf("tokens = %+v", l)
+	}
+	var r struct {
+		OK    bool
+		Token model.APIToken
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "revoke_token", "token": "ptm_w_abc"}, &r)
+	if gotRef != "ptm_w_abc" || !r.OK || r.Token.RevokedAt == "" {
+		t.Fatalf("revoke ref %q reply %+v", gotRef, r)
+	}
+	if got := allText(t, srv, "ptm_team", map[string]any{"action": "revoke_token", "token": " "}); !strings.Contains(got, "token is required") {
+		t.Fatalf("blank token: %s", got)
+	}
+}

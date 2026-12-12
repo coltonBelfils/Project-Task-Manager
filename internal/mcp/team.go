@@ -330,12 +330,13 @@ func mergeSteps(agent, branch string) []string {
 func (s *Server) registerTeamTool() {
 	def := Tool{
 		Name:        "ptm_team",
-		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); worker_token (token for one task's worker mode); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
+		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); worker_token (token for one task's worker mode); tokens/revoke_token (your API tokens); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
 		InputSchema: objSchema(map[string]any{
 			"action": strProp("What to do (default status).", "status", "join", "leave", "send", "read", "wait", "claim_files", "release_files",
-				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping", "worker_token"),
+				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping", "worker_token", "tokens", "revoke_token"),
 			"name":            strProp("join: your previous name, if any. worker_token: worker's agent name."),
 			"ttl":             strProp("worker_token: default 24h, max 7d."),
+			"token":           strProp("revoke_token: ID or prefix."),
 			"to":              strProp("send: agent name; leave out for everyone in the project."),
 			"message":         strProp("send, git_commit: message text."),
 			"needs_reply":     boolProp("send: you need an answer. Wakes the agent if it is idle."),
@@ -414,6 +415,10 @@ func (s *Server) registerTeamTool() {
 			return s.ping(ctx)
 		case "worker_token":
 			return s.workerToken(ctx, in)
+		case "tokens":
+			return s.listTokens(ctx)
+		case "revoke_token":
+			return s.revokeToken(ctx, in.Token)
 		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume":
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "")
@@ -678,6 +683,7 @@ type teamActionInput struct {
 	GitFlow      *bool    `json:"git_flow"`
 	LinkNotice   *bool    `json:"link_notice"`
 	TTL          string   `json:"ttl"`
+	Token        string   `json:"token"`
 	Project      string   `json:"project"`
 	CWD          string   `json:"cwd"`
 }
@@ -1006,4 +1012,40 @@ func (s *Server) workerToken(ctx context.Context, in teamActionInput) (any, erro
 			"it opens only this task's ptm_task and ptm_finish, as this agent, and stops working when it expires or the task is done, cancelled or deleted. " +
 			"It is listed with your API tokens and can be revoked there by its prefix.",
 	}, nil
+}
+
+// errTokensNeedServer is the reply to tokens and revoke_token where there is no account
+// store (stdio): API tokens live on the ptm server.
+func errTokensNeedServer() error {
+	return model.NewAppError(model.ErrCodeValidation, "API tokens live on the ptm server",
+		"Connect to the hosted ptm server's /mcp and ask again.")
+}
+
+// listTokens lists the caller's API tokens, worker tokens included (PTM-496).
+func (s *Server) listTokens(ctx context.Context) (any, error) {
+	if s.opts.ListTokens == nil {
+		return nil, errTokensNeedServer()
+	}
+	toks, err := s.opts.ListTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"tokens": toks, "count": len(toks),
+		"note": `Revoke one with ptm_team {action: "revoke_token", token: <id or prefix>}.`}, nil
+}
+
+// revokeToken revokes one of the caller's API tokens by ID or prefix (PTM-496).
+func (s *Server) revokeToken(ctx context.Context, ref string) (any, error) {
+	if s.opts.RevokeToken == nil {
+		return nil, errTokensNeedServer()
+	}
+	if strings.TrimSpace(ref) == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "token is required for revoke_token",
+			`Pass the token's ID or prefix, from ptm_team {action: "tokens"}.`)
+	}
+	tok, err := s.opts.RevokeToken(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "token": tok}, nil
 }

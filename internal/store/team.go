@@ -1509,6 +1509,61 @@ func (s *Store) UnreadMessages(ctx context.Context, name string, after int64, li
 	return out, err
 }
 
+// AgentUnread pairs a live agent with its unread messages for one team stream step.
+type AgentUnread struct {
+	AgentID   int64
+	AgentName string
+	Messages  []model.TeamMessage
+}
+
+// TeamStreamSnapshot reads the team_messages head, every live agent, and unread messages
+// (after sent[agentID]) for agents on machine in one read transaction. Reading them together
+// avoids a race where an agent leaves between ListAgents and UnreadMessages and aborts the
+// stream (PTM-432).
+func (s *Store) TeamStreamSnapshot(ctx context.Context, machine string, sent map[int64]int64, batch int) (head int64, agents []model.Agent, unread []AgentUnread, err error) {
+	if batch <= 0 {
+		batch = 100
+	}
+	err = s.withReadTx(ctx, func(tx *Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM team_messages`).Scan(&head); err != nil {
+			return err
+		}
+		agents, err = listAgentsTx(ctx, tx, "")
+		if err != nil {
+			return err
+		}
+		if machine == "" {
+			return nil
+		}
+		for _, ag := range agents {
+			if ag.Machine != machine {
+				continue
+			}
+			after := sent[ag.ID]
+			var all []model.TeamMessage
+			for {
+				msgs, err := unreadTx(ctx, tx, ag, after, batch)
+				if err != nil {
+					return err
+				}
+				if len(msgs) == 0 {
+					break
+				}
+				all = append(all, msgs...)
+				after = msgs[len(msgs)-1].ID
+				if len(msgs) < batch {
+					break
+				}
+			}
+			if len(all) > 0 {
+				unread = append(unread, AgentUnread{AgentID: ag.ID, AgentName: ag.Name, Messages: all})
+			}
+		}
+		return nil
+	})
+	return head, agents, unread, err
+}
+
 // PingBody is the text of ptm_team ping's test message.
 const PingBody = "Ping: this is the test message you asked for with ptm_team ping. Nothing to do."
 

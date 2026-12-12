@@ -348,12 +348,12 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	if head == s.head && now.Sub(s.agentsAt) < teamAgents {
 		return lines, nil
 	}
-	s.head, s.agentsAt = head, now
 
-	agents, err := st.ListAgents(ctx, "")
+	head, agents, unread, err := st.TeamStreamSnapshot(ctx, s.machine, s.sent, teamBatch)
 	if err != nil {
 		return nil, err
 	}
+	s.head, s.agentsAt = head, now
 	for i := range agents {
 		agents[i].LastActiveAt = "" // changes with every step of every agent
 		agents[i].WakeErrorAt = ""
@@ -362,22 +362,11 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		s.started, s.last = true, agents
 		lines = append(lines, model.StreamLine{Type: "agents", Agents: agents})
 	}
-	for _, ag := range agents {
-		if ag.Machine != s.machine {
-			continue
-		}
-		for {
-			msgs, err := st.UnreadMessages(ctx, ag.Name, s.sent[ag.ID], teamBatch)
-			if err != nil {
-				return nil, err
-			}
-			for _, m := range msgs {
-				lines = append(lines, model.StreamLine{Type: "message", Agent: ag.Name, Message: &m})
-				s.sent[ag.ID] = m.ID
-			}
-			if len(msgs) < teamBatch {
-				break
-			}
+	for _, u := range unread {
+		for i := range u.Messages {
+			m := u.Messages[i]
+			lines = append(lines, model.StreamLine{Type: "message", Agent: u.AgentName, Message: &m})
+			s.sent[u.AgentID] = m.ID
 		}
 	}
 	return lines, nil

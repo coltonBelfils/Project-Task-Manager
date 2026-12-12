@@ -782,3 +782,73 @@ func agentByNameTxForTest(ctx context.Context, s *Store, name string) (model.Age
 	})
 	return a, err
 }
+
+func TestTeamStreamSnapshot(t *testing.T) {
+	s, ctx := setupProject(t)
+	mac1, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "mac1", Machine: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac2, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "mac2", Machine: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi1, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "pi1", Machine: "pi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, err := s.SendTeamMessage(ctx, SendInput{
+			Project: "RV",
+			From:    mac2.Name,
+			To:      mac1.Name,
+			Body:    strings.Repeat("m", i+1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SendTeamMessage(ctx, SendInput{
+		Project: "RV",
+		From:    mac2.Name,
+		To:      pi1.Name,
+		Body:    "for pi",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	head, agents, unread, err := s.TeamStreamSnapshot(ctx, "mac", nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head <= 0 || len(agents) != 3 {
+		t.Fatalf("head=%d len(agents)=%d, want >0 and 3", head, len(agents))
+	}
+	if len(unread) != 1 || unread[0].AgentID != mac1.ID || unread[0].AgentName != mac1.Name || len(unread[0].Messages) != 5 {
+		t.Fatalf("unread = %+v, want 5 messages for mac1 only", unread)
+	}
+	for i := 1; i < len(unread[0].Messages); i++ {
+		if unread[0].Messages[i].ID <= unread[0].Messages[i-1].ID {
+			t.Fatalf("messages not strictly ascending: %+v", unread[0].Messages)
+		}
+	}
+
+	sent := map[int64]int64{mac1.ID: unread[0].Messages[4].ID}
+	head2, agents2, unread2, err := s.TeamStreamSnapshot(ctx, "mac", sent, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head2 != head || len(agents2) != 3 || len(unread2) != 0 {
+		t.Fatalf("second snapshot head=%d len(agents)=%d unread=%+v", head2, len(agents2), unread2)
+	}
+
+	if err := s.LeaveTeam(ctx, mac1.Name); err != nil {
+		t.Fatal(err)
+	}
+	_, agents3, unread3, err := s.TeamStreamSnapshot(ctx, "mac", sent, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents3) != 2 || len(unread3) != 0 {
+		t.Fatalf("after leave len(agents)=%d unread=%+v", len(agents3), unread3)
+	}
+}

@@ -192,3 +192,11 @@ func (o Orchestration) Answer(ctx context.Context, project, key, answer string) 
 	_, err = o.S.CompleteTask(ctx, project, key, answer, true, false, true, model.OwnerUser, "ptm-dispatch (user request)")
 	return err
 }
+
+func (o Orchestration) SpentUSD(ctx context.Context, day string) (float64, error) {
+	return o.S.SpentUSD(ctx, day)
+}
+
+func (o Orchestration) EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (float64, bool, error) {
+	return o.S.EstimateRunCostUSD(ctx, provider, model, band)
+}

@@ -162,6 +162,8 @@ func TestEvaluateBatchAndBudget(t *testing.T) {
 		{Action{Class: ClassDispatchLeaf, ParallelRuns: 6}, ClassHighCost, GateUserApproval},
 		{Action{Class: ClassDispatchLeaf, SpentTodayUSD: 8, EstimatedCostUSD: 3}, ClassHighCost, GateUserApproval},
 		{Action{Class: ClassDispatchLeaf, SpentTodayUSD: 2, EstimatedCostUSD: 3}, ClassDispatchLeaf, GateVisible},
+		{Action{Class: ClassDispatchLeaf, SpentTodayUSD: 12}, ClassDispatchLeaf, GateVisible}, // free: over budget still runs
+		{Action{Class: ClassDispatchLeaf, CostUnknown: true}, ClassHighCost, GateUserApproval},
 		{Action{Class: ClassVerify, Shell: "go test ./..."}, ClassVerify, GateSilent},
 		{Action{Class: ClassVerify, Shell: "go test ./... && git push -f"}, ClassDestructive, GateUserApproval},
 		{Action{Class: ClassVerify}, ClassVerify, GateSilent},

@@ -143,7 +143,7 @@ func doneItemSchema() map[string]any {
 // completeOne applies optional file_refs and completes a task; it must run inside RunInTx when
 // file_refs or telemetry is set so all steps commit together.
 func (s *Server) completeOne(ctx context.Context, projKey string, in completeArgs) (model.CompleteResult, error) {
-	if err := s.refuseDispatchedDone(ctx, projKey, in.Task); err != nil {
+	if err := s.refuseDispatched(ctx, projKey, in.Task); err != nil {
 		return model.CompleteResult{}, err
 	}
 	if in.FileRefs != nil {

@@ -47,6 +47,9 @@ type Store interface {
 	// Ask creates a for:user decision that Blocks wait on and returns its key.
 	Ask(ctx context.Context, project string, q Question) (string, error)
 	Comment(ctx context.Context, project, task, body string) error
+	// MarkEscalated records that run failed for its model's capability, so its attempt closes
+	// as escalated, not released, and counts against its band.
+	MarkEscalated(ctx context.Context, runID int64, reason string) error
 	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
 	CoolPool(ctx context.Context, pool, note, resumeAt string) error
 	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its

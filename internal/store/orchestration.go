@@ -135,6 +135,11 @@ func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Quest
 	return key, err
 }
 
+// MarkEscalated records that run failed for its model's capability (Store.MarkRunEscalated).
+func (o Orchestration) MarkEscalated(ctx context.Context, runID int64, reason string) error {
+	return o.S.MarkRunEscalated(ctx, runID, reason)
+}
+
 func (o Orchestration) Comment(ctx context.Context, project, task, body string) error {
 	_, err := o.S.AddComment(ctx, project, task, body, model.OwnerAgent, "ptm-dispatch")
 	return err

@@ -27,6 +27,10 @@ const (
 
 	// DefaultConsultBand is where a failed run's diagnosis consult goes (PTM-318).
 	DefaultConsultBand = 6
+	// DefaultReviewBandOffset is how many bands above the worker its reviewer runs (PTM-428).
+	DefaultReviewBandOffset = 2
+	// MaxReviewBandOffset bounds review_band_offset.
+	MaxReviewBandOffset = 8
 	// DefaultRunBand is used when a run names no band.
 	DefaultRunBand = 4
 )
@@ -203,6 +207,13 @@ const (
 	MoveResume      = "resume"       // relaunched in place after a pause or a lost handle
 )
 
+// Dispatch run purposes: what a consult is for. "" is a failure diagnosis; PurposeReview is a
+// read-only review of a worker's diff before it merges, when its task has no verify_cmds (PTM-428).
+const PurposeReview = "review"
+
+// ValidRunPurpose reports whether p is a dispatch run purpose.
+func ValidRunPurpose(p string) bool { return p == "" || p == PurposeReview }
+
 // ValidRunRole reports whether r is a dispatch run role ("" means worker).
 func ValidRunRole(r string) bool { return r == "" || r == RoleWorker || r == RoleConsult }
 
@@ -254,6 +265,9 @@ type DispatchSettings struct {
 	// ApproveFromExpense: runs at this expense tier or above need approval; 6 = never.
 	ApproveFromExpense int `json:"approve_from_expense"`
 	ConsultBand        int `json:"consult_band"` // band of the failure-diagnosis consult
+	// ReviewBandOffset: a run whose task has no verify_cmds is first reviewed by a model this
+	// many bands above its worker (capped at 9; PTM-428), then by the user if it defers.
+	ReviewBandOffset int `json:"review_band_offset"`
 	// AllowTrainingFreeTiers lets profiles tagged trains_on_data run this project's tasks.
 	// On by default (user, PTM-351); turn it off for private code.
 	AllowTrainingFreeTiers bool `json:"allow_training_free_tiers"`
@@ -287,6 +301,7 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 
 		ApproveFromExpense: DefaultApproveFromExpense,
 		ConsultBand:        DefaultConsultBand,
+		ReviewBandOffset:   DefaultReviewBandOffset,
 
 		AllowTrainingFreeTiers: true,
 		StartBandTarget:        DefaultStartBandTarget,
@@ -311,6 +326,7 @@ type DispatchSettingsPatch struct {
 
 	ApproveFromExpense *int `json:"approve_from_expense,omitempty"`
 	ConsultBand        *int `json:"consult_band,omitempty"`
+	ReviewBandOffset   *int `json:"review_band_offset,omitempty"`
 
 	AllowTrainingFreeTiers *bool `json:"allow_training_free_tiers,omitempty"`
 
@@ -407,6 +423,7 @@ type DispatchRun struct {
 	AgentName         string          `json:"agent_name,omitempty"`
 	Role              string          `json:"role"`
 	Move              string          `json:"move,omitempty"`
+	Purpose           string          `json:"purpose,omitempty"` // a consult's purpose: "" (diagnosis) or review
 	State             string          `json:"state"`
 	RiskLevel         string          `json:"risk_level"`
 	ApprovalTaskKey   string          `json:"approval_task_key,omitempty"`
@@ -442,6 +459,7 @@ type NewDispatchRun struct {
 	AgentName         string          `json:"agent_name,omitempty"`
 	Role              string          `json:"role,omitempty"` // worker (default) or consult
 	Move              string          `json:"move,omitempty"`
+	Purpose           string          `json:"purpose,omitempty"` // with role consult: "" or review
 	RiskLevel         string          `json:"risk_level,omitempty"`
 	State             string          `json:"state,omitempty"` // queued (default) or awaiting_approval
 	ExploreFromBand   int             `json:"explore_from_band,omitempty"`

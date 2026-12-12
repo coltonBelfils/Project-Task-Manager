@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # The sandbox cannot download (no network, module cache read-only).
+      - run: go mod download
       - name: Sandbox tests
         run: go test -v -run 'Sandbox|Seatbelt|RunCommand|ShellExec' ./internal/link/runner ./internal/link/verify
         env:

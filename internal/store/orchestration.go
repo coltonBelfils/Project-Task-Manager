@@ -150,6 +150,15 @@ func (o Orchestration) RecordRunUsage(ctx context.Context, runID int64, usage mo
 	return o.S.RecordDispatchRunUsage(ctx, runID, usage)
 }
 
+func (o Orchestration) AutoProjects(ctx context.Context) ([]string, error) {
+	return o.S.ListAutoDispatchProjects(ctx)
+}
+
+func (o Orchestration) Ready(ctx context.Context, project string) ([]model.Task, error) {
+	role := model.OwnerAgent
+	return o.S.GetReady(ctx, ReadyOptions{ProjectKey: project, OwnerRole: &role})
+}
+
 func orchNotFound(err error) bool {
 	var ae *model.AppError
 	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound

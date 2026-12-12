@@ -348,3 +348,58 @@ func TestBindLaunchedSessionIgnoresAMainCheckoutHandle(t *testing.T) {
 		t.Fatalf("worktree handle not recorded: %+v", got)
 	}
 }
+
+// PTM-422: the ticker visits a user whose project is in mode auto even when no run is active,
+// and starts its ready leaf on a free model.
+func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	app := newApp(t, path, func(c *Config) {
+		c.JournalMode = db.JournalWAL
+		c.DispatchTick = 50 * time.Millisecond
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = Serve(ctx, ln, app.Handler()) }()
+	go app.RunDispatch(ctx)
+	var me model.User
+	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"openai_compat","available":true,"supports_launch":true,"cancel_mode":"hard_kill","providers":[{"provider":"gemini"}]}]`),
+		Repos:    json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Fix a", Description: "Fix a.", Difficulty: model.DifficultyEasy,
+		AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := &linkPlayer{app: app, tok: tokA, inspect: map[string]string{}}
+	lines, closeStream := openStream(t, "http://"+ln.Addr().String(), tokA, "mac")
+	defer closeStream()
+	go link.serve(lines)
+	time.Sleep(200 * time.Millisecond) // manual mode: nothing starts
+	if rs, _ := st.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: "DSP"}); len(rs) != 0 {
+		t.Fatalf("manual mode started %+v", rs)
+	}
+	auto, zero := model.DispatchAuto, 0.0
+	if _, err := st.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{Mode: &auto, ExploreRate: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		rs, _ := st.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: "DSP", TaskKey: tk.Key})
+		if len(rs) == 1 && rs[0].State == model.RunRunning && rs[0].Provider == "gemini" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no auto-dispatched run: %+v", rs)
+		}
+	}
+}

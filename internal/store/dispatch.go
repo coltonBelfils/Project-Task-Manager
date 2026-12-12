@@ -107,6 +107,30 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	return ds, nil
 }
 
+// ListAutoDispatchProjects returns the keys of the live projects whose dispatch mode is auto
+// and not paused.
+func (s *Store) ListAutoDispatchProjects(ctx context.Context) ([]string, error) {
+	var out []string
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT p.key FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
+			WHERE d.owner_id = ? AND p.owner_id = d.owner_id AND p.archived = 0 AND d.mode = ? AND d.dispatch_paused = 0
+			ORDER BY p.key`, tx.userID, model.DispatchAuto)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			out = append(out, key)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // UpdateDispatchSettings applies patch to a project's settings (creating the row from
 // defaults) and returns the result. Callers must restrict this to the user (actorGuard):
 // agents must not raise their own autonomy.

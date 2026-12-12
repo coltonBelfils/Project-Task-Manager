@@ -107,6 +107,8 @@ type App struct {
 	builds   map[string]cachedBuild
 	// dispatch drives the dispatch orchestrator (orchestrator.go).
 	dispatch dispatcher
+	// ghWaits caches gh_pr/gh_run checks run through ptm-link (waits.go).
+	ghWaits ghWaitCache
 }
 
 // SplitList splits a comma- or whitespace-separated list, dropping empty entries.
@@ -244,7 +246,7 @@ func (a *App) refreshIfReplaced() error {
 //	GET    /link/ptm-link-{os}-{arch}       the ptm-link program (no auth)
 //	GET    /v1/team/stream                  agents and messages for ?machine=, pushed as NDJSON
 //	POST   /v1/team/join, event, wake       what ptm-link reports and asks
-//	POST   /v1/link/command-result          a finished link command (git.*, verify.run, script.run, runner.*)
+//	POST   /v1/link/command-result          a finished link command (git.*, verify.run, wait.gh, script.run, runner.*)
 //	POST   /v1/link/capabilities            a ptm-link machine's adapters, repos and dispatch opt-out
 //	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
 //	GET    /v1/feedback/{id}                one piece of feedback
@@ -454,8 +456,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 			return a.accounts.RevokeToken(ctx, user, store.MeHandle, ref)
 		}
 	}
+	opts.GHWaitsChecked = func() bool { return len(a.linkedMachines(user.ID)) > 0 }
 	st := store.ForUser(a.conn, user.ID)
-	st.SetWaitChecker(store.DateOnlyWaitChecker{})
+	st.SetWaitChecker(a.waitChecker(user.ID))
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
 }
 

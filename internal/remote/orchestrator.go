@@ -123,7 +123,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
 	}
 	st := store.ForUser(conn, user)
-	st.SetWaitChecker(store.DateOnlyWaitChecker{})
+	st.SetWaitChecker(a.waitChecker(user))
 	return &dispatch.Orchestrator{
 		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, onTerminal: a.clearFinishedTurn},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {

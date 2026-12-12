@@ -62,6 +62,8 @@ type Daemon struct {
 	RunStateDir string
 	// DrainCap and DrainSettle tune how an update waits for running work (see Drain).
 	DrainCap, DrainSettle time.Duration
+	// RunGH runs `gh` for wait.gh (tests); nil runs the gh on PATH.
+	RunGH func(ctx context.Context, args ...string) ([]byte, error)
 
 	mu       sync.Mutex
 	sessions map[string]*session

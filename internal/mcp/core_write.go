@@ -313,6 +313,9 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 		if _, err := s.store.BlockTaskWithOptions(ctx, projKey, key, opts, role, name); err != nil {
 			return "", nil, err
 		}
+		if w := s.ghWaitWarning(key, opts.WaitKind); w != "" {
+			warnings = append(warnings, w)
+		}
 		did = true
 	case "cancel":
 		_, impacted, err := s.store.CancelTask(ctx, projKey, key, it.Reason, it.FlagDependents, role, name)
@@ -895,4 +898,14 @@ func (s *Server) registerCoreWriteTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use add, update, archive, list or show.")
 		}
 	})
+}
+
+// ghWaitWarning warns when a gh_pr/gh_run wait cannot be checked now: a hosted server has no
+// gh and checks these waits through a connected ptm-link (PTM-455).
+func (s *Server) ghWaitWarning(key string, kind model.WaitKind) string {
+	k := model.WaitKind(strings.ToLower(strings.TrimSpace(string(kind))))
+	if (k != model.WaitGHPR && k != model.WaitGHRun) || s.opts.GHWaitsChecked == nil || s.opts.GHWaitsChecked() {
+		return ""
+	}
+	return fmt.Sprintf("This server checks %s waits only through a connected ptm-link on a machine with gh installed and signed in, and none of your machines has ptm-link connected now. %s stays blocked until one connects, or until you unblock it.", k, key)
 }

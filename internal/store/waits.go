@@ -5,16 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
 	"ptm/internal/model"
-)
-
-var (
-	ghWaitIDRe   = regexp.MustCompile(`^[0-9]+$`)
-	ghWaitRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$`)
 )
 
 // WaitOutcome classifies the result of checking an external wait condition.
@@ -51,15 +45,10 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 	case model.WaitDate:
 		return DateOnlyWaitChecker{}.CheckWait(ctx, kind, target)
 	case model.WaitGHPR:
-		repo, num, ok := ParseGHTarget(target)
-		if !ok {
-			return WaitPending, "", fmt.Errorf("invalid gh_pr target %q", target)
+		args, err := model.GHWaitArgs(kind, target)
+		if err != nil {
+			return WaitPending, "", err
 		}
-		args := []string{"pr", "view", num}
-		if repo != "" {
-			args = append(args, "--repo", repo)
-		}
-		args = append(args, "--json", "state,mergedAt")
 		out, err := c.execGH(ctx, args...)
 		if err != nil {
 			return WaitPending, "", err
@@ -79,15 +68,10 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 		}
 		return WaitPending, "", nil
 	case model.WaitGHRun:
-		repo, runID, ok := ParseGHTarget(target)
-		if !ok {
-			return WaitPending, "", fmt.Errorf("invalid gh_run target %q", target)
+		args, err := model.GHWaitArgs(kind, target)
+		if err != nil {
+			return WaitPending, "", err
 		}
-		args := []string{"run", "view", runID}
-		if repo != "" {
-			args = append(args, "--repo", repo)
-		}
-		args = append(args, "--json", "status,conclusion")
 		out, err := c.execGH(ctx, args...)
 		if err != nil {
 			return WaitPending, "", err
@@ -124,32 +108,9 @@ func (c LocalWaitChecker) execGH(ctx context.Context, args ...string) ([]byte, e
 	return exec.CommandContext(runCtx, "gh", args...).Output()
 }
 
-// ParseGHTarget splits and strictly validates a GitHub PR/run wait target
-// ("<num>", "#<num>", or "<owner>/<repo>#<num>") so neither argument can inject flags into `gh`.
+// ParseGHTarget splits and strictly validates a GitHub PR/run wait target; see model.ParseGHTarget.
 func ParseGHTarget(target string) (repo, id string, ok bool) {
-	t := strings.TrimSpace(target)
-	if t == "" {
-		return "", "", false
-	}
-	if idx := strings.IndexByte(t, '#'); idx >= 0 {
-		repo = t[:idx]
-		id = t[idx+1:]
-	} else {
-		id = t
-	}
-	if !ghWaitIDRe.MatchString(id) {
-		return "", "", false
-	}
-	if repo != "" {
-		if !ghWaitRepoRe.MatchString(repo) {
-			return "", "", false
-		}
-		owner, name, _ := strings.Cut(repo, "/")
-		if owner == "." || owner == ".." || name == "." || name == ".." {
-			return "", "", false
-		}
-	}
-	return repo, id, true
+	return model.ParseGHTarget(target)
 }
 
 func normalizeWait(kind model.WaitKind, target string) (model.WaitKind, string, error) {

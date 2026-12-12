@@ -343,6 +343,13 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			RemoveUnmanaged: p.RemoveUnmanaged,
 		})
 
+	case model.LinkCmdWaitGH:
+		var p model.WaitGHPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid wait.gh payload: %v", err), "")
+		}
+		return d.WaitGH(ctx, p)
+
 	case model.LinkCmdVerifyRun:
 		var p model.VerifyRunPayload
 		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {

@@ -63,6 +63,9 @@ type Options struct {
 	LinkState func() (connected, outdated bool)
 	// MachineLinked reports whether ptm-link holds an open stream from the named machine. nil: unknown.
 	MachineLinked func(machine string) bool
+	// GHWaitsChecked reports whether gh_pr/gh_run waits can be checked now: on a hosted server,
+	// whether any of the user's machines has ptm-link connected. nil: this server runs gh itself.
+	GHWaitsChecked func() bool
 	// RunLinkCommand sends a command to the named connected ptm-link machine and waits for
 	// its result. nil: programmatic ptm-link commands are unavailable.
 	RunLinkCommand func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error)

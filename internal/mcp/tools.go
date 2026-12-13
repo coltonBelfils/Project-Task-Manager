@@ -215,29 +215,11 @@ func (s *Server) registerQueryTools() {
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Project     string `json:"project"`
-			CWD         string `json:"cwd"`
-			AllProjects bool   `json:"all_projects"`
-		}
+		var in scopeArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		if in.AllProjects {
-			projs, err := s.store.ListProjects(ctx, false)
-			if err != nil {
-				return nil, err
-			}
-			if projs == nil {
-				projs = []model.ProjectSummary{}
-			}
-			return projs, nil
-		}
-		projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
-		if err != nil {
-			return nil, err
-		}
-		return s.store.GetProject(ctx, projKey)
+		return s.projectStatus(ctx, in)
 	})
 
 	// 2. ptm_next
@@ -254,35 +236,14 @@ func (s *Server) registerQueryTools() {
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Project     string `json:"project"`
-			CWD         string `json:"cwd"`
-			AllProjects bool   `json:"all_projects"`
-			Limit       int    `json:"limit"`
-			Compact     *bool  `json:"compact"`
+			scopeArgs
+			Limit   int   `json:"limit"`
+			Compact *bool `json:"compact"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		limit := in.Limit
-		if limit <= 0 {
-			limit = 10
-		}
-		projKey := ""
-		if !in.AllProjects {
-			var err error
-			projKey, err = s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
-		}
-		rep, err := s.store.GetNext(ctx, projKey, in.AllProjects, limit)
-		if err != nil {
-			return nil, err
-		}
-		if in.Compact != nil && !*in.Compact {
-			return rep, nil
-		}
-		return compactNextReport(rep), nil
+		return s.nextReport(ctx, in.scopeArgs, in.Limit, in.Compact)
 	})
 
 	// 3. ptm_ready
@@ -372,30 +333,11 @@ func (s *Server) registerQueryTools() {
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Project     string `json:"project"`
-			CWD         string `json:"cwd"`
-			AllProjects bool   `json:"all_projects"`
-		}
+		var in scopeArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		projKey := ""
-		if !in.AllProjects {
-			var err error
-			projKey, err = s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
-		}
-		items, err := s.store.GetUserQueue(ctx, projKey, in.AllProjects)
-		if err != nil {
-			return nil, err
-		}
-		if items == nil {
-			items = []model.UserQueueItem{}
-		}
-		return items, nil
+		return s.userQueue(ctx, in)
 	})
 
 	// 5. ptm_context
@@ -409,15 +351,11 @@ func (s *Server) registerQueryTools() {
 		}, "task"),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Task    string `json:"task"`
-			Project string `json:"project"`
-			CWD     string `json:"cwd"`
-		}
+		var in taskArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.GetContext(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task)
+		return s.taskContext(ctx, in)
 	})
 
 	// 6. ptm_show
@@ -431,15 +369,11 @@ func (s *Server) registerQueryTools() {
 		}, "task"),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Task    string `json:"task"`
-			Project string `json:"project"`
-			CWD     string `json:"cwd"`
-		}
+		var in taskArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.GetTask(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task)
+		return s.taskDetail(ctx, in)
 	})
 
 	// 7. ptm_list
@@ -779,19 +713,13 @@ func (s *Server) registerQueryTools() {
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Task      string `json:"task"`
+			taskArgs
 			Direction string `json:"direction"`
-			Project   string `json:"project"`
-			CWD       string `json:"cwd"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		dir := strings.TrimSpace(in.Direction)
-		if dir == "" {
-			dir = "up"
-		}
-		return s.store.GetDependencyTree(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, dir)
+		return s.depTree(ctx, in.taskArgs, in.Direction)
 	})
 
 	// 13. ptm_activity

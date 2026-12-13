@@ -185,15 +185,11 @@ func (s *Server) registerBatchTools() {
 		}, "task"),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Task    string `json:"task"`
-			Project string `json:"project"`
-			CWD     string `json:"cwd"`
-		}
+		var in taskArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.WhyBlocked(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task)
+		return s.whyBlocked(ctx, in)
 	})
 
 	s.registerTool(Tool{

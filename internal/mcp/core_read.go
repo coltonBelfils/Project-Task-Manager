@@ -176,31 +176,40 @@ func (s *Server) registerCoreReadTools() {
 		Annotations: roHints(),
 	}
 	s.registerTool(nextDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, nextDef)
+		if _, err := argMap(raw, nextDef); err != nil {
+			return nil, err
+		}
+		var in struct {
+			scopeArgs
+			Section      string `json:"section"`
+			Limit        int    `json:"limit"`
+			Compact      *bool  `json:"compact"`
+			IncludeNotes *bool  `json:"include_notes"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Section) == "user" {
+			return s.userQueue(ctx, in.scopeArgs)
+		}
+		next, err := s.nextReport(ctx, in.scopeArgs, in.Limit, in.Compact)
 		if err != nil {
 			return nil, err
 		}
-		if rawString(m, "section") == "user" {
-			return s.forward(ctx, "ptm_user_queue", m, "project", "cwd", "all_projects")
-		}
-		next, err := s.forward(ctx, "ptm_next", m, "project", "cwd", "all_projects", "limit", "compact")
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := m["include_notes"]; ok && !rawBool(m, "include_notes") {
+		if in.IncludeNotes != nil && !*in.IncludeNotes {
 			next = stripNextNotes(next)
 		} else {
 			s.noteSeer(ctx).markShown(nextNotes(next))
 		}
-		if !rawBool(m, "all_projects") {
-			if project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd")); project != "" {
+		if !in.AllProjects {
+			if project := s.resolveProjectOptional(ctx, in.Project, in.CWD); project != "" {
 				if next, err = s.addTeamToNext(ctx, project, next); err != nil {
 					return nil, err
 				}
 			}
 			return s.addLinkNotice(ctx, next), nil
 		}
-		projects, err := s.forward(ctx, "ptm_status", m, "all_projects")
+		projects, err := s.projectStatus(ctx, scopeArgs{AllProjects: true})
 		if err != nil {
 			return nil, err
 		}
@@ -222,52 +231,55 @@ func (s *Server) registerCoreReadTools() {
 		Annotations: roHints(),
 	}
 	s.registerTool(showDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, showDef)
-		if err != nil {
+		if _, err := argMap(raw, showDef); err != nil {
 			return nil, err
 		}
-		detail := rawString(m, "detail")
-		includeNotes := true
-		if _, ok := m["include_notes"]; ok {
-			includeNotes = rawBool(m, "include_notes")
+		var in struct {
+			taskArgs
+			Detail       string  `json:"detail"`
+			Deps         *string `json:"deps"`
+			IncludeNotes *bool   `json:"include_notes"`
 		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		detail := strings.TrimSpace(in.Detail)
+		includeNotes := in.IncludeNotes == nil || *in.IncludeNotes
 		var out map[string]any
-		if detail == "full" || detail == "compact" {
-			dossier, err := s.forward(ctx, "ptm_context", m, "task", "project", "cwd")
+		switch detail {
+		case "full", "compact":
+			d, err := s.taskContext(ctx, in.taskArgs)
 			if err != nil {
 				return nil, err
 			}
-			out = map[string]any{"context": dossier}
-			if d, ok := dossier.(model.ContextDossier); ok {
-				if detail == "compact" {
-					out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
-				} else {
-					out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
-				}
-				switch d.Task.EffectiveState {
-				case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
-				default:
-					why, err := s.forward(ctx, "ptm_why_blocked", m, "task", "project", "cwd")
-					if err != nil {
-						return nil, err
-					}
-					out["why_blocked"] = why
-				}
+			if detail == "compact" {
+				out = map[string]any{"context": shapeCompactContext(d, includeNotes, s.noteSeer(ctx))}
+			} else {
+				out = map[string]any{"context": shapeContext(d, includeNotes, s.noteSeer(ctx))}
 			}
-		} else if detail == "" || detail == "brief" {
-			if _, ok := m["deps"]; !ok {
-				return s.forward(ctx, "ptm_show", m, "task", "project", "cwd")
+			switch d.Task.EffectiveState {
+			case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
+			default:
+				why, err := s.whyBlocked(ctx, in.taskArgs)
+				if err != nil {
+					return nil, err
+				}
+				out["why_blocked"] = why
 			}
-			task, err := s.forward(ctx, "ptm_show", m, "task", "project", "cwd")
+		case "", "brief":
+			task, err := s.taskDetail(ctx, in.taskArgs)
 			if err != nil {
 				return nil, err
+			}
+			if in.Deps == nil {
+				return task, nil
 			}
 			out = map[string]any{"task": task}
-		} else {
+		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid detail %q", detail), "Use brief, full or compact.")
 		}
-		if _, ok := m["deps"]; ok {
-			tree, err := s.forward(ctx, "ptm_dep_tree", m, "task", "project", "cwd", "deps>direction")
+		if in.Deps != nil {
+			tree, err := s.depTree(ctx, in.taskArgs, *in.Deps)
 			if err != nil {
 				return nil, err
 			}

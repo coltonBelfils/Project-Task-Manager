@@ -383,7 +383,10 @@ const (
 	// LinkCmdGitEnsureBranches creates a task's missing parent-task integration branches
 	// (PTM-529) without a worktree: for runners that make their own worktree (T3).
 	LinkCmdGitEnsureBranches = "git.ensure_branches"
-	LinkCmdVerifyRun         = "verify.run"
+	// LinkCmdGitLand lands a done parent task's integration branch in its own parent
+	// branch (PTM-533).
+	LinkCmdGitLand   = "git.land"
+	LinkCmdVerifyRun = "verify.run"
 )
 
 // GitBranchPayload configures git.branch on ptm-link.
@@ -411,6 +414,22 @@ type GitEnsureBranchesPayload struct {
 	Fetch      bool             `json:"fetch,omitempty"`
 	Ancestors  []BranchAncestor `json:"ancestors"`
 	BaseBranch string           `json:"base_branch,omitempty"`
+}
+
+// GitLandPayload configures git.land on ptm-link: TaskKey is the parent task whose
+// integration branch lands; Ancestors are its own parent tasks' branches.
+type GitLandPayload struct {
+	Agent      string           `json:"agent,omitempty"`
+	RepoDir    string           `json:"repo_dir,omitempty"`
+	TaskKey    string           `json:"task_key"`
+	Branch     string           `json:"branch,omitempty"`
+	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch string           `json:"base_branch,omitempty"`
+	Remote     string           `json:"remote,omitempty"`
+	SkipVerify bool             `json:"skip_verify,omitempty"`
+	Strategy   string           `json:"strategy,omitempty"`
+	PRTitle    string           `json:"pr_title,omitempty"`
+	PRBody     string           `json:"pr_body,omitempty"`
 }
 
 // GitCommitPayload configures git.commit on ptm-link.

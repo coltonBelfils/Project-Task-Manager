@@ -459,6 +459,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.GHWaitsChecked = func() bool { return len(a.linkedMachines(user.ID)) > 0 }
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(a.waitChecker(user.ID))
+	opts.Lander = a.lander(st, user.ID)
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
 }
 

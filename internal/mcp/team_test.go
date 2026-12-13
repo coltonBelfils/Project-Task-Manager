@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"ptm/internal/landing"
 	"reflect"
 	"strings"
 	"testing"
@@ -804,5 +805,35 @@ func TestGitActionsSendAncestorBranchChain(t *testing.T) {
 	}
 	if !reflect.DeepEqual(mp.Ancestors, want) || mp.ParentBranch != "" {
 		t.Fatalf("leaf git.merge payload = %+v", mp)
+	}
+}
+
+// PTM-533: a ptm_done that closes a parent task hands it to the Lander, which sends git.land
+// to the caller's ptm-link machine.
+func TestPtmDoneLandsTheParentItClosed(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	leaf := addTask(t, srv, map[string]any{"title": "Leaf", "parent": epic.Key})
+	ag, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th-land", Provider: "claude", Machine: "mac", Worktree: "/repo", Thread: "th-land",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var landed []model.GitLandPayload
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+	srv.opts.Lander = &landing.Lander{Store: srv.store, Sync: true, Run: func(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		var p model.GitLandPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		if machine != "mac" || cmd.Kind != model.LinkCmdGitLand {
+			t.Fatalf("land sent %s to %s", cmd.Kind, machine)
+		}
+		landed = append(landed, p)
+		return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"status":"merged","short_sha":"abc","parent_branch":"main"}`)}, nil
+	}}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": leaf.Key, "agent": ag.Name, "brief": true}, nil)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": leaf.Key, "agent": ag.Name, "resolution": "done"}, nil)
+	if len(landed) != 1 || landed[0].TaskKey != epic.Key || landed[0].Branch != model.TaskBranchName(epic.Key) {
+		t.Fatalf("landed = %+v", landed)
 	}
 }

@@ -822,6 +822,30 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 	return res, nil
 }
 
+// DescendantTasks returns every task under ref (not ref itself), parents before their
+// children. The landing verify gate of a parent task runs their verify_cmds (PTM-533).
+func (s *Store) DescendantTasks(ctx context.Context, projectKey, ref string) ([]model.Task, error) {
+	var out []model.Task
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		out, err = queryTasksTx(ctx, tx, `
+			WITH RECURSIVE sub(id, depth) AS (
+				SELECT id, 1 FROM tasks WHERE parent_id = ?
+				UNION SELECT c.id, sub.depth + 1 FROM tasks c JOIN sub ON c.parent_id = sub.id
+			)
+			SELECT `+taskSelectCols+taskFromJoins+` JOIN sub ON sub.id = t.id
+			ORDER BY sub.depth, t.sort_order, t.task_num`, t.ID)
+		return err
+	})
+	if out == nil {
+		out = []model.Task{}
+	}
+	return out, err
+}
+
 // TaskAncestors returns the tasks above ref, nearest parent first (empty for a top-level
 // task). Hierarchical task branches (PTM-529) build a child's branch chain from it.
 func (s *Store) TaskAncestors(ctx context.Context, projectKey, ref string) ([]model.Task, error) {

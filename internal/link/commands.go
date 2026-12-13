@@ -284,6 +284,16 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 		}
 		return map[string]any{"ancestors": chain}, nil
 
+	case model.LinkCmdGitLand:
+		var p model.GitLandPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.land payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		return d.GitLand(ctx, p)
+
 	case model.LinkCmdGitCommit:
 		var p model.GitCommitPayload
 		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {

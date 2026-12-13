@@ -74,6 +74,16 @@ func teamVerifySpec(ctx context.Context, st *store.Store, in model.VerifyRequest
 		return nil, err
 	}
 	t := d.Task
+	if len(d.Children) > 0 {
+		// A parent task's branch is verified when it lands (PTM-533): with its own checks
+		// and every descendant's, and no diff-scope check, since it carries all their work.
+		desc, err := st.DescendantTasks(ctx, "", t.Key)
+		if err != nil {
+			return nil, err
+		}
+		return model.VerifySpec{Key: t.Key, Title: t.Title, Status: t.Status, VerifyCmds: model.CompositeVerifyCmds(t, desc),
+			FileScopePolicy: model.FileScopeOff}, nil
+	}
 	return model.VerifySpec{Key: t.Key, Title: t.Title, Status: t.Status, VerifyCmds: t.VerifyCmds,
 		FileRefs: t.FileRefs, FileScopePolicy: t.FileScopePolicy}, nil
 }

@@ -37,6 +37,17 @@ func TaskBranchName(taskKey string) string {
 	return out
 }
 
+// git.land result statuses (PTM-533): the git merge statuses, plus no_branch (the parent
+// task never had an integration branch) and nothing (it has nothing its parent lacks).
+const (
+	LandMerged       = "merged"
+	LandPROpened     = "pr_opened"
+	LandConflict     = "conflict"
+	LandVerifyFailed = "verify_failed"
+	LandNoBranch     = "no_branch"
+	LandNothing      = "nothing"
+)
+
 // BranchAncestor is one parent task's integration branch in a child's branch chain
 // (hierarchical task branches, PTM-529).
 type BranchAncestor struct {
@@ -84,4 +95,27 @@ func ResolveBranchChain(ancestorKeys []string, explicitParent string) BranchChai
 		}
 	}
 	return BranchChain{ParentBranch: chain[0].Branch, Ancestors: chain, BaseBranch: explicitParent}
+}
+
+// CompositeVerifyCmds is the verify gate of a parent task's landing: its own verify_cmds,
+// then each non-cancelled descendant's, each command once, in that order.
+func CompositeVerifyCmds(parent Task, descendants []Task) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(cmds []string) {
+		for _, c := range cmds {
+			c = strings.TrimSpace(c)
+			if c != "" && !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		}
+	}
+	add(parent.VerifyCmds)
+	for _, d := range descendants {
+		if d.Status != StatusCancelled {
+			add(d.VerifyCmds)
+		}
+	}
+	return out
 }

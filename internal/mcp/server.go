@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"ptm/internal/landing"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,9 @@ type Options struct {
 	// RunLinkCommand sends a command to the named connected ptm-link machine and waits for
 	// its result. nil: programmatic ptm-link commands are unavailable.
 	RunLinkCommand func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error)
+	// Lander lands a parent task's integration branch when a ptm_done completes its last
+	// child (hierarchical task branches, PTM-533). nil: nothing lands by itself.
+	Lander *landing.Lander
 	// LinkInstall is the command that installs ptm-link from this server. When set, ptm_next
 	// tells agents on a computer that has never run ptm-link how to get it (see addLinkNotice).
 	LinkInstall string
@@ -372,6 +376,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		}
 		s.sess.record(rec)
 		s.addFeedbackNudges(ctx, params.Name, args, rec, &result)
+		s.landAfterDone(ctx, params.Name, args, rec)
 		s.attachMessages(ctx, &result)
 		if repl, ok := s.replacedBy[params.Name]; ok {
 			result.Content = append(result.Content, ContentBlock{Type: "text",

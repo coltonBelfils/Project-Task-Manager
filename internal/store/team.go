@@ -1360,6 +1360,22 @@ func addMessageTx(ctx context.Context, tx *Tx, m message) (int64, error) {
 	return res.LastInsertId()
 }
 
+// PostEvent broadcasts a ptm event (not a user or agent message) to everyone on project's
+// team, such as an integration branch landing (PTM-533). It wakes nobody.
+func (s *Store) PostEvent(ctx context.Context, project, task, body string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		pid, err := projectIDTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		if r := []rune(strings.TrimSpace(body)); len(r) > maxMessageRunes {
+			body = string(r[:maxMessageRunes])
+		}
+		_, err = addMessageTx(ctx, tx, message{projectID: pid, kind: "event", role: "ptm", from: "ptm", task: task, body: strings.TrimSpace(body)})
+		return err
+	})
+}
+
 // SendInput is a chat message. From is the sending agent, or "" for the user.
 type SendInput struct {
 	Project    string

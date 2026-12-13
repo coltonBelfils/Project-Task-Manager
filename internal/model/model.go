@@ -235,6 +235,10 @@ const (
 
 var ValidWaitKinds = []WaitKind{WaitDate, WaitGHPR, WaitGHRun}
 
+// WaitThenDone makes a cleared wait complete its task instead of only unblocking it: a task
+// whose work waits in a pull request is done once that PR merges (PTM-472).
+const WaitThenDone = "done"
+
 func (w WaitKind) Valid() bool {
 	if w == WaitNone {
 		return true

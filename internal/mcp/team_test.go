@@ -152,6 +152,15 @@ func TestTeamFilesAndMergeTurn(t *testing.T) {
 	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); !strings.Contains(got, "git_flow") {
 		t.Fatalf("next lacks git_flow after re-enabling: %s", got)
 	}
+	// merge_strategy (PTM-472): direct by default, pr settable alone, unknown values refused.
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"direct"`) {
+		t.Fatalf("status lacks default merge_strategy: %s", got)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "pr"}, nil)
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"pr"`) || !strings.Contains(got, `"git_flow":true`) {
+		t.Fatalf("status after merge_strategy pr: %s", got)
+	}
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "rebase"}, model.ErrCodeValidation)
 }
 
 func TestStartWithoutAgentJoins(t *testing.T) {

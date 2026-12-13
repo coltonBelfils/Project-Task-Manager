@@ -369,11 +369,11 @@ func TestWakeGuard(t *testing.T) {
 		t.Fatalf("resume: %v", err)
 	}
 	yes, no := true, false
-	_ = s.SetTeamSettings(ctx, "RV", &yes, nil, model.OwnerUser, "")
+	_ = s.SetTeamSettings(ctx, "RV", &yes, nil, nil, model.OwnerUser, "")
 	if ok("agent") || ok("ptm") || !ok("user") {
 		t.Fatal("project pause")
 	}
-	_ = s.SetTeamSettings(ctx, "RV", &no, nil, model.OwnerUser, "")
+	_ = s.SetTeamSettings(ctx, "RV", &no, nil, nil, model.OwnerUser, "")
 	// It holds a task, so being interrupted does not end it.
 	if err := start(s, "blue", add(t, s, ctx, CreateTaskInput{Title: "Held"}).Key); err != nil {
 		t.Fatal(err)
@@ -471,14 +471,14 @@ func TestGitFlowDefaultsToTrueWithOptOut(t *testing.T) {
 		t.Fatal("expected GitFlow to default to true on a fresh project")
 	}
 	yes, no := true, false
-	if err := s.SetTeamSettings(ctx, "RV", &yes, nil, model.OwnerUser, ""); err != nil {
+	if err := s.SetTeamSettings(ctx, "RV", &yes, nil, nil, model.OwnerUser, ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err = s.TeamStatus(ctx, "RV")
 	if err != nil || !st.WakePaused || !st.GitFlow {
 		t.Fatalf("updating wake_paused should preserve git_flow=true: %+v err=%v", st, err)
 	}
-	if err := s.SetTeamSettings(ctx, "RV", nil, &no, model.OwnerUser, ""); err != nil {
+	if err := s.SetTeamSettings(ctx, "RV", nil, &no, nil, model.OwnerUser, ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err = s.TeamStatus(ctx, "RV")

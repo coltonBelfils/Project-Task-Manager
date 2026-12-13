@@ -151,6 +151,28 @@ type TeamStatus struct {
 	Finished   []Agent `json:"finished,omitempty"`
 	WakePaused bool    `json:"wake_paused"`
 	GitFlow    bool    `json:"git_flow"`
+	// MergeStrategy is how git_merge lands a task branch: MergeDirect or MergePR.
+	MergeStrategy string `json:"merge_strategy"`
+}
+
+// Merge strategies for a project's git_merge (PTM-472).
+const (
+	// MergeDirect fast-forwards and pushes the merged task branch to its parent branch.
+	MergeDirect = "direct"
+	// MergePR pushes the task branch and opens a pull request against the parent branch,
+	// for repositories whose parent branch is protected.
+	MergePR = "pr"
+)
+
+// NormalizeMergeStrategy returns the canonical strategy ("" means direct) and whether it is valid.
+func NormalizeMergeStrategy(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", MergeDirect:
+		return MergeDirect, true
+	case MergePR:
+		return MergePR, true
+	}
+	return "", false
 }
 
 // Overlap names an agent whose files overlap a task's.

@@ -349,6 +349,7 @@ func (s *Server) registerTeamTool() {
 			"commit":          strProp("merge_done: the commit the branch is now at."),
 			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),
 			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out)."),
+			"merge_strategy":  strProp("settings: how git_merge lands work: direct (default; push to the parent branch) or pr (push the task branch and open a pull request, for protected branches).", "direct", "pr"),
 			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),
 			"cwd":             cwdProp(),
@@ -374,7 +375,7 @@ func (s *Server) registerTeamTool() {
 				return nil, err
 			}
 			return map[string]any{"project": st.ProjectKey, "agents": s.teamMembers(st.Agents, me, st.WakePaused), "claimed_without_agent": st.Unnamed,
-				"merge_turns": st.Merge, "waking_paused": st.WakePaused, "git_flow": st.GitFlow}, nil
+				"merge_turns": st.Merge, "waking_paused": st.WakePaused, "git_flow": st.GitFlow, "merge_strategy": st.MergeStrategy}, nil
 		case "join":
 			if me != "" {
 				return map[string]any{"agent": me, "note": "You already have a name."}, nil
@@ -399,18 +400,18 @@ func (s *Server) registerTeamTool() {
 			return reply, nil
 		case "settings":
 			if in.LinkNotice != nil {
-				if err := s.store.DeclineLink(ctx, s.opts.ClientAddr, !*in.LinkNotice); err != nil || in.GitFlow == nil {
+				if err := s.store.DeclineLink(ctx, s.opts.ClientAddr, !*in.LinkNotice); err != nil || (in.GitFlow == nil && in.MergeStrategy == nil) {
 					return ok, err
 				}
 			}
-			if in.GitFlow == nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "git_flow or link_notice is required for settings", "")
+			if in.GitFlow == nil && in.MergeStrategy == nil {
+				return nil, model.NewAppError(model.ErrCodeValidation, "git_flow, merge_strategy or link_notice is required for settings", "")
 			}
 			project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {
 				return nil, err
 			}
-			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, s.opts.ActorRole, s.opts.ActorName)
+			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, in.MergeStrategy, s.opts.ActorRole, s.opts.ActorName)
 		case "ping":
 			return s.ping(ctx)
 		case "worker_token":
@@ -667,25 +668,26 @@ func (s *Server) linkState() (connected, outdated bool) {
 }
 
 type teamActionInput struct {
-	Action       string   `json:"action"`
-	Name         string   `json:"name"`
-	To           string   `json:"to"`
-	Message      string   `json:"message"`
-	NeedsReply   bool     `json:"needs_reply"`
-	Task         string   `json:"task"`
-	Timeout      int      `json:"timeout_seconds"`
-	Files        []string `json:"files"`
-	Branch       string   `json:"branch"`
-	ParentBranch string   `json:"parent_branch"`
-	Worktree     string   `json:"worktree"`
-	Commit       string   `json:"commit"`
-	GaveUp       bool     `json:"gave_up"`
-	GitFlow      *bool    `json:"git_flow"`
-	LinkNotice   *bool    `json:"link_notice"`
-	TTL          string   `json:"ttl"`
-	Token        string   `json:"token"`
-	Project      string   `json:"project"`
-	CWD          string   `json:"cwd"`
+	Action        string   `json:"action"`
+	Name          string   `json:"name"`
+	To            string   `json:"to"`
+	Message       string   `json:"message"`
+	NeedsReply    bool     `json:"needs_reply"`
+	Task          string   `json:"task"`
+	Timeout       int      `json:"timeout_seconds"`
+	Files         []string `json:"files"`
+	Branch        string   `json:"branch"`
+	ParentBranch  string   `json:"parent_branch"`
+	Worktree      string   `json:"worktree"`
+	Commit        string   `json:"commit"`
+	GaveUp        bool     `json:"gave_up"`
+	GitFlow       *bool    `json:"git_flow"`
+	MergeStrategy *string  `json:"merge_strategy"`
+	LinkNotice    *bool    `json:"link_notice"`
+	TTL           string   `json:"ttl"`
+	Token         string   `json:"token"`
+	Project       string   `json:"project"`
+	CWD           string   `json:"cwd"`
 }
 
 func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput) (any, error) {

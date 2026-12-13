@@ -136,9 +136,17 @@ export async function renderTeamView(container, state, cb) {
     box.checked = status[key];
     return el('label', { class: 'team-toggle' }, [box, label]);
   };
+  // merge_strategy is direct or pr (PTM-472); the checkbox shows pr.
+  const prToggle = () => {
+    const label = 'Pull requests: merges open a PR instead of pushing to the parent branch (for protected branches)';
+    const box = el('input', { type: 'checkbox', 'aria-label': label, onChange: (e) => act('settings', { merge_strategy: e.target.checked ? 'pr' : 'direct' }) });
+    box.checked = status.merge_strategy === 'pr';
+    return el('label', { class: 'team-toggle' }, [box, label]);
+  };
   agents.append(el('h3', { text: 'Settings' }),
     toggle('Pause waking: agents cannot start each other', 'wake_paused'),
-    toggle('Git workflow: own worktree and branch, one merge at a time', 'git_flow'));
+    toggle('Git workflow: own worktree and branch, one merge at a time', 'git_flow'),
+    prToggle());
 
   // column-reverse keeps the newest message in sight, so messages go in newest first.
   const log = el('div', { class: 'team-log', tabindex: '0', role: 'log', 'aria-label': 'Team messages', onScroll: (e) => { view.scroll = e.target.scrollTop; } },

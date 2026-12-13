@@ -393,6 +393,10 @@ type GitMergePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
+	Strategy string `json:"strategy,omitempty"`
+	PRTitle  string `json:"pr_title,omitempty"`
+	PRBody   string `json:"pr_body,omitempty"`
 }
 
 // GitResumePayload configures git.resume on ptm-link.
@@ -409,6 +413,10 @@ type GitResumePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
+	Strategy string `json:"strategy,omitempty"`
+	PRTitle  string `json:"pr_title,omitempty"`
+	PRBody   string `json:"pr_body,omitempty"`
 }
 
 // GitStatusPayload configures git.status on ptm-link.

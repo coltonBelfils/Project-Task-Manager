@@ -297,6 +297,9 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			KeepBranch:      p.KeepBranch,
 			RemoveUnmanaged: p.RemoveUnmanaged,
 			MaxPushRetries:  p.MaxPushRetries,
+			Strategy:        p.Strategy,
+			PRTitle:         p.PRTitle,
+			PRBody:          p.PRBody,
 		})
 
 	case model.LinkCmdGitResume:
@@ -320,6 +323,9 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			KeepBranch:      p.KeepBranch,
 			RemoveUnmanaged: p.RemoveUnmanaged,
 			MaxPushRetries:  p.MaxPushRetries,
+			Strategy:        p.Strategy,
+			PRTitle:         p.PRTitle,
+			PRBody:          p.PRBody,
 		})
 
 	case model.LinkCmdGitStatus:

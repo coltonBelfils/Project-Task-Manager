@@ -22,3 +22,16 @@ jobs:
           go-version-file: go.mod
       - run: make vet
       - run: make lint
+
+  # The race detector cannot run on the Pi that hosts ptm (16K pages, 47-bit addresses), so
+  # this is where the concurrent code (dispatch, ptm-link, landing, team) is race-tested.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: git config --global user.name ci && git config --global user.email ci@example.com
+      - run: make test RACE=-race

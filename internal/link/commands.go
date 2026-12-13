@@ -228,216 +228,265 @@ func (d *Daemon) runCommand(ctx context.Context, cmd model.LinkCommand) model.Li
 	}
 }
 
+// decodeCmdPayload decodes a command's payload; label names the command in the error.
+func decodeCmdPayload[T any](cmd model.LinkCommand, label string) (T, error) {
+	var p T
+	if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+		return p, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid %s payload: %v", label, err), "")
+	}
+	return p, nil
+}
+
 func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) (any, error) {
 	switch cmd.Kind {
 	case model.LinkCmdGitBranch:
-		var p model.GitBranchPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.branch payload: %v", err), "")
-		}
-		if strings.TrimSpace(p.TaskKey) == "" {
-			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		opts := linkgit.PrepareWorktreeOptions{
-			RepoDir:      p.RepoDir,
-			TaskKey:      p.TaskKey,
-			Branch:       p.Branch,
-			ParentBranch: p.ParentBranch,
-			Remote:       p.Remote,
-			Fetch:        p.Fetch,
-			WorktreeDir:  p.WorktreeDir,
-			BindExisting: p.BindExisting,
-			Ancestors:    p.Ancestors,
-			BaseBranch:   p.BaseBranch,
-		}
-		if opts.RepoDir == "" && p.Agent != "" {
-			opts.RepoDir = d.sessionCheckout(p.Agent)
-		}
-		if !opts.BindExisting && strings.TrimSpace(opts.Branch) == "" && opts.RepoDir != "" {
-			if info, err := d.gitEngine().InspectRepo(ctx, opts.RepoDir); err == nil && info.IsLinkedWorktree && !info.Detached && info.Branch != "" {
-				opts.BindExisting = true
-				if opts.WorktreeDir == "" {
-					opts.WorktreeDir = info.CheckoutRoot
-				}
-			}
-		}
-		return d.GitPrepareWorktree(ctx, p.Agent, opts)
-
+		return d.runGitBranchCmd(ctx, cmd)
 	case model.LinkCmdGitEnsureBranches:
-		var p model.GitEnsureBranchesPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.ensure_branches payload: %v", err), "")
-		}
-		dir := p.RepoDir
-		if dir == "" && p.Agent != "" {
-			dir = d.sessionCheckout(p.Agent)
-		}
-		eng := d.gitEngine()
-		if p.Fetch {
-			if _, err := eng.Fetch(ctx, dir, linkgit.FetchOptions{Remote: p.Remote, AllowMissingRemote: true}); err != nil {
-				return nil, err
-			}
-		}
-		chain, err := eng.EnsureAncestorBranches(ctx, dir, p.Ancestors, p.BaseBranch, p.Remote)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"ancestors": chain}, nil
-
+		return d.runGitEnsureBranchesCmd(ctx, cmd)
 	case model.LinkCmdGitLand:
-		var p model.GitLandPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.land payload: %v", err), "")
-		}
-		if strings.TrimSpace(p.TaskKey) == "" {
-			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		return d.GitLand(ctx, p)
-
+		return d.runGitLandCmd(ctx, cmd)
 	case model.LinkCmdGitCommit:
-		var p model.GitCommitPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.commit payload: %v", err), "")
-		}
-		if strings.TrimSpace(p.TaskKey) == "" {
-			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		return d.GitCommit(ctx, p.Agent, linkgit.CommitOptions{
-			WorktreeDir: p.WorktreeDir,
-			Files:       p.Files,
-			Message:     p.Message,
-			TaskKey:     p.TaskKey,
-			TaskTitle:   p.TaskTitle,
-		})
-
+		return d.runGitCommitCmd(ctx, cmd)
 	case model.LinkCmdGitMerge:
-		var p model.GitMergePayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.merge payload: %v", err), "")
-		}
-		if strings.TrimSpace(p.TaskKey) == "" {
-			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		return d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
-			WorktreeDir:     p.WorktreeDir,
-			Branch:          p.Branch,
-			ParentBranch:    p.ParentBranch,
-			Remote:          p.Remote,
-			TaskKey:         p.TaskKey,
-			Agent:           p.Agent,
-			SkipVerify:      p.SkipVerify,
-			KeepWorktree:    p.KeepWorktree,
-			KeepBranch:      p.KeepBranch,
-			RemoveUnmanaged: p.RemoveUnmanaged,
-			MaxPushRetries:  p.MaxPushRetries,
-			Strategy:        p.Strategy,
-			PRTitle:         p.PRTitle,
-			PRBody:          p.PRBody,
-			Ancestors:       p.Ancestors,
-			BaseBranch:      p.BaseBranch,
-		})
-
+		return d.runGitMergeCmd(ctx, cmd)
 	case model.LinkCmdGitResume:
-		var p model.GitResumePayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.resume payload: %v", err), "")
-		}
-		if strings.TrimSpace(p.TaskKey) == "" {
-			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		return d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
-			WorktreeDir:     p.WorktreeDir,
-			Branch:          p.Branch,
-			ParentBranch:    p.ParentBranch,
-			Remote:          p.Remote,
-			TaskKey:         p.TaskKey,
-			Agent:           p.Agent,
-			Abort:           p.Abort,
-			SkipVerify:      p.SkipVerify,
-			KeepWorktree:    p.KeepWorktree,
-			KeepBranch:      p.KeepBranch,
-			RemoveUnmanaged: p.RemoveUnmanaged,
-			MaxPushRetries:  p.MaxPushRetries,
-			Strategy:        p.Strategy,
-			PRTitle:         p.PRTitle,
-			PRBody:          p.PRBody,
-			Ancestors:       p.Ancestors,
-			BaseBranch:      p.BaseBranch,
-		})
-
+		return d.runGitResumeCmd(ctx, cmd)
 	case model.LinkCmdGitStatus:
-		var p model.GitStatusPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.status payload: %v", err), "")
-		}
-		return d.GitStatus(ctx, p.Agent, p.Dir)
-
+		return d.runGitStatusCmd(ctx, cmd)
 	case model.LinkCmdGitTeardown:
-		var p model.GitTeardownPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.teardown payload: %v", err), "")
-		}
-		return d.GitTeardown(ctx, p.Agent, linkgit.TeardownOptions{
-			RepoDir:         p.RepoDir,
-			Branch:          p.Branch,
-			WorktreePath:    p.WorktreePath,
-			KeepBranch:      p.KeepBranch,
-			Force:           p.Force,
-			RemoveUnmanaged: p.RemoveUnmanaged,
-		})
-
+		return d.runGitTeardownCmd(ctx, cmd)
 	case model.LinkCmdWaitGH:
-		var p model.WaitGHPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid wait.gh payload: %v", err), "")
-		}
-		return d.WaitGH(ctx, p)
-
+		return d.runWaitGHCmd(ctx, cmd)
 	case model.LinkCmdVerifyRun:
-		var p model.VerifyRunPayload
-		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
-			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid verify.run payload: %v", err), "")
-		}
-		dir := strings.TrimSpace(p.Dir)
-		if dir == "" && p.Agent != "" {
-			dir = d.sessionCheckout(p.Agent)
-		}
-		if dir == "" {
-			return nil, newCmdError(model.ErrCodeValidation, "dir is required for verify.run", "")
-		}
-		taskKey := strings.TrimSpace(p.TaskKey)
-		if taskKey == "" {
-			taskKey = strings.TrimSpace(cmd.TaskKey)
-		}
-		commands, fileRefs, policy := p.Commands, p.FileRefs, p.Policy
-		if taskKey != "" && len(commands) == 0 && len(fileRefs) == 0 && policy == "" && strings.TrimSpace(d.Client.Server) != "" {
-			spec, err := d.Client.VerifySpec(ctx, taskKey)
-			if err != nil {
-				return nil, err
-			}
-			taskKey = spec.Key
-			commands, fileRefs, policy = spec.VerifyCmds, spec.FileRefs, string(spec.FileScopePolicy)
-		}
-		res := linkverify.Run(ctx, linkverify.Spec{
-			TaskKey:   taskKey,
-			Dir:       dir,
-			Commands:  commands,
-			FileRefs:  fileRefs,
-			Policy:    policy,
-			Base:      p.Base,
-			KeepGoing: p.KeepGoing,
-		}, linkverify.ShellExec, d.gitEngine())
-		if !p.NoReport && taskKey != "" && res.Ran() && strings.TrimSpace(d.Client.Server) != "" {
-			_, _ = d.Client.ReportVerify(ctx, taskKey, res.Passed)
-		}
-		return res, nil
-
+		return d.runVerifyRunCmd(ctx, cmd)
 	default:
 		if model.IsDispatchCommand(cmd.Kind) {
 			return d.executeDispatch(ctx, cmd)
 		}
 		return nil, newCmdError("UNSUPPORTED_COMMAND", fmt.Sprintf("unsupported link command %q", cmd.Kind), "")
 	}
+}
+
+// runGitBranchCmd runs a git.branch command.
+func (d *Daemon) runGitBranchCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitBranchPayload](cmd, "git.branch")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	opts := linkgit.PrepareWorktreeOptions{
+		RepoDir:      p.RepoDir,
+		TaskKey:      p.TaskKey,
+		Branch:       p.Branch,
+		ParentBranch: p.ParentBranch,
+		Remote:       p.Remote,
+		Fetch:        p.Fetch,
+		WorktreeDir:  p.WorktreeDir,
+		BindExisting: p.BindExisting,
+		Ancestors:    p.Ancestors,
+		BaseBranch:   p.BaseBranch,
+	}
+	if opts.RepoDir == "" && p.Agent != "" {
+		opts.RepoDir = d.sessionCheckout(p.Agent)
+	}
+	if !opts.BindExisting && strings.TrimSpace(opts.Branch) == "" && opts.RepoDir != "" {
+		if info, err := d.gitEngine().InspectRepo(ctx, opts.RepoDir); err == nil && info.IsLinkedWorktree && !info.Detached && info.Branch != "" {
+			opts.BindExisting = true
+			if opts.WorktreeDir == "" {
+				opts.WorktreeDir = info.CheckoutRoot
+			}
+		}
+	}
+	return d.GitPrepareWorktree(ctx, p.Agent, opts)
+}
+
+// runGitEnsureBranchesCmd runs a git.ensure_branches command.
+func (d *Daemon) runGitEnsureBranchesCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitEnsureBranchesPayload](cmd, "git.ensure_branches")
+	if err != nil {
+		return nil, err
+	}
+	dir := p.RepoDir
+	if dir == "" && p.Agent != "" {
+		dir = d.sessionCheckout(p.Agent)
+	}
+	eng := d.gitEngine()
+	if p.Fetch {
+		if _, err := eng.Fetch(ctx, dir, linkgit.FetchOptions{Remote: p.Remote, AllowMissingRemote: true}); err != nil {
+			return nil, err
+		}
+	}
+	chain, err := eng.EnsureAncestorBranches(ctx, dir, p.Ancestors, p.BaseBranch, p.Remote)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ancestors": chain}, nil
+}
+
+// runGitLandCmd runs a git.land command.
+func (d *Daemon) runGitLandCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitLandPayload](cmd, "git.land")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	return d.GitLand(ctx, p)
+}
+
+// runGitCommitCmd runs a git.commit command.
+func (d *Daemon) runGitCommitCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitCommitPayload](cmd, "git.commit")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	return d.GitCommit(ctx, p.Agent, linkgit.CommitOptions{
+		WorktreeDir: p.WorktreeDir,
+		Files:       p.Files,
+		Message:     p.Message,
+		TaskKey:     p.TaskKey,
+		TaskTitle:   p.TaskTitle,
+	})
+}
+
+// runGitMergeCmd runs a git.merge command.
+func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitMergePayload](cmd, "git.merge")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	return d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
+		WorktreeDir:     p.WorktreeDir,
+		Branch:          p.Branch,
+		ParentBranch:    p.ParentBranch,
+		Remote:          p.Remote,
+		TaskKey:         p.TaskKey,
+		Agent:           p.Agent,
+		SkipVerify:      p.SkipVerify,
+		KeepWorktree:    p.KeepWorktree,
+		KeepBranch:      p.KeepBranch,
+		RemoveUnmanaged: p.RemoveUnmanaged,
+		MaxPushRetries:  p.MaxPushRetries,
+		Strategy:        p.Strategy,
+		PRTitle:         p.PRTitle,
+		PRBody:          p.PRBody,
+		Ancestors:       p.Ancestors,
+		BaseBranch:      p.BaseBranch,
+	})
+}
+
+// runGitResumeCmd runs a git.resume command.
+func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitResumePayload](cmd, "git.resume")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	return d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
+		WorktreeDir:     p.WorktreeDir,
+		Branch:          p.Branch,
+		ParentBranch:    p.ParentBranch,
+		Remote:          p.Remote,
+		TaskKey:         p.TaskKey,
+		Agent:           p.Agent,
+		Abort:           p.Abort,
+		SkipVerify:      p.SkipVerify,
+		KeepWorktree:    p.KeepWorktree,
+		KeepBranch:      p.KeepBranch,
+		RemoveUnmanaged: p.RemoveUnmanaged,
+		MaxPushRetries:  p.MaxPushRetries,
+		Strategy:        p.Strategy,
+		PRTitle:         p.PRTitle,
+		PRBody:          p.PRBody,
+		Ancestors:       p.Ancestors,
+		BaseBranch:      p.BaseBranch,
+	})
+}
+
+// runGitStatusCmd runs a git.status command.
+func (d *Daemon) runGitStatusCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitStatusPayload](cmd, "git.status")
+	if err != nil {
+		return nil, err
+	}
+	return d.GitStatus(ctx, p.Agent, p.Dir)
+}
+
+// runGitTeardownCmd runs a git.teardown command.
+func (d *Daemon) runGitTeardownCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitTeardownPayload](cmd, "git.teardown")
+	if err != nil {
+		return nil, err
+	}
+	return d.GitTeardown(ctx, p.Agent, linkgit.TeardownOptions{
+		RepoDir:         p.RepoDir,
+		Branch:          p.Branch,
+		WorktreePath:    p.WorktreePath,
+		KeepBranch:      p.KeepBranch,
+		Force:           p.Force,
+		RemoveUnmanaged: p.RemoveUnmanaged,
+	})
+}
+
+// runWaitGHCmd runs a wait.gh command.
+func (d *Daemon) runWaitGHCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.WaitGHPayload](cmd, "wait.gh")
+	if err != nil {
+		return nil, err
+	}
+	return d.WaitGH(ctx, p)
+}
+
+// runVerifyRunCmd runs a verify.run command.
+func (d *Daemon) runVerifyRunCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.VerifyRunPayload](cmd, "verify.run")
+	if err != nil {
+		return nil, err
+	}
+	dir := strings.TrimSpace(p.Dir)
+	if dir == "" && p.Agent != "" {
+		dir = d.sessionCheckout(p.Agent)
+	}
+	if dir == "" {
+		return nil, newCmdError(model.ErrCodeValidation, "dir is required for verify.run", "")
+	}
+	taskKey := strings.TrimSpace(p.TaskKey)
+	if taskKey == "" {
+		taskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	commands, fileRefs, policy := p.Commands, p.FileRefs, p.Policy
+	if taskKey != "" && len(commands) == 0 && len(fileRefs) == 0 && policy == "" && strings.TrimSpace(d.Client.Server) != "" {
+		spec, err := d.Client.VerifySpec(ctx, taskKey)
+		if err != nil {
+			return nil, err
+		}
+		taskKey = spec.Key
+		commands, fileRefs, policy = spec.VerifyCmds, spec.FileRefs, string(spec.FileScopePolicy)
+	}
+	res := linkverify.Run(ctx, linkverify.Spec{
+		TaskKey:   taskKey,
+		Dir:       dir,
+		Commands:  commands,
+		FileRefs:  fileRefs,
+		Policy:    policy,
+		Base:      p.Base,
+		KeepGoing: p.KeepGoing,
+	}, linkverify.ShellExec, d.gitEngine())
+	if !p.NoReport && taskKey != "" && res.Ran() && strings.TrimSpace(d.Client.Server) != "" {
+		_, _ = d.Client.ReportVerify(ctx, taskKey, res.Passed)
+	}
+	return res, nil
 }
 
 func (d *Daemon) sessionCheckout(agent string) string {

@@ -28,11 +28,21 @@ type TeardownResult struct {
 	UnmanagedSkipped bool   `json:"unmanaged_skipped,omitempty"`
 }
 
-// Teardown cleanly removes a task worktree, prunes stale metadata, deletes the
-// merged branch (unless KeepBranch is set), and removes its BranchRecord.
-// Pre-existing unmanaged worktrees (such as T3-bound worktrees) are left intact
-// unless RemoveUnmanaged is true.
-func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownResult, error) {
+// teardownTarget is the worktree and branch Teardown works on, filled in from whichever of
+// them the caller gave, the branch record, and the registered worktrees.
+type teardownTarget struct {
+	info         *RepoInfo
+	branch       string
+	wtPath       string
+	rec          *BranchRecord
+	matchedWt    *WorktreeInfo
+	parentBranch string
+	remote       string
+}
+
+// resolveTeardownTarget inspects the repository and works out the branch, worktree path and
+// branch record to tear down.
+func (e *Engine) resolveTeardownTarget(ctx context.Context, opts TeardownOptions) (*teardownTarget, error) {
 	inspectDir := strings.TrimSpace(opts.RepoDir)
 	if inspectDir == "" {
 		inspectDir = strings.TrimSpace(opts.WorktreePath)
@@ -45,210 +55,246 @@ func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownR
 	if err != nil {
 		return nil, err
 	}
-
-	branch := strings.TrimSpace(opts.Branch)
-	wtPath := canonicalPath(opts.WorktreePath)
-	if branch == "" && wtPath == "" {
+	t := &teardownTarget{info: info, branch: strings.TrimSpace(opts.Branch), wtPath: canonicalPath(opts.WorktreePath), remote: "origin"}
+	if t.branch == "" && t.wtPath == "" {
 		if !info.IsLinkedWorktree {
 			return nil, newError(ErrValidation, "branch or worktree_path is required when RepoDir is the main checkout", "")
 		}
-		wtPath = info.CheckoutRoot
+		t.wtPath = info.CheckoutRoot
 	}
 
-	var rec *BranchRecord
-	if branch != "" {
-		rec, err = loadBranchRecord(info.GitCommonDir, branch)
-		if err != nil {
+	if t.branch != "" {
+		if t.rec, err = loadBranchRecord(info.GitCommonDir, t.branch); err != nil {
 			return nil, err
 		}
 	}
-	if rec == nil && wtPath != "" {
-		records, err := listBranchRecordsFromDir(info.GitCommonDir)
-		if err != nil {
+	if t.rec == nil && t.wtPath != "" {
+		if t.rec, err = branchRecordForWorktree(info.GitCommonDir, t.wtPath); err != nil {
 			return nil, err
 		}
-		for i := range records {
-			if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == wtPath {
-				r := records[i]
-				rec = &r
-				break
-			}
+	}
+	t.matchedWt = matchTeardownWorktree(info.Worktrees, t.wtPath, t.branch)
+
+	if t.wtPath == "" {
+		switch {
+		case t.rec != nil && t.rec.WorktreePath != "":
+			t.wtPath = canonicalPath(t.rec.WorktreePath)
+		case t.matchedWt != nil:
+			t.wtPath = t.matchedWt.Path
+		}
+	}
+	if t.branch == "" {
+		switch {
+		case t.rec != nil && t.rec.Branch != "":
+			t.branch = t.rec.Branch
+		case t.matchedWt != nil && t.matchedWt.Branch != "":
+			t.branch = t.matchedWt.Branch
+		}
+	}
+	if t.rec == nil && t.branch != "" {
+		if t.rec, err = loadBranchRecord(info.GitCommonDir, t.branch); err != nil {
+			return nil, err
 		}
 	}
 
-	var matchedWt *WorktreeInfo
-	for i := range info.Worktrees {
-		wt := &info.Worktrees[i]
+	if t.wtPath == info.MainRoot {
+		return nil, newError(ErrWorktreeMismatch, fmt.Sprintf("refusing to remove main repository checkout %s", info.MainRoot), "")
+	}
+	if t.rec != nil {
+		t.parentBranch = t.rec.ParentBranch
+		if r := strings.TrimSpace(t.rec.Remote); r != "" {
+			t.remote = r
+		}
+	}
+	return t, nil
+}
+
+// branchRecordForWorktree returns the branch record whose worktree is wtPath, if any.
+func branchRecordForWorktree(gitCommonDir, wtPath string) (*BranchRecord, error) {
+	records, err := listBranchRecordsFromDir(gitCommonDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == wtPath {
+			r := records[i]
+			return &r, nil
+		}
+	}
+	return nil, nil
+}
+
+// matchTeardownWorktree finds the registered worktree at wtPath or, with no path, the one
+// that has branch checked out.
+func matchTeardownWorktree(worktrees []WorktreeInfo, wtPath, branch string) *WorktreeInfo {
+	for i := range worktrees {
+		wt := &worktrees[i]
 		if wt.Bare {
 			continue
 		}
 		if wtPath != "" && wt.Path == wtPath {
-			matchedWt = wt
-			break
+			return wt
 		}
 		if wtPath == "" && branch != "" && wt.Branch == branch {
-			matchedWt = wt
-			break
+			return wt
 		}
 	}
+	return nil
+}
 
-	if wtPath == "" {
-		switch {
-		case rec != nil && rec.WorktreePath != "":
-			wtPath = canonicalPath(rec.WorktreePath)
-		case matchedWt != nil:
-			wtPath = matchedWt.Path
+// registered reports whether git knows the target's worktree.
+func (t *teardownTarget) registered() bool {
+	if t.matchedWt != nil {
+		return true
+	}
+	if t.wtPath == "" {
+		return false
+	}
+	for i := range t.info.Worktrees {
+		if t.info.Worktrees[i].Path == t.wtPath {
+			return true
 		}
 	}
-	if branch == "" {
-		switch {
-		case rec != nil && rec.Branch != "":
-			branch = rec.Branch
-		case matchedWt != nil && matchedWt.Branch != "":
-			branch = matchedWt.Branch
-		}
-	}
-	if rec == nil && branch != "" {
-		rec, err = loadBranchRecord(info.GitCommonDir, branch)
+	return false
+}
+
+// checkTeardownSafe refuses, unless Force, to drop uncommitted changes or an unmerged branch,
+// and always refuses to delete the parent branch.
+func (e *Engine) checkTeardownSafe(ctx context.Context, t *teardownTarget, wtRegistered bool, opts TeardownOptions) error {
+	if !opts.Force && wtRegistered && t.wtPath != "" && pathExists(t.wtPath) {
+		wtSt, err := e.Status(ctx, t.wtPath)
 		if err != nil {
-			return nil, err
-		}
-	}
-
-	if wtPath == info.MainRoot {
-		return nil, newError(ErrWorktreeMismatch, fmt.Sprintf("refusing to remove main repository checkout %s", info.MainRoot), "")
-	}
-
-	parentBranch := ""
-	remote := "origin"
-	if rec != nil {
-		parentBranch = rec.ParentBranch
-		if strings.TrimSpace(rec.Remote) != "" {
-			remote = strings.TrimSpace(rec.Remote)
-		}
-	}
-
-	if rec != nil && !rec.ManagedWorktree && !opts.RemoveUnmanaged {
-		removed, err := deleteBranchRecord(info.GitCommonDir, branch)
-		if err != nil {
-			return nil, err
-		}
-		return &TeardownResult{
-			MainRoot:         info.MainRoot,
-			WorktreePath:     wtPath,
-			Branch:           branch,
-			ParentBranch:     parentBranch,
-			RecordRemoved:    removed,
-			UnmanagedSkipped: true,
-		}, nil
-	}
-
-	wtRegistered := matchedWt != nil
-	if !wtRegistered && wtPath != "" {
-		for i := range info.Worktrees {
-			if info.Worktrees[i].Path == wtPath {
-				wtRegistered = true
-				break
-			}
-		}
-	}
-	if !opts.Force && wtRegistered && wtPath != "" && pathExists(wtPath) {
-		wtSt, err := e.Status(ctx, wtPath)
-		if err != nil {
-			return nil, err
+			return err
 		}
 		if wtSt.Dirty {
-			return nil, newError(ErrWorktreeDirty, fmt.Sprintf("worktree %s has uncommitted changes", wtPath), "commit or discard changes, or pass Force=true")
+			return newError(ErrWorktreeDirty, fmt.Sprintf("worktree %s has uncommitted changes", t.wtPath), "commit or discard changes, or pass Force=true")
 		}
 	}
+	if opts.KeepBranch || t.branch == "" {
+		return nil
+	}
+	mainRoot := t.info.MainRoot
+	if err := e.validateBranch(ctx, mainRoot, t.branch); err != nil {
+		return err
+	}
+	if !e.refExists(ctx, mainRoot, "refs/heads/"+t.branch) {
+		return nil
+	}
+	if t.parentBranch != "" && t.branch == t.parentBranch {
+		return newError(ErrInvalidRef, fmt.Sprintf("refusing to delete parent branch %q", t.branch), "")
+	}
+	if !opts.Force && !e.isBranchMerged(ctx, mainRoot, t.branch, t.parentBranch, t.remote) {
+		return newError(ErrUnmergedBranch, fmt.Sprintf("branch %q is not fully merged", t.branch), "merge the branch first or pass Force=true")
+	}
+	return nil
+}
 
-	if !opts.KeepBranch && branch != "" {
-		if err := e.validateBranch(ctx, info.MainRoot, branch); err != nil {
-			return nil, err
+// removeTeardownWorktree removes the target's worktree and prunes git's worktree metadata.
+func (e *Engine) removeTeardownWorktree(ctx context.Context, t *teardownTarget, wtRegistered, force bool) (bool, error) {
+	if t.wtPath == "" {
+		return false, nil
+	}
+	mainRoot := t.info.MainRoot
+	removed := false
+	if wtRegistered && pathExists(t.wtPath) {
+		args := []string{"worktree", "remove"}
+		if force {
+			args = append(args, "--force")
 		}
-		if e.refExists(ctx, info.MainRoot, "refs/heads/"+branch) {
-			if parentBranch != "" && branch == parentBranch {
-				return nil, newError(ErrInvalidRef, fmt.Sprintf("refusing to delete parent branch %q", branch), "")
+		args = append(args, "--", t.wtPath)
+		if _, stderr, err := e.run(ctx, mainRoot, 0, nil, args...); err != nil {
+			return false, &Error{
+				Code:    ErrGitCommand,
+				Message: fmt.Sprintf("failed to remove worktree %s", t.wtPath),
+				Stderr:  stderr,
+				Err:     err,
 			}
-			if !opts.Force && !e.isBranchMerged(ctx, info.MainRoot, branch, parentBranch, remote) {
-				return nil, newError(ErrUnmergedBranch, fmt.Sprintf("branch %q is not fully merged", branch), "merge the branch first or pass Force=true")
+		}
+		removed = true
+	}
+	if wtRegistered || removed {
+		if _, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "prune"); err != nil {
+			return removed, &Error{
+				Code:    ErrGitCommand,
+				Message: "failed to prune worktrees",
+				Stderr:  stderr,
+				Err:     err,
 			}
 		}
 	}
+	return removed, nil
+}
 
-	worktreeRemoved := false
-	if wtPath != "" {
-		if wtRegistered && pathExists(wtPath) {
-			args := []string{"worktree", "remove"}
-			if opts.Force {
-				args = append(args, "--force")
-			}
-			args = append(args, "--", wtPath)
-			if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, args...); err != nil {
-				return nil, &Error{
-					Code:    ErrGitCommand,
-					Message: fmt.Sprintf("failed to remove worktree %s", wtPath),
-					Stderr:  stderr,
-					Err:     err,
-				}
-			}
-			worktreeRemoved = true
-		}
-		if wtRegistered || worktreeRemoved {
-			if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "prune"); err != nil {
-				return nil, &Error{
-					Code:    ErrGitCommand,
-					Message: "failed to prune worktrees",
-					Stderr:  stderr,
-					Err:     err,
-				}
-			}
+// deleteTeardownBranch deletes branch unless a worktree still has it checked out.
+func (e *Engine) deleteTeardownBranch(ctx context.Context, mainRoot, branch string) (bool, error) {
+	if !e.refExists(ctx, mainRoot, "refs/heads/"+branch) {
+		return false, nil
+	}
+	wtOut, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false, &Error{
+			Code:    ErrGitCommand,
+			Message: "failed to verify worktrees before branch deletion",
+			Stderr:  stderr,
+			Err:     err,
 		}
 	}
-
-	branchDeleted := false
-	if !opts.KeepBranch && branch != "" {
-		if e.refExists(ctx, info.MainRoot, "refs/heads/"+branch) {
-			wtOut, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "list", "--porcelain")
-			if err != nil {
-				return nil, &Error{
-					Code:    ErrGitCommand,
-					Message: "failed to verify worktrees before branch deletion",
-					Stderr:  stderr,
-					Err:     err,
-				}
-			}
-			for _, wt := range parseWorktreeList(wtOut) {
-				if wt.Branch == branch {
-					return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is still checked out in worktree %s", branch, wt.Path), "")
-				}
-			}
-			if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "branch", "-D", "--", branch); err != nil {
-				return nil, &Error{
-					Code:    ErrGitCommand,
-					Message: fmt.Sprintf("failed to delete branch %q", branch),
-					Stderr:  stderr,
-					Err:     err,
-				}
-			}
-			branchDeleted = true
+	for _, wt := range parseWorktreeList(wtOut) {
+		if wt.Branch == branch {
+			return false, newError(ErrBranchInUse, fmt.Sprintf("branch %q is still checked out in worktree %s", branch, wt.Path), "")
 		}
 	}
+	if _, stderr, err := e.run(ctx, mainRoot, 0, nil, "branch", "-D", "--", branch); err != nil {
+		return false, &Error{
+			Code:    ErrGitCommand,
+			Message: fmt.Sprintf("failed to delete branch %q", branch),
+			Stderr:  stderr,
+			Err:     err,
+		}
+	}
+	return true, nil
+}
 
-	recordRemoved, err := deleteBranchRecord(info.GitCommonDir, branch)
+// Teardown cleanly removes a task worktree, prunes stale metadata, deletes the
+// merged branch (unless KeepBranch is set), and removes its BranchRecord.
+// Pre-existing unmanaged worktrees (such as T3-bound worktrees) are left intact
+// unless RemoveUnmanaged is true.
+func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownResult, error) {
+	t, err := e.resolveTeardownTarget(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
+	res := &TeardownResult{
+		MainRoot:     t.info.MainRoot,
+		WorktreePath: t.wtPath,
+		Branch:       t.branch,
+		ParentBranch: t.parentBranch,
+	}
 
-	return &TeardownResult{
-		MainRoot:        info.MainRoot,
-		WorktreePath:    wtPath,
-		Branch:          branch,
-		ParentBranch:    parentBranch,
-		WorktreeRemoved: worktreeRemoved,
-		BranchDeleted:   branchDeleted,
-		RecordRemoved:   recordRemoved,
-	}, nil
+	if t.rec != nil && !t.rec.ManagedWorktree && !opts.RemoveUnmanaged {
+		if res.RecordRemoved, err = deleteBranchRecord(t.info.GitCommonDir, t.branch); err != nil {
+			return nil, err
+		}
+		res.UnmanagedSkipped = true
+		return res, nil
+	}
+
+	wtRegistered := t.registered()
+	if err := e.checkTeardownSafe(ctx, t, wtRegistered, opts); err != nil {
+		return nil, err
+	}
+	if res.WorktreeRemoved, err = e.removeTeardownWorktree(ctx, t, wtRegistered, opts.Force); err != nil {
+		return nil, err
+	}
+	if !opts.KeepBranch && t.branch != "" {
+		if res.BranchDeleted, err = e.deleteTeardownBranch(ctx, t.info.MainRoot, t.branch); err != nil {
+			return nil, err
+		}
+	}
+	if res.RecordRemoved, err = deleteBranchRecord(t.info.GitCommonDir, t.branch); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func (e *Engine) isBranchMerged(ctx context.Context, mainRoot, branch, parentBranch, remote string) bool {

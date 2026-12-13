@@ -195,6 +195,23 @@ func liveAgentFromCtxTx(ctx context.Context, tx *Tx) (*model.Agent, error) {
 	return &a, nil
 }
 
+// liveAgentByIDTx returns the agent with this id if it is still on the team (nil if id is 0,
+// unknown, or the agent left).
+func liveAgentByIDTx(ctx context.Context, tx *Tx, id int64) (*model.Agent, error) {
+	if id == 0 {
+		return nil, nil
+	}
+	a, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentCols+` FROM agents a JOIN projects p ON p.id = a.project_id
+		WHERE a.id = ? AND a.left_at IS NULL`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 func agentMeta(agent *model.Agent) (agentID any, agentName, provider, mod string) {
 	if agent == nil {
 		return nil, "", "", ""

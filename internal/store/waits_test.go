@@ -497,3 +497,34 @@ func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
 		t.Fatalf("expected %s review_after to remain %s, got %s", closedPR.Key, future, dClosed.ReviewAfter)
 	}
 }
+
+// A self-clearing wait that restores an in_progress task gives it back to the agent that
+// held it when it was blocked, not to an unnamed holder (PTM-501).
+func TestWaitRestoreKeepsAgentClaim(t *testing.T) {
+	s, ctx := setupProject(t)
+	agent := model.OwnerAgent
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "falcon", Provider: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	tk := add(t, s, ctx, CreateTaskInput{Title: "wait on CI"})
+	actx := WithAgent(ctx, "falcon")
+	if _, err := s.StartTask(actx, "RV", tk.Key, false, agent, "falcon"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTaskWithOptions(actx, "RV", tk.Key, BlockOptions{WaitKind: model.WaitDate, WaitTarget: "2020-01-01"}, agent, "falcon"); err != nil {
+		t.Fatal(err)
+	}
+	// The wait clears outside any agent's call.
+	s.SetWaitChecker(DateOnlyWaitChecker{})
+	cleared, err := s.EvaluateWaits(ctx, "RV", false)
+	if err != nil || len(cleared) != 1 {
+		t.Fatalf("expected one cleared wait, got %+v err=%v", cleared, err)
+	}
+	d, err := s.GetTask(ctx, "RV", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status != model.StatusInProgress || d.ClaimedBy != "falcon" {
+		t.Fatalf("want in_progress claimed by falcon, got status=%s claimed_by=%q", d.Status, d.ClaimedBy)
+	}
+}

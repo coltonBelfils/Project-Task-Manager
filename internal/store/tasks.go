@@ -1726,6 +1726,14 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("cannot block %s because it is %s", t.Key, t.Status), "")
 		}
 		now := nowUTC()
+		// Note who holds the task before the block drops the claim, so an unblock (manual or
+		// a self-clearing wait) can give it back to them (PTM-501).
+		var holderID sql.NullInt64
+		if t.Status == model.StatusInProgress {
+			if err := tx.QueryRowContext(ctx, `SELECT agent_id FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, wait_kind = ?, wait_target = ?, version = version + 1, updated_at = ? WHERE id = ?
 		`, reason, reviewAfter, string(waitKind), waitTarget, now, t.ID); err != nil {
@@ -1745,8 +1753,12 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		// Remember what the task was doing so unblock can restore it (PTM-61). Re-blocking a
 		// blocked task keeps the status from the original block.
 		prevStatus := t.Status
+		var prevHolder int64
+		if holderID.Valid {
+			prevHolder = holderID.Int64
+		}
 		if prevStatus == model.StatusBlocked {
-			if prevStatus, err = preBlockStatusTx(ctx, tx, t.ID); err != nil {
+			if prevStatus, prevHolder, err = preBlockStateTx(ctx, tx, t.ID); err != nil {
 				return err
 			}
 		}
@@ -1754,6 +1766,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 			"key":             t.Key,
 			"reason":          reason,
 			"previous_status": prevStatus,
+		}
+		if prevHolder != 0 {
+			payload["previous_holder_id"] = prevHolder
 		}
 		if reviewAfter != "" {
 			payload["review_after"] = reviewAfter
@@ -1778,6 +1793,13 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 // preBlockStatusTx returns the status a task had before its most recent block, as recorded
 // in the task_blocked activity payload. Blocks recorded before PTM-61 have none: todo.
 func preBlockStatusTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, error) {
+	st, _, err := preBlockStateTx(ctx, tx, taskID)
+	return st, err
+}
+
+// preBlockStateTx returns the status a task had before its most recent block and the agent
+// that held it then (0 if none was recorded; blocks before PTM-501 record none).
+func preBlockStateTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, int64, error) {
 	var payload string
 	err := tx.QueryRowContext(ctx, `
 		SELECT payload_json FROM activity_log
@@ -1785,25 +1807,26 @@ func preBlockStatusTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, 
 		ORDER BY id DESC LIMIT 1
 	`, taskID).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
-		return model.StatusTodo, nil
+		return model.StatusTodo, 0, nil
 	}
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	var p struct {
-		PreviousStatus model.Status `json:"previous_status"`
+		PreviousStatus   model.Status `json:"previous_status"`
+		PreviousHolderID int64        `json:"previous_holder_id"`
 	}
 	if json.Unmarshal([]byte(payload), &p) != nil || p.PreviousStatus == "" || p.PreviousStatus == model.StatusBlocked {
-		return model.StatusTodo, nil
+		return model.StatusTodo, 0, nil
 	}
-	return p.PreviousStatus, nil
+	return p.PreviousStatus, p.PreviousHolderID, nil
 }
 
 // restoreAfterUnblockTx runs after a block is cleared (status already set to todo): a leaf
 // that was in_progress when blocked goes back to in_progress, and ancestors are re-synced so
 // the parent picks its in_progress state back up.
 func restoreAfterUnblockTx(ctx context.Context, tx *Tx, taskID int64, actorRole, actorName string) error {
-	prev, err := preBlockStatusTx(ctx, tx, taskID)
+	prev, prevHolder, err := preBlockStateTx(ctx, tx, taskID)
 	if err != nil {
 		return err
 	}
@@ -1818,17 +1841,29 @@ func restoreAfterUnblockTx(ctx context.Context, tx *Tx, taskID int64, actorRole,
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			now := nowUTC()
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO task_claims(task_id, agent_id, holder, claimed_at)
-				VALUES (?, NULL, 'unnamed', ?)
-			`, taskID, now); err != nil {
-				return err
-			}
-			t, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, taskID)
+			// The task goes back to the agent that held it when it was blocked, if that agent
+			// is still on the team; otherwise to the agent unblocking it, if named (PTM-501).
+			ag, err := liveAgentByIDTx(ctx, tx, prevHolder)
 			if err != nil {
 				return err
 			}
-			ag, err := liveAgentFromCtxTx(ctx, tx)
+			if ag == nil {
+				if ag, err = liveAgentFromCtxTx(ctx, tx); err != nil {
+					return err
+				}
+			}
+			var agentID any
+			holder := "unnamed"
+			if ag != nil {
+				agentID, holder = ag.ID, ag.Name
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_claims(task_id, agent_id, holder, claimed_at)
+				VALUES (?, ?, ?, ?)
+			`, taskID, agentID, holder, now); err != nil {
+				return err
+			}
+			t, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, taskID)
 			if err != nil {
 				return err
 			}

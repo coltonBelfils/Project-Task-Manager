@@ -10,6 +10,7 @@ import (
 
 func TestInstallAndRemoveHooks(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", "") // never the real T3 folder
 	claude := filepath.Join(home, ".claude", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(claude), 0o755); err != nil {
 		t.Fatal(err)
@@ -82,6 +83,48 @@ func TestInstallAndRemoveHooks(t *testing.T) {
 	}
 	if _, err := InstallHooks(home, "/it's/here"); err == nil {
 		t.Fatal("accepted a path that breaks the hook command")
+	}
+}
+
+func TestInstallHooksInT3AntigravityProfiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", "")
+	profile := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "abc123")
+	if err := os.MkdirAll(profile, 0o700); err != nil { // T3 has not made config/ yet
+		t.Fatal(err)
+	}
+	agents, err := InstallHooks(home, "/home/u/.local/bin/ptm-link")
+	if err != nil || strings.Join(agents, ",") != "Antigravity in T3 Code" {
+		t.Fatalf("agents %v, %v", agents, err)
+	}
+	hooks := filepath.Join(profile, "config", "hooks.json")
+	b, err := os.ReadFile(hooks)
+	var parsed map[string]map[string]json.RawMessage
+	if err != nil || json.Unmarshal(b, &parsed) != nil || len(parsed["ptm-link"]) != 3 {
+		t.Fatalf("T3 profile hooks: %s %v", b, err)
+	}
+	if exists(filepath.Join(home, ".gemini")) {
+		t.Fatal("wrote ~/.gemini although Antigravity is not installed there")
+	}
+	if err := RemoveHooks(home); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(hooks); strings.Contains(string(b), "ptm-link") {
+		t.Fatalf("T3 profile hooks left: %s", b)
+	}
+
+	// T3CODE_HOME moves T3's folder.
+	other := t.TempDir()
+	t.Setenv("T3CODE_HOME", other)
+	moved := filepath.Join(other, "userdata", "providers", "antigravity", "p1")
+	if err := os.MkdirAll(moved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallHooks(home, "/home/u/.local/bin/ptm-link"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(moved, "config", "hooks.json")); !strings.Contains(string(b), "hook antigravity") {
+		t.Fatalf("T3CODE_HOME profile hooks: %s", b)
 	}
 }
 

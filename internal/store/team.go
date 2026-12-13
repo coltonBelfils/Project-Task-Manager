@@ -612,15 +612,19 @@ func recentlyLeftNamesTx(ctx context.Context, tx *Tx) (map[string]bool, error) {
 }
 
 // sweepIdleAgentsTx ends agents that hold no work and are idle (past idleGrace) or have not
-// been heard from in claimStaleAfter, such as sessions without ptm-link hooks, which never
-// report the end of a turn. Rate-limited agents are kept until they are stale.
+// been heard from in claimStaleAfter. An agent exists only while it has work, so a session
+// without ptm-link hooks (no session and no thread), which never reports the end of a turn,
+// counts as idle: it ends idleGrace after its last ptm call once it holds nothing. The grace
+// covers the moment between joining and claiming a task or creating a dispatch run.
+// Rate-limited agents are kept until they are stale.
 func sweepIdleAgentsTx(ctx context.Context, tx *Tx) error {
 	live, err := liveAgentsTx(ctx, tx)
 	if err != nil {
 		return err
 	}
 	for _, a := range live {
-		idle := (a.State == model.AgentIdle || a.State == model.AgentInterrupted) && olderThan(a.LastActiveAt, idleGrace)
+		hookless := a.SessionKey == "" && a.Thread == "" && a.State != model.AgentRateLimited
+		idle := (a.State == model.AgentIdle || a.State == model.AgentInterrupted || hookless) && olderThan(a.LastActiveAt, idleGrace)
 		if !idle && !olderThan(a.LastActiveAt, claimStaleAfter) {
 			continue
 		}

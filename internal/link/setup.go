@@ -124,7 +124,12 @@ type hookFile struct {
 }
 
 func hookFiles(home string) []hookFile {
-	return []hookFile{
+	agy := hookFile{"", "", "",
+		func(top []field, cmd func(string) string) ([]field, error) {
+			return setField(top, "ptm-link", agyHooks(cmd("antigravity"))), nil
+		},
+		func(top []field) ([]field, error) { return setField(top, "ptm-link", nil), nil }}
+	files := []hookFile{
 		{"Claude Code", filepath.Join(home, ".claude"), filepath.Join(home, ".claude", "settings.json"),
 			func(top []field, cmd func(string) string) ([]field, error) {
 				return setEventHooks(top, cmd("claude"), claudeEvents)
@@ -135,12 +140,38 @@ func hookFiles(home string) []hookFile {
 				return setEventHooks(top, cmd("codex"), codexEvents)
 			},
 			func(top []field) ([]field, error) { return setEventHooks(top, "", codexEvents) }},
-		{"Antigravity", filepath.Join(home, ".gemini"), filepath.Join(home, ".gemini", "config", "hooks.json"),
-			func(top []field, cmd func(string) string) ([]field, error) {
-				return setField(top, "ptm-link", agyHooks(cmd("antigravity"))), nil
-			},
-			func(top []field) ([]field, error) { return setField(top, "ptm-link", nil), nil }},
 	}
+	agy.agent, agy.dir, agy.path = "Antigravity", filepath.Join(home, ".gemini"), filepath.Join(home, ".gemini", "config", "hooks.json")
+	files = append(files, agy)
+	// T3 Code runs Antigravity with --gemini-dir set to a profile of its own, which reads that
+	// profile's config/hooks.json and not ~/.gemini's (T3 links only AGENTS.md, GEMINI.md, skills
+	// and mcp_config.json into it), so each profile gets the hooks too.
+	for _, dir := range t3AntigravityProfiles(home) {
+		agy.agent, agy.dir, agy.path = "Antigravity in T3 Code", dir, filepath.Join(dir, "config", "hooks.json")
+		files = append(files, agy)
+	}
+	return files
+}
+
+// t3AntigravityProfiles returns T3 Code's Antigravity profile folders: $T3CODE_HOME (or ~/.t3)
+// /userdata/providers/antigravity/*.
+func t3AntigravityProfiles(home string) []string {
+	t3 := os.Getenv("T3CODE_HOME")
+	if t3 == "" {
+		t3 = filepath.Join(home, ".t3")
+	}
+	root := filepath.Join(t3, "userdata", "providers", "antigravity")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			out = append(out, filepath.Join(root, e.Name()))
+		}
+	}
+	return out
 }
 
 // Event name -> tool matcher ("" for none) of the hooks Claude Code and Codex run.
@@ -242,7 +273,9 @@ func InstallHooks(home, exe string) ([]string, error) {
 		}); err != nil {
 			return done, fmt.Errorf("%s hooks in %s: %w", f.agent, f.path, err)
 		}
-		done = append(done, f.agent)
+		if !slices.Contains(done, f.agent) {
+			done = append(done, f.agent)
+		}
 	}
 	return done, nil
 }

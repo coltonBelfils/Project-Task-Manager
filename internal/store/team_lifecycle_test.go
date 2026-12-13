@@ -262,3 +262,45 @@ func TestQuietThreadURLReportUpdatesLiveAndNeverRevivesDormant(t *testing.T) {
 		t.Fatalf("quiet ThreadURL report revived dormant agent %s", a.Name)
 	}
 }
+
+// A session without hooks never reports the end of its turn, so it ends soon after its work
+// does (PTM-510), not 2 hours later.
+func TestSweepEndsHooklessAgentsOnceTheirWorkIsDone(t *testing.T) {
+	s, ctx := setupProject(t)
+	for _, n := range []string{"finished", "fresh", "holding", "files", "limited"} {
+		join(t, s, n)
+	}
+	hooked, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", SessionKey: "t3:one", Thread: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := add(t, s, ctx, CreateTaskInput{Title: "Done"}).Key
+	if err := start(s, "finished", done); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CompleteTask(WithAgent(ctx, "finished"), "", done, "x", false, false, false, agent, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	if err := start(s, "holding", add(t, s, ctx, CreateTaskInput{Title: "Open"}).Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimFiles(ctx, "files", []string{"a.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE agents SET state = 'rate_limited' WHERE name = 'limited'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"finished", "holding", "files", "limited", hooked.Name} {
+		age(t, s, n, 5*time.Minute)
+	}
+	age(t, s, "fresh", 30*time.Second)
+	if err := s.SweepIdleAgents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"finished": false, "fresh": true, "holding": true, "files": true, "limited": true, hooked.Name: true}
+	for n, stays := range want {
+		if onTeam(t, s, n) != stays {
+			t.Errorf("%s on team = %v, want %v", n, !stays, stays)
+		}
+	}
+}

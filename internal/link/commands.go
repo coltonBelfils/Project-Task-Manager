@@ -247,6 +247,8 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			Fetch:        p.Fetch,
 			WorktreeDir:  p.WorktreeDir,
 			BindExisting: p.BindExisting,
+			Ancestors:    p.Ancestors,
+			BaseBranch:   p.BaseBranch,
 		}
 		if opts.RepoDir == "" && p.Agent != "" {
 			opts.RepoDir = d.sessionCheckout(p.Agent)

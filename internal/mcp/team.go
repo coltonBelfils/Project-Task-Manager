@@ -928,6 +928,10 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 			BaseCommit     string `json:"base_commit"`
 			ReusedWorktree bool   `json:"reused_worktree"`
 			MainDirty      bool   `json:"main_dirty"`
+			Ancestors      []struct {
+				Branch  string `json:"branch"`
+				Created bool   `json:"created"`
+			} `json:"ancestors"`
 		}
 		if err := json.Unmarshal(raw, &wt); err != nil {
 			return nil, err
@@ -944,6 +948,15 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		}
 		if wt.MainDirty {
 			out["main_dirty"] = true
+		}
+		var created []string
+		for _, a := range wt.Ancestors {
+			if a.Created {
+				created = append(created, a.Branch)
+			}
+		}
+		if len(created) > 0 {
+			out["created_parent_branches"] = created
 		}
 		return out, nil
 

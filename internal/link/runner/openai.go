@@ -790,9 +790,10 @@ func (r *OpenAICompatRunner) addUsage(run *openaiRun, cr chatResponse) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	run.usage.Requests++
-	if cr.Model != "" {
-		run.usage.Model = cr.Model
-	}
+	// The provider echoes its own name for what served the request: a dated snapshot
+	// (gpt-4o-2024-11-20), a prefixed id (models/gemini-...) or an alias. Pricing and
+	// reports key off the configured slug, so usage.Model stays what was launched
+	// (PTM-457); the echoed name is never recorded in its place.
 	u := cr.Usage
 	if u == nil {
 		return

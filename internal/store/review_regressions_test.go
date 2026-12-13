@@ -457,6 +457,10 @@ func TestUnblockCounterMatchesBFS(t *testing.T) {
 		if want, got := countTransitiveUnblocked(i, byID, childrenOf, dependentsOf), uc.count(i); want != got {
 			t.Fatalf("task %d: bitset=%d bfs=%d", i, got, want)
 		}
+		// unblocks_count and the user queue's waiting_tasks come from the same walk.
+		if refs, want := collectWaitingTaskRefs(i, byID, childrenOf, dependentsOf), uc.count(i); len(refs) != want {
+			t.Fatalf("task %d: waiting refs=%d count=%d", i, len(refs), want)
+		}
 	}
 }
 

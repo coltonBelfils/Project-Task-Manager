@@ -346,8 +346,20 @@ func waitSources(startID int64, byID map[int64]lightTask) []int64 {
 }
 
 func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) int {
+	return len(transitiveWaiters(startID, byID, childrenOf, dependentsOf))
+}
+
+// transitiveWaiters returns, in visit order, the open tasks that wait on startID: the direct
+// dependents of startID and of its open ancestors (waitSources), their open descendants, and
+// everything downstream of those along dependency edges. The sources themselves are left out.
+func transitiveWaiters(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) []int64 {
+	sources := waitSources(startID, byID)
+	isSource := make(map[int64]bool, len(sources))
+	for _, src := range sources {
+		isSource[src] = true
+	}
 	visited := make(map[int64]bool)
-	queue := []int64{}
+	var order, queue []int64
 
 	enqueueSubtree := func(root int64) {
 		subQ := []int64{root}
@@ -363,19 +375,18 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 			}
 			visited[cur] = true
 			queue = append(queue, cur)
+			if !isSource[cur] {
+				order = append(order, cur)
+			}
 			subQ = append(subQ, childrenOf[cur]...)
 		}
 	}
 
-	// Direct dependents of startID and of its open ancestors (and their open descendants).
-	sources := waitSources(startID, byID)
 	for _, src := range sources {
 		for _, dep := range dependentsOf[src] {
 			enqueueSubtree(dep)
 		}
 	}
-
-	// BFS along downstream dependency edges.
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -383,11 +394,7 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 			enqueueSubtree(nxt)
 		}
 	}
-
-	for _, src := range sources {
-		delete(visited, src)
-	}
-	return len(visited)
+	return order
 }
 
 // validateCombinedGraphTx checks that adding (proposedTaskID depends_on proposedDepID) or reparenting

@@ -209,56 +209,19 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 }
 
 func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) []model.TaskRef {
-	visited := make(map[int64]bool)
-	queue := []int64{}
 	var refs []model.TaskRef
-	sources := waitSources(startID, byID)
-	isSource := make(map[int64]bool, len(sources))
-	for _, src := range sources {
-		isSource[src] = true
-	}
-
-	enqueueSubtree := func(root int64) {
-		subQ := []int64{root}
-		for len(subQ) > 0 {
-			cur := subQ[0]
-			subQ = subQ[1:]
-			if visited[cur] {
-				continue
-			}
-			lt, ok := byID[cur]
-			if !ok || lt.status.IsTerminal() {
-				continue
-			}
-			visited[cur] = true
-			queue = append(queue, cur)
-			if !isSource[cur] {
-				refs = append(refs, model.TaskRef{
-					ID:         lt.id,
-					Key:        lt.key,
-					Title:      lt.title,
-					Status:     lt.status,
-					OwnerRole:  lt.ownerRole,
-					Kind:       lt.kind,
-					Priority:   lt.priority,
-					Difficulty: lt.difficulty,
-				})
-			}
-			subQ = append(subQ, childrenOf[cur]...)
-		}
-	}
-
-	for _, src := range sources {
-		for _, dep := range dependentsOf[src] {
-			enqueueSubtree(dep)
-		}
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, nxt := range dependentsOf[cur] {
-			enqueueSubtree(nxt)
-		}
+	for _, id := range transitiveWaiters(startID, byID, childrenOf, dependentsOf) {
+		lt := byID[id]
+		refs = append(refs, model.TaskRef{
+			ID:         lt.id,
+			Key:        lt.key,
+			Title:      lt.title,
+			Status:     lt.status,
+			OwnerRole:  lt.ownerRole,
+			Kind:       lt.kind,
+			Priority:   lt.priority,
+			Difficulty: lt.difficulty,
+		})
 	}
 	return refs
 }

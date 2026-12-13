@@ -36,7 +36,8 @@ func TestExploreSampled(t *testing.T) {
 	n := 0
 	for i := 0; i < 2000; i++ {
 		k := fmt.Sprintf("X-%d", i)
-		if ExploreSampled(k, 0.1) != ExploreSampled(k, 0.1) {
+		first, second := ExploreSampled(k, 0.1), ExploreSampled(k, 0.1)
+		if first != second {
 			t.Fatal("sampling is not deterministic")
 		}
 		if ExploreSampled(k, 0.1) {

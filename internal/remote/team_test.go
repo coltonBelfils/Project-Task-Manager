@@ -167,7 +167,11 @@ func TestTeamStream(t *testing.T) {
 
 	// Open streams do not hold the lock a restore needs.
 	locked := make(chan struct{})
-	go func() { app.mu.Lock(); app.mu.Unlock(); close(locked) }()
+	go func() {
+		app.mu.Lock()
+		app.mu.Unlock() //lint:ignore SA2001 probes that nothing holds the lock
+		close(locked)
+	}()
 	select {
 	case <-locked:
 	case <-time.After(3 * time.Second):

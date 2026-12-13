@@ -85,13 +85,6 @@ func rank(level string) int {
 	return -1
 }
 
-func maxLevel(a, b string) string {
-	if rank(b) > rank(a) {
-		return b
-	}
-	return a
-}
-
 // Policy grades actions for one project.
 type Policy struct {
 	mode      string

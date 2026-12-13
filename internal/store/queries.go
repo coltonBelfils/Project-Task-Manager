@@ -244,9 +244,7 @@ func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf,
 					Difficulty: lt.difficulty,
 				})
 			}
-			for _, cid := range childrenOf[cur] {
-				subQ = append(subQ, cid)
-			}
+			subQ = append(subQ, childrenOf[cur]...)
 		}
 	}
 

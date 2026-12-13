@@ -306,11 +306,6 @@ type migrationFile struct {
 
 const maxMigrationBackups = 5
 
-// Migrate runs all embedded SQL migrations that have not yet been recorded in schema_migrations.
-func Migrate(conn *sql.DB) error {
-	return migrateWithBackup(conn, mainMigrations, "", 0)
-}
-
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
 	return migrateWithBackup(conn, mainMigrations, "", maxVersion)

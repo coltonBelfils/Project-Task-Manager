@@ -172,13 +172,6 @@ func nonNilTasks(tasks []model.Task) []model.Task {
 	return tasks
 }
 
-func nonNilTaskRefs(refs []model.TaskRef) []model.TaskRef {
-	if refs == nil {
-		return []model.TaskRef{}
-	}
-	return refs
-}
-
 var (
 	kindEnums            = []string{"task", "decision", "question", "bug", "chore", "epic"}
 	statusEnums          = []string{"todo", "in_progress", "blocked", "done", "cancelled"}

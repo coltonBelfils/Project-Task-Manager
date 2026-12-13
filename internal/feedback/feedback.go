@@ -36,8 +36,6 @@ var Severities = []string{"low", "medium", "high"}
 // new, acknowledged and planned.
 var Statuses = []string{"new", "acknowledged", "planned", "done", "wont_fix", "duplicate"}
 
-var openStatuses = []string{"new", "acknowledged", "planned"}
-
 // Size limits. Feedback should be short and concrete; the caps also keep a misbehaving
 // client from filling the database.
 const (
@@ -477,6 +475,3 @@ func (s *Store) Triage(ctx context.Context, v Viewer, id int64, u Update) (Entry
 	}
 	return s.get(ctx, id)
 }
-
-// IsOpen reports whether a status still needs attention.
-func IsOpen(status string) bool { return slices.Contains(openStatuses, status) }

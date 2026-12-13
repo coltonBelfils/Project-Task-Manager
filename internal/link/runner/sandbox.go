@@ -142,10 +142,7 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	if err != nil {
 		return nil, nil, err
 	}
-	var ro []string
-	for _, d := range sandboxSystemDirs {
-		ro = append(ro, d)
-	}
+	ro := append([]string(nil), sandboxSystemDirs...)
 	for _, e := range sandboxEtc {
 		ro = append(ro, filepath.Join("/etc", e))
 	}

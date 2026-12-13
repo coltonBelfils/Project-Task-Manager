@@ -130,8 +130,8 @@ func TestFeedbackToolErrors(t *testing.T) {
 }
 
 func TestFeedbackToolWithoutStore(t *testing.T) {
-	s, st, _ := newFeedbackTestServer(t)
-	s = NewServer(st, Options{NoWorkingDirFallback: true})
+	_, st, _ := newFeedbackTestServer(t)
+	s := NewServer(st, Options{NoWorkingDirFallback: true})
 	text, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "docs", "summary": "x"})
 	if !isErr || !strings.Contains(text, "not enabled") {
 		t.Fatalf("got %s", text)

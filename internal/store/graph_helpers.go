@@ -363,9 +363,7 @@ func countTransitiveUnblocked(startID int64, byID map[int64]lightTask, childrenO
 			}
 			visited[cur] = true
 			queue = append(queue, cur)
-			for _, cid := range childrenOf[cur] {
-				subQ = append(subQ, cid)
-			}
+			subQ = append(subQ, childrenOf[cur]...)
 		}
 	}
 

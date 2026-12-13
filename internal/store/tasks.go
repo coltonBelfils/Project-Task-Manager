@@ -1858,15 +1858,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	return detail.Task, err
 }
 
-// preBlockStatusTx returns the status a task had before its most recent block, as recorded
-// in the task_blocked activity payload. Blocks recorded before PTM-61 have none: todo.
-func preBlockStatusTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, error) {
-	st, _, err := preBlockStateTx(ctx, tx, taskID)
-	return st, err
-}
-
-// preBlockStateTx returns the status a task had before its most recent block and the agent
-// that held it then (0 if none was recorded; blocks before PTM-501 record none).
+// preBlockStateTx returns the status a task had before its most recent block, as recorded in
+// the task_blocked activity payload, and the agent that held it then. Blocks recorded before
+// PTM-61 have no status (todo); before PTM-501, no holder (0).
 func preBlockStateTx(ctx context.Context, tx *Tx, taskID int64) (model.Status, int64, error) {
 	var payload string
 	err := tx.QueryRowContext(ctx, `

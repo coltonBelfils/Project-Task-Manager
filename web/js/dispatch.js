@@ -55,7 +55,18 @@ const MODES = {
 
 const tier = (t) => (t == null ? '–' : `E${t}`);
 const modelName = (r) => (r.execution_mode === 'script' ? 'script' : [r.provider, r.model].filter(Boolean).join(' / '));
-const safeURL = (u) => (/^https:\/\//.test(u || '') ? u : '');
+// http: is allowed only for loopback hosts (localhost, 127.0.0.1, ::1); https: is
+// always allowed; javascript: and every other scheme are rejected.
+// URL().hostname returns '::1' without brackets, but for IPv6 literals in URLs
+// the bracket form appears. Include both to be safe.
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const safeURL = (u) => {
+  if (!u) return '';
+  let url;
+  try { url = new URL(u); } catch { return ''; }
+  if ((url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_HOSTS.has(url.hostname)) return u;
+  return url.protocol === 'https:' ? u : '';
+};
 
 function stateBadge(s) {
   const [cls, text, title] = STATES[s] || ['badge-neutral', s.replace(/_/g, ' '), ''];

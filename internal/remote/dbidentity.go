@@ -78,6 +78,13 @@ func (w *DBIdentityWatch) Replaced() bool {
 	return !w.same
 }
 
+// Exists reports whether a file is at path now (a restore may be between its rename and its
+// cleanup, or the path may have been renamed away).
+func (w *DBIdentityWatch) Exists() bool {
+	_, err := os.Stat(w.path)
+	return err == nil
+}
+
 // Rebind adopts the file now at path as the open database. It returns false, changing
 // nothing, when there is no file there yet.
 func (w *DBIdentityWatch) Rebind() bool {

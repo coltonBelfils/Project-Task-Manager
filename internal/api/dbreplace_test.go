@@ -7,12 +7,22 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"ptm/internal/db"
 	"ptm/internal/store"
 )
 
-func TestServerReopensReplacedDatabase(t *testing.T) {
+func TestServerReopensReplacedDatabase(t *testing.T) { testServerReopensReplacedDatabase(t, false) }
+
+// The store has one pooled connection. If something else holds it (a request, the
+// data_version poller) when the replacement is noticed, it must still be dropped once it is
+// returned, not go back to the pool bound to the old file for good (PTM-462 review).
+func TestServerReopensReplacedDatabaseWhileItsConnectionIsBusy(t *testing.T) {
+	testServerReopensReplacedDatabase(t, true)
+}
+
+func testServerReopensReplacedDatabase(t *testing.T, busy bool) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	open := func(name, project string) (*store.Store, string) {
@@ -65,10 +75,19 @@ func TestServerReopensReplacedDatabase(t *testing.T) {
 		_ = os.Remove(path + suffix)
 	}
 
-	if got := status("NEW"); got != http.StatusOK {
-		t.Fatalf("after replace: NEW = %d", got)
+	if busy {
+		c, err := st.DB().Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { time.Sleep(200 * time.Millisecond); _ = c.Close() }()
 	}
-	if got := status("OLD"); got != http.StatusNotFound {
-		t.Fatalf("after replace: OLD = %d", got)
+	for i := 0; i < 3; i++ { // the first request after the swap, and the ones after it
+		if got := status("NEW"); got != http.StatusOK {
+			t.Fatalf("request %d after replace: NEW = %d", i, got)
+		}
+		if got := status("OLD"); got != http.StatusNotFound {
+			t.Fatalf("request %d after replace: OLD = %d", i, got)
+		}
 	}
 }

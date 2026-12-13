@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,21 +69,39 @@ func (s *Server) watchDBFile(ctx context.Context, checkEvery time.Duration) (clo
 	}, nil
 }
 
+// dbReopenWait bounds how long a request waits for the busy pooled connection to come back
+// so it can be dropped; past it the request goes on and the next one tries again.
+const dbReopenWait = 5 * time.Second
+
 // reopenIfReplaced drops the pooled connection when the database file was replaced, so the
 // next query opens the new file. Every Store on the same *sql.DB follows.
-func (s *Server) reopenIfReplaced() {
+//
+// The pool has one connection (db.Open). It may be busy, held by another request or the
+// data_version poller, so taking it with Conn waits for it, and returning it as
+// driver.ErrBadConn makes database/sql close it rather than pool it again. Only then does
+// the watch adopt the new file: a connection still bound to the old one must never be marked
+// current, or the server would serve the replaced database for good.
+func (s *Server) reopenIfReplaced(ctx context.Context) {
 	s.identityMu.Lock()
 	defer s.identityMu.Unlock()
 	if s.identity == nil || !s.identity.Replaced() {
 		return
 	}
 	// Reopen only once the new file is there; opening a missing path would create an empty one.
+	if !s.identity.Exists() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, dbReopenWait)
+	defer cancel()
+	c, err := s.store.DB().Conn(ctx)
+	if err != nil {
+		return // the connection stayed busy, or the request ended: the next request retries
+	}
+	_ = c.Raw(func(any) error { return driver.ErrBadConn })
+	_ = c.Close()
 	if !s.identity.Rebind() {
 		return
 	}
-	conn := s.store.DB()
-	conn.SetMaxIdleConns(0) // closes the idle connection, and a busy one when it is returned
-	conn.SetMaxIdleConns(1)
 	s.broadcaster.Publish(ChangeEvent{Source: "external", Action: "db_sync"})
 }
 
@@ -107,7 +126,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 func (s *Server) Handler() http.Handler {
 	h := s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.reopenIfReplaced()
+		s.reopenIfReplaced(r.Context())
 		h.ServeHTTP(w, r)
 	})
 }

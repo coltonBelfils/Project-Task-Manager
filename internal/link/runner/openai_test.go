@@ -157,8 +157,33 @@ func TestOpenAIChatModeUsageAndHeaders(t *testing.T) {
 	}
 	u := st.Usage
 	if u == nil || u.InputTokens != 10 || u.CachedTokens != 2 || u.OutputTokens != 3 || u.Requests != 1 ||
-		u.Model != "m1-2026" || u.Provider != "testprov" || u.Effort != "low" || u.CostUSD == nil || *u.CostUSD != 0.25 {
+		u.Model != "m1" || u.Provider != "testprov" || u.Effort != "low" || u.CostUSD == nil || *u.CostUSD != 0.25 {
 		t.Fatalf("usage = %+v", u)
+	}
+}
+
+// The provider echoes the name of what actually served the request: a dated snapshot
+// (x-2025-01-01) or a prefixed id. The run was launched on a configured slug, which pricing
+// and reports group by, so Inspect must report that slug, never the echoed name (PTM-457).
+func TestOpenAIUsageKeepsConfiguredModelSlug(t *testing.T) {
+	srv, _ := mockAPI(t, func(_ int, req gotRequest, w http.ResponseWriter) {
+		if req.Model != "x" {
+			t.Errorf("request model = %q, want the configured slug x", req.Model)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "x-2025-01-01",
+			"choices": []any{map[string]any{"message": map[string]any{"content": "pong"}}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2},
+		})
+	})
+	r := newTestRunner(srv.URL)
+	st := launchWait(t, r, LaunchSpec{Provider: "testprov", Model: "x", Prompt: "ping",
+		Options: map[string]string{OptMode: "chat"}})
+	if st.State != StateSucceeded {
+		t.Fatalf("status = %+v", st)
+	}
+	if u := st.Usage; u == nil || u.Model != "x" || u.Requests != 1 {
+		t.Fatalf("usage = %+v, want Model x", u)
 	}
 }
 

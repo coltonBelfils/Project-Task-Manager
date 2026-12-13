@@ -98,7 +98,7 @@ func TestOpenAIRunSurvivesRestart(t *testing.T) {
 	if err != nil || st.State != StateMissing || !st.Interrupted || st.Usage == nil {
 		t.Fatalf("reopened Inspect = %+v, %v", st, err)
 	}
-	if u := st.Usage; u.Requests != 1 || u.InputTokens != 60 || u.CachedTokens != 40 || u.OutputTokens != 10 || u.Model != "served-model" {
+	if u := st.Usage; u.Requests != 1 || u.InputTokens != 60 || u.CachedTokens != 40 || u.OutputTokens != 10 || u.Model != "m" {
 		t.Fatalf("reopened usage = %+v", u)
 	}
 	if err := r2.Deliver(ctx, h, "ptm-link restarted; carry on"); err != nil {

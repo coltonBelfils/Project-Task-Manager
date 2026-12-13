@@ -3062,7 +3062,11 @@ func findNewlyUnblockedTx(ctx context.Context, tx *Tx, completedIDs []int64) ([]
 		}
 		candidateRootIDs = append(candidateRootIDs, id)
 	}
+	err = rows.Err()
 	rows.Close()
+	if err != nil {
+		return nil, err
+	}
 	if len(candidateRootIDs) == 0 {
 		return nil, nil
 	}

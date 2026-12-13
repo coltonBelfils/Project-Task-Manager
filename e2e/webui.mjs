@@ -305,6 +305,10 @@ const tests = {
     await page.key('Enter');
     await page.until(`${text('.team-log .from-user')}?.includes('Hold on')`);
     assert.equal(await page.eval(`document.querySelector('${draft('team:AA')}').value`), '');
+    // Git workflow is on by default: switch it off, then back on.
+    assert.ok(await page.eval(`document.querySelector('[aria-label^="Git workflow"]').checked`), 'git flow starts on');
+    await page.eval(`document.querySelector('[aria-label^="Git workflow"]').click()`);
+    await page.until(`!document.querySelector('[aria-label^="Git workflow"]').checked`);
     await page.eval(`document.querySelector('[aria-label^="Git workflow"]').click()`);
     await page.until(`document.querySelector('[aria-label^="Git workflow"]').checked`);
     const got = await mcpText('ptm_next', { project: 'AA', agent: name });
@@ -314,6 +318,35 @@ const tests = {
       (await import('node:fs')).writeFileSync(process.env.TEAM_SCREENSHOT, Buffer.from(data, 'base64'));
     }
     cli('cancel', key);
+  },
+
+  async 'explains dispatch, previews a ready task and saves settings'() {
+    const key = cli('add', 'Dispatchable task', '-p', 'AA', '--desc', 'Do the thing.', '--accept', 'It works.',
+      '--files', 'src/d.go', '--difficulty', 'easy', '--verify-cmd', 'true').key;
+    await page.click(tab('dispatch'));
+    await page.until(`${text('.dispatch-summary')}.includes('Mode') && ${text('#main-content')}.includes('Nothing is running')`);
+    // The ready task is offered by key with its title.
+    await page.until(`[...document.querySelectorAll('#dispatch-ready-tasks option')].some((o) => o.value === '${key}' && o.label.includes('Dispatchable task'))`);
+    await page.click('.dispatch-section > summary', 'How dispatch works');
+    await page.until(`${text('#main-content')}.includes('Band 1–9')`);
+    // Entering a key previews the plan straight away; with no ptm-link machine it says why it can't start.
+    await page.fill('[aria-label="Task to dispatch"]', key);
+    await page.key('Enter');
+    await page.until(`${text('.dispatch-plan')}.includes('Dispatchable task')`);
+    assert.ok(await page.eval(`${text('.dispatch-plan')}.includes("Can't start now")`), await page.eval(text('.dispatch-plan')));
+    // A request the server has not carried out yet is listed in plain words.
+    cli('--actor', 'user', 'dispatch', 'run', key, '-p', 'AA');
+    await page.until(`${text('.dispatch-requests')}.includes('queued')`);
+    // Settings are grouped, collapsed, and save.
+    await page.click('.dispatch-section > summary', 'Settings');
+    await page.fill('[aria-label="Soft parallel cap"]', '3');
+    await page.click('.dispatch-section button', 'Save settings');
+    await page.until(`${text('#toast-container')}.includes('Dispatch settings saved')`);
+    await page.until(`${$('[aria-label="Soft parallel cap"]')}?.value === '3' && ${$('.dispatch-section[open]')}`);
+    if (process.env.DISPATCH_SCREENSHOT) {
+      const { data } = await page.send('Page.captureScreenshot', { captureBeyondViewport: true });
+      (await import('node:fs')).writeFileSync(process.env.DISPATCH_SCREENSHOT, Buffer.from(data, 'base64'));
+    }
   },
 
   async 'draws the graph, with cancelled tasks distinct'() {

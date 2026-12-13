@@ -55,7 +55,7 @@ export const api = {
   createProject: (data) => request('POST', '/api/v1/projects', data),
   getTree: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/tree`),
   getGraph: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/graph`),
-  getNext: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/next`),
+  getNext: (key, limit = 0) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/next${limit ? `?limit=${limit}` : ''}`),
   getTask: (key) => request('GET', `/api/v1/tasks/${encodeURIComponent(key)}`),
   getContext: (key) => request('GET', `/api/v1/tasks/${encodeURIComponent(key)}/context`),
   createTask: (projKey, data) => request('POST', `/api/v1/projects/${encodeURIComponent(projKey)}/tasks`, data),

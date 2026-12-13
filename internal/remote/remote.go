@@ -30,6 +30,11 @@ import (
 	"ptm/internal/store"
 )
 
+// dbIdentityCheckEvery rate-limits how often a request re-checks that the database file at
+// DBPath is still the one this process has open (dbidentity.go). A replacement is rare, so
+// one stat per interval keeps the cost negligible on a hot request path.
+const dbIdentityCheckEvery = 2 * time.Second
+
 // Bootstrap names the first admin of a hosted deployment and the SHA-256 digest of their
 // token, so a new deployment is usable without a plaintext token stored anywhere on the
 // server. See store.Accounts.EnsureBootstrapAdmin.
@@ -88,7 +93,8 @@ type App struct {
 	mu       sync.RWMutex
 	conn     *sql.DB
 	accounts *store.Accounts
-	dbFile   os.FileInfo
+	// identity detects a database file that was replaced under this App (dbidentity.go).
+	identity *DBIdentityWatch
 
 	feedbackMu sync.Mutex
 	feedback   *feedback.Store
@@ -162,17 +168,19 @@ func (a *App) open() error {
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", a.cfg.DBPath, err)
 	}
-	info, err := os.Stat(a.cfg.DBPath)
+	handle, err := os.Open(a.cfg.DBPath)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("stat database %s: %w", a.cfg.DBPath, err)
+		return fmt.Errorf("open database handle %s: %w", a.cfg.DBPath, err)
 	}
 	accounts := store.NewAccounts(conn)
 	if err := applyBootstrap(context.Background(), accounts, a.cfg.Bootstrap); err != nil {
 		_ = conn.Close()
+		_ = handle.Close()
 		return err
 	}
-	a.conn, a.accounts, a.dbFile = conn, accounts, info
+	a.identity = NewDBIdentityWatch(a.cfg.DBPath, handle, dbIdentityCheckEvery, nil)
+	a.conn, a.accounts = conn, accounts
 	return nil
 }
 
@@ -197,6 +205,7 @@ func (a *App) Close() error {
 	a.feedbackMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.closeIdentityHandle()
 	if a.conn == nil {
 		return nil
 	}
@@ -205,28 +214,35 @@ func (a *App) Close() error {
 	return err
 }
 
+// closeIdentityHandle closes the read-only handle the identity watcher compares against and
+// detaches it, so a later open starts from a fresh identity. The caller holds mu.
+func (a *App) closeIdentityHandle() {
+	if a.identity == nil || a.identity.openFile == nil {
+		return
+	}
+	_ = a.identity.openFile.Close()
+	a.identity.openFile = nil
+}
+
 // refreshIfReplaced reopens the database when the file at DBPath is no longer the one this
 // App has open, so a warm instance never keeps serving a database another instance replaced.
 func (a *App) refreshIfReplaced() error {
-	current := func() bool {
-		info, err := os.Stat(a.cfg.DBPath)
-		return err == nil && a.conn != nil && a.dbFile != nil && os.SameFile(info, a.dbFile)
-	}
 	a.mu.RLock()
-	same := current()
+	identity := a.identity
 	a.mu.RUnlock()
-	if same {
+	if identity != nil && !identity.Replaced() {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if current() {
+	if a.identity != nil && !a.identity.Replaced() {
 		return nil
 	}
 	if a.conn != nil {
 		_ = a.conn.Close()
 		a.conn = nil
 	}
+	a.closeIdentityHandle()
 	return a.open()
 }
 

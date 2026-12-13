@@ -22,6 +22,7 @@ import (
 
 	"ptm/internal/feedback"
 	"ptm/internal/model"
+	"ptm/internal/remote"
 	"ptm/internal/store"
 )
 
@@ -34,6 +35,24 @@ type Server struct {
 	anyHost     bool
 	noAuth      bool // tests only: run every request as store's user
 	feedback    feedback.Opener
+	// identity detects the database file being replaced underneath the server (a restore or
+	// another ptm process renaming a new file over it) so the next request reopens it.
+	// Nil means never check (in-memory stores, tests).
+	identity dbReplacer
+}
+
+// dbReplacer is the part of remote.DBIdentityWatch the api server needs. It keeps the api
+// package free of a dependency on the hosted server while sharing the one implementation.
+type dbReplacer interface {
+	// Replaced reports whether the watched path is no longer the open database file.
+	Replaced() bool
+}
+
+// WatchDBIdentity makes the server reopen the database when path no longer refers to the
+// file openFile holds. `ptm serve` uses it so a PUT /v1/admin/db restore by another process
+// cannot leave it writing into an unlinked inode.
+func (s *Server) WatchDBIdentity(path string, openFile *os.File, checkEvery time.Duration) {
+	s.identity = remote.NewDBIdentityWatch(path, openFile, checkEvery, nil)
 }
 
 // SetFeedback wires the separate feedback database behind /api/v1/feedback.

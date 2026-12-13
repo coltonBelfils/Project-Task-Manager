@@ -114,7 +114,7 @@ func TestAfterDoneFailureFilesBugAndReopens(t *testing.T) {
 	mid := mk(t, st, "Middle", epic.Key)
 	a := mk(t, st, "A", mid.Key)
 	f := &fakeRun{results: map[string]string{
-		mid.Key: `{"status":"verify_failed","parent_branch":"` + model.TaskBranchName(epic.Key) + `","verify":{"failed_cmd":"make test","excerpt":"FAIL x"}}`,
+		mid.Key: `{"status":"verify_failed","parent_branch":"` + model.TaskBranchName(epic.Key) + `","verify":{"failed_cmd":"make test","excerpt":"FAIL x"},"cleanup_warning":"could not move ptm-x back"}`,
 	}}
 	l := &Lander{Store: st, Run: f.run}
 	done(t, st, a.Key)
@@ -126,7 +126,8 @@ func TestAfterDoneFailureFilesBugAndReopens(t *testing.T) {
 		t.Fatalf("cascaded past a failure: %+v", f.cmds)
 	}
 	bug, err := st.GetTask(ctx, "LD", out[0].Bug)
-	if err != nil || bug.Task.Kind != model.KindBug || bug.Task.ParentKey != mid.Key || !strings.Contains(bug.Task.Description, "FAIL x") {
+	if err != nil || bug.Task.Kind != model.KindBug || bug.Task.ParentKey != mid.Key || !strings.Contains(bug.Task.Description, "FAIL x") ||
+		!strings.Contains(bug.Task.Description, "could not move ptm-x back") {
 		t.Fatalf("bug: %+v %v", bug.Task, err)
 	}
 	if s := status(t, st, mid.Key); s == model.StatusDone {

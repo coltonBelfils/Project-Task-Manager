@@ -181,10 +181,19 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 			e.removeSyncWorktree(ctx, info.MainRoot, dir)
 		}
 		if cur, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil && cur != branchSHA {
+			var stderr string
+			var rbErr error
 			if !temp {
-				_, _, _ = e.run(ctx, dir, 0, nil, "reset", "--hard", branchSHA)
+				// Someone's checkout: they may have edited files while the checks ran.
+				// --keep moves the branch back but refuses rather than discard their changes.
+				_, stderr, rbErr = e.run(ctx, dir, 0, nil, "reset", "--keep", branchSHA)
 			} else {
-				_, _, _ = e.run(ctx, info.MainRoot, 0, nil, "update-ref", localRef, branchSHA, cur)
+				_, stderr, rbErr = e.run(ctx, info.MainRoot, 0, nil, "update-ref", localRef, branchSHA, cur)
+			}
+			if rbErr != nil {
+				res.CleanupWarning = strings.TrimSpace(fmt.Sprintf(
+					"could not move %s back to %s after the failed checks, so it still has %s merged in (merge commit %s); uncommitted changes in %s were kept: %s",
+					branch, shortID(branchSHA), parent, shortID(cur), dir, strings.TrimSpace(stderr)))
 			}
 		}
 	case MergeStatusMerged:

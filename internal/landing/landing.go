@@ -63,6 +63,9 @@ type landResult struct {
 	PRRepo       string          `json:"pr_repo"`
 	Verify       *verifyOutcome  `json:"verify"`
 	Conflict     *conflictPacket `json:"conflict"`
+	// CleanupWarning says what ptm-link could not undo, such as a failed land's merge
+	// commit it could not drop without discarding someone's uncommitted changes.
+	CleanupWarning string `json:"cleanup_warning"`
 }
 
 type verifyOutcome struct {
@@ -224,6 +227,9 @@ func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain
 		detail := ""
 		if lr.Verify != nil {
 			detail = "\n\n" + orDefault(lr.Verify.FailedCmd, "verify") + ":\n```\n" + clip(orDefault(lr.Verify.Excerpt, lr.Verify.Summary), 2000) + "\n```"
+		}
+		if lr.CleanupWarning != "" {
+			detail += "\n\n**Note:** ptm " + lr.CleanupWarning + ". Drop that merge commit by hand (`git reset --keep` to the first SHA once the changes are committed or stashed) before you start."
 		}
 		o.Bug = l.fileBug(ctx, req.Project, anc, branch, into,
 			"Fix the checks that fail when "+branch+" lands in "+into,

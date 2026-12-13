@@ -344,7 +344,7 @@ func (s *Server) registerTeamTool() {
 			"timeout_seconds": intProp("wait: seconds (default and max 50).", intPtr(1), intPtr(50)),
 			"files":           strArrayProp("claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths."),
 			"branch":          strProp("merge_start, merge_done, git_*: branch name."),
-			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: current/recorded)."),
+			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: parent task's/recorded)."),
 			"worktree":        strProp("git_*: worktree path (optional)."),
 			"commit":          strProp("merge_done: the commit the branch is now at."),
 			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),

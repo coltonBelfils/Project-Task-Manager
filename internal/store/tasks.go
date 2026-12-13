@@ -796,7 +796,15 @@ func (b *batchCreate) wireSymbolicParentsTx(ctx context.Context, tx *Tx) error {
 
 // wireDependenciesTx inserts every item's depends_on and validates the combined graph.
 func (b *batchCreate) wireDependenciesTx(ctx context.Context, tx *Tx) error {
-	var newDeps [][2]int64
+	newDeps, err := b.insertDependenciesTx(ctx, tx, nil)
+	if err != nil {
+		return err
+	}
+	return validateBatchGraphTx(ctx, tx, b.createdIDs, newDeps)
+}
+
+// insertDependenciesTx inserts every item's depends_on and returns them appended to newDeps.
+func (b *batchCreate) insertDependenciesTx(ctx context.Context, tx *Tx, newDeps [][2]int64) ([][2]int64, error) {
 	for i, v := range b.items {
 		for _, depRef := range v.item.DependsOn {
 			if strings.TrimSpace(depRef) == "" {
@@ -804,10 +812,10 @@ func (b *batchCreate) wireDependenciesTx(ctx context.Context, tx *Tx) error {
 			}
 			depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, b.proj.Key, depRef, b.tmpMap, true)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if depStatus == model.StatusCancelled {
-				return model.NewAppError(
+				return nil, model.NewAppError(
 					model.ErrCodeValidation,
 					fmt.Sprintf("cannot depend on cancelled task %s", depKey),
 					"Reopen the prerequisite task first or remove it from depends_on.",
@@ -817,12 +825,12 @@ func (b *batchCreate) wireDependenciesTx(ctx context.Context, tx *Tx) error {
 				INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at)
 				VALUES (?, ?, ?)
 			`, b.createdIDs[i], depID, b.now); err != nil {
-				return err
+				return nil, err
 			}
 			newDeps = append(newDeps, [2]int64{b.createdIDs[i], depID})
 		}
 	}
-	return validateBatchGraphTx(ctx, tx, b.createdIDs, newDeps)
+	return newDeps, nil
 }
 
 // wireRefsTx records every item's inline refs.
@@ -1284,6 +1292,147 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 	return roots, err
 }
 
+// checkTaskUpdateAllowed enforces expected_version and the for:user guardrails of UpdateTask.
+func checkTaskUpdateAllowed(t model.Task, in UpdateTaskInput) error {
+	if in.ExpectedVersion != nil && t.Version != *in.ExpectedVersion {
+		return model.NewAppError(
+			model.ErrCodeVersionMismatch,
+			fmt.Sprintf("version conflict on %s: expected %d, actual %d", t.Key, *in.ExpectedVersion, t.Version),
+			"Fetch the latest task state and retry.",
+		)
+	}
+	if in.Resolution != nil || in.Kind != nil {
+		if err := guardUserOwned(t, in.ActorRole, "have its resolution or kind changed"); err != nil {
+			return err
+		}
+	}
+	if t.OwnerRole == model.OwnerUser && in.OwnerRole != nil && *in.OwnerRole != model.OwnerUser && in.ActorRole != model.OwnerUser {
+		return model.NewAppError(
+			model.ErrCodeGuardrailUserTask,
+			fmt.Sprintf("%s is assigned to user and cannot be reassigned to %s by an agent", t.Key, *in.OwnerRole),
+			"Only the user (--actor user) can reassign a for:user task.",
+		)
+	}
+	return nil
+}
+
+// applyTaskUpdateFields validates the fields set in in and copies them onto t.
+func applyTaskUpdateFields(t *model.Task, in UpdateTaskInput) error {
+	if in.Title != nil {
+		title := strings.TrimSpace(*in.Title)
+		if title == "" {
+			return model.NewAppError(model.ErrCodeValidation, "task title cannot be empty", "")
+		}
+		t.Title = title
+	}
+	if in.Description != nil {
+		t.Description = strings.TrimSpace(*in.Description)
+	}
+	if in.AcceptanceCriteria != nil {
+		t.AcceptanceCriteria = strings.TrimSpace(*in.AcceptanceCriteria)
+	}
+	if in.Kind != nil {
+		if !in.Kind.Valid() {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", *in.Kind), "")
+		}
+		t.Kind = *in.Kind
+	}
+	if in.OwnerRole != nil {
+		if !in.OwnerRole.Valid() {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", *in.OwnerRole), "")
+		}
+		t.OwnerRole = *in.OwnerRole
+	}
+	if in.Priority != nil {
+		if !in.Priority.Valid() {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", *in.Priority), "")
+		}
+		t.Priority = *in.Priority
+	}
+	if in.Difficulty != nil {
+		d, err := model.NormalizeDifficulty(string(*in.Difficulty))
+		if err != nil {
+			return err
+		}
+		t.Difficulty = d
+	}
+	if in.FileRefs != nil {
+		t.FileRefs = *in.FileRefs
+	}
+	if in.VerifyCmds != nil {
+		t.VerifyCmds = *in.VerifyCmds
+	}
+	if in.FileScopePolicy != nil {
+		p, err := model.NormalizeFileScopePolicy(string(*in.FileScopePolicy))
+		if err != nil {
+			return err
+		}
+		t.FileScopePolicy = p
+	}
+	if in.Resolution != nil {
+		t.Resolution = strings.TrimSpace(*in.Resolution)
+	}
+	if in.SortOrder != nil {
+		t.SortOrder = *in.SortOrder
+	}
+	if in.ReviewAfter != nil {
+		d, err := NormalizeReviewDate(*in.ReviewAfter)
+		if err != nil {
+			return err
+		}
+		if d != "" && t.Status != model.StatusBlocked {
+			return model.NewAppError(model.ErrCodeValidation,
+				fmt.Sprintf("%s is %s; review_after only applies to blocked tasks", t.Key, t.Status),
+				"Block it with a reason and review date (`ptm block "+t.Key+" --reason ... --review-after YYYY-MM-DD`), or add a dependency on the work it waits for.")
+		}
+		t.ReviewAfter = d
+	}
+	return nil
+}
+
+// writeUpdatedTaskTx stores t's editable columns, clearing needs_update when clearUpdate.
+func writeUpdatedTaskTx(ctx context.Context, tx *Tx, t model.Task, clearUpdate bool, now string) error {
+	needsUpdateInt := 0
+	if t.NeedsUpdate {
+		needsUpdateInt = 1
+	}
+	var staleSrc any
+	if t.NeedsUpdateSource != "" {
+		staleSrc = string(t.NeedsUpdateSource)
+	}
+	var originID any
+	if t.NeedsUpdateOriginID != nil {
+		originID = *t.NeedsUpdateOriginID
+	}
+	var staleAt any
+	if t.NeedsUpdateAt != "" {
+		staleAt = t.NeedsUpdateAt
+	}
+	if clearUpdate {
+		needsUpdateInt = 0
+		staleSrc = nil
+		originID = nil
+		t.NeedsUpdateReason = ""
+		staleAt = nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET title = ?, description = ?, acceptance_criteria = ?, kind = ?, owner_role = ?,
+		    priority = ?, difficulty = ?, file_refs = ?, verify_cmds = ?, file_scope_policy = ?, resolution = ?, sort_order = ?,
+		    needs_update = ?, needs_update_source = ?, needs_update_origin_id = ?,
+		    needs_update_reason = ?, needs_update_at = ?, review_after = ?,
+		    version = version + 1, updated_at = ?
+		WHERE id = ?
+	`, t.Title, t.Description, t.AcceptanceCriteria, string(t.Kind), string(t.OwnerRole),
+		int(t.Priority), string(t.Difficulty), marshalFileRefs(t.FileRefs), marshalVerifyCmds(t.VerifyCmds), string(t.FileScopePolicy), t.Resolution, t.SortOrder,
+		needsUpdateInt, staleSrc, originID, t.NeedsUpdateReason, staleAt, t.ReviewAfter,
+		now, t.ID); err != nil {
+		return err
+	}
+	return nil
+}
+
 // UpdateTask applies partial updates to a task, optionally clearing needs_update atomically.
 func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in UpdateTaskInput) (model.Task, error) {
 	normRefs, err := normalizeInlineRefs(in.Refs)
@@ -1298,133 +1447,14 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 		if err != nil {
 			return err
 		}
-		if in.ExpectedVersion != nil && t.Version != *in.ExpectedVersion {
-			return model.NewAppError(
-				model.ErrCodeVersionMismatch,
-				fmt.Sprintf("version conflict on %s: expected %d, actual %d", t.Key, *in.ExpectedVersion, t.Version),
-				"Fetch the latest task state and retry.",
-			)
+		if err := checkTaskUpdateAllowed(t, in); err != nil {
+			return err
 		}
-		if in.Resolution != nil || in.Kind != nil {
-			if err := guardUserOwned(t, in.ActorRole, "have its resolution or kind changed"); err != nil {
-				return err
-			}
+		if err := applyTaskUpdateFields(&t, in); err != nil {
+			return err
 		}
-		if t.OwnerRole == model.OwnerUser && in.OwnerRole != nil && *in.OwnerRole != model.OwnerUser && in.ActorRole != model.OwnerUser {
-			return model.NewAppError(
-				model.ErrCodeGuardrailUserTask,
-				fmt.Sprintf("%s is assigned to user and cannot be reassigned to %s by an agent", t.Key, *in.OwnerRole),
-				"Only the user (--actor user) can reassign a for:user task.",
-			)
-		}
-
-		if in.Title != nil {
-			title := strings.TrimSpace(*in.Title)
-			if title == "" {
-				return model.NewAppError(model.ErrCodeValidation, "task title cannot be empty", "")
-			}
-			t.Title = title
-		}
-		if in.Description != nil {
-			t.Description = strings.TrimSpace(*in.Description)
-		}
-		if in.AcceptanceCriteria != nil {
-			t.AcceptanceCriteria = strings.TrimSpace(*in.AcceptanceCriteria)
-		}
-		if in.Kind != nil {
-			if !in.Kind.Valid() {
-				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", *in.Kind), "")
-			}
-			t.Kind = *in.Kind
-		}
-		if in.OwnerRole != nil {
-			if !in.OwnerRole.Valid() {
-				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", *in.OwnerRole), "")
-			}
-			t.OwnerRole = *in.OwnerRole
-		}
-		if in.Priority != nil {
-			if !in.Priority.Valid() {
-				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", *in.Priority), "")
-			}
-			t.Priority = *in.Priority
-		}
-		if in.Difficulty != nil {
-			d, err := model.NormalizeDifficulty(string(*in.Difficulty))
-			if err != nil {
-				return err
-			}
-			t.Difficulty = d
-		}
-		if in.FileRefs != nil {
-			t.FileRefs = *in.FileRefs
-		}
-		if in.VerifyCmds != nil {
-			t.VerifyCmds = *in.VerifyCmds
-		}
-		if in.FileScopePolicy != nil {
-			p, err := model.NormalizeFileScopePolicy(string(*in.FileScopePolicy))
-			if err != nil {
-				return err
-			}
-			t.FileScopePolicy = p
-		}
-		if in.Resolution != nil {
-			t.Resolution = strings.TrimSpace(*in.Resolution)
-		}
-		if in.SortOrder != nil {
-			t.SortOrder = *in.SortOrder
-		}
-		if in.ReviewAfter != nil {
-			d, err := NormalizeReviewDate(*in.ReviewAfter)
-			if err != nil {
-				return err
-			}
-			if d != "" && t.Status != model.StatusBlocked {
-				return model.NewAppError(model.ErrCodeValidation,
-					fmt.Sprintf("%s is %s; review_after only applies to blocked tasks", t.Key, t.Status),
-					"Block it with a reason and review date (`ptm block "+t.Key+" --reason ... --review-after YYYY-MM-DD`), or add a dependency on the work it waits for.")
-			}
-			t.ReviewAfter = d
-		}
-
 		now := nowUTC()
-		needsUpdateInt := 0
-		if t.NeedsUpdate {
-			needsUpdateInt = 1
-		}
-		var staleSrc any
-		if t.NeedsUpdateSource != "" {
-			staleSrc = string(t.NeedsUpdateSource)
-		}
-		var originID any
-		if t.NeedsUpdateOriginID != nil {
-			originID = *t.NeedsUpdateOriginID
-		}
-		var staleAt any
-		if t.NeedsUpdateAt != "" {
-			staleAt = t.NeedsUpdateAt
-		}
-		if in.ClearUpdate {
-			needsUpdateInt = 0
-			staleSrc = nil
-			originID = nil
-			t.NeedsUpdateReason = ""
-			staleAt = nil
-		}
-
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET title = ?, description = ?, acceptance_criteria = ?, kind = ?, owner_role = ?,
-			    priority = ?, difficulty = ?, file_refs = ?, verify_cmds = ?, file_scope_policy = ?, resolution = ?, sort_order = ?,
-			    needs_update = ?, needs_update_source = ?, needs_update_origin_id = ?,
-			    needs_update_reason = ?, needs_update_at = ?, review_after = ?,
-			    version = version + 1, updated_at = ?
-			WHERE id = ?
-		`, t.Title, t.Description, t.AcceptanceCriteria, string(t.Kind), string(t.OwnerRole),
-			int(t.Priority), string(t.Difficulty), marshalFileRefs(t.FileRefs), marshalVerifyCmds(t.VerifyCmds), string(t.FileScopePolicy), t.Resolution, t.SortOrder,
-			needsUpdateInt, staleSrc, originID, t.NeedsUpdateReason, staleAt, t.ReviewAfter,
-			now, t.ID); err != nil {
+		if err := writeUpdatedTaskTx(ctx, tx, t, in.ClearUpdate, now); err != nil {
 			return err
 		}
 
@@ -1555,6 +1585,189 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 	return detail.Task, err
 }
 
+// checkCompletableTx refuses to complete t when an agent holds a for:user task, the task is
+// stale without ackStale, blocked externally, has open children without completeChildren,
+// or waits on unfinished dependencies.
+func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole model.OwnerRole, completeChildren, ackStale bool) error {
+	if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {
+		return model.NewAppError(
+			model.ErrCodeGuardrailUserTask,
+			fmt.Sprintf("%s is assigned to user and cannot be completed autonomously by an agent", t.Key),
+			"Present this task/question to the user and record their answer via `ptm resolve "+t.Key+" --by-user --resolution \"...\"`.",
+		)
+	}
+
+	if t.NeedsUpdate && !ackStale {
+		return model.NewAppError(
+			model.ErrCodeGuardrailStaleTask,
+			fmt.Sprintf("%s is marked needs_update (%s)", t.Key, t.NeedsUpdateReason),
+			"Review and update the task spec first (`ptm update "+t.Key+" --clear-update`), or pass --ack-stale.",
+		)
+	}
+
+	extBlocked, err := hasBlockedAncestorOrSelfTx(ctx, tx, t.ID)
+	if err != nil {
+		return err
+	}
+	if extBlocked || t.EffectiveState == model.EffectiveBlockedExternal {
+		return model.NewAppError(
+			model.ErrCodeGuardrailBlocked,
+			fmt.Sprintf("%s is blocked externally and cannot be completed", t.Key),
+			"Unblock it first with `ptm unblock`.",
+		)
+	}
+
+	if !t.IsLeaf && t.ChildrenOpen > 0 && !completeChildren {
+		return model.NewAppError(
+			model.ErrCodeGuardrailComposite,
+			fmt.Sprintf("%s still has %d open child task(s)", t.Key, t.ChildrenOpen),
+			"Complete all child subtasks first, or pass --complete-children to mark the whole subtree done.",
+		)
+	}
+
+	if len(t.BlockingDeps) > 0 {
+		var keys []string
+		for _, b := range t.BlockingDeps {
+			keys = append(keys, b.Key)
+		}
+		return model.NewAppError(
+			model.ErrCodeGuardrailBlocked,
+			fmt.Sprintf("%s cannot be completed while dependencies are unfinished: %s", t.Key, strings.Join(keys, ", ")),
+			"Complete the blocking dependencies first.",
+		)
+	}
+	return nil
+}
+
+// completeDescendantsTx marks every open descendant of taskID done (complete_children) and
+// returns the descendant ids.
+func completeDescendantsTx(ctx context.Context, tx *Tx, taskID int64, actorRole model.OwnerRole, ackStale bool, now string) ([]int64, error) {
+	descIDs, err := getDescendantIDsTx(ctx, tx, taskID, false)
+	if err != nil || len(descIDs) == 0 {
+		return nil, err
+	}
+	if err := validateSubtreeForCompletionTx(ctx, tx, taskID, descIDs, actorRole, ackStale); err != nil {
+		return nil, err
+	}
+	for _, cid := range descIDs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET status = 'done', blocked_reason = '', review_after = '', completed_at = COALESCE(NULLIF(completed_at,''), ?),
+			    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
+			    needs_update_reason = '', needs_update_at = NULL,
+			    version = version + 1, updated_at = ?
+			WHERE id = ? AND status NOT IN ('done', 'cancelled')
+		`, now, now, cid); err != nil {
+			return nil, err
+		}
+	}
+	return descIDs, nil
+}
+
+// closeCompletionAttemptsTx closes the open attempts of t and its completed descendants. An
+// agent leaf done with no open attempt gets a closed one, so its work is still counted.
+func closeCompletionAttemptsTx(ctx context.Context, tx *Tx, t model.Task, descIDs []int64, now string) error {
+	for _, cid := range descIDs {
+		if _, err := closeOpenAttemptsTx(ctx, tx, cid, model.AttemptDone, now); err != nil {
+			return err
+		}
+	}
+	closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptDone, now)
+	if err != nil {
+		return err
+	}
+	if closed == 0 && t.OwnerRole != model.OwnerUser && t.IsLeaf {
+		ag, err := liveAgentFromCtxTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if _, err := insertClosedAttemptTx(ctx, tx, t, ag, model.AttemptDone, now, now, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// completionFileChecksTx fills res with the task's file_refs missing from the agent's
+// checkout and the open tasks that share its files.
+func completionFileChecksTx(ctx context.Context, tx *Tx, t model.Task, res *model.CompleteResult) error {
+	if !skipFileRefCheck(ctx) {
+		var root string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(root_path, '') FROM projects WHERE id = ?`, t.ProjectID).Scan(&root); err != nil {
+			return err
+		}
+		if name := AgentFrom(ctx); name != "" {
+			var wt string
+			if err := tx.QueryRowContext(ctx, `SELECT worktree FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?) AND left_at IS NULL`, tx.userID, name).Scan(&wt); err == nil && strings.TrimSpace(wt) != "" {
+				// The agent's checkout is the only folder that can answer. If this host cannot
+				// see it, root_path here is some other copy: skip the check (feedback #17).
+				root = ""
+				if isLocalDir(wt) {
+					root = wt
+				}
+			}
+		}
+		res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
+	}
+	exact, dirs, hubs, err := possiblyStaleTx(ctx, tx, t)
+	if err != nil {
+		return err
+	}
+	res.PossiblyStale = exact
+	res.PossiblyStaleDirs = dirs
+	res.SkippedHubFiles = hubs
+	return nil
+}
+
+// propagateCompletionTx syncs the ancestors of a just-completed task, fires invalidation
+// rules for the tasks completed directly, and records what that flagged and unblocked in res.
+func propagateCompletionTx(ctx context.Context, tx *Tx, t model.Task, descIDs []int64, roleStr, nameStr string, res *model.CompleteResult) error {
+	completedIDs := append([]int64{t.ID}, descIDs...)
+	direct := completedIDs
+	flaggedBefore := len(tx.ruleFlagged)
+	if t.ParentID != nil {
+		autoKeys, autoIDs, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr)
+		if err != nil {
+			return err
+		}
+		res.AutoCompleted = autoKeys
+		completedIDs = append(completedIDs, autoIDs...)
+	}
+
+	// Auto-completed ancestors already fired their rules.
+	if err := fireInvalidationRulesTx(ctx, tx, direct, roleStr, nameStr); err != nil {
+		return err
+	}
+	res.FlaggedStale = append([]string(nil), tx.ruleFlagged[flaggedBefore:]...)
+
+	unblocked, err := findNewlyUnblockedTx(ctx, tx, completedIDs)
+	if err != nil {
+		return err
+	}
+	res.NewlyUnblocked = unblocked
+	return nil
+}
+
+// completionPayload is the task_completed activity payload.
+func completionPayload(key, resText, recordedBy, roleStr string, res model.CompleteResult, completedChildren int) map[string]any {
+	payload := map[string]any{
+		"key":            key,
+		"resolution":     resText,
+		"auto_completed": res.AutoCompleted,
+	}
+	if recordedBy != roleStr {
+		// An agent recorded this on the user's behalf (--by-user); keep who actually ran it.
+		payload["recorded_by"] = recordedBy
+	}
+	if len(res.FlaggedStale) > 0 {
+		payload["flagged_stale"] = res.FlaggedStale
+	}
+	if completedChildren > 0 {
+		payload["completed_children"] = completedChildren
+	}
+	return payload
+}
+
 // CompleteTask marks a task done, records its resolution, auto-completes eligible parents,
 // and returns newly unblocked downstream tasks.
 func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution string, byUser, completeChildren, ackStale bool, actorRole model.OwnerRole, actorName string) (model.CompleteResult, error) {
@@ -1606,78 +1819,15 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			)
 		}
 
-		if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {
-			return model.NewAppError(
-				model.ErrCodeGuardrailUserTask,
-				fmt.Sprintf("%s is assigned to user and cannot be completed autonomously by an agent", t.Key),
-				"Present this task/question to the user and record their answer via `ptm resolve "+t.Key+" --by-user --resolution \"...\"`.",
-			)
-		}
-
-		if t.NeedsUpdate && !ackStale {
-			return model.NewAppError(
-				model.ErrCodeGuardrailStaleTask,
-				fmt.Sprintf("%s is marked needs_update (%s)", t.Key, t.NeedsUpdateReason),
-				"Review and update the task spec first (`ptm update "+t.Key+" --clear-update`), or pass --ack-stale.",
-			)
-		}
-
-		extBlocked, err := hasBlockedAncestorOrSelfTx(ctx, tx, t.ID)
-		if err != nil {
+		if err := checkCompletableTx(ctx, tx, t, actorRole, completeChildren, ackStale); err != nil {
 			return err
-		}
-		if extBlocked || t.EffectiveState == model.EffectiveBlockedExternal {
-			return model.NewAppError(
-				model.ErrCodeGuardrailBlocked,
-				fmt.Sprintf("%s is blocked externally and cannot be completed", t.Key),
-				"Unblock it first with `ptm unblock`.",
-			)
-		}
-
-		if !t.IsLeaf && t.ChildrenOpen > 0 && !completeChildren {
-			return model.NewAppError(
-				model.ErrCodeGuardrailComposite,
-				fmt.Sprintf("%s still has %d open child task(s)", t.Key, t.ChildrenOpen),
-				"Complete all child subtasks first, or pass --complete-children to mark the whole subtree done.",
-			)
-		}
-
-		if len(t.BlockingDeps) > 0 {
-			var keys []string
-			for _, b := range t.BlockingDeps {
-				keys = append(keys, b.Key)
-			}
-			return model.NewAppError(
-				model.ErrCodeGuardrailBlocked,
-				fmt.Sprintf("%s cannot be completed while dependencies are unfinished: %s", t.Key, strings.Join(keys, ", ")),
-				"Complete the blocking dependencies first.",
-			)
 		}
 
 		now := nowUTC()
 		var completedDescIDs []int64
 		if completeChildren {
-			descIDs, err := getDescendantIDsTx(ctx, tx, t.ID, false)
-			if err != nil {
+			if completedDescIDs, err = completeDescendantsTx(ctx, tx, t.ID, actorRole, ackStale, now); err != nil {
 				return err
-			}
-			if len(descIDs) > 0 {
-				if err := validateSubtreeForCompletionTx(ctx, tx, t.ID, descIDs, actorRole, ackStale); err != nil {
-					return err
-				}
-				for _, cid := range descIDs {
-					if _, err := tx.ExecContext(ctx, `
-						UPDATE tasks
-						SET status = 'done', blocked_reason = '', review_after = '', completed_at = COALESCE(NULLIF(completed_at,''), ?),
-						    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
-						    needs_update_reason = '', needs_update_at = NULL,
-						    version = version + 1, updated_at = ?
-						WHERE id = ? AND status NOT IN ('done', 'cancelled')
-					`, now, now, cid); err != nil {
-						return err
-					}
-				}
-				completedDescIDs = descIDs
 			}
 		}
 
@@ -1695,97 +1845,26 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		`, resText, now, now, t.ID); err != nil {
 			return err
 		}
-		for _, cid := range completedDescIDs {
-			if _, err := closeOpenAttemptsTx(ctx, tx, cid, model.AttemptDone, now); err != nil {
-				return err
-			}
-		}
-		closed, err := closeOpenAttemptsTx(ctx, tx, t.ID, model.AttemptDone, now)
-		if err != nil {
+		if err := closeCompletionAttemptsTx(ctx, tx, t, completedDescIDs, now); err != nil {
 			return err
-		}
-		if closed == 0 && t.OwnerRole != model.OwnerUser && t.IsLeaf {
-			ag, err := liveAgentFromCtxTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if _, err := insertClosedAttemptTx(ctx, tx, t, ag, model.AttemptDone, now, now, now); err != nil {
-				return err
-			}
 		}
 		// Expense tiers follow observed cost once there is new evidence (PTM-332).
 		maybeRecalibrateExpenseTiersTx(ctx, tx)
 		// Band placements and starting bands follow dispatch outcomes (PTM-320).
 		maybeRecalibrateBandsTx(ctx, tx)
 
-		completedIDs := append([]int64{t.ID}, completedDescIDs...)
-		direct := completedIDs
-		flaggedBefore := len(tx.ruleFlagged)
-		if t.ParentID != nil {
-			autoKeys, autoIDs, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr)
-			if err != nil {
-				return err
-			}
-			res.AutoCompleted = autoKeys
-			completedIDs = append(completedIDs, autoIDs...)
-		}
-
-		// Auto-completed ancestors already fired their rules.
-		if err := fireInvalidationRulesTx(ctx, tx, direct, roleStr, nameStr); err != nil {
+		if err := propagateCompletionTx(ctx, tx, t, completedDescIDs, roleStr, nameStr, &res); err != nil {
 			return err
 		}
-		res.FlaggedStale = append([]string(nil), tx.ruleFlagged[flaggedBefore:]...)
 
-		unblocked, err := findNewlyUnblockedTx(ctx, tx, completedIDs)
-		if err != nil {
-			return err
-		}
-		res.NewlyUnblocked = unblocked
-
-		payload := map[string]any{
-			"key":            t.Key,
-			"resolution":     resText,
-			"auto_completed": res.AutoCompleted,
-		}
-		if recordedBy != roleStr {
-			// An agent recorded this on the user's behalf (--by-user); keep who actually ran it.
-			payload["recorded_by"] = recordedBy
-		}
-		if len(res.FlaggedStale) > 0 {
-			payload["flagged_stale"] = res.FlaggedStale
-		}
-		if len(completedDescIDs) > 0 {
-			payload["completed_children"] = len(completedDescIDs)
-		}
+		payload := completionPayload(t.Key, resText, recordedBy, roleStr, res, len(completedDescIDs))
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_completed", payload); err != nil {
 			return err
 		}
 
-		if !skipFileRefCheck(ctx) {
-			var root string
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(root_path, '') FROM projects WHERE id = ?`, t.ProjectID).Scan(&root); err != nil {
-				return err
-			}
-			if name := AgentFrom(ctx); name != "" {
-				var wt string
-				if err := tx.QueryRowContext(ctx, `SELECT worktree FROM agents WHERE owner_id = ? AND LOWER(name) = LOWER(?) AND left_at IS NULL`, tx.userID, name).Scan(&wt); err == nil && strings.TrimSpace(wt) != "" {
-					// The agent's checkout is the only folder that can answer. If this host cannot
-					// see it, root_path here is some other copy: skip the check (feedback #17).
-					root = ""
-					if isLocalDir(wt) {
-						root = wt
-					}
-				}
-			}
-			res.MissingFileRefs = missingFileRefs(root, t.FileRefs)
-		}
-		exact, dirs, hubs, err := possiblyStaleTx(ctx, tx, t)
-		if err != nil {
+		if err := completionFileChecksTx(ctx, tx, t, &res); err != nil {
 			return err
 		}
-		res.PossiblyStale = exact
-		res.PossiblyStaleDirs = dirs
-		res.SkippedHubFiles = hubs
 
 		targetKey = t.Key
 		return nil
@@ -2466,27 +2545,20 @@ func (s *Store) SplitTask(ctx context.Context, projectKey, ref string, titles []
 	return s.SplitTaskRich(ctx, projectKey, ref, items, chain, ownerOverride, actorRole, actorName)
 }
 
-// SplitTaskRich breaks a task into 2 or more atomic child subtasks with full optional metadata,
-// symbolic @tmp_id dependencies/refs, and optional sequential chaining.
-func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items []SplitSubtaskInput, chain bool, ownerOverride *model.OwnerRole, actorRole model.OwnerRole, actorName string) ([]model.Task, error) {
-	if len(items) < 2 {
-		return nil, model.NewAppError(model.ErrCodeValidation, "split requires at least 2 subtasks", "Pass at least 2 subtask titles or objects.")
-	}
-	if ownerOverride != nil && !ownerOverride.Valid() {
-		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", *ownerOverride), "")
-	}
+// validSplit is one validated SplitSubtaskInput.
+type validSplit struct {
+	item        SplitSubtaskInput
+	tmpID       string
+	title       string
+	kind        model.Kind
+	scopePolicy model.FileScopePolicy
+	refs        []normalizedInlineRef
+}
 
-	type validatedSplit struct {
-		item        SplitSubtaskInput
-		tmpID       string
-		title       string
-		kind        model.Kind
-		scopePolicy model.FileScopePolicy
-		refs        []normalizedInlineRef
-	}
-
+// validateSplitItems validates every subtask before the transaction opens.
+func validateSplitItems(items []SplitSubtaskInput) ([]validSplit, error) {
 	seenTmpIDs := make(map[string]bool)
-	validated := make([]validatedSplit, len(items))
+	validated := make([]validSplit, len(items))
 	for i, raw := range items {
 		title := strings.TrimSpace(raw.Title)
 		if title == "" {
@@ -2521,21 +2593,160 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 		if err != nil {
 			return nil, err
 		}
-		validated[i] = validatedSplit{
-			item:        raw,
-			tmpID:       tmpID,
-			title:       title,
-			kind:        kind,
-			scopePolicy: scopePolicy,
-			refs:        normRefs,
+		validated[i] = validSplit{item: raw, tmpID: tmpID, title: title, kind: kind, scopePolicy: scopePolicy, refs: normRefs}
+	}
+	return validated, nil
+}
+
+// splitChild settles a subtask's fields: what it leaves out comes from the parent (owner,
+// priority, difficulty) or, for kind, from whether the parent is a decision or question.
+func splitChild(v validSplit, parent model.Task, defaultOwner model.OwnerRole, sortOrder float64) (validNewTask, error) {
+	owner := defaultOwner
+	if v.item.OwnerRole != "" {
+		owner = v.item.OwnerRole
+	}
+	kind := v.kind
+	if kind == "" {
+		kind = model.KindTask
+		if parent.Kind == model.KindDecision || parent.Kind == model.KindQuestion {
+			kind = parent.Kind
 		}
+	}
+	prio := parent.Priority
+	if v.item.Priority != nil {
+		prio = *v.item.Priority
+	}
+	diff := parent.Difficulty
+	if v.item.DifficultySet || v.item.Difficulty != "" {
+		d, err := model.NormalizeDifficulty(string(v.item.Difficulty))
+		if err != nil {
+			return validNewTask{}, err
+		}
+		diff = d
+	}
+	return validNewTask{
+		title:       v.title,
+		description: strings.TrimSpace(v.item.Description),
+		acceptance:  strings.TrimSpace(v.item.AcceptanceCriteria),
+		kind:        kind,
+		owner:       owner,
+		prio:        prio,
+		diff:        diff,
+		scopePolicy: v.scopePolicy,
+		fileRefs:    v.item.FileRefs,
+		verifyCmds:  v.item.VerifyCmds,
+		sortOrder:   &sortOrder,
+	}, nil
+}
+
+// insertSplitChildrenTx inserts the subtasks under parent, after its existing children, and
+// returns the batch state the dependency and ref passes share with BatchCreateTasks.
+func insertSplitChildrenTx(ctx context.Context, tx *Tx, proj model.Project, parent model.Task, validated []validSplit, defaultOwner model.OwnerRole, now string) (*batchCreate, error) {
+	var maxSort float64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE parent_id = ?`, parent.ID).Scan(&maxSort); err != nil {
+		return nil, err
+	}
+	b := &batchCreate{
+		proj:        proj,
+		items:       make([]batchItem, len(validated)),
+		now:         now,
+		createdIDs:  make([]int64, len(validated)),
+		createdKeys: make([]string, len(validated)),
+		tmpMap:      make(map[string]batchRefTarget),
+	}
+	for i, v := range validated {
+		b.items[i] = batchItem{item: BatchTaskItem{DependsOn: v.item.DependsOn}, tmpID: v.tmpID, refs: v.refs}
+		taskNum := b.proj.NextTaskNum
+		b.proj.NextTaskNum++
+		key := fmt.Sprintf("%s-%d", b.proj.Key, taskNum)
+		child, err := splitChild(v, parent, defaultOwner, maxSort+float64(i+1))
+		if err != nil {
+			return nil, err
+		}
+		cid, err := insertNewTaskTx(ctx, tx, b.proj.ID, taskNum, key, parent.ID, child, now)
+		if err != nil {
+			return nil, err
+		}
+		b.createdIDs[i] = cid
+		if err := reconcileInheritedStalenessTx(ctx, tx, cid, nil); err != nil {
+			return nil, err
+		}
+		b.createdKeys[i] = key
+		if v.tmpID != "" {
+			b.tmpMap[v.tmpID] = batchRefTarget{id: cid, key: key, status: model.StatusTodo}
+		}
+		if len(v.item.Tags) > 0 {
+			if err := setTaskTagsTx(ctx, tx, b.proj.ID, cid, v.item.Tags); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?
+	`, b.proj.NextTaskNum, now, b.proj.ID); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// wireSplitDependenciesTx chains the subtasks in order when chain, adds their own
+// depends_on, and validates the combined graph.
+func (b *batchCreate) wireSplitDependenciesTx(ctx context.Context, tx *Tx, chain bool) error {
+	var newDeps [][2]int64
+	if chain {
+		for i := 1; i < len(b.createdIDs); i++ {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
+			`, b.createdIDs[i], b.createdIDs[i-1], b.now); err != nil {
+				return err
+			}
+			newDeps = append(newDeps, [2]int64{b.createdIDs[i], b.createdIDs[i-1]})
+		}
+	}
+	newDeps, err := b.insertDependenciesTx(ctx, tx, newDeps)
+	if err != nil {
+		return err
+	}
+	return validateBatchGraphTx(ctx, tx, b.createdIDs, newDeps)
+}
+
+// resetSplitParentTx moves an in-progress parent back to todo when none of its children is
+// in progress: its work now lives in the subtasks.
+func resetSplitParentTx(ctx context.Context, tx *Tx, parent model.Task, now string) error {
+	if parent.Status != model.StatusInProgress {
+		return nil
+	}
+	var inProgKids int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE parent_id = ? AND status = 'in_progress'`, parent.ID).Scan(&inProgKids); err != nil {
+		return err
+	}
+	if inProgKids > 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?
+	`, now, parent.ID)
+	return err
+}
+
+// SplitTaskRich breaks a task into 2 or more atomic child subtasks with full optional metadata,
+// symbolic @tmp_id dependencies/refs, and optional sequential chaining.
+func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items []SplitSubtaskInput, chain bool, ownerOverride *model.OwnerRole, actorRole model.OwnerRole, actorName string) ([]model.Task, error) {
+	if len(items) < 2 {
+		return nil, model.NewAppError(model.ErrCodeValidation, "split requires at least 2 subtasks", "Pass at least 2 subtask titles or objects.")
+	}
+	if ownerOverride != nil && !ownerOverride.Valid() {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", *ownerOverride), "")
+	}
+	validated, err := validateSplitItems(items)
+	if err != nil {
+		return nil, err
 	}
 
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
-	createdIDs := make([]int64, len(validated))
-	createdKeys := make([]string, len(validated))
+	var createdIDs []int64
 
-	err := s.withTx(ctx, func(tx *Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		parent, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
@@ -2543,159 +2754,36 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 		if err := ensureNotInCancelledTx(ctx, tx, parent, "cannot split"); err != nil {
 			return err
 		}
-
 		proj, err := resolveProjectTx(ctx, tx, parent.ProjectKey)
 		if err != nil {
 			return err
 		}
-
 		defaultOwner := parent.OwnerRole
 		if ownerOverride != nil {
 			defaultOwner = *ownerOverride
 		}
 
-		var maxSort float64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE parent_id = ?`, parent.ID).Scan(&maxSort); err != nil {
-			return err
-		}
-
 		now := nowUTC()
-		tmpMap := make(map[string]batchRefTarget)
-
-		for i, v := range validated {
-			taskNum := proj.NextTaskNum
-			proj.NextTaskNum++
-			key := fmt.Sprintf("%s-%d", proj.Key, taskNum)
-
-			childOwner := defaultOwner
-			if v.item.OwnerRole != "" {
-				childOwner = v.item.OwnerRole
-			}
-			childKind := v.kind
-			if childKind == "" {
-				childKind = model.KindTask
-				if parent.Kind == model.KindDecision || parent.Kind == model.KindQuestion {
-					childKind = parent.Kind
-				}
-			}
-			childPrio := parent.Priority
-			if v.item.Priority != nil {
-				childPrio = *v.item.Priority
-			}
-			childDiff := parent.Difficulty
-			if v.item.DifficultySet || v.item.Difficulty != "" {
-				d, err := model.NormalizeDifficulty(string(v.item.Difficulty))
-				if err != nil {
-					return err
-				}
-				childDiff = d
-			}
-
-			res, err := tx.ExecContext(ctx, `
-				INSERT INTO tasks(
-					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-					kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-			`, proj.ID, taskNum, key, parent.ID, v.title,
-				strings.TrimSpace(v.item.Description), strings.TrimSpace(v.item.AcceptanceCriteria),
-				string(childKind), string(childOwner), int(childPrio), string(childDiff),
-				marshalFileRefs(v.item.FileRefs), marshalVerifyCmds(v.item.VerifyCmds), string(v.scopePolicy), maxSort+float64(i+1), now, now)
-			if err != nil {
-				return err
-			}
-			cid, _ := res.LastInsertId()
-			createdIDs[i] = cid
-			if err := reconcileInheritedStalenessTx(ctx, tx, cid, nil); err != nil {
-				return err
-			}
-			createdKeys[i] = key
-			if v.tmpID != "" {
-				tmpMap[v.tmpID] = batchRefTarget{id: cid, key: key, status: model.StatusTodo}
-			}
-			if len(v.item.Tags) > 0 {
-				if err := setTaskTagsTx(ctx, tx, proj.ID, cid, v.item.Tags); err != nil {
-					return err
-				}
-			}
-		}
-
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?
-		`, proj.NextTaskNum, now, proj.ID); err != nil {
+		b, err := insertSplitChildrenTx(ctx, tx, proj, parent, validated, defaultOwner, now)
+		if err != nil {
 			return err
 		}
-
-		var newDeps [][2]int64
-		for i, v := range validated {
-			if chain && i > 0 {
-				if _, err := tx.ExecContext(ctx, `
-					INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
-				`, createdIDs[i], createdIDs[i-1], now); err != nil {
-					return err
-				}
-				newDeps = append(newDeps, [2]int64{createdIDs[i], createdIDs[i-1]})
-			}
-			for _, depRef := range v.item.DependsOn {
-				if strings.TrimSpace(depRef) == "" {
-					continue
-				}
-				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap, true)
-				if err != nil {
-					return err
-				}
-				if depStatus == model.StatusCancelled {
-					return model.NewAppError(
-						model.ErrCodeValidation,
-						fmt.Sprintf("cannot depend on cancelled task %s", depKey),
-						"Reopen the prerequisite task first or remove it from depends_on.",
-					)
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
-				`, createdIDs[i], depID, now); err != nil {
-					return err
-				}
-				newDeps = append(newDeps, [2]int64{createdIDs[i], depID})
-			}
-		}
-
-		if err := validateBatchGraphTx(ctx, tx, createdIDs, newDeps); err != nil {
+		if err := b.wireSplitDependenciesTx(ctx, tx, chain); err != nil {
 			return err
 		}
-
-		for i, v := range validated {
-			for _, r := range v.refs {
-				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap, false)
-				if err != nil {
-					return err
-				}
-				if err := upsertReferenceTx(ctx, tx, createdIDs[i], toID, createdKeys[i], r.rt, r.note, now); err != nil {
-					return err
-				}
-			}
+		if err := b.wireRefsTx(ctx, tx); err != nil {
+			return err
 		}
-
-		if parent.Status == model.StatusInProgress {
-			var inProgKids int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE parent_id = ? AND status = 'in_progress'`, parent.ID).Scan(&inProgKids); err != nil {
-				return err
-			}
-			if inProgKids == 0 {
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ? WHERE id = ?
-				`, now, parent.ID); err != nil {
-					return err
-				}
-			}
+		if err := resetSplitParentTx(ctx, tx, parent, now); err != nil {
+			return err
 		}
-
 		if _, _, err := syncAncestorsTx(ctx, tx, &parent.ID, roleStr, nameStr); err != nil {
 			return err
 		}
-
+		createdIDs = b.createdIDs
 		return logActivityTx(ctx, tx, proj.ID, &parent.ID, roleStr, nameStr, "task_split", map[string]any{
 			"parent":   parent.Key,
-			"children": createdKeys,
+			"children": b.createdKeys,
 			"chained":  chain,
 		})
 	})

@@ -302,6 +302,8 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			Strategy:        p.Strategy,
 			PRTitle:         p.PRTitle,
 			PRBody:          p.PRBody,
+			Ancestors:       p.Ancestors,
+			BaseBranch:      p.BaseBranch,
 		})
 
 	case model.LinkCmdGitResume:
@@ -328,6 +330,8 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			Strategy:        p.Strategy,
 			PRTitle:         p.PRTitle,
 			PRBody:          p.PRBody,
+			Ancestors:       p.Ancestors,
+			BaseBranch:      p.BaseBranch,
 		})
 
 	case model.LinkCmdGitStatus:

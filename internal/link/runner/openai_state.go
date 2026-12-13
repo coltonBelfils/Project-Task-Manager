@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -204,6 +205,7 @@ func (r *OpenAICompatRunner) restore(path string, now time.Time) (*openaiRun, er
 	if sw := s.Worker; sw != nil {
 		if w, err := r.restoreWorker(sw); err == nil {
 			run.conv, run.worker = w, w
+			run.calls = syntheticCallCount(w.msgs)
 		} else {
 			run.status.Error = strings.TrimSpace(run.status.Error + "; cannot resume: " + err.Error())
 		}
@@ -279,4 +281,25 @@ func (r *OpenAICompatRunner) Close(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// syntheticCallCount is the highest n among the call_<n> tool_call ids in msgs: the value a
+// restored run's id counter must start from, so nextCallID never hands out an id its history
+// already holds (PTM-516). A saved run does not keep the counter; its messages do, and so do
+// files written before the counter existed.
+func syntheticCallCount(msgs []chatMessage) int {
+	max := 0
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			digits, ok := strings.CutPrefix(tc.ID, "call_")
+			if !ok || digits == "" || digits[0] == '0' {
+				continue
+			}
+			n, err := strconv.Atoi(digits)
+			if err == nil && n > max {
+				max = n
+			}
+		}
+	}
+	return max
 }

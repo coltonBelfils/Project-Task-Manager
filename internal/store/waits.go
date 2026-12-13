@@ -392,3 +392,28 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 	}
 	return clearedOut, nil
 }
+
+// AwaitPullRequest blocks a task until its pull request merges, then ptm completes it
+// (PTM-472): the git_merge PR strategy opened repo#number for the task's branch. A non-empty
+// resolution is stored now, so the completion later has it. Calling it again for the same PR
+// (review fixes pushed) keeps the task waiting on it.
+func (s *Store) AwaitPullRequest(ctx context.Context, project, task, repo string, number int, url, resolution string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
+	if strings.TrimSpace(repo) == "" || number <= 0 {
+		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "a pull request needs owner/repo and a number", "")
+	}
+	if r := strings.TrimSpace(resolution); r != "" {
+		if _, err := s.UpdateTask(ctx, project, task, UpdateTaskInput{Resolution: &r, ActorRole: actorRole, ActorName: actorName}); err != nil {
+			return model.Task{}, err
+		}
+	}
+	reason := fmt.Sprintf("Waiting for pull request %s to merge; ptm marks the task done when it does", strings.TrimSpace(url))
+	if strings.TrimSpace(url) == "" {
+		reason = fmt.Sprintf("Waiting for pull request %s#%d to merge; ptm marks the task done when it does", repo, number)
+	}
+	return s.BlockTaskWithOptions(ctx, project, task, BlockOptions{
+		Reason:     reason,
+		WaitKind:   model.WaitGHPR,
+		WaitTarget: fmt.Sprintf("%s#%d", strings.TrimSpace(repo), number),
+		WaitThen:   model.WaitThenDone,
+	}, actorRole, actorName)
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 // CleanPath normalizes a repository-relative path. It returns "" for anything else: an
@@ -163,6 +164,31 @@ const (
 	// for repositories whose parent branch is protected.
 	MergePR = "pr"
 )
+
+// PullRequestText is the title and body of the pull request the pr merge strategy opens for
+// a task: "KEY: title", and the task's description (cut to about 2000 bytes) with a footer.
+func PullRequestText(key, title, description string) (string, string) {
+	prTitle := strings.TrimSpace(title)
+	if key != "" {
+		prTitle = strings.TrimSpace(key + ": " + prTitle)
+	}
+	body := strings.TrimSpace(description)
+	if len(body) > 2000 {
+		cut := 2000
+		for cut > 0 && !utf8.RuneStart(body[cut]) {
+			cut--
+		}
+		body = body[:cut] + "…"
+	}
+	footer := "Opened by ptm"
+	if key != "" {
+		footer += " for " + key + "; ptm marks the task done when this pull request merges"
+	}
+	if body == "" {
+		return prTitle, footer + "."
+	}
+	return prTitle, body + "\n\n---\n" + footer + "."
+}
 
 // NormalizeMergeStrategy returns the canonical strategy ("" means direct) and whether it is valid.
 func NormalizeMergeStrategy(v string) (string, bool) {

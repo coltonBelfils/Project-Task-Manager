@@ -44,6 +44,10 @@ type Store interface {
 	// Release hands task back to todo if agent holds it, and removes agent from the team.
 	Release(ctx context.Context, project, task, agent, reason string) error
 	Complete(ctx context.Context, project, task, agent, resolution string) error
+	// MergeStrategy is the project's merge strategy: model.MergeDirect or model.MergePR.
+	MergeStrategy(ctx context.Context, project string) (string, error)
+	// AwaitPR stores resolution and blocks task until pr merges; ptm then completes it.
+	AwaitPR(ctx context.Context, project, task, agent string, pr PullRequest, resolution string) error
 	// Ask creates a for:user decision that Blocks wait on and returns its key.
 	Ask(ctx context.Context, project string, q Question) (string, error)
 	Comment(ctx context.Context, project, task, body string) error
@@ -73,6 +77,13 @@ type Store interface {
 	// EstimateRunCostUSD estimates one run's list-price cost on provider/model at band;
 	// priced is false when the model has no price.
 	EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (usd float64, priced bool, err error)
+}
+
+// PullRequest is the pull request a pr-strategy merge opened for a task (PTM-472).
+type PullRequest struct {
+	Repo   string // owner/repo
+	Number int
+	URL    string
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -1204,10 +1215,14 @@ type mergeResult struct {
 		OutOfScope []string `json:"out_of_scope"`
 	} `json:"verify"`
 	CleanupWarning string `json:"cleanup_warning"`
+	PRNumber       int    `json:"pr_number"`
+	PRURL          string `json:"pr_url"`
+	PRRepo         string `json:"pr_repo"`
 }
 
 // Merge statuses from internal/link/git.
 const (
+	mergePROpened     = "pr_opened"
 	mergeMerged       = "merged"
 	mergeQueued       = "queued"
 	mergeConflict     = "conflict"
@@ -1221,10 +1236,22 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 		return run, err
 	}
 	var m mergeResult
+	strategy, title, body := o.mergeStrategy(ctx, t)
 	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+// mergeStrategy is the task's project merge strategy, with the pull request's title and body
+// when it is model.MergePR (PTM-472). A lookup failure falls back to direct merging.
+func (o *Orchestrator) mergeStrategy(ctx context.Context, t model.Task) (strategy, title, body string) {
+	strategy, err := o.Store.MergeStrategy(ctx, t.ProjectKey)
+	if err != nil || strategy != model.MergePR {
+		return model.MergeDirect, "", ""
+	}
+	title, body = model.PullRequestText(t.Key, t.Title, t.Description)
+	return strategy, title, body
 }
 
 func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, rep Report) (model.DispatchRun, error) {
@@ -1237,9 +1264,10 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 		return run, err
 	}
 	var m mergeResult
+	strategy, title, body := o.mergeStrategy(ctx, t)
 	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
 }
 
@@ -1294,6 +1322,8 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 			note += " (earlier runs' worktrees: " + w + ")"
 		}
 		return o.succeed(ctx, run, t, note)
+	case mergePROpened:
+		return o.awaitPR(ctx, run, t, m)
 	case mergeQueued:
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
 			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch), ExpectState: model.RunMerging})
@@ -1335,13 +1365,36 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 }
 
 // succeed finishes a run and its task.
-func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
+// runResolution is the task resolution a finished run leaves: the worker's summary and how
+// the run went.
+func runResolution(run model.DispatchRun, note string) string {
 	resolution := strings.TrimSpace(run.Summary)
 	if resolution == "" {
 		resolution = "Done by dispatch run " + fmt.Sprint(run.ID) + "."
 	}
-	resolution += fmt.Sprintf("\n\nDispatched: %s/%s %s, band %d on %s; verified by ptm-link; %s.",
+	return resolution + fmt.Sprintf("\n\nDispatched: %s/%s %s, band %d on %s; verified by ptm-link; %s.",
 		orDefault(run.Provider, "script"), orDefault(run.Model, "-"), run.Effort, run.Band, run.Machine, note)
+}
+
+// awaitPR ends a run whose merge opened a pull request (merge strategy pr, PTM-472): the run
+// succeeded, and the task waits blocked on the PR with the run's resolution; ptm completes it
+// when the PR merges, or surfaces it for review if the PR is closed unmerged.
+func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t model.Task, m mergeResult) (model.DispatchRun, error) {
+	if m.PRRepo == "" || m.PRNumber <= 0 {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "the merge opened a pull request but did not say which"})
+	}
+	note := fmt.Sprintf("opened pull request %s for %s; the task completes when it merges", orDefault(m.PRURL, fmt.Sprintf("%s#%d", m.PRRepo, m.PRNumber)), run.ParentBranch)
+	if err := o.Store.AwaitPR(ctx, t.ProjectKey, t.Key, run.AgentName, PullRequest{Repo: m.PRRepo, Number: m.PRNumber, URL: m.PRURL},
+		runResolution(run, note)); err != nil {
+		return run, fmt.Errorf("await pull request for %s: %w", t.Key, err)
+	}
+	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
+	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
+		ExpectState: run.State})
+}
+
+func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
+	resolution := runResolution(run, note)
 	if err := o.Store.Complete(ctx, t.ProjectKey, t.Key, run.AgentName, resolution); err != nil {
 		return run, fmt.Errorf("complete %s: %w", t.Key, err)
 	}

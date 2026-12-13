@@ -105,6 +105,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		if st == "conflict" {
 			out["conflict"] = map[string]any{"summary": "1 file conflicts", "files": []map[string]any{{"path": "a.go"}}}
 		}
+		if st == "pr_opened" {
+			out["pr_number"], out["pr_repo"], out["pr_url"] = 9, "acme/w", "https://github.com/acme/w/pull/9"
+		}
 		return ok(out)
 	case model.LinkCmdRunnerLaunch:
 		var p model.RunnerLaunchPayload
@@ -366,6 +369,35 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 	_ = json.Unmarshal(e.link.cmds[len(e.link.cmds)-1].Payload, &mp)
 	if mp.WorktreeDir != r.WorktreePath || mp.Branch != r.TaskBranch || mp.ParentBranch != "main" || !mp.RemoveUnmanaged {
 		t.Fatalf("merge payload: %+v", mp)
+	}
+	if as, _ := e.st.ListAgents(e.ctx, "DSP"); len(as) != 0 {
+		t.Fatalf("the run's agent should have left: %+v", as)
+	}
+}
+
+// PTM-472: with merge_strategy pr the run ends when its pull request is open; the task waits
+// blocked on the PR with the run's resolution, and completes when the PR merges.
+func TestDispatchPRStrategyBlocksTaskOnItsPullRequest(t *testing.T) {
+	e := newEnv(t)
+	pr := "pr"
+	if err := e.st.SetTeamSettings(e.ctx, "DSP", nil, nil, &pr, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	e.link.merge = []string{"pr_opened"}
+	tk := e.task("Protected work", model.DifficultyMedium)
+	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Implemented it in a.go."})
+	if r.State != model.RunSucceeded || !strings.Contains(r.StatusNote, "pull/9") {
+		t.Fatalf("run after pr_opened: %+v", r)
+	}
+	var mp model.GitMergePayload
+	_ = json.Unmarshal(e.link.cmds[len(e.link.cmds)-1].Payload, &mp)
+	if mp.Strategy != model.MergePR || mp.PRTitle != tk.Key+": Protected work" {
+		t.Fatalf("merge payload: %+v", mp)
+	}
+	got := e.taskState(tk.Key)
+	if got.Status != model.StatusBlocked || got.WaitKind != model.WaitGHPR || got.WaitTarget != "acme/w#9" ||
+		!strings.Contains(got.Resolution, "Implemented it in a.go.") {
+		t.Fatalf("task after pr_opened: %+v", got)
 	}
 	if as, _ := e.st.ListAgents(e.ctx, "DSP"); len(as) != 0 {
 		t.Fatalf("the run's agent should have left: %+v", as)

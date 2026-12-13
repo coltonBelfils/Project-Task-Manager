@@ -349,7 +349,7 @@ func (s *Server) registerTeamTool() {
 			"commit":          strProp("merge_done: the commit the branch is now at."),
 			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),
 			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out)."),
-			"merge_strategy":  strProp("settings: how git_merge lands work: direct (default; push to the parent branch) or pr (push the task branch and open a pull request, for protected branches).", "direct", "pr"),
+			"merge_strategy":  strProp("settings: direct (default) or pr (git_merge opens a pull request; protected branches).", "direct", "pr"),
 			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),
 			"cwd":             cwdProp(),
@@ -717,19 +717,38 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 		)
 	}
 
-	taskKey, taskTitle := "", ""
+	taskKey, taskTitle, taskDesc := "", "", ""
 	if ref := strings.TrimSpace(in.Task); ref != "" {
 		d, err := s.store.GetTask(ctx, ag.ProjectKey, ref)
 		if err != nil {
 			return nil, err
 		}
-		taskKey, taskTitle = d.Task.Key, d.Task.Title
+		taskKey, taskTitle, taskDesc = d.Task.Key, d.Task.Title, d.Task.Description
 	} else if agents, err := s.store.ListAgents(ctx, ag.ProjectKey); err == nil {
 		for _, a := range agents {
 			if a.Name == ag.Name && len(a.Tasks) == 1 {
 				taskKey, taskTitle = a.Tasks[0].Key, a.Tasks[0].Title
+				if d, err := s.store.GetTask(ctx, ag.ProjectKey, taskKey); err == nil {
+					taskDesc = d.Task.Description
+				}
 				break
 			}
+		}
+	}
+
+	// The project's merge strategy (PTM-472): pr pushes the task branch and opens a pull
+	// request, and the task then waits on it, so it needs to know the task.
+	strategy, prTitle, prBody := model.MergeDirect, "", ""
+	if in.Action == "git_merge" || in.Action == "git_resume" {
+		if strategy, err = s.store.MergeStrategy(ctx, ag.ProjectKey); err != nil {
+			return nil, err
+		}
+		if strategy == model.MergePR {
+			if taskKey == "" && !(in.Action == "git_resume" && in.GaveUp) {
+				return nil, model.NewAppError(model.ErrCodeValidation, "this project merges through pull requests, so "+in.Action+" needs the task",
+					`Pass task: ptm_team {action: "`+in.Action+`", agent, task}.`)
+			}
+			prTitle, prBody = model.PullRequestText(taskKey, taskTitle, taskDesc)
 		}
 	}
 
@@ -774,6 +793,9 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			Branch:       strings.TrimSpace(in.Branch),
 			ParentBranch: strings.TrimSpace(in.ParentBranch),
 			TaskKey:      taskKey,
+			Strategy:     strategy,
+			PRTitle:      prTitle,
+			PRBody:       prBody,
 		}
 	case "git_resume":
 		kind = model.LinkCmdGitResume
@@ -784,6 +806,9 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			ParentBranch: strings.TrimSpace(in.ParentBranch),
 			TaskKey:      taskKey,
 			Abort:        in.GaveUp,
+			Strategy:     strategy,
+			PRTitle:      prTitle,
+			PRBody:       prBody,
 		}
 	}
 	rawPayload, err := json.Marshal(payload)
@@ -803,7 +828,38 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 	if !res.OK {
 		return nil, linkCommandAppError(res)
 	}
-	return s.formatGitActionResult(ctx, ag.Name, in.Action, res.Result)
+	out, err := s.formatGitActionResult(ctx, ag.Name, in.Action, res.Result)
+	if err != nil {
+		return nil, err
+	}
+	if reply, ok := out.(map[string]any); ok && reply["status"] == "pr_opened" {
+		return s.awaitPullRequest(ctx, ag, taskKey, reply)
+	}
+	return out, nil
+}
+
+// awaitPullRequest blocks the task on the pull request git_merge opened (merge strategy pr,
+// PTM-472) and tells the agent what happens next.
+func (s *Server) awaitPullRequest(ctx context.Context, ag model.Agent, taskKey string, reply map[string]any) (any, error) {
+	repo, _ := reply["pr_repo"].(string)
+	number, _ := reply["pr_number"].(int)
+	url, _ := reply["pr_url"].(string)
+	if taskKey == "" {
+		reply["note"] = "Pull request opened. No task was named, so nothing waits on it: block your task on it with ptm_update {task, action: \"block\", wait_kind: \"gh_pr\", wait_target: \"" + fmt.Sprintf("%s#%d", repo, number) + "\"}."
+		return reply, nil
+	}
+	if _, err := s.store.AwaitPullRequest(store.WithAgent(ctx, ag.Name), ag.ProjectKey, taskKey, repo, number, url, "", s.opts.ActorRole, ag.Name); err != nil {
+		return nil, err
+	}
+	reply["task"] = taskKey
+	reply["task_status"] = "blocked"
+	reply["note"] = "Do not call ptm_done. " + taskKey + " now waits on this pull request and ptm marks it done when it merges. " +
+		"Record what you did now with ptm_update {task: \"" + taskKey + "\", resolution}. For review changes, commit in the same worktree and call git_merge again; it pushes to the same pull request. " +
+		"If the pull request is closed without merging, the task shows up in due_for_review."
+	if w := s.ghWaitWarning(taskKey, model.WaitGHPR); w != "" {
+		reply["warning"] = w
+	}
+	return reply, nil
 }
 
 func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
@@ -903,6 +959,10 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				BranchDeleted   bool `json:"branch_deleted"`
 			} `json:"teardown"`
 			CleanupWarning string `json:"cleanup_warning"`
+			PRNumber       int    `json:"pr_number"`
+			PRURL          string `json:"pr_url"`
+			PRRepo         string `json:"pr_repo"`
+			PRExisting     bool   `json:"pr_existing"`
 		}
 		if err := json.Unmarshal(raw, &mr); err != nil {
 			return nil, err
@@ -961,6 +1021,28 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				"verify":        mr.Verify,
 				"note":          `Fix the failing checks, commit with ptm_team {action: "git_commit"}, and call git_merge again.`,
 			}, nil
+		case "pr_opened":
+			out := map[string]any{
+				"ok":            true,
+				"status":        "pr_opened",
+				"branch":        mr.Branch,
+				"parent_branch": mr.ParentBranch,
+				"commit":        mr.ShortSHA,
+				"commit_sha":    mr.CommitSHA,
+				"pushed":        mr.Pushed,
+				"files":         mr.Files,
+				"worktree_path": mr.WorktreePath,
+				"pr_number":     mr.PRNumber,
+				"pr_url":        mr.PRURL,
+				"pr_repo":       mr.PRRepo,
+			}
+			if mr.PRExisting {
+				out["pr_existing"] = true
+			}
+			if mr.Verify != nil && mr.Verify.Summary != "" {
+				out["verify_summary"] = mr.Verify.Summary
+			}
+			return out, nil
 		case "aborted":
 			return map[string]any{
 				"ok":            true,

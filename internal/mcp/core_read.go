@@ -486,21 +486,39 @@ func (s *Server) registerCoreReadTools() {
 		Annotations: writeHints(false),
 	}
 	s.registerTool(projectDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, projectDef)
-		if err != nil {
+		if _, err := argMap(raw, projectDef); err != nil {
 			return nil, err
 		}
-		switch rawString(m, "action") {
+		var in struct {
+			Action          string  `json:"action"`
+			Renumber        bool    `json:"renumber"`
+			Into            string  `json:"into"`
+			Confirm         string  `json:"confirm"`
+			Project         string  `json:"project"`
+			Key             string  `json:"key"`
+			Name            *string `json:"name"`
+			Slug            *string `json:"slug"`
+			Description     *string `json:"description"`
+			RootPath        *string `json:"root_path"`
+			Archived        *bool   `json:"archived"`
+			IncludeArchived bool    `json:"include_archived"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		switch action := strings.TrimSpace(in.Action); action {
 		case "", "list":
-			return s.forward(ctx, "ptm_project_list", m, "include_archived")
+			return s.projectList(ctx, projectListArgs{IncludeArchived: in.IncludeArchived})
 		case "create":
-			return s.forward(ctx, "ptm_project_create", m, "key", "name", "slug", "description", "root_path")
+			return s.projectCreate(ctx, projectCreateArgs{Key: in.Key, Name: deref(in.Name), Slug: deref(in.Slug),
+				Description: deref(in.Description), RootPath: deref(in.RootPath)})
 		case "update":
-			return s.forward(ctx, "ptm_project_update", m, "project", "name", "slug", "description", "root_path", "archived")
+			return s.projectUpdate(ctx, projectUpdateArgs{Project: in.Project, Name: in.Name, Slug: in.Slug,
+				Description: in.Description, RootPath: in.RootPath, Archived: in.Archived})
 		case "rename", "merge", "reset", "delete":
 			return s.projectLifecycle(ctx, raw)
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", rawString(m, "action")), "Use list, create, update, rename, merge, reset or delete.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", action), "Use list, create, update, rename, merge, reset or delete.")
 		}
 	})
 }

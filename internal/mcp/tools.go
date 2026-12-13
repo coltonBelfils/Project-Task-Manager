@@ -538,20 +538,11 @@ func (s *Server) registerProjectTools() {
 		}),
 		Annotations: roHints(),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			IncludeArchived bool `json:"include_archived"`
-		}
+		var in projectListArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		projs, err := s.store.ListProjects(ctx, in.IncludeArchived)
-		if err != nil {
-			return nil, err
-		}
-		if projs == nil {
-			projs = []model.ProjectSummary{}
-		}
-		return projs, nil
+		return s.projectList(ctx, in)
 	})
 
 	// 16. ptm_project_create
@@ -567,25 +558,11 @@ func (s *Server) registerProjectTools() {
 		}, "key", "name"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Key         string `json:"key"`
-			Name        string `json:"name"`
-			Slug        string `json:"slug"`
-			Description string `json:"description"`
-			RootPath    string `json:"root_path"`
-		}
+		var in projectCreateArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		return s.store.CreateProject(ctx, store.CreateProjectInput{
-			Key:         in.Key,
-			Name:        in.Name,
-			Slug:        in.Slug,
-			Description: in.Description,
-			RootPath:    in.RootPath,
-			ActorRole:   s.opts.ActorRole,
-			ActorName:   s.opts.ActorName,
-		})
+		return s.projectCreate(ctx, in)
 	})
 
 	// 17. ptm_project_update
@@ -602,29 +579,11 @@ func (s *Server) registerProjectTools() {
 		}, "project"),
 		Annotations: writeHints(true),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Project     string  `json:"project"`
-			Name        *string `json:"name"`
-			Slug        *string `json:"slug"`
-			Description *string `json:"description"`
-			RootPath    *string `json:"root_path"`
-			Archived    *bool   `json:"archived"`
-		}
+		var in projectUpdateArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(in.Project) == "" {
-			return nil, model.NewAppError(model.ErrCodeValidation, "project is required", "Pass the project key or slug.")
-		}
-		return s.store.UpdateProject(ctx, in.Project, store.UpdateProjectInput{
-			Name:        in.Name,
-			Slug:        in.Slug,
-			Description: in.Description,
-			RootPath:    in.RootPath,
-			Archived:    in.Archived,
-			ActorRole:   s.opts.ActorRole,
-			ActorName:   s.opts.ActorName,
-		})
+		return s.projectUpdate(ctx, in)
 	})
 }
 

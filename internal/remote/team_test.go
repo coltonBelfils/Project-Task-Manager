@@ -226,6 +226,26 @@ func TestTeamVerifySpecAndReport(t *testing.T) {
 		t.Fatalf("spec = %+v", spec)
 	}
 
+	// A parent task's spec (its landing gate, PTM-533) runs its own and every descendant's
+	// verify_cmds once each, with no diff-scope check.
+	epic, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "VF", Title: "Epic", Kind: model.KindEpic, VerifyCmds: []string{"make vet"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []store.CreateTaskInput{
+		{ProjectKey: "VF", ParentRef: epic.Key, Title: "One", VerifyCmds: []string{"make test", "go test ./a"}, FileRefs: []string{"a/"}, FileScopePolicy: model.FileScopeStrict},
+		{ProjectKey: "VF", ParentRef: epic.Key, Title: "Two", VerifyCmds: []string{"make test"}},
+	} {
+		if _, err := st.CreateTask(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pspec model.VerifySpec
+	api(t, h, tokA, "POST", "/v1/team/verify-spec", `{"task":"`+epic.Key+`"}`, 200, &pspec)
+	if strings.Join(pspec.VerifyCmds, "|") != "make vet|make test|go test ./a" || pspec.FileScopePolicy != model.FileScopeOff || len(pspec.FileRefs) != 0 {
+		t.Fatalf("parent spec = %+v", pspec)
+	}
+
 	var sum model.TaskTelemetrySummary
 	api(t, h, tokA, "POST", "/v1/team/verify-report", `{"task":"`+tk.Key+`","passed":true}`, 200, &sum)
 	if sum.TotalVerifyAttempts != 1 || sum.VerifyPassed == nil || !*sum.VerifyPassed {

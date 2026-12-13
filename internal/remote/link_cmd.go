@@ -106,7 +106,7 @@ func (a *App) notifyCmdWaiter(userID int64, res model.LinkCommandResult) {
 
 func defaultLinkCommandTimeoutSec(kind string) int {
 	switch kind {
-	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun,
+	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun, model.LinkCmdGitLand, model.LinkCmdGitEnsureBranches,
 		model.LinkCmdScriptRun, model.LinkCmdRunnerLaunch:
 		return defaultLongLinkCmdTimeoutSec
 	default:

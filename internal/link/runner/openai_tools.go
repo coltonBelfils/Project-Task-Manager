@@ -30,6 +30,7 @@ type worktreeTools struct {
 	cmdLimit time.Duration
 	maxOut   int
 	changed  map[string]bool
+	review   bool // a reviewer run: finish takes verdict, reasons and changes (OptFinish)
 }
 
 const (
@@ -177,6 +178,16 @@ func (w *worktreeTools) definitions() []any {
 			"timeout_sec": num("Time limit in seconds."),
 		}, "argv"))
 	}
+	if w.review {
+		defs = append(defs, fn("finish", "End your review. Call once.", map[string]any{
+			"outcome": map[string]any{"type": "string", "enum": []string{"done", "escalate"}, "description": "done, or escalate if you cannot review the change."},
+			"report":  str("What you checked and what you found."),
+			"verdict": map[string]any{"type": "string", "enum": []string{"approve", "request_changes", "defer"}, "description": "Your verdict on the change."},
+			"reasons": str("Why, briefly."),
+			"changes": str("Numbered changes the worker must make (request_changes only)."),
+		}, "outcome", "report", "verdict"))
+		return defs
+	}
 	defs = append(defs, fn("finish", "End your work on the task. Call once.", map[string]any{
 		"outcome": map[string]any{"type": "string", "enum": []string{"done", "escalate"}, "description": "done, or escalate if you cannot complete the task."},
 		"report":  str("What you changed and how you checked it, or why you cannot."),
@@ -184,16 +195,44 @@ func (w *worktreeTools) definitions() []any {
 	return defs
 }
 
-// finishCall is the model's finish call.
+// finishCall is the model's finish call. Verdict, Reasons and Changes are a reviewer's
+// (OptFinish review); they are read from any finish call, since models add them even when
+// the schema does not ask, and kept as raw JSON so a list or an object survives.
 type finishCall struct {
-	Outcome string `json:"outcome"`
-	Report  string `json:"report"`
+	Outcome string          `json:"outcome"`
+	Report  string          `json:"report"`
+	Verdict json.RawMessage `json:"verdict,omitempty"`
+	Reasons json.RawMessage `json:"reasons,omitempty"`
+	Changes json.RawMessage `json:"changes,omitempty"`
+}
+
+// verdictJSON is the reviewer's verdict as one JSON object, or "" when the call has none.
+func (f *finishCall) verdictJSON() string {
+	var v string
+	if len(f.Verdict) == 0 || json.Unmarshal(f.Verdict, &v) != nil || strings.TrimSpace(v) == "" {
+		return ""
+	}
+	obj := map[string]json.RawMessage{"verdict": f.Verdict}
+	for k, raw := range map[string]json.RawMessage{"reasons": f.Reasons, "changes": f.Changes} {
+		if len(raw) > 0 && json.Valid(raw) {
+			obj[k] = raw
+		}
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func (f *finishCall) status(changed []string) RunStatus {
 	excerpt := strings.TrimSpace(f.Report)
 	if len(changed) > 0 {
 		excerpt += "\nfiles: " + strings.Join(changed, ", ")
+	}
+	// Last, so ParseVerdict (internal/dispatch/review.go) finds it as the report's final object.
+	if v := f.verdictJSON(); v != "" {
+		excerpt = strings.TrimSpace(excerpt + "\n\n" + v)
 	}
 	if f.Outcome == "done" {
 		return RunStatus{State: StateSucceeded, Excerpt: excerpt}

@@ -35,6 +35,8 @@ const (
 	ErrVerifyFailed        ErrorCode = "VERIFY_FAILED"
 	ErrRemoteFailed        ErrorCode = "REMOTE_FAILED"
 	ErrGitCommand          ErrorCode = "GIT_COMMAND_FAILED"
+	ErrGHUnavailable       ErrorCode = "GH_UNAVAILABLE"
+	ErrPRFailed            ErrorCode = "PR_FAILED"
 )
 
 // SecretFinding describes one potential secret detected before staging or committing.

@@ -778,7 +778,7 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 		if out.Finished, err = finishedAgentsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
-		if out.WakePaused, out.GitFlow, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
+		if out.WakePaused, out.GitFlow, out.MergeStrategy, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
 		turns, err := mergeTurnsTx(ctx, tx, p.ID)
@@ -790,28 +790,58 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 	return out, err
 }
 
-func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, gitFlow bool, err error) {
+func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, gitFlow bool, mergeStrategy string, err error) {
 	gitFlow = true
-	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow FROM team_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow)
+	mergeStrategy = model.MergeDirect
+	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow, merge_strategy FROM team_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow, &mergeStrategy)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
 	return
 }
 
+// MergeStrategy returns the project's merge strategy (model.MergeDirect or model.MergePR).
+func (s *Store) MergeStrategy(ctx context.Context, project string) (string, error) {
+	strategy := model.MergeDirect
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		p, err := resolveProjectTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		_, _, strategy, err = teamSettingsTx(ctx, tx, p.ID)
+		return err
+	})
+	return strategy, err
+}
+
 // SetTeamSettings changes a project's team settings; nil leaves one as it is. Each value
 // that actually changes is logged as team_settings_changed with its old and new value.
-func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused, gitFlow *bool, actorRole model.OwnerRole, actorName string) error {
+func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused, gitFlow *bool, mergeStrategy *string, actorRole model.OwnerRole, actorName string) error {
+	var newStrategy string
+	if mergeStrategy != nil {
+		v, ok := model.NormalizeMergeStrategy(*mergeStrategy)
+		if !ok {
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid merge_strategy %q", *mergeStrategy),
+				"Use direct (push the merge to the parent branch) or pr (open a pull request).")
+		}
+		newStrategy = v
+	}
 	return s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveWritableProjectTx(ctx, tx, project)
 		if err != nil {
 			return err
 		}
-		w, g, err := teamSettingsTx(ctx, tx, p.ID)
+		w, g, m, err := teamSettingsTx(ctx, tx, p.ID)
 		if err != nil {
 			return err
 		}
 		changes := map[string]any{}
+		var strategyChange []string
+		if mergeStrategy != nil && newStrategy != m {
+			changes["merge_strategy"] = map[string]string{"from": m, "to": newStrategy}
+			strategyChange = []string{m, newStrategy}
+			m = newStrategy
+		}
 		if wakePaused != nil && *wakePaused != w {
 			changes["wake_paused"] = map[string]bool{"from": w, "to": *wakePaused}
 			w = *wakePaused
@@ -820,8 +850,9 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 			changes["git_flow"] = map[string]bool{"from": g, "to": *gitFlow}
 			g = *gitFlow
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow) VALUES (?, ?, ?)
-			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow`, p.ID, w, g); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow, merge_strategy) VALUES (?, ?, ?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow,
+			merge_strategy = excluded.merge_strategy`, p.ID, w, g, m); err != nil {
 			return err
 		}
 		if len(changes) == 0 {
@@ -836,6 +867,9 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 			if c, ok := changes[k].(map[string]bool); ok {
 				lines = append(lines, fmt.Sprintf("- %s: %t → %t", k, c["from"], c["to"]))
 			}
+		}
+		if strategyChange != nil {
+			lines = append(lines, fmt.Sprintf("- merge_strategy: %s → %s", strategyChange[0], strategyChange[1]))
 		}
 		return s.flagAgentChangeTx(ctx, tx, p.Key, role, name, "team settings", "Changed team settings:\n"+strings.Join(lines, "\n"))
 	})
@@ -1324,6 +1358,22 @@ func addMessageTx(ctx context.Context, tx *Tx, m message) (int64, error) {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// PostEvent broadcasts a ptm event (not a user or agent message) to everyone on project's
+// team, such as an integration branch landing (PTM-533). It wakes nobody.
+func (s *Store) PostEvent(ctx context.Context, project, task, body string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		pid, err := projectIDTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		if r := []rune(strings.TrimSpace(body)); len(r) > maxMessageRunes {
+			body = string(r[:maxMessageRunes])
+		}
+		_, err = addMessageTx(ctx, tx, message{projectID: pid, kind: "event", role: "ptm", from: "ptm", task: task, body: strings.TrimSpace(body)})
+		return err
+	})
 }
 
 // SendInput is a chat message. From is the sending agent, or "" for the user.
@@ -1852,7 +1902,7 @@ func (s *Store) AllowWake(ctx context.Context, name, fromRole string) (bool, err
 		if err != nil {
 			return err
 		}
-		paused, _, err := teamSettingsTx(ctx, tx, pid)
+		paused, _, _, err := teamSettingsTx(ctx, tx, pid)
 		if err != nil || paused || a.WakePaused || a.State == model.AgentInterrupted || RateLimitBlocksWake(a, time.Now().UTC()) {
 			return err
 		}

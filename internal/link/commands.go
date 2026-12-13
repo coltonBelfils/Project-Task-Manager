@@ -247,6 +247,8 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			Fetch:        p.Fetch,
 			WorktreeDir:  p.WorktreeDir,
 			BindExisting: p.BindExisting,
+			Ancestors:    p.Ancestors,
+			BaseBranch:   p.BaseBranch,
 		}
 		if opts.RepoDir == "" && p.Agent != "" {
 			opts.RepoDir = d.sessionCheckout(p.Agent)
@@ -260,6 +262,37 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			}
 		}
 		return d.GitPrepareWorktree(ctx, p.Agent, opts)
+
+	case model.LinkCmdGitEnsureBranches:
+		var p model.GitEnsureBranchesPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.ensure_branches payload: %v", err), "")
+		}
+		dir := p.RepoDir
+		if dir == "" && p.Agent != "" {
+			dir = d.sessionCheckout(p.Agent)
+		}
+		eng := d.gitEngine()
+		if p.Fetch {
+			if _, err := eng.Fetch(ctx, dir, linkgit.FetchOptions{Remote: p.Remote, AllowMissingRemote: true}); err != nil {
+				return nil, err
+			}
+		}
+		chain, err := eng.EnsureAncestorBranches(ctx, dir, p.Ancestors, p.BaseBranch, p.Remote)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ancestors": chain}, nil
+
+	case model.LinkCmdGitLand:
+		var p model.GitLandPayload
+		if err := json.Unmarshal(payloadBytes(cmd.Payload), &p); err != nil {
+			return nil, newCmdError(model.ErrCodeValidation, fmt.Sprintf("invalid git.land payload: %v", err), "")
+		}
+		if strings.TrimSpace(p.TaskKey) == "" {
+			p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+		}
+		return d.GitLand(ctx, p)
 
 	case model.LinkCmdGitCommit:
 		var p model.GitCommitPayload
@@ -297,6 +330,11 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			KeepBranch:      p.KeepBranch,
 			RemoveUnmanaged: p.RemoveUnmanaged,
 			MaxPushRetries:  p.MaxPushRetries,
+			Strategy:        p.Strategy,
+			PRTitle:         p.PRTitle,
+			PRBody:          p.PRBody,
+			Ancestors:       p.Ancestors,
+			BaseBranch:      p.BaseBranch,
 		})
 
 	case model.LinkCmdGitResume:
@@ -320,6 +358,11 @@ func (d *Daemon) executeCommandKind(ctx context.Context, cmd model.LinkCommand) 
 			KeepBranch:      p.KeepBranch,
 			RemoveUnmanaged: p.RemoveUnmanaged,
 			MaxPushRetries:  p.MaxPushRetries,
+			Strategy:        p.Strategy,
+			PRTitle:         p.PRTitle,
+			PRBody:          p.PRBody,
+			Ancestors:       p.Ancestors,
+			BaseBranch:      p.BaseBranch,
 		})
 
 	case model.LinkCmdGitStatus:

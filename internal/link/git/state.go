@@ -231,6 +231,12 @@ type MergeState struct {
 	WorktreePath string `json:"worktree_path,omitempty"`
 	Agent        string `json:"agent,omitempty"`
 	TurnHeld     bool   `json:"turn_held,omitempty"`
+	// Sync* are set when the conflict is in an ancestor integration branch's sync with
+	// its own parent (PTM-532), not in the task branch: the merge is in SyncWorktree.
+	SyncBranch   string `json:"sync_branch,omitempty"`
+	SyncParent   string `json:"sync_parent,omitempty"`
+	SyncWorktree string `json:"sync_worktree,omitempty"`
+	SyncTemp     bool   `json:"sync_temp,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
 }
 

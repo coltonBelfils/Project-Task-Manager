@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"ptm/internal/landing"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -152,6 +154,15 @@ func TestTeamFilesAndMergeTurn(t *testing.T) {
 	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); !strings.Contains(got, "git_flow") {
 		t.Fatalf("next lacks git_flow after re-enabling: %s", got)
 	}
+	// merge_strategy (PTM-472): direct by default, pr settable alone, unknown values refused.
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"direct"`) {
+		t.Fatalf("status lacks default merge_strategy: %s", got)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "pr"}, nil)
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"pr"`) || !strings.Contains(got, `"git_flow":true`) {
+		t.Fatalf("status after merge_strategy pr: %s", got)
+	}
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "rebase"}, model.ErrCodeValidation)
 }
 
 func TestStartWithoutAgentJoins(t *testing.T) {
@@ -624,6 +635,35 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		t.Fatalf("expected Abort=true on gave_up, got %+v", sentResume)
 	}
 
+	// 5. merge_strategy pr (PTM-472): git_merge sends strategy pr with the PR text, and a
+	// pr_opened reply blocks the task on the PR's gh_pr wait, to complete when it merges.
+	if sentResume.Strategy != model.MergeDirect {
+		t.Fatalf("direct project should send strategy direct, got %+v", sentResume)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "pr"}, nil)
+	nextReply = model.LinkCommandResult{
+		OK: true,
+		Result: json.RawMessage(`{"status":"pr_opened","branch":"fb-1","parent_branch":"release/v1","commit_sha":"5566","short_sha":"556",
+			"pushed":true,"files":["a.go"],"pr_number":12,"pr_url":"https://github.com/acme/w/pull/12","pr_repo":"acme/w"}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, &mergeResp)
+	if mergeResp["status"] != "pr_opened" || mergeResp["task_status"] != "blocked" || !strings.Contains(mergeResp["note"].(string), "Do not call ptm_done") {
+		t.Fatalf("pr_opened resp = %+v", mergeResp)
+	}
+	var sentMerge model.GitMergePayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentMerge)
+	if sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
+		t.Fatalf("pr git.merge payload = %+v", sentMerge)
+	}
+	d, err := srv.store.GetTask(context.Background(), "FB", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked := d.Task; blocked.Status != model.StatusBlocked || blocked.WaitKind != model.WaitGHPR || blocked.WaitTarget != "acme/w#12" {
+		t.Fatalf("task after pr_opened = %+v", d.Task)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "direct"}, nil)
+
 	// Command failure maps error codes cleanly.
 	nextReply = model.LinkCommandResult{OK: false, ErrorCode: "SECRET_DETECTED", Error: "potential secret", Hint: "remove it"}
 	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_commit", "agent": ag.Name}, model.ErrCodeConflict)
@@ -702,5 +742,98 @@ func TestTeamTokens(t *testing.T) {
 	}
 	if got := allText(t, srv, "ptm_team", map[string]any{"action": "revoke_token", "token": " "}); !strings.Contains(got, "token is required") {
 		t.Fatalf("blank token: %s", got)
+	}
+}
+
+// Hierarchical task branches (PTM-529, PTM-530): git_branch for a child task sends its
+// parent tasks' branches nearest first and defaults its parent branch to the nearest one;
+// a merge keeps the recorded parent and carries the chain.
+func TestGitActionsSendAncestorBranchChain(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	mid := addTask(t, srv, map[string]any{"title": "Middle", "parent": epic.Key})
+	leaf := addTask(t, srv, map[string]any{"title": "Leaf", "parent": mid.Key})
+	top := addTask(t, srv, map[string]any{"title": "Top-level"})
+
+	ag, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th-chain", Provider: "claude", Machine: "mac", Worktree: "/repo", Thread: "th-chain",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []model.LinkCommand
+	srv.opts.LinkState = func() (bool, bool) { return true, false }
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+	srv.opts.RunLinkCommand = func(_ context.Context, _ string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		seen = append(seen, cmd)
+		if cmd.Kind == model.LinkCmdGitMerge {
+			return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"status":"queued"}`)}, nil
+		}
+		return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"branch":"x","parent_branch":"y"}`)}, nil
+	}
+	lastBranch := func() model.GitBranchPayload {
+		var p model.GitBranchPayload
+		if err := json.Unmarshal(seen[len(seen)-1].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	want := []model.BranchAncestor{
+		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key)},
+		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key)},
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key}, nil)
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" {
+		t.Fatalf("leaf git.branch payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key, "parent_branch": "develop"}, nil)
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "develop" {
+		t.Fatalf("leaf git.branch with base payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": top.Key, "parent_branch": "release/v1"}, nil)
+	if p := lastBranch(); len(p.Ancestors) != 0 || p.ParentBranch != "release/v1" || p.BaseBranch != "" {
+		t.Fatalf("top-level git.branch payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": leaf.Key}, nil)
+	var mp model.GitMergePayload
+	if err := json.Unmarshal(seen[len(seen)-1].Payload, &mp); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(mp.Ancestors, want) || mp.ParentBranch != "" {
+		t.Fatalf("leaf git.merge payload = %+v", mp)
+	}
+}
+
+// PTM-533: a ptm_done that closes a parent task hands it to the Lander, which sends git.land
+// to the caller's ptm-link machine.
+func TestPtmDoneLandsTheParentItClosed(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	leaf := addTask(t, srv, map[string]any{"title": "Leaf", "parent": epic.Key})
+	ag, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th-land", Provider: "claude", Machine: "mac", Worktree: "/repo", Thread: "th-land",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var landed []model.GitLandPayload
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+	srv.opts.Lander = &landing.Lander{Store: srv.store, Sync: true, Run: func(_ context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		var p model.GitLandPayload
+		_ = json.Unmarshal(cmd.Payload, &p)
+		if machine != "mac" || cmd.Kind != model.LinkCmdGitLand {
+			t.Fatalf("land sent %s to %s", cmd.Kind, machine)
+		}
+		landed = append(landed, p)
+		return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"status":"merged","short_sha":"abc","parent_branch":"main"}`)}, nil
+	}}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": leaf.Key, "agent": ag.Name, "brief": true}, nil)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": leaf.Key, "agent": ag.Name, "resolution": "done"}, nil)
+	if len(landed) != 1 || landed[0].TaskKey != epic.Key || landed[0].Branch != model.TaskBranchName(epic.Key) {
+		t.Fatalf("landed = %+v", landed)
 	}
 }

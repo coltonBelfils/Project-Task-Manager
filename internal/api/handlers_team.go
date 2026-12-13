@@ -36,6 +36,8 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		Task       string `json:"task"`
 		WakePaused *bool  `json:"wake_paused"`
 		GitFlow    *bool  `json:"git_flow"`
+		// MergeStrategy is direct or pr (PTM-472).
+		MergeStrategy *string `json:"merge_strategy"`
 	}
 	err := decodeJSON(r, &in)
 	if role, _ := actorFromRequest(r); err == nil && role == model.OwnerAgent {
@@ -51,7 +53,7 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 			_, err = st.SendTeamMessage(r.Context(), store.SendInput{Project: project, To: in.To, Body: in.Message})
 		case "settings":
 			role, name := actorFromRequest(r)
-			err = st.SetTeamSettings(r.Context(), project, in.WakePaused, in.GitFlow, role, name)
+			err = st.SetTeamSettings(r.Context(), project, in.WakePaused, in.GitFlow, in.MergeStrategy, role, name)
 		case "resume":
 			err = st.ResumeWaking(r.Context(), in.Agent)
 		case "remove":

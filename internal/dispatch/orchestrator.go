@@ -44,6 +44,12 @@ type Store interface {
 	// Release hands task back to todo if agent holds it, and removes agent from the team.
 	Release(ctx context.Context, project, task, agent, reason string) error
 	Complete(ctx context.Context, project, task, agent, resolution string) error
+	// MergeStrategy is the project's merge strategy: model.MergeDirect or model.MergePR.
+	MergeStrategy(ctx context.Context, project string) (string, error)
+	// Ancestors lists the keys of the tasks above task, nearest parent first.
+	Ancestors(ctx context.Context, project, task string) ([]string, error)
+	// AwaitPR stores resolution and blocks task until pr merges; ptm then completes it.
+	AwaitPR(ctx context.Context, project, task, agent string, pr PullRequest, resolution string) error
 	// Ask creates a for:user decision that Blocks wait on and returns its key.
 	Ask(ctx context.Context, project string, q Question) (string, error)
 	Comment(ctx context.Context, project, task, body string) error
@@ -73,6 +79,13 @@ type Store interface {
 	// EstimateRunCostUSD estimates one run's list-price cost on provider/model at band;
 	// priced is false when the model has no price.
 	EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (usd float64, priced bool, err error)
+}
+
+// PullRequest is the pull request a pr-strategy merge opened for a task (PTM-472).
+type PullRequest struct {
+	Repo   string // owner/repo
+	Number int
+	URL    string
 }
 
 // Question is a for:user decision the orchestrator raises.
@@ -478,7 +491,8 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		}
 		in.ParentBranch, in.TaskBranch = so.prev.ParentBranch, so.prev.TaskBranch
 	} else {
-		in.ParentBranch = so.parentBranch
+		// A child task works on its parent task's integration branch (PTM-529, PTM-535).
+		in.ParentBranch = o.chainFor(ctx, t.ProjectKey, t.Key, so.parentBranch).ParentBranch
 		in.TaskBranch = strings.ToLower(t.Key)
 	}
 	if in.ParentBranch == "" {
@@ -610,6 +624,27 @@ func (o *Orchestrator) machineRepo(ctx context.Context, project, machine string)
 	return model.MachineRepo{}
 }
 
+// chainFor resolves task's branch chain (model.ResolveBranchChain) from its parent tasks
+// and an explicit parent branch. A lookup failure gives the explicit branch alone.
+func (o *Orchestrator) chainFor(ctx context.Context, project, task, explicitParent string) model.BranchChain {
+	keys, err := o.Store.Ancestors(ctx, project, task)
+	if err != nil {
+		return model.BranchChain{ParentBranch: explicitParent}
+	}
+	return model.ResolveBranchChain(keys, explicitParent)
+}
+
+// runChain is the part of run's task's branch chain that starts at the run's parent
+// branch, or empty when that branch is not a parent task's (a top-level task, or a run
+// started before its parent task had a branch): ptm-link then syncs nothing.
+func (o *Orchestrator) runChain(ctx context.Context, run model.DispatchRun) model.BranchChain {
+	c := o.chainFor(ctx, run.ProjectKey, run.TaskKey, run.ParentBranch)
+	if len(c.Ancestors) == 0 || c.ParentBranch != run.ParentBranch || c.Ancestors[0].Branch != run.ParentBranch {
+		return model.BranchChain{ParentBranch: run.ParentBranch}
+	}
+	return c
+}
+
 // launch prepares the worktree (git.branch), sends runner.launch with the worker packet and
 // records the handle. A consult runs read-only in the same worktree as the run it diagnoses,
 // except on an adapter that makes its own worktree (T3), where every run gets a new one
@@ -627,6 +662,18 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	}
 	script := run.ExecutionMode == model.ExecScript
 	startPoint := ""
+	chain := o.runChain(ctx, run)
+	if len(chain.Ancestors) > 0 && worktree == "" && !script && createsOwnWorktree(run.Adapter) {
+		// T3 cuts its worktree from the parent branch, so that branch must exist first.
+		res, err := o.cmd(ctx, run, model.LinkCmdGitEnsureBranches, model.GitEnsureBranchesPayload{Agent: run.AgentName,
+			RepoDir: repo.RootPath, Fetch: true, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, nil)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not create the parent task's branch: " + err.Error()})
+		}
+		if !res.OK {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not create the parent task's branch: " + cmdError(res)})
+		}
+	}
 	if createsOwnWorktree(run.Adapter) && !script {
 		// T3 cannot run a thread in an existing worktree, so every run gets a new one from T3:
 		// the first from the parent branch, a successor from its predecessor's committed branch
@@ -642,7 +689,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 			Branch       string `json:"branch"`
 		}
 		res, err := o.cmd(ctx, run, model.LinkCmdGitBranch, model.GitBranchPayload{Agent: run.AgentName, RepoDir: repo.RootPath,
-			TaskKey: t.Key, Branch: run.TaskBranch, ParentBranch: run.ParentBranch}, &wt)
+			TaskKey: t.Key, Branch: run.TaskBranch, ParentBranch: run.ParentBranch, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &wt)
 		if err != nil {
 			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not prepare the task worktree: " + err.Error()})
 		}
@@ -662,6 +709,13 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		Adapter: run.Adapter, Agent: run.AgentName, RunID: run.ID, ProjectKey: t.ProjectKey, TaskKey: t.Key, Title: t.Title,
 		RepoPath: repo.RootPath, WorktreePath: worktree, ParentBranch: run.ParentBranch, TaskBranch: run.TaskBranch,
 		StartPoint: startPoint, Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
+	}
+	if isReview(run) && run.Adapter == adapterOpenAICompat {
+		// The reviewer gives its verdict as finish arguments (PTM-519).
+		if payload.Options == nil {
+			payload.Options = map[string]string{}
+		}
+		payload.Options[optFinish] = finishReview
 	}
 	if script {
 		var opts struct {
@@ -1041,6 +1095,15 @@ func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) e
 	switch rv.Status {
 	case model.StatusDone:
 		if rv.OwnerRole != model.OwnerUser {
+			// An agent closed the review (the user had handed it to agents, PTM-521): that is
+			// not an approval, so say so on the run instead of waiting in silence.
+			note := fmt.Sprintf("%s was completed with owner %s, not by the user, so ptm does not merge on it: set its owner back to "+
+				"User to approve the change as the user, or cancel the run", rv.Key, orDefault(string(rv.OwnerRole), "agent"))
+			if run.StatusNote != note {
+				_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: &note,
+					ExpectState: run.State, ExpectErrorCode: ptr(ErrCodeAwaitingReview)})
+				return err
+			}
 			return nil
 		}
 		t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
@@ -1204,10 +1267,14 @@ type mergeResult struct {
 		OutOfScope []string `json:"out_of_scope"`
 	} `json:"verify"`
 	CleanupWarning string `json:"cleanup_warning"`
+	PRNumber       int    `json:"pr_number"`
+	PRURL          string `json:"pr_url"`
+	PRRepo         string `json:"pr_repo"`
 }
 
 // Merge statuses from internal/link/git.
 const (
+	mergePROpened     = "pr_opened"
 	mergeMerged       = "merged"
 	mergeQueued       = "queued"
 	mergeConflict     = "conflict"
@@ -1221,10 +1288,24 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 		return run, err
 	}
 	var m mergeResult
+	strategy, title, body := o.mergeStrategy(ctx, t)
+	chain := o.runChain(ctx, run)
 	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
+		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+// mergeStrategy is the task's project merge strategy, with the pull request's title and body
+// when it is model.MergePR (PTM-472). A lookup failure falls back to direct merging.
+func (o *Orchestrator) mergeStrategy(ctx context.Context, t model.Task) (strategy, title, body string) {
+	strategy, err := o.Store.MergeStrategy(ctx, t.ProjectKey)
+	if err != nil || strategy != model.MergePR {
+		return model.MergeDirect, "", ""
+	}
+	title, body = model.PullRequestText(t.Key, t.Title, t.Description)
+	return strategy, title, body
 }
 
 func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, rep Report) (model.DispatchRun, error) {
@@ -1237,9 +1318,12 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 		return run, err
 	}
 	var m mergeResult
+	strategy, title, body := o.mergeStrategy(ctx, t)
+	chain := o.runChain(ctx, run)
 	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run)}, &m)
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
+		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
 	return o.afterMerge(ctx, run, t, res, m, err)
 }
 
@@ -1294,6 +1378,8 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 			note += " (earlier runs' worktrees: " + w + ")"
 		}
 		return o.succeed(ctx, run, t, note)
+	case mergePROpened:
+		return o.awaitPR(ctx, run, t, m)
 	case mergeQueued:
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
 			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch), ExpectState: model.RunMerging})
@@ -1335,13 +1421,36 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 }
 
 // succeed finishes a run and its task.
-func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
+// runResolution is the task resolution a finished run leaves: the worker's summary and how
+// the run went.
+func runResolution(run model.DispatchRun, note string) string {
 	resolution := strings.TrimSpace(run.Summary)
 	if resolution == "" {
 		resolution = "Done by dispatch run " + fmt.Sprint(run.ID) + "."
 	}
-	resolution += fmt.Sprintf("\n\nDispatched: %s/%s %s, band %d on %s; verified by ptm-link; %s.",
+	return resolution + fmt.Sprintf("\n\nDispatched: %s/%s %s, band %d on %s; verified by ptm-link; %s.",
 		orDefault(run.Provider, "script"), orDefault(run.Model, "-"), run.Effort, run.Band, run.Machine, note)
+}
+
+// awaitPR ends a run whose merge opened a pull request (merge strategy pr, PTM-472): the run
+// succeeded, and the task waits blocked on the PR with the run's resolution; ptm completes it
+// when the PR merges, or surfaces it for review if the PR is closed unmerged.
+func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t model.Task, m mergeResult) (model.DispatchRun, error) {
+	if m.PRRepo == "" || m.PRNumber <= 0 {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "the merge opened a pull request but did not say which"})
+	}
+	note := fmt.Sprintf("opened pull request %s for %s; the task completes when it merges", orDefault(m.PRURL, fmt.Sprintf("%s#%d", m.PRRepo, m.PRNumber)), run.ParentBranch)
+	if err := o.Store.AwaitPR(ctx, t.ProjectKey, t.Key, run.AgentName, PullRequest{Repo: m.PRRepo, Number: m.PRNumber, URL: m.PRURL},
+		runResolution(run, note)); err != nil {
+		return run, fmt.Errorf("await pull request for %s: %w", t.Key, err)
+	}
+	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
+	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
+		ExpectState: run.State})
+}
+
+func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
+	resolution := runResolution(run, note)
 	if err := o.Store.Complete(ctx, t.ProjectKey, t.Key, run.AgentName, resolution); err != nil {
 		return run, fmt.Errorf("complete %s: %w", t.Key, err)
 	}

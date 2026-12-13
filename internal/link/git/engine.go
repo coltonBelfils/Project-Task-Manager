@@ -23,6 +23,9 @@ type Engine struct {
 	CmdTimeout      time.Duration
 	FetchTimeout    time.Duration
 	Getenv          func(string) string
+	// RunGH runs the GitHub CLI in dir for the pull-request merge strategy (PTM-472); nil runs
+	// the gh on PATH. Tests set a fake.
+	RunGH func(ctx context.Context, dir string, args ...string) ([]byte, error)
 }
 
 // New creates an Engine with default timeouts and git executable settings.

@@ -9,41 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ptm/internal/model"
 )
 
 // DefaultBranchName derives a git branch name from a task key (e.g. "PTM-271" -> "ptm-271").
-func DefaultBranchName(taskKey string) string {
-	s := strings.ToLower(strings.TrimSpace(taskKey))
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	prevDash := false
-	for _, r := range s {
-		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
-		if valid {
-			if r == '-' {
-				if prevDash {
-					continue
-				}
-				prevDash = true
-			} else {
-				prevDash = false
-			}
-			b.WriteRune(r)
-			continue
-		}
-		if !prevDash {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	out := strings.ReplaceAll(b.String(), "..", "-")
-	out = strings.Trim(out, ".-")
-	out = strings.TrimSuffix(out, ".lock")
-	out = strings.Trim(out, ".-")
-	return out
-}
+func DefaultBranchName(taskKey string) string { return model.TaskBranchName(taskKey) }
 
 // PrepareWorktreeOptions configures Engine.PrepareWorktree.
 type PrepareWorktreeOptions struct {
@@ -57,6 +28,12 @@ type PrepareWorktreeOptions struct {
 	WorktreeDir     string
 	WorktreeBaseDir string
 	BindExisting    bool
+	// Ancestors are the task's parent tasks' integration branches, nearest first, and
+	// BaseBranch what the outermost one forks from (hierarchical task branches,
+	// PTM-529). PrepareWorktree creates the missing ones and, when ParentBranch is
+	// empty, cuts the task branch from Ancestors[0].
+	Ancestors  []model.BranchAncestor
+	BaseBranch string
 }
 
 // WorktreeResult describes the prepared or bound task worktree and recorded parent branch.
@@ -73,6 +50,9 @@ type WorktreeResult struct {
 	ReusedWorktree  bool   `json:"reused_worktree,omitempty"`
 	Fetched         bool   `json:"fetched,omitempty"`
 	MainDirty       bool   `json:"main_dirty,omitempty"`
+	// Ancestors are the parent tasks' integration branches, outermost first, with
+	// Created set on the ones this call made (PTM-529).
+	Ancestors []AncestorBranchResult `json:"ancestors,omitempty"`
 }
 
 // PrepareWorktree creates or reuses a ptm-managed worktree and branch from the
@@ -114,10 +94,36 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 		return nil, err
 	}
 
-	if opts.BindExisting {
-		return e.bindExistingWorktree(ctx, info, opts, remote, fetched, mainDirty)
+	var ancestors []AncestorBranchResult
+	if len(opts.Ancestors) > 0 {
+		if ancestors, err = e.ensureAncestorBranches(ctx, info, opts.Ancestors, opts.BaseBranch, remote); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(opts.ParentBranch) == "" {
+			opts.ParentBranch = strings.TrimSpace(opts.Ancestors[0].Branch)
+		}
+		// A task branch cut before its parent had a branch keeps its recorded parent:
+		// re-targeting work in flight is a merge somebody did not ask for.
+		branch := strings.TrimSpace(opts.Branch)
+		if branch == "" {
+			branch = DefaultBranchName(opts.TaskKey)
+		}
+		if rec, err := loadBranchRecord(info.GitCommonDir, branch); err == nil && rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
+			opts.ParentBranch = rec.ParentBranch
+		}
 	}
-	return e.createOrReuseWorktree(ctx, info, opts, remote, fetched, mainDirty)
+
+	var res *WorktreeResult
+	if opts.BindExisting {
+		res, err = e.bindExistingWorktree(ctx, info, opts, remote, fetched, mainDirty)
+	} else {
+		res, err = e.createOrReuseWorktree(ctx, info, opts, remote, fetched, mainDirty)
+	}
+	if err != nil {
+		return nil, err
+	}
+	res.Ancestors = ancestors
+	return res, nil
 }
 
 func (e *Engine) pruneStaleWorktrees(ctx context.Context, repoDir string, info *RepoInfo) (*RepoInfo, error) {

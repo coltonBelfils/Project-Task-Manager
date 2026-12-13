@@ -1677,6 +1677,36 @@ func (d *Daemon) GitMerge(ctx context.Context, agent string, opts linkgit.MergeO
 	return res, nil
 }
 
+// GitLand lands a done parent task's integration branch in its own parent branch (PTM-533).
+// It takes no merge turn: the agent that finished the last child may already have left the
+// team, and the non-force push retry keeps a concurrent merge safe. The verify gate is the
+// parent task's (the server folds in its descendants' verify_cmds).
+func (d *Daemon) GitLand(ctx context.Context, p model.GitLandPayload) (*linkgit.MergeResult, error) {
+	dir := strings.TrimSpace(p.RepoDir)
+	if dir == "" || !dirExists(dir) {
+		if s := d.sessionCheckout(p.Agent); s != "" {
+			dir = s
+		}
+	}
+	opts := linkgit.LandOptions{RepoDir: dir, TaskKey: p.TaskKey, Branch: p.Branch, Ancestors: p.Ancestors, BaseBranch: p.BaseBranch,
+		Remote: p.Remote, Agent: p.Agent, SkipVerify: p.SkipVerify, Strategy: p.Strategy, PRTitle: p.PRTitle, PRBody: p.PRBody}
+	if strings.TrimSpace(d.Client.Server) != "" {
+		opts.TaskLookup = daemonTaskLookup{client: d.Client}
+		if !p.SkipVerify {
+			tk := p.TaskKey
+			opts.Verify = func(vCtx context.Context, wd, baseSHA string) (*linkgit.VerifyOutcome, error) {
+				return d.verifyForMerge(vCtx, tk, wd, baseSHA)
+			}
+		}
+	}
+	return d.gitEngine().Land(ctx, opts)
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
 // GitResumeMerge resolves/aborts a paused conflict merge and runs the rest of the merge pipeline.
 func (d *Daemon) GitResumeMerge(ctx context.Context, agent string, opts linkgit.ResumeMergeOptions) (*linkgit.MergeResult, error) {
 	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,

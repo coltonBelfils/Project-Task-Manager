@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"ptm/internal/model"
 )
 
 const defaultMaxPushRetries = 3
@@ -18,6 +20,15 @@ const (
 	MergeStatusConflict     = "conflict"
 	MergeStatusVerifyFailed = "verify_failed"
 	MergeStatusAborted      = "aborted"
+	// MergeStatusPROpened: the pr strategy pushed the task branch and opened (or found) a
+	// pull request against the parent branch; the parent branch itself is untouched.
+	MergeStatusPROpened = "pr_opened"
+)
+
+// Merge strategies (model.MergeDirect, model.MergePR).
+const (
+	StrategyDirect = "direct"
+	StrategyPR     = "pr"
 )
 
 // MergeTurnResult mirrors the server's merge-start response.
@@ -75,6 +86,17 @@ type MergeOptions struct {
 	KeepBranch      bool
 	RemoveUnmanaged bool
 	MaxPushRetries  int
+	// Ancestors are the task's parent tasks' integration branches, nearest first, and
+	// BaseBranch what the outermost forks from (PTM-529). When the task's parent branch
+	// is one of them, that branch and those above it first take in their own parents.
+	Ancestors  []model.BranchAncestor
+	BaseBranch string
+	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
+	// merges the parent into the task branch and verifies it, then pushes the task branch and
+	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
+	Strategy string
+	PRTitle  string
+	PRBody   string
 }
 
 // ResumeMergeOptions configures Engine.ResumeMerge.
@@ -95,6 +117,17 @@ type ResumeMergeOptions struct {
 	KeepBranch      bool
 	RemoveUnmanaged bool
 	MaxPushRetries  int
+	// Ancestors are the task's parent tasks' integration branches, nearest first, and
+	// BaseBranch what the outermost forks from (PTM-529). When the task's parent branch
+	// is one of them, that branch and those above it first take in their own parents.
+	Ancestors  []model.BranchAncestor
+	BaseBranch string
+	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
+	// merges the parent into the task branch and verifies it, then pushes the task branch and
+	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
+	Strategy string
+	PRTitle  string
+	PRBody   string
 }
 
 // MergeResult reports the outcome of Engine.Merge or Engine.ResumeMerge.
@@ -116,6 +149,12 @@ type MergeResult struct {
 	Verify         *VerifyOutcome  `json:"verify,omitempty"`
 	Teardown       *TeardownResult `json:"teardown,omitempty"`
 	CleanupWarning string          `json:"cleanup_warning,omitempty"`
+	// PR* describe the pull request of a pr_opened merge.
+	PRNumber int    `json:"pr_number,omitempty"`
+	PRURL    string `json:"pr_url,omitempty"`
+	PRRepo   string `json:"pr_repo,omitempty"`
+	// PRExisting is true when an open pull request for the branch already existed.
+	PRExisting bool `json:"pr_existing,omitempty"`
 }
 
 type mergeContext struct {
@@ -133,6 +172,14 @@ type mergeContext struct {
 // Merge runs the deterministic merge, conflict-packet, verify gate, fast-forward,
 // non-force push with retry, merge_done, and teardown pipeline.
 func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, error) {
+	prMode, err := normalizeStrategy(opts.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	if prMode {
+		// A pull request lands nothing on the parent branch here, so no merge turn is needed.
+		opts.TurnClient = nil
+	}
 	mc, err := e.resolveMergeContext(ctx, opts.WorktreeDir, opts.Branch, opts.ParentBranch, opts.Remote, opts.TaskKey, opts.Agent)
 	if err != nil {
 		return nil, err
@@ -164,8 +211,10 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 		return nil, err
 	}
 
-	if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
-		return nil, err
+	if !prMode {
+		if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
+			return nil, err
+		}
 	}
 
 	turnHeld := false
@@ -236,10 +285,25 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 			releaseTurn()
 			return nil, err
 		}
+		if prMode && !hasRemote {
+			return nil, newError(ErrRemoteFailed, fmt.Sprintf("the pr merge strategy needs a remote, and %q is not configured", mc.remote),
+				"add the GitHub remote, or set the project's merge_strategy back to direct")
+		}
 		if hasRemote {
 			if _, err := e.Fetch(ctx, mc.info.MainRoot, FetchOptions{Remote: mc.remote}); err != nil {
 				releaseTurn()
 				return nil, err
+			}
+		}
+
+		if chain := chainFrom(opts.Ancestors, mc.parentBranch); len(chain) > 0 {
+			_, sc, err := e.syncAncestorChain(ctx, mc.info, chain, opts.BaseBranch, mc.remote, hasRemote, mergeEnv)
+			if err != nil {
+				releaseTurn()
+				return nil, err
+			}
+			if sc != nil {
+				return e.syncConflictResult(ctx, mc, sc, turnHeld, expiredTurn, opts.TaskLookup)
 			}
 		}
 
@@ -341,6 +405,32 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 					Verify:       vOut,
 				}, nil
 			}
+		}
+
+		if prMode {
+			pr, err := e.pushAndOpenPR(ctx, mc, opts.PRTitle, opts.PRBody)
+			if err != nil {
+				return nil, err
+			}
+			_, _ = deleteMergeState(mc.info.GitCommonDir, mc.branch)
+			return &MergeResult{
+				Status:       MergeStatusPROpened,
+				MainRoot:     mc.info.MainRoot,
+				WorktreePath: mc.worktreePath,
+				Branch:       mc.branch,
+				ParentBranch: mc.parentBranch,
+				Remote:       mc.remote,
+				CommitSHA:    mergedSHA,
+				ShortSHA:     shortSHA,
+				Files:        changedFiles,
+				Pushed:       true,
+				PushAttempts: 1,
+				Verify:       lastVerify,
+				PRNumber:     pr.Number,
+				PRURL:        pr.URL,
+				PRRepo:       pr.Repo,
+				PRExisting:   pr.Existing,
+			}, nil
 		}
 
 		if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
@@ -526,6 +616,15 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 	if err != nil {
 		return nil, err
 	}
+	if prMode, err := normalizeStrategy(opts.Strategy); err != nil {
+		return nil, err
+	} else if prMode {
+		opts.TurnClient = nil
+	}
+
+	if ms != nil && ms.SyncBranch != "" {
+		return e.resumeSyncConflict(ctx, info, ms, worktreePath, branch, parentBranch, remote, taskKey, agent, opts)
+	}
 
 	if opts.Abort {
 		if st.MergeInProgress {
@@ -701,6 +800,110 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 		KeepBranch:      opts.KeepBranch,
 		RemoveUnmanaged: opts.RemoveUnmanaged,
 		MaxPushRetries:  opts.MaxPushRetries,
+		Strategy:        opts.Strategy,
+		PRTitle:         opts.PRTitle,
+		PRBody:          opts.PRBody,
+		Ancestors:       opts.Ancestors,
+		BaseBranch:      opts.BaseBranch,
+	})
+}
+
+// chainFrom returns the part of ancestors (nearest first) that starts at parentBranch,
+// or nil when the task's parent branch is not one of them (a top-level task, or a branch
+// cut before its parent task had one).
+func chainFrom(ancestors []model.BranchAncestor, parentBranch string) []model.BranchAncestor {
+	for i, a := range ancestors {
+		if a.Branch == parentBranch {
+			return ancestors[i:]
+		}
+	}
+	return nil
+}
+
+// syncConflictResult saves the paused ancestor sync and reports its conflict packet. The
+// merge turn stays held while the agent resolves it and calls ResumeMerge.
+func (e *Engine) syncConflictResult(ctx context.Context, mc *mergeContext, sc *syncConflict, turnHeld bool, expiredTurn string, lookup TaskContextClient) (*MergeResult, error) {
+	packet, err := e.buildConflictPacket(ctx, sc.WorktreePath, sc.Branch, sc.ParentBranch, sc.BaseCommit, sc.TargetCommit, lookup)
+	if err != nil {
+		return nil, err
+	}
+	packet.Summary = fmt.Sprintf("Bringing parent branch %s up to date with %s conflicted, before %s can land. Resolve the conflicts in %s (not in your task worktree), then call git_resume. %s",
+		sc.Branch, sc.ParentBranch, mc.branch, sc.WorktreePath, packet.Summary)
+	if err := saveMergeState(mc.info.GitCommonDir, MergeState{
+		TaskKey:      mc.taskKey,
+		Branch:       mc.branch,
+		ParentBranch: mc.parentBranch,
+		Remote:       mc.remote,
+		BaseCommit:   sc.BaseCommit,
+		TargetCommit: sc.TargetCommit,
+		WorktreePath: mc.worktreePath,
+		Agent:        mc.agent,
+		TurnHeld:     turnHeld,
+		SyncBranch:   sc.Branch,
+		SyncParent:   sc.ParentBranch,
+		SyncWorktree: sc.WorktreePath,
+		SyncTemp:     sc.Temp,
+	}); err != nil {
+		return nil, err
+	}
+	return &MergeResult{
+		Status:       MergeStatusConflict,
+		MainRoot:     mc.info.MainRoot,
+		WorktreePath: mc.worktreePath,
+		Branch:       mc.branch,
+		ParentBranch: mc.parentBranch,
+		Remote:       mc.remote,
+		ExpiredTurn:  expiredTurn,
+		Conflict:     packet,
+	}, nil
+}
+
+// resumeSyncConflict finishes (or aborts) a paused ancestor sync, then runs the task's
+// merge again, which syncs the rest of the chain.
+func (e *Engine) resumeSyncConflict(ctx context.Context, info *RepoInfo, ms *MergeState, worktreePath, branch, parentBranch, remote, taskKey, agent string, opts ResumeMergeOptions) (*MergeResult, error) {
+	if opts.Abort {
+		if err := e.abortSyncConflict(ctx, info, ms); err != nil {
+			return nil, err
+		}
+		_, _ = deleteMergeState(info.GitCommonDir, branch)
+		if opts.TurnClient != nil && agent != "" {
+			_ = opts.TurnClient.MergeDone(ctx, MergeDoneInfo{Agent: agent, Branch: parentBranch, GaveUp: true})
+		}
+		return &MergeResult{Status: MergeStatusAborted, MainRoot: info.MainRoot, WorktreePath: worktreePath, Branch: branch, ParentBranch: parentBranch, Remote: remote}, nil
+	}
+	author, err := e.ResolveAuthor(ctx, ms.SyncWorktree, opts.Author)
+	if err != nil {
+		return nil, err
+	}
+	packet, err := e.finishSyncConflict(ctx, info, ms, author, opts.TaskLookup)
+	if err != nil {
+		return nil, err
+	}
+	if packet != nil {
+		return &MergeResult{Status: MergeStatusConflict, MainRoot: info.MainRoot, WorktreePath: worktreePath, Branch: branch, ParentBranch: parentBranch, Remote: remote, Conflict: packet}, nil
+	}
+	_, _ = deleteMergeState(info.GitCommonDir, branch)
+	return e.Merge(ctx, MergeOptions{
+		WorktreeDir:     worktreePath,
+		Branch:          branch,
+		ParentBranch:    parentBranch,
+		Remote:          remote,
+		TaskKey:         taskKey,
+		Agent:           agent,
+		Author:          opts.Author,
+		TurnClient:      opts.TurnClient,
+		TaskLookup:      opts.TaskLookup,
+		Verify:          opts.Verify,
+		SkipVerify:      opts.SkipVerify,
+		KeepWorktree:    opts.KeepWorktree,
+		KeepBranch:      opts.KeepBranch,
+		RemoveUnmanaged: opts.RemoveUnmanaged,
+		MaxPushRetries:  opts.MaxPushRetries,
+		Strategy:        opts.Strategy,
+		PRTitle:         opts.PRTitle,
+		PRBody:          opts.PRBody,
+		Ancestors:       opts.Ancestors,
+		BaseBranch:      opts.BaseBranch,
 	})
 }
 

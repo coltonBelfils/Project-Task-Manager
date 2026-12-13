@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"ptm/internal/accounts"
 	"ptm/internal/config"
 	"ptm/internal/db"
 	"ptm/internal/dispatch"
@@ -329,15 +330,6 @@ func principal(ctx context.Context) model.User {
 	return u
 }
 
-// bearerToken extracts the token from "Authorization: Bearer <token>".
-func bearerToken(r *http.Request) string {
-	scheme, tok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return ""
-	}
-	return strings.TrimSpace(tok)
-}
-
 // guard enforces the Origin allowlist, makes sure the current database is open, and
 // authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
 // request uses the same database it authenticated against; an exclusive handler (the
@@ -401,7 +393,7 @@ func (a *App) authenticate(r *http.Request) (model.User, *store.WorkerScope, err
 		u, err := a.accounts.UserByID(r.Context(), store.LocalUserID)
 		return u, nil, err
 	}
-	tok := bearerToken(r)
+	tok := accounts.BearerToken(r)
 	if tok == "" {
 		return model.User{}, nil, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
 			`send "Authorization: Bearer ptm_..."`)

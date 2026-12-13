@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"ptm/internal/accounts"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -28,13 +29,10 @@ func (s *Server) st(r *http.Request) *store.Store {
 }
 
 // requestToken returns the API token from the Authorization header, or else the login cookie.
+// A request that sends an Authorization header is judged by it alone.
 func requestToken(r *http.Request) string {
-	if h := strings.TrimSpace(r.Header.Get("Authorization")); h != "" {
-		scheme, tok, _ := strings.Cut(h, " ")
-		if !strings.EqualFold(scheme, "Bearer") {
-			return ""
-		}
-		return strings.TrimSpace(tok)
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return accounts.BearerToken(r)
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		return c.Value

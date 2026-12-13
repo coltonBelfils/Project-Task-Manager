@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"ptm/internal/accounts"
 	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -177,7 +178,7 @@ func (a *App) serveRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.cfg.AllowNoAuth {
 		res.CallerTokenValid = true
-	} else if _, err := a.accounts.Authenticate(r.Context(), bearerToken(r)); err == nil {
+	} else if _, err := a.accounts.Authenticate(r.Context(), accounts.BearerToken(r)); err == nil {
 		res.CallerTokenValid = true
 	}
 	writeData(w, http.StatusOK, res)

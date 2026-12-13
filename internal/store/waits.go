@@ -169,6 +169,13 @@ func failedWaitReason(existing string, kind model.WaitKind, target, note string)
 	return fmt.Sprintf("%s (was: %s)", note, cur)
 }
 
+// SetAfterWaitDone sets f to be told of each task EvaluateWaits completes because its wait
+// cleared, such as a task whose pull request merged: the hosted server lands the parent
+// branches it closed (PTM-534).
+func (s *Store) SetAfterWaitDone(f func(project, task string)) {
+	s.afterWaitDone = f
+}
+
 // SetWaitChecker overrides the WaitChecker used by EvaluateWaits (e.g. DateOnlyWaitChecker for hosted servers or mocks in tests).
 func (s *Store) SetWaitChecker(c WaitChecker) {
 	s.waitChecker = c
@@ -380,7 +387,16 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		} else if !strings.Contains(resolution, c.note) {
 			resolution += "\n\n" + c.note + "."
 		}
-		if _, cErr := s.CompleteTask(ctx, c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait"); cErr != nil {
+		_, cErr := s.CompleteTask(ctx, c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait")
+		if s.afterWaitDone != nil {
+			// Done either way: just now, or already when its wait cleared (a parent whose
+			// children were all done completes with the unblock).
+			if d, err := s.GetTask(ctx, c.projectKey, c.key); err == nil && d.Task.Status == model.StatusDone {
+				s.afterWaitDone(c.projectKey, c.key)
+				continue
+			}
+		}
+		if cErr != nil {
 			_ = s.withTx(ctx, func(tx *Tx) error {
 				_, err := tx.ExecContext(ctx, `
 					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)

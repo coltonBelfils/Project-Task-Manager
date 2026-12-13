@@ -24,6 +24,8 @@ type Store struct {
 	db          *sql.DB
 	userID      int64
 	waitChecker WaitChecker
+	// afterWaitDone, when set, is told of each task a cleared wait completed (PTM-534).
+	afterWaitDone func(project, task string)
 }
 
 // NewLocal returns a Store acting as the built-in local user.

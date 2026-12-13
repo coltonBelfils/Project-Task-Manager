@@ -172,3 +172,70 @@ func TestAfterDoneSkipsWithoutGitFlowOrMachine(t *testing.T) {
 		t.Fatalf("old link: %+v", out)
 	}
 }
+
+type clearAll struct{}
+
+func (clearAll) CheckWait(context.Context, model.WaitKind, string) (store.WaitOutcome, string, error) {
+	return store.WaitCleared, "PR merged", nil
+}
+
+// PTM-534: under the pr strategy a landing opens a pull request; the parent waits blocked on
+// it, and when it merges the parent completes and the cascade goes on.
+func TestPRLandingWaitsOnThePullRequestThenCascades(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	pr := model.MergePR
+	if err := st.SetTeamSettings(ctx, "LD", nil, nil, &pr, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	epic := mk(t, st, "Epic", "")
+	mid := mk(t, st, "Middle", epic.Key)
+	a := mk(t, st, "A", mid.Key)
+	f := &fakeRun{results: map[string]string{
+		mid.Key:  `{"status":"pr_opened","parent_branch":"` + model.TaskBranchName(epic.Key) + `","pr_number":5,"pr_repo":"acme/w","pr_url":"https://github.com/acme/w/pull/5"}`,
+		epic.Key: `{"status":"pr_opened","parent_branch":"main","pr_number":6,"pr_repo":"acme/w","pr_url":"https://github.com/acme/w/pull/6"}`,
+	}}
+	l := &Lander{Store: st, Run: f.run, Sync: true}
+	var after []string
+	st.SetWaitChecker(clearAll{})
+	st.SetAfterWaitDone(func(project, task string) {
+		after = append(after, task)
+		l.Go(Request{Project: project, Task: task, Machine: "mac"})
+	})
+
+	done(t, st, a.Key)
+	out, err := l.AfterDone(ctx, Request{Project: "LD", Task: a.Key, Machine: "mac"})
+	if err != nil || len(out) != 1 || out[0].Status != model.LandPROpened {
+		t.Fatalf("landing: %+v %v", out, err)
+	}
+	if f.cmds[0].Strategy != model.MergePR || f.cmds[0].PRTitle == "" {
+		t.Fatalf("land payload: %+v", f.cmds[0])
+	}
+	d, _ := st.GetTask(ctx, "LD", mid.Key)
+	if d.Task.Status != model.StatusBlocked || d.Task.WaitKind != model.WaitGHPR || d.Task.WaitTarget != "acme/w#5" {
+		t.Fatalf("%s should wait on its PR: %+v", mid.Key, d.Task)
+	}
+	if status(t, st, epic.Key) == model.StatusDone {
+		t.Fatalf("%s done while its child waits on a PR", epic.Key)
+	}
+
+	// The PR merges: Middle completes, which closes Epic and lands it (another PR).
+	if _, err := st.EvaluateWaits(ctx, "LD", false); err != nil {
+		t.Fatal(err)
+	}
+	if status(t, st, mid.Key) != model.StatusDone || len(after) != 1 || after[0] != mid.Key {
+		t.Fatalf("after PR 5: %s %v", status(t, st, mid.Key), after)
+	}
+	if len(f.cmds) != 2 || f.cmds[1].TaskKey != epic.Key {
+		t.Fatalf("epic not landed after PR 5: %+v", f.cmds)
+	}
+	if d, _ := st.GetTask(ctx, "LD", epic.Key); d.Task.Status != model.StatusBlocked || d.Task.WaitTarget != "acme/w#6" {
+		t.Fatalf("epic should wait on PR 6: %+v", d.Task)
+	}
+	if _, err := st.EvaluateWaits(ctx, "LD", false); err != nil {
+		t.Fatal(err)
+	}
+	if status(t, st, epic.Key) != model.StatusDone {
+		t.Fatalf("epic not done after PR 6")
+	}
+}

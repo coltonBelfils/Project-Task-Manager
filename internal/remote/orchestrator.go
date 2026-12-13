@@ -125,8 +125,10 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 	}
 	st := store.ForUser(conn, user)
 	st.SetWaitChecker(a.waitChecker(user))
+	lander := a.lander(st, user)
+	st.SetAfterWaitDone(a.landAfterWait(st, lander, user))
 	return &dispatch.Orchestrator{
-		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, onTerminal: a.clearFinishedTurn, lander: a.lander(st, user)},
+		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, onTerminal: a.clearFinishedTurn, lander: lander},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return a.RunLinkCommand(ctx, user, machine, cmd)
 		}),
@@ -344,6 +346,22 @@ func (s orchestratorStore) Complete(ctx context.Context, project, task, agent, r
 		s.lander.Go(landing.Request{Project: project, Task: task, Machine: machine, Agent: agent, RepoDir: repo})
 	}
 	return nil
+}
+
+// landAfterWait lands the parents a task closed when its wait cleared, such as a child
+// whose pull request merged (PTM-534), from the first of user's connected machines.
+func (a *App) landAfterWait(st *store.Store, l *landing.Lander, user int64) func(project, task string) {
+	return func(project, task string) {
+		machines := a.linkedMachines(user)
+		if len(machines) == 0 {
+			return
+		}
+		repo := ""
+		if p, err := st.GetProject(context.Background(), project); err == nil {
+			repo = p.RootPath
+		}
+		l.Go(landing.Request{Project: project, Task: task, Machine: machines[0], RepoDir: repo})
+	}
 }
 
 // lander lands done parents' integration branches for user, through ptm-link (PTM-533).

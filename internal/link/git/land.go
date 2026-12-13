@@ -125,6 +125,12 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	if err != nil {
 		return nil, err
 	}
+	// The remote copy may be ahead (a child's pull request merged on the host): catch up.
+	if cur, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil && cur != branchSHA {
+		if err := e.fastForwardParent(ctx, info.MainRoot, branch, branchSHA); err != nil {
+			return nil, err
+		}
+	}
 	if e.isAncestor(ctx, info.MainRoot, branchSHA, parentSHA) {
 		e.deleteLandedBranch(ctx, info, branch, remote, hasRemote)
 		return result(LandStatusNothing, parent), nil

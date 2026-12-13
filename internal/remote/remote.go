@@ -460,6 +460,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(a.waitChecker(user.ID))
 	opts.Lander = a.lander(st, user.ID)
+	st.SetAfterWaitDone(a.landAfterWait(st, opts.Lander, user.ID))
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
 }
 

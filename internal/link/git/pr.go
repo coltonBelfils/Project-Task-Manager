@@ -51,6 +51,15 @@ func (e *Engine) pushAndOpenPR(ctx context.Context, mc *mergeContext, title, bod
 		return PullRequest{}, &Error{Code: ErrRemoteFailed, Message: fmt.Sprintf("git push of %s to %s failed", mc.branch, mc.remote), Stderr: stderr, Err: err}
 	}
 
+	// A parent task's integration branch may exist only here so far (PTM-534): the pull
+	// request needs it on the remote as its base.
+	if !e.refExists(ctx, mc.info.MainRoot, "refs/remotes/"+mc.remote+"/"+mc.parentBranch) &&
+		e.refExists(ctx, mc.info.MainRoot, "refs/heads/"+mc.parentBranch) {
+		if err := e.pushSyncedBranch(ctx, mc.info.MainRoot, mc.parentBranch, mc.remote, true); err != nil {
+			return PullRequest{}, err
+		}
+	}
+
 	out, err := e.gh(ctx, mc.worktreePath, "pr", "list", "--head", mc.branch, "--base", mc.parentBranch,
 		"--state", "open", "--json", "number,url", "--limit", "1")
 	if err != nil {

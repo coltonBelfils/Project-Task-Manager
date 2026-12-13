@@ -205,3 +205,67 @@ func TestMergePRStrategyConflictResumeOpensPR(t *testing.T) {
 		t.Fatalf("remote task branch = %s, want %s", got, res.CommitSHA)
 	}
 }
+
+// PTM-534: under the pr strategy a child's pull request targets its parent task's
+// integration branch, which is pushed first when only this clone has it; landing the
+// parent opens a pull request from its branch to main.
+func TestPRStrategyTargetsParentIntegrationBranch(t *testing.T) {
+	ctx := context.Background()
+	gh := &fakeGH{created: "https://github.com/acme/widgets/pull/21"}
+	eng := New()
+	eng.RunGH = gh.run
+	mainDir, bareDir := newTestRepo(t, true)
+	chain := anc("PTM-80")
+	wt, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-81", Fetch: true, Ancestors: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, eng, wt.WorktreePath, "PTM-81", "c.txt", "child\n")
+	if eng.refExists(ctx, bareDir, "refs/heads/ptm-80") {
+		t.Fatal("ptm-80 should not be on the remote yet")
+	}
+	res, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Strategy: StrategyPR, PRTitle: "PTM-81", Ancestors: chain})
+	if err != nil || res.Status != MergeStatusPROpened || res.ParentBranch != "ptm-80" {
+		t.Fatalf("child PR: %+v %v", res, err)
+	}
+	if !eng.refExists(ctx, bareDir, "refs/heads/ptm-80") {
+		t.Fatal("ptm-80 was not pushed as the PR base")
+	}
+	var create []string
+	for _, c := range gh.calls {
+		if c[0] == "pr" && c[1] == "create" {
+			create = c
+		}
+	}
+	if i := slicesIndex(create, "--base"); i < 0 || create[i+1] != "ptm-80" {
+		t.Fatalf("pr create = %v, want --base ptm-80", create)
+	}
+
+	// The PR merged on GitHub: ptm-80 has the child. Landing ptm-80 opens a PR into main.
+	runGit(t, mainDir, "push", "origin", "ptm-81:ptm-80")
+	gh.calls = nil
+	gh.created = "https://github.com/acme/widgets/pull/22"
+	lr, err := eng.Land(ctx, LandOptions{RepoDir: mainDir, TaskKey: "PTM-80", Strategy: StrategyPR, PRTitle: "PTM-80"})
+	if err != nil || lr.Status != MergeStatusPROpened || lr.ParentBranch != "main" || lr.PRNumber != 22 {
+		t.Fatalf("land PR: %+v %v", lr, err)
+	}
+	for _, c := range gh.calls {
+		if c[0] == "pr" && c[1] == "create" {
+			if i := slicesIndex(c, "--base"); i < 0 || c[i+1] != "main" || c[slicesIndex(c, "--head")+1] != "ptm-80" {
+				t.Fatalf("land pr create = %v", c)
+			}
+		}
+	}
+	if runGit(t, bareDir, "rev-parse", "main") != runGit(t, mainDir, "rev-parse", "main") {
+		t.Fatal("main moved under the pr strategy")
+	}
+}
+
+func slicesIndex(s []string, v string) int {
+	for i, x := range s {
+		if x == v {
+			return i
+		}
+	}
+	return -1
+}

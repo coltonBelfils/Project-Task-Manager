@@ -1748,8 +1748,12 @@ func NormalizeReviewDate(raw string) (string, error) {
 	return d.Format("2006-01-02"), nil
 }
 
-// Today returns the local calendar date used to decide which blocks are due for review.
-func Today() string { return time.Now().Format("2006-01-02") }
+// Today returns the UTC calendar date used to decide which blocks are due for review and
+// which date waits have passed. UTC, like every stored timestamp, so the answer does not
+// depend on the server's time zone: a date is reached at 00:00 UTC.
+func Today() string { return dateUTC(time.Now()) }
+
+func dateUTC(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
 // BlockTask marks a task externally blocked with a reason.
 func (s *Store) BlockTask(ctx context.Context, projectKey, ref, reason string, actorRole model.OwnerRole, actorName string) (model.Task, error) {

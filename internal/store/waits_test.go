@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -526,5 +527,18 @@ func TestWaitRestoreKeepsAgentClaim(t *testing.T) {
 	}
 	if d.Status != model.StatusInProgress || d.ClaimedBy != "falcon" {
 		t.Fatalf("want in_progress claimed by falcon, got status=%s claimed_by=%q", d.Status, d.ClaimedBy)
+	}
+}
+
+func TestDateUTCIgnoresServerZone(t *testing.T) {
+	// 23:30 on Jan 14 in New York is already Jan 15 in UTC; 00:30 on Jan 15 in Tokyo is
+	// still Jan 14 in UTC.
+	ny := time.FixedZone("EST", -5*3600)
+	tokyo := time.FixedZone("JST", 9*3600)
+	if got := dateUTC(time.Date(2027, 1, 14, 23, 30, 0, 0, ny)); got != "2027-01-15" {
+		t.Fatalf("New York evening: got %s", got)
+	}
+	if got := dateUTC(time.Date(2027, 1, 15, 0, 30, 0, 0, tokyo)); got != "2027-01-14" {
+		t.Fatalf("Tokyo morning: got %s", got)
 	}
 }

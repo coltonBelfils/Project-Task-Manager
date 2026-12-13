@@ -133,6 +133,7 @@ type openaiRun struct {
 	worker    *workerConversation // set while the run can resume with Deliver
 	conv      *workerConversation // a worker run's conversation, going or not (nil in chat mode)
 	closing   bool                // Close stopped the run: keep its file as it was
+	calls     int                 // tool_call ids the runner made up so far (mu); see nextCallID
 }
 
 // workerConversation is what a finished worker run needs to go on: its settings, its
@@ -543,6 +544,18 @@ func newOpenAIRunID(runID int64) string {
 	return "openai-" + hex.EncodeToString(b[:])
 }
 
+// nextCallID hands out a synthetic tool_call id, unique across the whole run (PTM-456): the
+// run counts the ids it has made up, so no two assistant messages in its history carry the
+// same id even over many turns, legs and resumes. A per-turn index would repeat call_0 in
+// every turn, and providers that require unique ids then reject the second request with 400.
+func (r *OpenAICompatRunner) nextCallID(run *openaiRun) string {
+	run.mu.Lock()
+	run.calls++
+	n := run.calls
+	run.mu.Unlock()
+	return fmt.Sprintf("call_%d", n)
+}
+
 func firstNonBlank(vals ...string) string {
 	for _, v := range vals {
 		if v = strings.TrimSpace(v); v != "" {
@@ -766,7 +779,7 @@ func (r *OpenAICompatRunner) post(ctx context.Context, run *openaiRun, cfg callC
 	c := completion{content: contentText(ch.Message.Content), toolCalls: ch.Message.ToolCalls, finishReason: ch.FinishReason}
 	for i := range c.toolCalls {
 		if c.toolCalls[i].ID == "" {
-			c.toolCalls[i].ID = fmt.Sprintf("call_%d", i)
+			c.toolCalls[i].ID = r.nextCallID(run)
 		}
 		c.toolCalls[i].Type = "function"
 	}

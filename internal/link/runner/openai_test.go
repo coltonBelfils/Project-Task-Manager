@@ -303,6 +303,171 @@ func TestOpenAIWorkerEscalateAndNoFinish(t *testing.T) {
 	}
 }
 
+// Providers that leave tool_call.id out must not get a history in which two assistant
+// messages carry the same id: the runner makes ids up once per run (PTM-456), so the second
+// turn's history names the first turn's call uniquely and its tool messages answer it.
+func TestOpenAISyntheticToolCallIDsUniqueAcrossTurns(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noID := func(w http.ResponseWriter, name, args string) {
+		msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": name, "arguments": args}},
+		}}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": msg}},
+		})
+	}
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		switch n {
+		case 1:
+			noID(w, "read_file", `{"path":"a.txt"}`)
+		case 2:
+			// Turn 2's history: the assistant message carries one id, the tool message
+			// answers it, and no other message reuses that id.
+			var ids []string
+			answered := map[string]int{}
+			for _, m := range req.Messages {
+				if m.Role == "assistant" {
+					if len(m.ToolCalls) != 1 {
+						t.Errorf("request 2: assistant message with %d tool calls", len(m.ToolCalls))
+						continue
+					}
+					if id := m.ToolCalls[0].ID; id == "" {
+						t.Error("request 2: the runner sent an empty tool_call id")
+					} else {
+						ids = append(ids, id)
+					}
+				}
+				if m.Role == "tool" {
+					if m.ToolCallID == "" {
+						t.Error("request 2: a tool message with no tool_call_id")
+					}
+					answered[m.ToolCallID]++
+					if !strings.Contains(contentText(m.Content), "hi") {
+						t.Errorf("request 2: read_file answer = %q", contentText(m.Content))
+					}
+				}
+			}
+			if len(ids) != 1 {
+				t.Fatalf("request 2: %d synthetic ids: %v", len(ids), ids)
+			}
+			if answered[ids[0]] != 1 {
+				t.Errorf("request 2: id %s answered %d times (history: %+v)", ids[0], answered[ids[0]], req.Messages)
+			}
+			noID(w, "write_file", `{"path":"b.txt","content":"b"}`)
+		case 3:
+			// Turn 3's history: turn 1's and turn 2's ids are distinct and each answered once.
+			var calls []string
+			answered := map[string]int{}
+			for _, m := range req.Messages {
+				if m.Role == "assistant" {
+					for _, tc := range m.ToolCalls {
+						calls = append(calls, tc.ID)
+					}
+				}
+				if m.Role == "tool" {
+					answered[m.ToolCallID]++
+				}
+			}
+			if len(calls) != 2 || calls[0] == "" || calls[0] == calls[1] {
+				t.Fatalf("request 3: tool call ids = %v, want two distinct non-empty ids", calls)
+			}
+			for _, id := range calls {
+				if answered[id] != 1 {
+					t.Errorf("request 3: id %s answered %d times", id, answered[id])
+				}
+			}
+			reply(w, "", "finish", `{"outcome":"done","report":"ids stayed unique"}`)
+		default:
+			t.Errorf("unexpected request %d", n)
+			reply(w, "?")
+		}
+	})
+	st := launchWait(t, newTestRunner(srv.URL), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "read a.txt", RepoPath: dir})
+	if st.State != StateSucceeded {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+// A resumed leg carries on the run's counter, so ids made up before the resume stay unique
+// too (PTM-456).
+func TestOpenAISyntheticToolCallIDsUniqueAcrossResumes(t *testing.T) {
+	noID := func(w http.ResponseWriter, name, args string) {
+		msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": name, "arguments": args}},
+		}}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": msg}},
+		})
+	}
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		// Every history must name each tool call once, with distinct non-empty ids.
+		checkIDs := func(where string) {
+			calls := []string{}
+			answered := map[string]int{}
+			for _, m := range req.Messages {
+				if m.Role == "assistant" {
+					for _, tc := range m.ToolCalls {
+						calls = append(calls, tc.ID)
+					}
+				}
+				if m.Role == "tool" {
+					answered[m.ToolCallID]++
+				}
+			}
+			seen := map[string]bool{}
+			for _, id := range calls {
+				if id == "" {
+					t.Errorf("%s: an empty tool call id in the history", where)
+				}
+				if seen[id] {
+					t.Errorf("%s: tool call id %s repeats in the history", where, id)
+				}
+				seen[id] = true
+				if answered[id] != 1 {
+					t.Errorf("%s: id %s answered %d times", where, id, answered[id])
+				}
+			}
+		}
+		switch n {
+		case 1: // first leg, turn 1: an id-less tool call
+			noID(w, "write_file", `{"path":"a.txt","content":"one"}`)
+		case 2: // first leg, turn 2: finish
+			reply(w, "", "finish", `{"outcome":"done","report":"first"}`)
+		case 3: // resumed leg, turn 1: the first leg's id is still unique and answered
+			checkIDs("resumed request")
+			if !req.hasMessage("user", "go on") {
+				t.Errorf("resumed request lacks the delivered message")
+			}
+			noID(w, "write_file", `{"path":"a.txt","content":"two"}`)
+		case 4: // resumed leg, turn 2: both legs' ids, still distinct and each answered once
+			checkIDs("second resumed request")
+			reply(w, "", "finish", `{"outcome":"done","report":"still unique"}`)
+		default:
+			t.Errorf("unexpected request %d", n)
+			reply(w, "?")
+		}
+	})
+	r := newTestRunner(srv.URL)
+	h, err := r.Launch(context.Background(), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "p", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if st, err := r.Wait(ctx, h); err != nil || st.State != StateSucceeded {
+		t.Fatalf("first leg = %+v, %v", st, err)
+	}
+	if err := r.Deliver(ctx, h, "go on"); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	if st, err := r.Wait(ctx, h); err != nil || st.State != StateSucceeded {
+		t.Fatalf("resumed leg = %+v, %v", st, err)
+	}
+}
+
 func TestClassifyAPIError(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	hdr := func(kv ...string) http.Header {

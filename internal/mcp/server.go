@@ -46,6 +46,9 @@ func (s *Server) instructions(ctx context.Context) string {
 
 // Options configures an MCP stdio Server instance.
 type Options struct {
+	// Logf, if set, receives server-side notes such as calls to hidden deprecated tools,
+	// which say whether those aliases can be retired.
+	Logf           func(format string, args ...any)
 	DefaultProject string
 	DefaultCWD     string
 	ActorRole      model.OwnerRole
@@ -113,9 +116,8 @@ type Server struct {
 	opts     Options
 	tools    map[string]toolEntry
 	toolList []Tool
-	// legacy holds every pre-consolidation handler by its original name, so the core tools
-	// can delegate to them; hidden lists the old names that stay callable but unlisted.
-	legacy     map[string]toolEntry
+	// hidden lists the pre-consolidation tool names that stay callable but unlisted; they
+	// share their typed handlers with the core tools that replaced them (replacedBy).
 	hidden     []Tool
 	replacedBy map[string]string
 	writeMu    sync.Mutex
@@ -379,6 +381,9 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		s.landAfterDone(ctx, params.Name, args, rec)
 		s.attachMessages(ctx, &result)
 		if repl, ok := s.replacedBy[params.Name]; ok {
+			if s.opts.Logf != nil {
+				s.opts.Logf("mcp: hidden tool %s called by %q (replaced by %s)", params.Name, s.opts.ActorName, repl)
+			}
 			result.Content = append(result.Content, ContentBlock{Type: "text",
 				Text: fmt.Sprintf("Note: %s is deprecated and hidden from tools/list; use %s instead (see ptm_guide).", params.Name, repl)})
 		}

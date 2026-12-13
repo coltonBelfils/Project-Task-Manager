@@ -1,0 +1,4095 @@
+[
+  {
+    "name": "ptm_next",
+    "description": "Start every session here: project summary, pinned notes, decisions waiting on the user (blocking_user, pending_tier_changes), stale and in-progress tasks, and the top ready tasks. section:\"user\" gives the full user queue.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Compact tasks (default true; omits user-task descriptions — use ptm_show, section:\"user\", or compact:false for full options).",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "include_notes": {
+          "description": "Include pinned project notes (default true). Pass false once you have read them in this session.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum tasks per section (default 10).",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "section": {
+          "description": "Optional: \"user\" for the full queue of user decisions/tasks.",
+          "enum": [
+            "user"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_show",
+    "description": "Show one task. detail: brief (default: children, dependencies, references, comments), full (adds ancestors, prerequisite resolutions, relevant notes, why blocked) or compact (full, token-budgeted). deps:\"up\"|\"down\" adds the dependency tree.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "deps": {
+          "description": "Optional dependency tree: up (prerequisites) or down (dependents).",
+          "enum": [
+            "up",
+            "down"
+          ],
+          "type": "string"
+        },
+        "detail": {
+          "description": "brief (default), full, or compact (full context, token-budgeted).",
+          "enum": [
+            "brief",
+            "full",
+            "compact"
+          ],
+          "type": "string"
+        },
+        "include_notes": {
+          "description": "On detail:\"full\" or \"compact\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key (e.g. LOW-42), or a bare number when the project is known.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_find",
+    "description": "Find tasks: query (full-text search), ready:true (actionable leaves by impact), stale:true (needs_update by origin), view:\"tree\" (hierarchy), else a filtered list. Compact and paged.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "blocked_only": {
+          "description": "Only blocked tasks.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "difficulty": {
+          "description": "Filter by difficulty ('none' = unset).",
+          "enum": [
+            "trivial",
+            "easy",
+            "medium",
+            "hard",
+            "expert",
+            "none"
+          ],
+          "type": "string"
+        },
+        "fields": {
+          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_rolled_up": {
+          "description": "Include subtasks that were rolled up into a parent.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Filter by kind.",
+          "enum": [
+            "task",
+            "decision",
+            "question",
+            "bug",
+            "chore",
+            "epic"
+          ],
+          "type": "string"
+        },
+        "leaves_only": {
+          "description": "Only leaf tasks.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum tasks to return (default 50, max 1000). The reply reports total and truncated.",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "match": {
+          "description": "Search matching: word (default), prefix or substring.",
+          "enum": [
+            "word",
+            "prefix",
+            "substring"
+          ],
+          "type": "string"
+        },
+        "max_depth": {
+          "description": "Tree depth (view tree).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Skip this many tasks before returning results (for paging).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_role": {
+          "description": "Filter by owner.",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "parent": {
+          "description": "Only tasks directly under this task (list), everything under it (ready, tree).",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Filter by priority (0=critical … 3=low).",
+          "maximum": 3,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Search text.",
+          "type": "string"
+        },
+        "ready": {
+          "description": "Only ready, unblocked leaf tasks, ordered by how much they unblock.",
+          "type": "boolean"
+        },
+        "stale": {
+          "description": "Only needs_update tasks, grouped by the task the staleness came from.",
+          "type": "boolean"
+        },
+        "status": {
+          "description": "Filter by status.",
+          "enum": [
+            "todo",
+            "in_progress",
+            "blocked",
+            "done",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        "tag": {
+          "description": "Filter by tag.",
+          "type": "string"
+        },
+        "top_level": {
+          "description": "Only tasks without a parent.",
+          "type": "boolean"
+        },
+        "view": {
+          "description": "list (default) or tree.",
+          "enum": [
+            "list",
+            "tree"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_add",
+    "description": "Plan work. Log every task the user gives you before you start it, as atomic tasks with acceptance_criteria, file_refs and relationships, not a placeholder. Pass one task's fields, tasks:[…] (tmp_id and @tmp_id link them, atomically), or split:\"KEY\" with tasks. Keep distant work coarse. Questions for the user go to ptm_ask.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance_criteria": {
+          "description": "Verification criteria / test command proving completion.",
+          "type": "string"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "chain": {
+          "description": "With split: make each subtask depend on the previous one.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Blocking prerequisite task keys.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "description": {
+          "description": "Detailed Markdown description.",
+          "type": "string"
+        },
+        "difficulty": {
+          "description": "Estimated difficulty.",
+          "enum": [
+            "trivial",
+            "easy",
+            "medium",
+            "hard",
+            "expert"
+          ],
+          "type": "string"
+        },
+        "file_refs": {
+          "description": "Relevant file/symbol pointers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "file_scope_policy": {
+          "description": "Diff-scope check policy against file_refs.",
+          "enum": [
+            "off",
+            "warn",
+            "strict"
+          ],
+          "type": "string"
+        },
+        "kind": {
+          "description": "Task kind (default 'task').",
+          "enum": [
+            "task",
+            "decision",
+            "question",
+            "bug",
+            "chore",
+            "epic"
+          ],
+          "type": "string"
+        },
+        "owner_role": {
+          "description": "Owner role (default 'agent').",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "parent": {
+          "description": "Optional parent task key (makes this a subtask).",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 0 (critical), 1 (high), 2 (medium, default), 3 (low).",
+          "maximum": 3,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "refs": {
+          "description": "Non-blocking references to attach to this task.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "note": {
+                "type": "string"
+              },
+              "relation_type": {
+                "enum": [
+                  "related",
+                  "see_also",
+                  "supersedes",
+                  "informed_by",
+                  "duplicates",
+                  "discovered_from"
+                ],
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "split": {
+          "description": "Break this existing task into the given tasks (they become its subtasks).",
+          "type": "string"
+        },
+        "tags": {
+          "description": "Tags to attach.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "description": "Ordered list of tasks to create atomically.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance_criteria": {
+                "type": "string"
+              },
+              "depends_on": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "type": "string"
+              },
+              "difficulty": {
+                "enum": [
+                  "trivial",
+                  "easy",
+                  "medium",
+                  "hard",
+                  "expert"
+                ],
+                "type": "string"
+              },
+              "file_refs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "file_scope_policy": {
+                "enum": [
+                  "off",
+                  "warn",
+                  "strict"
+                ],
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "task",
+                  "decision",
+                  "question",
+                  "bug",
+                  "chore",
+                  "epic"
+                ],
+                "type": "string"
+              },
+              "owner_role": {
+                "enum": [
+                  "agent",
+                  "user"
+                ],
+                "type": "string"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "priority": {
+                "maximum": 3,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "refs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "note": {
+                      "type": "string"
+                    },
+                    "relation_type": {
+                      "enum": [
+                        "related",
+                        "see_also",
+                        "supersedes",
+                        "informed_by",
+                        "duplicates",
+                        "discovered_from"
+                      ],
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "sort_order": {
+                "type": "number"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "tmp_id": {
+                "description": "Optional symbolic local ID (referenced as @tmp_id in parent, depends_on, or refs within this batch).",
+                "type": "string"
+              },
+              "verify_cmds": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Imperative task title.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        },
+        "verify_cmds": {
+          "description": "Executable shell commands to verify completion, run in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_ask",
+    "description": "Ask the user to decide something: creates a for:user decision and makes the tasks in blocks wait on it. Then tell the user in the conversation, and record their answer with ptm_resolve (by_user: true). Never answer it yourself. One question per call.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "blocks": {
+          "description": "Tasks that must wait for the answer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context": {
+          "description": "What the user needs to know to answer: background, trade-offs, your recommendation.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "decision (default) or question.",
+          "enum": [
+            "decision",
+            "question"
+          ],
+          "type": "string"
+        },
+        "options": {
+          "description": "Concrete choices, if any (shown numbered).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "parent": {
+          "description": "Optional parent task.",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Priority: 0 (critical) … 3 (low); default 2.",
+          "maximum": 3,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "question": {
+          "description": "The question, phrased for the user (becomes the title).",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_start",
+    "description": "Claim a ready task and get its context: ancestors, prerequisite resolutions, dependents, comments, relevant notes, and agents working in the same files (overlaps). Refuses held, for:user, blocked, parent and needs_update tasks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "ack_stale": {
+          "description": "Allow starting even if marked needs_update.",
+          "type": "boolean"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "brief": {
+          "description": "Skip the context dossier in the reply.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "include_notes": {
+          "description": "Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "take_over": {
+          "description": "Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.",
+          "type": "boolean"
+        },
+        "task": {
+          "description": "Task key to start.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_done",
+    "description": "Finish work: task (one), items (several, atomically) or title (work already done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass file_refs you changed; the reply lists possibly_stale tasks to check.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "ack_stale": {
+          "description": "Allow completing even if marked needs_update.",
+          "type": "boolean"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "by_user": {
+          "description": "Confirm completion as provided by the human user (for for:user tasks).",
+          "type": "boolean"
+        },
+        "complete_children": {
+          "description": "Also mark all open descendant subtasks done.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "description": {
+          "description": "With title: optional longer description.",
+          "type": "string"
+        },
+        "file_refs": {
+          "description": "Replace the task's file references before completing (e.g. where the code actually landed).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "items": {
+          "description": "Tasks to complete, in order.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "ack_stale": {
+                "type": "boolean"
+              },
+              "by_user": {
+                "type": "boolean"
+              },
+              "complete_children": {
+                "type": "boolean"
+              },
+              "file_refs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "resolution": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "telemetry": {
+                "additionalProperties": false,
+                "properties": {
+                  "cache_write_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cached_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "duration_ms": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "effort": {
+                    "type": "string"
+                  },
+                  "escalated": {
+                    "type": "boolean"
+                  },
+                  "escalation_reason": {
+                    "type": "string"
+                  },
+                  "input_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "output_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "verify_attempts": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "verify_passed": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "task"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "kind": {
+          "description": "With title: task kind (default task).",
+          "enum": [
+            "task",
+            "bug",
+            "chore"
+          ],
+          "type": "string"
+        },
+        "parent": {
+          "description": "With title: parent task for the logged work.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "resolution": {
+          "description": "Summary of implementation, outcome, or decision.",
+          "type": "string"
+        },
+        "tags": {
+          "description": "With title: tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "task": {
+          "description": "Task key to complete.",
+          "type": "string"
+        },
+        "telemetry": {
+          "additionalProperties": false,
+          "properties": {
+            "cache_write_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "cached_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "duration_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "effort": {
+              "type": "string"
+            },
+            "escalated": {
+              "type": "boolean"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "input_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "model": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "verify_attempts": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "verify_passed": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "title": {
+          "description": "Record work already finished without a task: creates it already done (needs resolution; no task).",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_update",
+    "description": "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan) and clear_stale (after refreshing it). Atomic; use items:[…] for many tasks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance_criteria": {
+          "description": "New acceptance criteria.",
+          "type": "string"
+        },
+        "action": {
+          "description": "block (needs reason or wait_kind+wait_target), unblock, cancel, reopen, release (give back a task you started), escalate (a stronger model is needed; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).",
+          "enum": [
+            "block",
+            "unblock",
+            "cancel",
+            "reopen",
+            "release",
+            "escalate",
+            "rollup"
+          ],
+          "type": "string"
+        },
+        "add_deps": {
+          "description": "Add prerequisites: this task waits until each of these is done.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "cascade_dependents": {
+          "description": "With flag_stale: also flag tasks that depend on this subtree.",
+          "type": "boolean"
+        },
+        "clear_recursive": {
+          "description": "With clear_stale: also clear subtasks flagged from here or above.",
+          "type": "boolean"
+        },
+        "clear_stale": {
+          "description": "Clear needs_update after you refreshed the task.",
+          "type": "boolean"
+        },
+        "clear_update": {
+          "description": "Atomically clear needs_update flag on this task.",
+          "type": "boolean"
+        },
+        "comment": {
+          "description": "Add a comment.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "description": {
+          "description": "New description.",
+          "type": "string"
+        },
+        "difficulty": {
+          "description": "New difficulty ('none' clears difficulty).",
+          "enum": [
+            "trivial",
+            "easy",
+            "medium",
+            "hard",
+            "expert",
+            "none"
+          ],
+          "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "files": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "output": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "expected_version": {
+          "description": "Optimistic concurrency version check.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "file_refs": {
+          "description": "Replace file references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "file_scope_policy": {
+          "description": "Diff-scope policy against file_refs ('none' clears).",
+          "enum": [
+            "off",
+            "warn",
+            "strict",
+            "none"
+          ],
+          "type": "string"
+        },
+        "flag_dependents": {
+          "description": "On cancel: flag dependents needs_update.",
+          "type": "boolean"
+        },
+        "flag_stale": {
+          "description": "Flag this task and its open subtasks needs_update, with this reason (what changed).",
+          "type": "string"
+        },
+        "force_all": {
+          "description": "With clear_recursive: also clear subtasks flagged on their own.",
+          "type": "boolean"
+        },
+        "include_done": {
+          "description": "With flag_stale: also flag done subtasks.",
+          "type": "boolean"
+        },
+        "items": {
+          "description": "Several change sets (same fields as above, each with task), applied in order in one transaction.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance_criteria": {
+                "type": "string"
+              },
+              "action": {
+                "enum": [
+                  "block",
+                  "unblock",
+                  "cancel",
+                  "reopen",
+                  "release",
+                  "escalate",
+                  "rollup"
+                ],
+                "type": "string"
+              },
+              "add_deps": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cascade_dependents": {
+                "type": "boolean"
+              },
+              "clear_recursive": {
+                "type": "boolean"
+              },
+              "clear_stale": {
+                "type": "boolean"
+              },
+              "clear_update": {
+                "type": "boolean"
+              },
+              "comment": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "difficulty": {
+                "enum": [
+                  "trivial",
+                  "easy",
+                  "medium",
+                  "hard",
+                  "expert",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "evidence": {
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "output": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "expected_version": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "file_refs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "file_scope_policy": {
+                "enum": [
+                  "off",
+                  "warn",
+                  "strict",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "flag_dependents": {
+                "type": "boolean"
+              },
+              "flag_stale": {
+                "type": "string"
+              },
+              "force_all": {
+                "type": "boolean"
+              },
+              "include_done": {
+                "type": "boolean"
+              },
+              "kind": {
+                "enum": [
+                  "task",
+                  "decision",
+                  "question",
+                  "bug",
+                  "chore",
+                  "epic"
+                ],
+                "type": "string"
+              },
+              "owner_role": {
+                "enum": [
+                  "agent",
+                  "user"
+                ],
+                "type": "string"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "priority": {
+                "maximum": 3,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "refs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "note": {
+                      "type": "string"
+                    },
+                    "relation_type": {
+                      "enum": [
+                        "related",
+                        "see_also",
+                        "supersedes",
+                        "informed_by",
+                        "duplicates",
+                        "discovered_from"
+                      ],
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "remove_deps": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "remove_refs": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "relation_type": {
+                      "enum": [
+                        "related",
+                        "see_also",
+                        "supersedes",
+                        "informed_by",
+                        "duplicates",
+                        "discovered_from"
+                      ],
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "resolution": {
+                "type": "string"
+              },
+              "review_after": {
+                "type": "string"
+              },
+              "stale_when": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cascade_dependents": {
+                      "type": "boolean"
+                    },
+                    "include_done": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "remove": {
+                      "type": "boolean"
+                    },
+                    "task": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "task": {
+                "type": "string"
+              },
+              "telemetry": {
+                "additionalProperties": false,
+                "properties": {
+                  "cache_write_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cached_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "duration_ms": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "effort": {
+                    "type": "string"
+                  },
+                  "escalated": {
+                    "type": "boolean"
+                  },
+                  "escalation_reason": {
+                    "type": "string"
+                  },
+                  "input_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "output_tokens": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "verify_attempts": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "verify_passed": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "title": {
+                "type": "string"
+              },
+              "to_project": {
+                "type": "string"
+              },
+              "verify_cmds": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "wait_kind": {
+                "enum": [
+                  "date",
+                  "gh_pr",
+                  "gh_run"
+                ],
+                "type": "string"
+              },
+              "wait_target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "kind": {
+          "description": "New task kind.",
+          "enum": [
+            "task",
+            "decision",
+            "question",
+            "bug",
+            "chore",
+            "epic"
+          ],
+          "type": "string"
+        },
+        "owner_role": {
+          "description": "New owner role (guarded on for:user tasks when acting as agent).",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "parent": {
+          "description": "Move the task under this parent; \"none\" makes it top-level.",
+          "type": "string"
+        },
+        "priority": {
+          "description": "New priority (0-3).",
+          "maximum": 3,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Reason for block, cancel, release or escalate.",
+          "type": "string"
+        },
+        "refs": {
+          "description": "Non-blocking references to add or upsert on this task.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "note": {
+                "type": "string"
+              },
+              "relation_type": {
+                "enum": [
+                  "related",
+                  "see_also",
+                  "supersedes",
+                  "informed_by",
+                  "duplicates",
+                  "discovered_from"
+                ],
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "remove_deps": {
+          "description": "Remove prerequisites.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "remove_refs": {
+          "description": "Remove references ({to, relation_type?}).",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "relation_type": {
+                "enum": [
+                  "related",
+                  "see_also",
+                  "supersedes",
+                  "informed_by",
+                  "duplicates",
+                  "discovered_from"
+                ],
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "resolution": {
+          "description": "Update resolution text.",
+          "type": "string"
+        },
+        "review_after": {
+          "description": "Review date (YYYY-MM-DD) for a blocked task; empty string clears it.",
+          "type": "string"
+        },
+        "stale_when": {
+          "description": "Rules: flag this task needs_update when another task is done ({task, reason?}; remove:true deletes the rule).",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "cascade_dependents": {
+                "type": "boolean"
+              },
+              "include_done": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "remove": {
+                "type": "boolean"
+              },
+              "task": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "description": "Replace tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "task": {
+          "description": "Task key (e.g. LOW-42) or bare number when project/cwd is active.",
+          "type": "string"
+        },
+        "telemetry": {
+          "additionalProperties": false,
+          "properties": {
+            "cache_write_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "cached_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "duration_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "effort": {
+              "type": "string"
+            },
+            "escalated": {
+              "type": "boolean"
+            },
+            "escalation_reason": {
+              "type": "string"
+            },
+            "input_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "model": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "verify_attempts": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "verify_passed": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "title": {
+          "description": "New task title.",
+          "type": "string"
+        },
+        "to_project": {
+          "description": "Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        },
+        "verify_cmds": {
+          "description": "Replace executable verify commands ([] clears).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "wait_kind": {
+          "description": "With action:\"block\": self-clearing wait type.",
+          "enum": [
+            "date",
+            "gh_pr",
+            "gh_run"
+          ],
+          "type": "string"
+        },
+        "wait_target": {
+          "description": "With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_resolve",
+    "description": "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With tier_change and approve instead of task: record the user's approve/reject of a pending expense tier change from ptm_next's pending_tier_changes (needs by_user: true).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "ack_stale": {
+          "description": "Allow resolving even if marked needs_update.",
+          "type": "boolean"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "approve": {
+          "description": "With tier_change: true applies the move, false rejects it. Only what the user said.",
+          "type": "boolean"
+        },
+        "by_user": {
+          "description": "Confirm the answer was provided by the human user (required for for:user tasks and tier changes unless server actor is user).",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "resolution": {
+          "description": "Recorded user decision, answer, or outcome (required with task). On an answered task: the amendment only, not the whole answer again.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to resolve.",
+          "type": "string"
+        },
+        "tier_change": {
+          "description": "Instead of task: id of a pending expense tier change (ptm_next pending_tier_changes) the user decided.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_note",
+    "description": "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "add, update, archive, list (default) or show.",
+          "enum": [
+            "add",
+            "update",
+            "archive",
+            "list",
+            "show"
+          ],
+          "type": "string"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "body": {
+          "description": "The note (Markdown).",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "file_refs": {
+          "description": "Files or directories the note is about.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Note id (update, archive, show).",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "include_archived": {
+          "description": "list: include archived notes.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "list: maximum notes (default 50).",
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pinned": {
+          "description": "Show the note in every ptm_next.",
+          "type": "boolean"
+        },
+        "pinned_only": {
+          "description": "list: only pinned notes.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "query": {
+          "description": "list: text to look for in title, summary, body or tags.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One line, ≤160 chars. Workers see only this (or the title) for notes off their task.",
+          "type": "string"
+        },
+        "tag": {
+          "description": "list: only notes with this tag.",
+          "type": "string"
+        },
+        "tags": {
+          "description": "Tags (match task tags to surface the note on those tasks).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Short, searchable title.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_delete",
+    "description": "Permanently delete a task (and optionally its subtree with cascade=true).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "cascade": {
+          "description": "Delete task along with all child subtasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "force": {
+          "description": "Delete even if open tasks depend on it (they lose the dependency). Prefer action cancel.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to delete.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_project",
+    "description": "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete. reset and delete only report until confirm is the project key; confirm only if the user asked.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "list (default), create, update, rename, merge, reset or delete.",
+          "enum": [
+            "list",
+            "create",
+            "update",
+            "rename",
+            "merge",
+            "reset",
+            "delete"
+          ],
+          "type": "string"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "archived": {
+          "description": "Archive (true) or unarchive (false) on update.",
+          "type": "boolean"
+        },
+        "confirm": {
+          "description": "With reset or delete: the project key, to really do it.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Project description.",
+          "type": "string"
+        },
+        "include_archived": {
+          "description": "Include archived projects in list.",
+          "type": "boolean"
+        },
+        "into": {
+          "description": "With merge: destination project key.",
+          "type": "string"
+        },
+        "key": {
+          "description": "New key, for create and rename: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Project name.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key or slug to act on.",
+          "type": "string"
+        },
+        "renumber": {
+          "description": "With rename: also number the tasks from 1 without gaps.",
+          "type": "boolean"
+        },
+        "root_path": {
+          "description": "Workspace directory linked to the project (enables cwd detection).",
+          "type": "string"
+        },
+        "slug": {
+          "description": "URL-safe slug.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_audit",
+    "description": "Check the plan's health. include: lint (default; oversized, stale or wrongly blocked tasks), activity (audit log), efficiency (verify rate, retries, escalations, tokens by difficulty and model), cost (tokens and cost per model and effort, expense tiers).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "include": {
+          "description": "Sections to return: lint (default), activity, efficiency, cost.",
+          "items": {
+            "enum": [
+              "lint",
+              "activity",
+              "efficiency",
+              "cost"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "description": "Activity events to return (1-200, default 50).",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_guide",
+    "description": "Return the ptm agent guide: no topic for the short core guide; \"reference\" for fields and error codes; \"setup\" (with project) to set up or refresh ptm in a repository.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "With topic setup: the project key to put in AGENTS.md.",
+          "type": "string"
+        },
+        "topic": {
+          "description": "Optional topic (default core).",
+          "enum": [
+            "core",
+            "planning",
+            "user",
+            "notes",
+            "staleness",
+            "replanning",
+            "reference",
+            "cli",
+            "remote",
+            "team",
+            "feedback",
+            "setup",
+            "all"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_team",
+    "description": "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); worker_token (token for one task's worker mode); tokens/revoke_token (your API tokens); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "What to do (default status).",
+          "enum": [
+            "status",
+            "join",
+            "leave",
+            "send",
+            "read",
+            "wait",
+            "claim_files",
+            "release_files",
+            "merge_start",
+            "merge_done",
+            "git_branch",
+            "git_commit",
+            "git_merge",
+            "git_resume",
+            "settings",
+            "ping",
+            "worker_token",
+            "tokens",
+            "revoke_token"
+          ],
+          "type": "string"
+        },
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "merge_start, merge_done, git_*: branch name.",
+          "type": "string"
+        },
+        "commit": {
+          "description": "merge_done: the commit the branch is now at.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "files": {
+          "description": "claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gave_up": {
+          "description": "merge_done, git_resume: give up, don't merge.",
+          "type": "boolean"
+        },
+        "git_flow": {
+          "description": "settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out).",
+          "type": "boolean"
+        },
+        "link_notice": {
+          "description": "settings: false stops the ptm-link install notice for this computer. Only when the user asks.",
+          "type": "boolean"
+        },
+        "merge_strategy": {
+          "description": "settings: direct (default) or pr (git_merge opens a pull request; protected branches).",
+          "enum": [
+            "direct",
+            "pr"
+          ],
+          "type": "string"
+        },
+        "message": {
+          "description": "send, git_commit: message text.",
+          "type": "string"
+        },
+        "name": {
+          "description": "join: your previous name, if any. worker_token: worker's agent name.",
+          "type": "string"
+        },
+        "needs_reply": {
+          "description": "send: you need an answer. Wakes the agent if it is idle.",
+          "type": "boolean"
+        },
+        "parent_branch": {
+          "description": "git_branch, git_merge: parent branch (default: parent task's/recorded).",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "send, merge_done, git_*, worker_token: the task this is about.",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "description": "wait: seconds (default and max 50).",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "to": {
+          "description": "send: agent name; leave out for everyone in the project.",
+          "type": "string"
+        },
+        "token": {
+          "description": "revoke_token: ID or prefix.",
+          "type": "string"
+        },
+        "ttl": {
+          "description": "worker_token: default 24h, max 7d.",
+          "type": "string"
+        },
+        "worktree": {
+          "description": "git_*: worktree path (optional).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_feedback",
+    "description": "Tell the ptm maintainers what would make ptm better for you: extra calls, confusing parameters or errors, missing capabilities, docs, bugs. Name the tool, what you expected and a fix. Never changes tasks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "description": "Your team agent name, if any.",
+          "type": "string"
+        },
+        "category": {
+          "description": "ergonomics (awkward to use), efficiency (extra calls or tokens), missing_capability, docs, error_message, bug, praise, other.",
+          "enum": [
+            "ergonomics",
+            "efficiency",
+            "missing_capability",
+            "docs",
+            "error_message",
+            "bug",
+            "praise",
+            "other"
+          ],
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "details": {
+          "description": "What happened, briefly.",
+          "type": "string"
+        },
+        "example": {
+          "description": "The call you made (or wanted to make) and what you expected. Leave out private task content.",
+          "type": "string"
+        },
+        "include_context": {
+          "description": "Attach your client's name and version and the shape of your recent ptm calls (tool names, error codes, timings, reply sizes; never arguments or replies). Default true.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "severity": {
+          "description": "How much it cost you: low, medium (default) or high.",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "string"
+        },
+        "suggestion": {
+          "description": "What would have worked better.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "One sentence: what got in your way or what you needed (max 200 characters).",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The ptm tool it is about, e.g. ptm_add (omit if general).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "category",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_status",
+    "description": "Show compact project health summary (task counts, ready agent/user tasks, stale count).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_ready",
+    "description": "List unblocked actionable leaf tasks ordered by downstream impact, priority, and sort order.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "difficulty": {
+          "description": "Filter by difficulty ('none' matches unset difficulty).",
+          "enum": [
+            "trivial",
+            "easy",
+            "medium",
+            "hard",
+            "expert",
+            "none"
+          ],
+          "type": "string"
+        },
+        "fields": {
+          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_parents": {
+          "description": "Include composite parent tasks.",
+          "type": "boolean"
+        },
+        "include_stale": {
+          "description": "Include tasks flagged needs_update.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum tasks to return (default 50, max 500). The reply reports total and truncated.",
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Skip this many tasks before returning results (for paging).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_role": {
+          "description": "Filter by owner role.",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "under": {
+          "description": "Restrict to descendants under a parent task key.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_user_queue",
+    "description": "List open unblocked for:user tasks and decisions sorted by how many downstream tasks they unblock.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_context",
+    "description": "Load complete single-call agent context dossier for a task (project, ancestors, subtasks, own \u0026 inherited dependencies with resolutions, unblocks, references, comments).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key (e.g. LOW-42) or bare number when project/cwd is active.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_list",
+    "description": "List tasks with filters for status, owner_role, kind, priority, difficulty, parent, tag, staleness, and readiness. Returns compact tasks by default (pass fields or compact=false for more), paged with limit/offset.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "blocked_only": {
+          "description": "Only blocked tasks.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "difficulty": {
+          "description": "Filter by difficulty ('none' matches unset difficulty).",
+          "enum": [
+            "trivial",
+            "easy",
+            "medium",
+            "hard",
+            "expert",
+            "none"
+          ],
+          "type": "string"
+        },
+        "fields": {
+          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include_rolled_up": {
+          "description": "Include subtasks that were rolled up into a parent.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Filter by task kind.",
+          "enum": [
+            "task",
+            "decision",
+            "question",
+            "bug",
+            "chore",
+            "epic"
+          ],
+          "type": "string"
+        },
+        "leaves_only": {
+          "description": "Only leaf tasks.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum tasks to return (default 100, max 1000). The reply reports total and truncated.",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "needs_update": {
+          "description": "True for only stale tasks, false to exclude stale tasks.",
+          "type": "boolean"
+        },
+        "offset": {
+          "description": "Skip this many tasks before returning results (for paging).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_role": {
+          "description": "Filter by owner role.",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "parent": {
+          "description": "Filter by direct parent task key.",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Filter by priority (0=critical, 1=high, 2=medium, 3=low).",
+          "maximum": 3,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "ready_only": {
+          "description": "Only unblocked ready leaf tasks.",
+          "type": "boolean"
+        },
+        "status": {
+          "description": "Filter by status.",
+          "enum": [
+            "todo",
+            "in_progress",
+            "blocked",
+            "done",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        "tag": {
+          "description": "Filter by tag name.",
+          "type": "string"
+        },
+        "top_level": {
+          "description": "Only top-level tasks (no parent).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_tree",
+    "description": "Return hierarchical task tree for a project or rooted under a specific task (supports compact, max_depth, and status filters).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "compact": {
+          "description": "Return compact nodes ({key, title, kind, status, effective_state, owner_role, priority, children}) without descriptions or timestamps. Default true; pass false for full tasks (can be very large).",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "include_rolled_up": {
+          "description": "Include subtasks that were rolled up into a parent.",
+          "type": "boolean"
+        },
+        "max_depth": {
+          "description": "Maximum tree depth to return (0 = roots only).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "root": {
+          "description": "Optional root task key to restrict the subtree.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Filter to tasks with this status (preserving ancestors that have matching descendants).",
+          "enum": [
+            "todo",
+            "in_progress",
+            "blocked",
+            "done",
+            "cancelled"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_search",
+    "description": "Search tasks by key, text (titles ranked first), file refs and tags. Default match is whole-word: 'go' does not match 'good' or every '*.go' path. Returns compact tasks, paged.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "fields": {
+          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "description": "Maximum tasks to return (default 20, max 200). The reply reports total and truncated.",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "match": {
+          "description": "Match mode: word (default; whole words, exact tags, file refs by path segment or file name), prefix (words/tags/segments starting with the query), or substring (anywhere, like the old behavior).",
+          "enum": [
+            "word",
+            "prefix",
+            "substring"
+          ],
+          "type": "string"
+        },
+        "offset": {
+          "description": "Skip this many tasks before returning results (for paging).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Search query string or task key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_stale",
+    "description": "List tasks flagged needs_update grouped by their originating root task.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "compact": {
+          "description": "Return compact tasks (default true); pass false for full tasks.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "direct_only": {
+          "description": "Only include directly flagged root tasks.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_lint",
+    "description": "Audit the task graph for non-atomic tasks, cancelled dependencies, stale items, and missing user context.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_dep_tree",
+    "description": "Show upstream prerequisites (direction='up') or downstream dependents (direction='down') for a task.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "direction": {
+          "description": "Traversal direction: 'up' (prerequisites, default) or 'down' (dependents).",
+          "enum": [
+            "up",
+            "down"
+          ],
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key (e.g. LOW-42) or bare number when project/cwd is active.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_activity",
+    "description": "List recent audit activity events for a project or across all projects.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all_projects": {
+          "description": "Query across all non-archived projects.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Maximum events to return (1-200, default 50).",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_project_list",
+    "description": "List registered projects with task health counters.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "include_archived": {
+          "description": "Include archived projects.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_project_create",
+    "description": "Register a new project with a unique uppercase key and optional root_path for cwd auto-detection.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "description": "Optional project description.",
+          "type": "string"
+        },
+        "key": {
+          "description": "Uppercase project key: 2-10 letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-readable project name.",
+          "type": "string"
+        },
+        "root_path": {
+          "description": "Optional filesystem root directory for cwd project detection.",
+          "type": "string"
+        },
+        "slug": {
+          "description": "Optional URL/CLI slug (derived from name if omitted).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "name"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_project_update",
+    "description": "Update mutable metadata or archive status on an existing project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "archived": {
+          "description": "Set archived status.",
+          "type": "boolean"
+        },
+        "description": {
+          "description": "New project description.",
+          "type": "string"
+        },
+        "name": {
+          "description": "New project name.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Target project key or slug.",
+          "type": "string"
+        },
+        "root_path": {
+          "description": "New root path (pass empty string to clear).",
+          "type": "string"
+        },
+        "slug": {
+          "description": "New project slug.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_move",
+    "description": "Reparent a task under a new parent or promote it to top-level (parent='none').",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "parent": {
+          "description": "Target parent task key, or 'none' to promote to top-level.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to move.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task",
+        "parent"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_split",
+    "description": "Decompose a task into 2 or more atomic child subtasks (accepting string titles or rich task objects, optionally chained sequentially).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "chain": {
+          "description": "Chain created subtasks sequentially via depends_on.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "owner_role": {
+          "description": "Override owner role for created subtasks.",
+          "enum": [
+            "agent",
+            "user"
+          ],
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "subtasks": {
+          "description": "List of at least 2 subtasks (each either a string title or a rich object with title and optional description, acceptance_criteria, difficulty, file_refs, verify_cmds, file_scope_policy, tags, depends_on, refs, tmp_id).",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "acceptance_criteria": {
+                    "description": "Verification criteria / test command proving completion.",
+                    "type": "string"
+                  },
+                  "depends_on": {
+                    "description": "Blocking prerequisite task keys or @tmp_id references.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "description": {
+                    "description": "Detailed Markdown description.",
+                    "type": "string"
+                  },
+                  "difficulty": {
+                    "description": "Estimated difficulty ('none' clears inherited difficulty).",
+                    "enum": [
+                      "trivial",
+                      "easy",
+                      "medium",
+                      "hard",
+                      "expert",
+                      "none"
+                    ],
+                    "type": "string"
+                  },
+                  "file_refs": {
+                    "description": "Relevant file/symbol pointers.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "file_scope_policy": {
+                    "description": "Diff-scope check policy against file_refs.",
+                    "enum": [
+                      "off",
+                      "warn",
+                      "strict"
+                    ],
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "Task kind (default 'task').",
+                    "enum": [
+                      "task",
+                      "decision",
+                      "question",
+                      "bug",
+                      "chore",
+                      "epic"
+                    ],
+                    "type": "string"
+                  },
+                  "owner_role": {
+                    "description": "Owner role (inherits parent/override if omitted).",
+                    "enum": [
+                      "agent",
+                      "user"
+                    ],
+                    "type": "string"
+                  },
+                  "priority": {
+                    "description": "Priority 0-3 (inherits parent if omitted).",
+                    "maximum": 3,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "refs": {
+                    "description": "Non-blocking references from this subtask.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "note": {
+                          "description": "Optional note describing the link.",
+                          "type": "string"
+                        },
+                        "relation_type": {
+                          "description": "Reference type (default 'related').",
+                          "enum": [
+                            "related",
+                            "see_also",
+                            "supersedes",
+                            "informed_by",
+                            "duplicates",
+                            "discovered_from"
+                          ],
+                          "type": "string"
+                        },
+                        "to": {
+                          "description": "Target task key (or @tmp_id in batch/split).",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "to"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "tags": {
+                    "description": "Tags to attach.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "title": {
+                    "description": "Imperative subtask title.",
+                    "type": "string"
+                  },
+                  "tmp_id": {
+                    "description": "Optional local symbolic ID (referenced as @tmp_id in depends_on or refs).",
+                    "type": "string"
+                  },
+                  "verify_cmds": {
+                    "description": "Executable shell commands to verify completion, run in order.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "title"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "task": {
+          "description": "Parent task key to split.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task",
+        "subtasks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_block",
+    "description": "Mark a task externally blocked with a reason.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Reason for external blocker (required).",
+          "type": "string"
+        },
+        "review_after": {
+          "description": "Optional date (YYYY-MM-DD) to revisit the block. Once it passes, the task appears in ptm_next's due_for_review section. Use this to defer work by time.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to block.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_unblock",
+    "description": "Clear an external block on a task.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to unblock.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_cancel",
+    "description": "Cancel a task (and its open subtasks) and surface any impacted downstream dependents.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "flag_dependents": {
+          "description": "Mark downstream dependents as needs_update.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional cancellation reason.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to cancel.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_reopen",
+    "description": "Reopen a done or cancelled task back to todo.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to reopen.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_comment",
+    "description": "Append a comment to a task.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Comment text (non-empty).",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key to comment on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "body"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_batch_add",
+    "description": "Atomically create a batch of tasks with symbolic local IDs (@tmp_id) for parent, depends_on, and refs in a single transaction.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "tasks": {
+          "description": "Ordered list of tasks to create atomically.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance_criteria": {
+                "description": "Verification criteria / test command proving completion.",
+                "type": "string"
+              },
+              "depends_on": {
+                "description": "Blocking prerequisite task keys or @tmp_id symbolic references.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "description": "Detailed Markdown description.",
+                "type": "string"
+              },
+              "difficulty": {
+                "description": "Estimated difficulty.",
+                "enum": [
+                  "trivial",
+                  "easy",
+                  "medium",
+                  "hard",
+                  "expert"
+                ],
+                "type": "string"
+              },
+              "file_refs": {
+                "description": "Relevant file/symbol pointers.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "file_scope_policy": {
+                "description": "Diff-scope check policy against file_refs.",
+                "enum": [
+                  "off",
+                  "warn",
+                  "strict"
+                ],
+                "type": "string"
+              },
+              "kind": {
+                "description": "Task kind (default 'task').",
+                "enum": [
+                  "task",
+                  "decision",
+                  "question",
+                  "bug",
+                  "chore",
+                  "epic"
+                ],
+                "type": "string"
+              },
+              "owner_role": {
+                "description": "Owner role (default 'agent').",
+                "enum": [
+                  "agent",
+                  "user"
+                ],
+                "type": "string"
+              },
+              "parent": {
+                "description": "Optional parent task key or @tmp_id symbolic reference.",
+                "type": "string"
+              },
+              "priority": {
+                "description": "Priority: 0 (critical), 1 (high), 2 (medium, default), 3 (low).",
+                "maximum": 3,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "refs": {
+                "description": "Non-blocking references to task keys or @tmp_id symbolic references.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "note": {
+                      "description": "Optional note describing the link.",
+                      "type": "string"
+                    },
+                    "relation_type": {
+                      "description": "Reference type (default 'related').",
+                      "enum": [
+                        "related",
+                        "see_also",
+                        "supersedes",
+                        "informed_by",
+                        "duplicates",
+                        "discovered_from"
+                      ],
+                      "type": "string"
+                    },
+                    "to": {
+                      "description": "Target task key (or @tmp_id in batch/split).",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "sort_order": {
+                "description": "Optional explicit sort order.",
+                "type": "number"
+              },
+              "tags": {
+                "description": "Tags to attach.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "description": "Imperative task title.",
+                "type": "string"
+              },
+              "tmp_id": {
+                "description": "Optional symbolic local ID (referenced as @tmp_id in parent, depends_on, or refs within this batch).",
+                "type": "string"
+              },
+              "verify_cmds": {
+                "description": "Executable shell commands to verify completion, run in order.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_dep_add",
+    "description": "Make task depend on depends_on (blocking dependency with combined parent/child cycle detection).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Prerequisite task key that must complete first.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Dependent task key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "depends_on"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_dep_remove",
+    "description": "Remove a blocking dependency edge between task and depends_on.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Prerequisite task key to remove.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Dependent task key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "depends_on"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_ref_add",
+    "description": "Link two tasks with a typed non-blocking reference.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "from": {
+          "description": "Source task key.",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional note describing the link.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "relation_type": {
+          "description": "Reference type (default 'related').",
+          "enum": [
+            "related",
+            "see_also",
+            "supersedes",
+            "informed_by",
+            "duplicates",
+            "discovered_from"
+          ],
+          "type": "string"
+        },
+        "to": {
+          "description": "Target task key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_ref_remove",
+    "description": "Remove a non-blocking reference between two tasks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "from": {
+          "description": "Source task key.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "relation_type": {
+          "description": "Specific relation type to remove (all if omitted).",
+          "enum": [
+            "related",
+            "see_also",
+            "supersedes",
+            "informed_by",
+            "duplicates",
+            "discovered_from"
+          ],
+          "type": "string"
+        },
+        "to": {
+          "description": "Target task key.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_flag_update",
+    "description": "Flag a task and all its non-terminal descendants recursively as needs_update when code changes invalidate planned work.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cascade_dependents": {
+          "description": "Also flag transitive downstream dependents.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "include_done": {
+          "description": "Also flag already-completed descendants.",
+          "type": "boolean"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Explanation of what code change invalidated this task subtree (required).",
+          "type": "string"
+        },
+        "task": {
+          "description": "Root task key to flag.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_clear_update",
+    "description": "Clear the needs_update flag on a task (and optionally recursively on descendants originating from it).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "force_all": {
+          "description": "With recursive=true, clear all descendant flags regardless of origin.",
+          "type": "boolean"
+        },
+        "note": {
+          "description": "Optional note explaining the spec update.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "recursive": {
+          "description": "Also clear descendants whose flag originated from this task.",
+          "type": "boolean"
+        },
+        "task": {
+          "description": "Task key to clear.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_why_blocked",
+    "description": "Explain why a task is blocked: own dependencies, dependencies and external blocks inherited from ancestors (a dependency on a parent means everything under it), and the root blockers at the bottom of each chain with the path to them.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Task key (e.g. LOW-42) or bare number when project/cwd is active.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_batch_done",
+    "description": "Complete several tasks in one atomic call (same guardrails as ptm_done; items apply in order, so a dependency listed before its dependent unblocks it). If any item fails, nothing is applied and the error names the item.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "items": {
+          "description": "Tasks to complete, in order.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "ack_stale": {
+                "description": "Allow completing even if marked needs_update.",
+                "type": "boolean"
+              },
+              "by_user": {
+                "description": "Completion was provided by the human user (for for:user tasks).",
+                "type": "boolean"
+              },
+              "complete_children": {
+                "description": "Also mark all open descendant subtasks done.",
+                "type": "boolean"
+              },
+              "file_refs": {
+                "description": "Replace the task's file references before completing (e.g. where the code actually landed).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "resolution": {
+                "description": "Summary of implementation, outcome, or decision.",
+                "type": "string"
+              },
+              "task": {
+                "description": "Task key to complete.",
+                "type": "string"
+              },
+              "telemetry": {
+                "additionalProperties": false,
+                "properties": {
+                  "cache_write_tokens": {
+                    "description": "Input tokens written to the prompt cache.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cached_tokens": {
+                    "description": "Cached input tokens read.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "duration_ms": {
+                    "description": "Execution duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "effort": {
+                    "description": "Reasoning effort level the model ran at (e.g. low, medium, high).",
+                    "type": "string"
+                  },
+                  "escalated": {
+                    "description": "Whether this attempt was escalated.",
+                    "type": "boolean"
+                  },
+                  "escalation_reason": {
+                    "description": "Brief reason for escalation.",
+                    "type": "string"
+                  },
+                  "input_tokens": {
+                    "description": "Input tokens used.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "model": {
+                    "description": "Model identifier.",
+                    "type": "string"
+                  },
+                  "output_tokens": {
+                    "description": "Output tokens generated.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider": {
+                    "description": "Provider/harness name (e.g. claude, codex, antigravity).",
+                    "type": "string"
+                  },
+                  "verify_attempts": {
+                    "description": "Verification command runs attempted.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "verify_passed": {
+                    "description": "Whether verification passed.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "task"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ptm_batch_update",
+    "description": "Update several tasks in one atomic call (same fields and guardrails as ptm_update). Use it for replanning: retitling, re-describing, re-tagging, re-prioritizing or clearing needs_update across many tasks. If any item fails, nothing is applied and the error names the item.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "description": "Workspace path, to detect the project.",
+          "type": "string"
+        },
+        "items": {
+          "description": "Per-task changes, applied in order.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance_criteria": {
+                "description": "New acceptance criteria.",
+                "type": "string"
+              },
+              "clear_update": {
+                "description": "Clear the needs_update flag.",
+                "type": "boolean"
+              },
+              "description": {
+                "description": "New description.",
+                "type": "string"
+              },
+              "difficulty": {
+                "description": "New difficulty ('none' clears difficulty).",
+                "enum": [
+                  "trivial",
+                  "easy",
+                  "medium",
+                  "hard",
+                  "expert",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "expected_version": {
+                "description": "Optimistic concurrency version check.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "file_refs": {
+                "description": "Replace file references.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "file_scope_policy": {
+                "description": "Diff-scope policy against file_refs ('none' clears).",
+                "enum": [
+                  "off",
+                  "warn",
+                  "strict",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "kind": {
+                "description": "New task kind.",
+                "enum": [
+                  "task",
+                  "decision",
+                  "question",
+                  "bug",
+                  "chore",
+                  "epic"
+                ],
+                "type": "string"
+              },
+              "owner_role": {
+                "description": "New owner role.",
+                "enum": [
+                  "agent",
+                  "user"
+                ],
+                "type": "string"
+              },
+              "priority": {
+                "description": "New priority (0-3).",
+                "maximum": 3,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "refs": {
+                "description": "Non-blocking references to add or upsert.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "note": {
+                      "description": "Optional note describing the link.",
+                      "type": "string"
+                    },
+                    "relation_type": {
+                      "description": "Reference type (default 'related').",
+                      "enum": [
+                        "related",
+                        "see_also",
+                        "supersedes",
+                        "informed_by",
+                        "duplicates",
+                        "discovered_from"
+                      ],
+                      "type": "string"
+                    },
+                    "to": {
+                      "description": "Target task key (or @tmp_id in batch/split).",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "to"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "resolution": {
+                "description": "Update resolution text.",
+                "type": "string"
+              },
+              "review_after": {
+                "description": "Review date (YYYY-MM-DD) for a blocked task; empty string clears it.",
+                "type": "string"
+              },
+              "tags": {
+                "description": "Replace tags.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "task": {
+                "description": "Task key.",
+                "type": "string"
+              },
+              "telemetry": {
+                "additionalProperties": false,
+                "properties": {
+                  "cache_write_tokens": {
+                    "description": "Input tokens written to the prompt cache.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cached_tokens": {
+                    "description": "Cached input tokens read.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "duration_ms": {
+                    "description": "Execution duration in milliseconds.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "effort": {
+                    "description": "Reasoning effort level the model ran at (e.g. low, medium, high).",
+                    "type": "string"
+                  },
+                  "escalated": {
+                    "description": "Whether this attempt was escalated.",
+                    "type": "boolean"
+                  },
+                  "escalation_reason": {
+                    "description": "Brief reason for escalation.",
+                    "type": "string"
+                  },
+                  "input_tokens": {
+                    "description": "Input tokens used.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "model": {
+                    "description": "Model identifier.",
+                    "type": "string"
+                  },
+                  "output_tokens": {
+                    "description": "Output tokens generated.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "provider": {
+                    "description": "Provider/harness name (e.g. claude, codex, antigravity).",
+                    "type": "string"
+                  },
+                  "verify_attempts": {
+                    "description": "Verification command runs attempted.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "verify_passed": {
+                    "description": "Whether verification passed.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "title": {
+                "description": "New task title.",
+                "type": "string"
+              },
+              "verify_cmds": {
+                "description": "Replace executable verify commands ([] clears).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "task"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "project": {
+          "description": "Project key; optional if cwd resolves it.",
+          "type": "string"
+        },
+        "verbose": {
+          "description": "Reply with full tasks, not a short summary.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

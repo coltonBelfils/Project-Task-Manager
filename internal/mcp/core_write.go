@@ -11,19 +11,6 @@ import (
 	"ptm/internal/store"
 )
 
-// legacyProps returns a copy of a legacy tool's schema properties.
-func (s *Server) legacyProps(name string, drop ...string) map[string]any {
-	props, _ := s.legacy[name].def.InputSchema["properties"].(map[string]any)
-	out := make(map[string]any, len(props))
-	for k, v := range props {
-		out[k] = v
-	}
-	for _, d := range drop {
-		delete(out, d)
-	}
-	return out
-}
-
 func mergeProps(dst map[string]any, src map[string]any) map[string]any {
 	for k, v := range src {
 		dst[k] = v
@@ -145,7 +132,10 @@ func (it coreUpdateItem) hasFieldEdits() bool {
 }
 
 func coreUpdateItemProps(s *Server) map[string]any {
-	props := s.legacyProps("ptm_update", "project", "cwd", "verbose")
+	props := updateToolProps()
+	for _, f := range []string{"project", "cwd", "verbose"} {
+		delete(props, f)
+	}
 	return mergeProps(props, map[string]any{
 		"parent":      strProp("Move the task under this parent; \"none\" makes it top-level."),
 		"to_project":  strProp("Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there."),
@@ -396,8 +386,8 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 
 func (s *Server) registerCoreWriteTools() {
 	// ptm_add: one task, a batch with @tmp_id wiring, or a split of an existing task.
-	addProps := s.legacyProps("ptm_add")
-	addProps["tasks"] = s.legacyProps("ptm_batch_add")["tasks"]
+	addProps := addToolProps()
+	addProps["tasks"] = batchTasksProp()
 	addProps["split"] = strProp("Break this existing task into the given tasks (they become its subtasks).")
 	addProps["chain"] = boolProp("With split: make each subtask depend on the previous one.")
 	addDef := Tool{
@@ -574,7 +564,7 @@ func (s *Server) registerCoreWriteTools() {
 	})
 
 	// ptm_start: claim a task and get everything needed to work on it.
-	startProps := s.legacyProps("ptm_start")
+	startProps := startToolProps()
 	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
 	startProps["compact"] = boolProp("Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.")
 	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
@@ -639,8 +629,8 @@ func (s *Server) registerCoreWriteTools() {
 	})
 
 	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
-	doneProps := s.legacyProps("ptm_done")
-	doneProps["items"] = s.legacyProps("ptm_batch_done")["items"]
+	doneProps := doneToolProps()
+	doneProps["items"] = batchDoneItemsProp()
 	doneProps["title"] = strProp("Record work already finished without a task: creates it already done (needs resolution; no task).")
 	doneProps["parent"] = strProp("With title: parent task for the logged work.")
 	doneProps["kind"] = strProp("With title: task kind (default task).", "task", "bug", "chore")

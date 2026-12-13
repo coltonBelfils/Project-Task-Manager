@@ -82,6 +82,8 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 					opts.WorkerTask = worker
 					opts.WorkerAgent = cmp.Or(os.Getenv("PTM_WORKER_AGENT"), a.ActorName)
 				}
+				// stdout carries the protocol; notes go to stderr.
+				opts.Logf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ptm mcp: "+format+"\n", args...) }
 				return mcp.NewServer(st, opts).Serve(ctx, in, a.Out)
 			}
 

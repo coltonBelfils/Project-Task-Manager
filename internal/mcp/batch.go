@@ -196,12 +196,7 @@ func (s *Server) registerBatchTools() {
 		Name:        "ptm_batch_done",
 		Description: "Complete several tasks in one atomic call (same guardrails as ptm_done; items apply in order, so a dependency listed before its dependent unblocks it). If any item fails, nothing is applied and the error names the item.",
 		InputSchema: objSchema(map[string]any{
-			"items": map[string]any{
-				"type":        "array",
-				"description": "Tasks to complete, in order.",
-				"items":       doneItemSchema(),
-				"minItems":    1,
-			},
+			"items":   batchDoneItemsProp(),
 			"project": projectProp(),
 			"cwd":     cwdProp(),
 			"verbose": verboseProp(),

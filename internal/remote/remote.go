@@ -405,6 +405,9 @@ func (a *App) authenticate(r *http.Request) (model.User, *store.WorkerScope, err
 func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	user := principal(r.Context())
 	opts := a.cfg.MCP
+	if opts.Logf == nil {
+		opts.Logf = a.logf
+	}
 	if strings.TrimSpace(opts.ActorName) == "" {
 		opts.ActorName = user.Handle
 	}

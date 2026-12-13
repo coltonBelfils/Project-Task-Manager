@@ -85,6 +85,8 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.GitBranchPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		return ok(map[string]any{"worktree_path": "/wt/" + p.Branch, "branch": p.Branch, "parent_branch": p.ParentBranch})
+	case model.LinkCmdGitEnsureBranches:
+		return ok(map[string]any{"ancestors": []any{}})
 	case model.LinkCmdGitStatus:
 		return ok(map[string]any{"untracked": []string{"a.go"}})
 	case model.LinkCmdGitCommit:
@@ -430,6 +432,51 @@ func TestDispatchIntoNonMainParentBranch(t *testing.T) {
 	}
 	if got := e.taskState(tk.Key); got.Status != model.StatusDone || !strings.Contains(got.Resolution, "into release-2") {
 		t.Fatalf("task: %s %q", got.Status, got.Resolution)
+	}
+}
+
+// PTM-535: a dispatched child task works on its parent task's integration branch: ptm-link
+// creates it before T3 cuts the worktree from it, and the merge carries the chain.
+func TestDispatchChildTaskUsesParentTaskBranch(t *testing.T) {
+	e := newEnv(t)
+	epic, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Epic", Kind: model.KindEpic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Child", ParentRef: epic.Key, Difficulty: model.DifficultyMedium,
+		AcceptanceCriteria: "go test ./... passes for the thing", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epicBranch := strings.ToLower(epic.Key)
+	r := e.dispatch(tk.Key)
+	if r.ParentBranch != epicBranch || r.State != model.RunRunning {
+		t.Fatalf("run: %+v", r)
+	}
+	if k := e.link.kinds(); len(k) < 2 || k[0] != model.LinkCmdGitEnsureBranches || k[1] != model.LinkCmdRunnerLaunch {
+		t.Fatalf("commands %v: want git.ensure_branches before runner.launch", k)
+	}
+	var ep model.GitEnsureBranchesPayload
+	_ = json.Unmarshal(e.link.cmds[0].Payload, &ep)
+	if len(ep.Ancestors) != 1 || ep.Ancestors[0].Branch != epicBranch || ep.RepoDir != "/repo" {
+		t.Fatalf("ensure payload: %+v", ep)
+	}
+	if p := e.link.launched[0]; p.StartPoint != epicBranch || p.ParentBranch != epicBranch {
+		t.Fatalf("launch payload: %+v", p)
+	}
+	e.finished(r, dispatch.Report{Summary: "done"})
+	var mp model.GitMergePayload
+	_ = json.Unmarshal(e.link.cmds[len(e.link.cmds)-1].Payload, &mp)
+	if mp.ParentBranch != epicBranch || len(mp.Ancestors) != 1 || mp.Ancestors[0].TaskKey != epic.Key {
+		t.Fatalf("merge payload: %+v", mp)
+	}
+
+	// A top-level task sends no ensure command and no chain.
+	top := e.task("Top", model.DifficultyMedium)
+	n := len(e.link.cmds)
+	rt := e.dispatch(top.Key)
+	if rt.ParentBranch != "main" || e.link.cmds[n].Kind != model.LinkCmdRunnerLaunch {
+		t.Fatalf("top-level run %+v, first command %s", rt, e.link.cmds[n].Kind)
 	}
 }
 

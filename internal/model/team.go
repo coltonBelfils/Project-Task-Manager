@@ -380,7 +380,10 @@ const (
 	LinkCmdGitResume   = "git.resume"
 	LinkCmdGitStatus   = "git.status"
 	LinkCmdGitTeardown = "git.teardown"
-	LinkCmdVerifyRun   = "verify.run"
+	// LinkCmdGitEnsureBranches creates a task's missing parent-task integration branches
+	// (PTM-529) without a worktree: for runners that make their own worktree (T3).
+	LinkCmdGitEnsureBranches = "git.ensure_branches"
+	LinkCmdVerifyRun         = "verify.run"
 )
 
 // GitBranchPayload configures git.branch on ptm-link.
@@ -397,6 +400,16 @@ type GitBranchPayload struct {
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch string           `json:"base_branch,omitempty"`
+}
+
+// GitEnsureBranchesPayload configures git.ensure_branches on ptm-link.
+type GitEnsureBranchesPayload struct {
+	Agent      string           `json:"agent,omitempty"`
+	RepoDir    string           `json:"repo_dir,omitempty"`
+	Remote     string           `json:"remote,omitempty"`
+	Fetch      bool             `json:"fetch,omitempty"`
+	Ancestors  []BranchAncestor `json:"ancestors"`
 	BaseBranch string           `json:"base_branch,omitempty"`
 }
 

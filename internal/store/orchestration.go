@@ -107,6 +107,18 @@ func (o Orchestration) Complete(ctx context.Context, project, task, agent, resol
 	return err
 }
 
+func (o Orchestration) Ancestors(ctx context.Context, project, task string) ([]string, error) {
+	tasks, err := o.S.TaskAncestors(ctx, project, task)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		keys = append(keys, t.Key)
+	}
+	return keys, nil
+}
+
 func (o Orchestration) MergeStrategy(ctx context.Context, project string) (string, error) {
 	return o.S.MergeStrategy(ctx, project)
 }

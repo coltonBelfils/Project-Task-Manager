@@ -175,6 +175,13 @@ func missingRefsWarning(key string, missing []string) []string {
 }
 
 func (s *Server) registerBatchTools() {
+	s.registerWhyBlockedTool()
+	s.registerBatchDoneTool()
+	s.registerBatchUpdateTool()
+}
+
+// registerWhyBlockedTool registers ptm_why_blocked.
+func (s *Server) registerWhyBlockedTool() {
 	s.registerTool(Tool{
 		Name:        "ptm_why_blocked",
 		Description: "Explain why a task is blocked: own dependencies, dependencies and external blocks inherited from ancestors (a dependency on a parent means everything under it), and the root blockers at the bottom of each chain with the path to them.",
@@ -191,7 +198,10 @@ func (s *Server) registerBatchTools() {
 		}
 		return s.whyBlocked(ctx, in)
 	})
+}
 
+// registerBatchDoneTool registers ptm_batch_done.
+func (s *Server) registerBatchDoneTool() {
 	s.registerTool(Tool{
 		Name:        "ptm_batch_done",
 		Description: "Complete several tasks in one atomic call (same guardrails as ptm_done; items apply in order, so a dependency listed before its dependent unblocks it). If any item fails, nothing is applied and the error names the item.",
@@ -209,7 +219,10 @@ func (s *Server) registerBatchTools() {
 		}
 		return s.batchDone(ctx, in)
 	})
+}
 
+// registerBatchUpdateTool registers ptm_batch_update.
+func (s *Server) registerBatchUpdateTool() {
 	s.registerTool(Tool{
 		Name:        "ptm_batch_update",
 		Description: "Update several tasks in one atomic call (same fields and guardrails as ptm_update). Use it for replanning: retitling, re-describing, re-tagging, re-prioritizing or clearing needs_update across many tasks. If any item fails, nothing is applied and the error names the item.",

@@ -200,6 +200,24 @@ func (s *Server) registerTools() {
 }
 
 func (s *Server) registerQueryTools() {
+	s.registerLegacyStatusTool()
+	s.registerLegacyNextTool()
+	s.registerLegacyReadyTool()
+	s.registerLegacyUserQueueTool()
+	s.registerLegacyContextTool()
+	s.registerLegacyShowTool()
+	s.registerLegacyListTool()
+	s.registerLegacyTreeTool()
+	s.registerLegacySearchTool()
+	s.registerLegacyStaleTool()
+	s.registerLegacyLintTool()
+	s.registerLegacyDepTreeTool()
+	s.registerLegacyActivityTool()
+	s.registerLegacyGuideTool()
+}
+
+// registerLegacyStatusTool registers ptm_status.
+func (s *Server) registerLegacyStatusTool() {
 	// 1. ptm_status
 	s.registerTool(Tool{
 		Name:        "ptm_status",
@@ -217,7 +235,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.projectStatus(ctx, in)
 	})
+}
 
+// registerLegacyNextTool registers ptm_next.
+func (s *Server) registerLegacyNextTool() {
 	// 2. ptm_next
 	s.registerTool(Tool{
 		Name:        "ptm_next",
@@ -241,7 +262,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.nextReport(ctx, in.scopeArgs, in.Limit, in.Compact)
 	})
+}
 
+// registerLegacyReadyTool registers ptm_ready.
+func (s *Server) registerLegacyReadyTool() {
 	// 3. ptm_ready
 	s.registerTool(Tool{
 		Name:        "ptm_ready",
@@ -268,7 +292,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.readyTasks(ctx, in)
 	})
+}
 
+// registerLegacyUserQueueTool registers ptm_user_queue.
+func (s *Server) registerLegacyUserQueueTool() {
 	// 4. ptm_user_queue
 	s.registerTool(Tool{
 		Name:        "ptm_user_queue",
@@ -286,7 +313,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.userQueue(ctx, in)
 	})
+}
 
+// registerLegacyContextTool registers ptm_context.
+func (s *Server) registerLegacyContextTool() {
 	// 5. ptm_context
 	s.registerTool(Tool{
 		Name:        "ptm_context",
@@ -304,7 +334,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.taskContext(ctx, in)
 	})
+}
 
+// registerLegacyShowTool registers ptm_show.
+func (s *Server) registerLegacyShowTool() {
 	// 6. ptm_show
 	s.registerTool(Tool{
 		Name:        "ptm_show",
@@ -322,7 +355,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.taskDetail(ctx, in)
 	})
+}
 
+// registerLegacyListTool registers ptm_list.
+func (s *Server) registerLegacyListTool() {
 	// 7. ptm_list
 	s.registerTool(Tool{
 		Name:        "ptm_list",
@@ -357,7 +393,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.listTasks(ctx, in)
 	})
+}
 
+// registerLegacyTreeTool registers ptm_tree.
+func (s *Server) registerLegacyTreeTool() {
 	// 8. ptm_tree
 	s.registerTool(Tool{
 		Name:        "ptm_tree",
@@ -379,7 +418,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.taskTree(ctx, in)
 	})
+}
 
+// registerLegacySearchTool registers ptm_search.
+func (s *Server) registerLegacySearchTool() {
 	// 9. ptm_search
 	s.registerTool(Tool{
 		Name:        "ptm_search",
@@ -403,7 +445,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.searchTasks(ctx, in)
 	})
+}
 
+// registerLegacyStaleTool registers ptm_stale.
+func (s *Server) registerLegacyStaleTool() {
 	// 10. ptm_stale
 	s.registerTool(Tool{
 		Name:        "ptm_stale",
@@ -423,7 +468,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.staleTasks(ctx, in)
 	})
+}
 
+// registerLegacyLintTool registers ptm_lint.
+func (s *Server) registerLegacyLintTool() {
 	// 11. ptm_lint
 	s.registerTool(Tool{
 		Name:        "ptm_lint",
@@ -441,7 +489,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.lintReport(ctx, in)
 	})
+}
 
+// registerLegacyDepTreeTool registers ptm_dep_tree.
+func (s *Server) registerLegacyDepTreeTool() {
 	// 12. ptm_dep_tree
 	s.registerTool(Tool{
 		Name:        "ptm_dep_tree",
@@ -463,7 +514,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.depTree(ctx, in.taskArgs, in.Direction)
 	})
+}
 
+// registerLegacyActivityTool registers ptm_activity.
+func (s *Server) registerLegacyActivityTool() {
 	// 13. ptm_activity
 	s.registerTool(Tool{
 		Name:        "ptm_activity",
@@ -482,7 +536,10 @@ func (s *Server) registerQueryTools() {
 		}
 		return s.activityLog(ctx, in)
 	})
+}
 
+// registerLegacyGuideTool registers ptm_guide.
+func (s *Server) registerLegacyGuideTool() {
 	// 14. ptm_guide
 	s.registerTool(Tool{
 		Name:        "ptm_guide",
@@ -525,6 +582,13 @@ func (s *Server) registerQueryTools() {
 }
 
 func (s *Server) registerProjectTools() {
+	s.registerLegacyProjectListTool()
+	s.registerLegacyProjectCreateTool()
+	s.registerLegacyProjectUpdateTool()
+}
+
+// registerLegacyProjectListTool registers ptm_project_list.
+func (s *Server) registerLegacyProjectListTool() {
 	// 15. ptm_project_list
 	s.registerTool(Tool{
 		Name:        "ptm_project_list",
@@ -540,7 +604,10 @@ func (s *Server) registerProjectTools() {
 		}
 		return s.projectList(ctx, in)
 	})
+}
 
+// registerLegacyProjectCreateTool registers ptm_project_create.
+func (s *Server) registerLegacyProjectCreateTool() {
 	// 16. ptm_project_create
 	s.registerTool(Tool{
 		Name:        "ptm_project_create",
@@ -560,7 +627,10 @@ func (s *Server) registerProjectTools() {
 		}
 		return s.projectCreate(ctx, in)
 	})
+}
 
+// registerLegacyProjectUpdateTool registers ptm_project_update.
+func (s *Server) registerLegacyProjectUpdateTool() {
 	// 17. ptm_project_update
 	s.registerTool(Tool{
 		Name:        "ptm_project_update",
@@ -584,6 +654,24 @@ func (s *Server) registerProjectTools() {
 }
 
 func (s *Server) registerTaskMutationTools() {
+	s.registerLegacyAddTool()
+	s.registerLegacyUpdateTool()
+	s.registerLegacyMoveTool()
+	s.registerLegacySplitTool()
+	s.registerLegacyStartTool()
+	s.registerLegacyDoneTool()
+	s.registerLegacyResolveTool()
+	s.registerLegacyBlockTool()
+	s.registerLegacyUnblockTool()
+	s.registerLegacyCancelTool()
+	s.registerLegacyReopenTool()
+	s.registerLegacyDeleteTool()
+	s.registerLegacyCommentTool()
+	s.registerLegacyBatchAddTool()
+}
+
+// registerLegacyAddTool registers ptm_add.
+func (s *Server) registerLegacyAddTool() {
 	// 18. ptm_add
 	s.registerTool(Tool{
 		Name:        "ptm_add",
@@ -597,7 +685,10 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.addTask(ctx, in)
 	})
+}
 
+// registerLegacyUpdateTool registers ptm_update.
+func (s *Server) registerLegacyUpdateTool() {
 	// 19. ptm_update
 	s.registerTool(Tool{
 		Name:        "ptm_update",
@@ -644,7 +735,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t}, err
 		})
 	})
+}
 
+// registerLegacyMoveTool registers ptm_move.
+func (s *Server) registerLegacyMoveTool() {
 	// 20. ptm_move
 	s.registerTool(Tool{
 		Name:        "ptm_move",
@@ -677,7 +771,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t}, err
 		})
 	})
+}
 
+// registerLegacySplitTool registers ptm_split.
+func (s *Server) registerLegacySplitTool() {
 	// 21. ptm_split
 	s.registerTool(Tool{
 		Name:        "ptm_split",
@@ -723,7 +820,10 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.splitTask(ctx, in)
 	})
+}
 
+// registerLegacyStartTool registers ptm_start.
+func (s *Server) registerLegacyStartTool() {
 	// 22. ptm_start
 	s.registerTool(Tool{
 		Name:        "ptm_start",
@@ -737,7 +837,10 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.startTask(ctx, in)
 	})
+}
 
+// registerLegacyDoneTool registers ptm_done.
+func (s *Server) registerLegacyDoneTool() {
 	// 23. ptm_done
 	s.registerTool(Tool{
 		Name:        "ptm_done",
@@ -751,7 +854,10 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.doneTask(ctx, in)
 	})
+}
 
+// registerLegacyResolveTool registers ptm_resolve.
+func (s *Server) registerLegacyResolveTool() {
 	// 24. ptm_resolve
 	s.registerTool(Tool{
 		Name:        "ptm_resolve",
@@ -804,7 +910,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: res.Task}, err
 		})
 	})
+}
 
+// registerLegacyBlockTool registers ptm_block.
+func (s *Server) registerLegacyBlockTool() {
 	// 25. ptm_block
 	s.registerTool(Tool{
 		Name:        "ptm_block",
@@ -839,7 +948,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t}, err
 		})
 	})
+}
 
+// registerLegacyUnblockTool registers ptm_unblock.
+func (s *Server) registerLegacyUnblockTool() {
 	// 26. ptm_unblock
 	s.registerTool(Tool{
 		Name:        "ptm_unblock",
@@ -870,7 +982,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t}, err
 		})
 	})
+}
 
+// registerLegacyCancelTool registers ptm_cancel.
+func (s *Server) registerLegacyCancelTool() {
 	// 27. ptm_cancel
 	s.registerTool(Tool{
 		Name:        "ptm_cancel",
@@ -916,7 +1031,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t, warnings: warnings}, nil
 		})
 	})
+}
 
+// registerLegacyReopenTool registers ptm_reopen.
+func (s *Server) registerLegacyReopenTool() {
 	// 28. ptm_reopen
 	s.registerTool(Tool{
 		Name:        "ptm_reopen",
@@ -947,7 +1065,10 @@ func (s *Server) registerTaskMutationTools() {
 			return writeOutcome{task: t}, err
 		})
 	})
+}
 
+// registerLegacyDeleteTool registers ptm_delete.
+func (s *Server) registerLegacyDeleteTool() {
 	// 29. ptm_delete
 	s.registerTool(Tool{
 		Name:        "ptm_delete",
@@ -1000,7 +1121,10 @@ func (s *Server) registerTaskMutationTools() {
 			Warnings:        warnings,
 		}, nil
 	})
+}
 
+// registerLegacyCommentTool registers ptm_comment.
+func (s *Server) registerLegacyCommentTool() {
 	// 30. ptm_comment
 	s.registerTool(Tool{
 		Name:        "ptm_comment",
@@ -1024,7 +1148,10 @@ func (s *Server) registerTaskMutationTools() {
 		}
 		return s.store.AddComment(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Body, s.opts.ActorRole, s.opts.ActorName)
 	})
+}
 
+// registerLegacyBatchAddTool registers ptm_batch_add.
+func (s *Server) registerLegacyBatchAddTool() {
 	// 37. ptm_batch_add
 	s.registerTool(Tool{
 		Name:        "ptm_batch_add",
@@ -1046,6 +1173,16 @@ func (s *Server) registerTaskMutationTools() {
 }
 
 func (s *Server) registerRelationAndStaleTools() {
+	s.registerLegacyDepAddTool()
+	s.registerLegacyDepRemoveTool()
+	s.registerLegacyRefAddTool()
+	s.registerLegacyRefRemoveTool()
+	s.registerLegacyFlagUpdateTool()
+	s.registerLegacyClearUpdateTool()
+}
+
+// registerLegacyDepAddTool registers ptm_dep_add.
+func (s *Server) registerLegacyDepAddTool() {
 	// 31. ptm_dep_add
 	s.registerTool(Tool{
 		Name:        "ptm_dep_add",
@@ -1078,7 +1215,10 @@ func (s *Server) registerRelationAndStaleTools() {
 			model.WriteEffects
 		}{taskKey, depKey, rec.Effects()}, nil
 	})
+}
 
+// registerLegacyDepRemoveTool registers ptm_dep_remove.
+func (s *Server) registerLegacyDepRemoveTool() {
 	// 32. ptm_dep_remove
 	s.registerTool(Tool{
 		Name:        "ptm_dep_remove",
@@ -1112,7 +1252,10 @@ func (s *Server) registerRelationAndStaleTools() {
 			model.WriteEffects
 		}{true, taskKey, depKey, rec.Effects()}, nil
 	})
+}
 
+// registerLegacyRefAddTool registers ptm_ref_add.
+func (s *Server) registerLegacyRefAddTool() {
 	// 33. ptm_ref_add
 	s.registerTool(Tool{
 		Name:        "ptm_ref_add",
@@ -1153,7 +1296,10 @@ func (s *Server) registerRelationAndStaleTools() {
 			"note":          in.Note,
 		}, nil
 	})
+}
 
+// registerLegacyRefRemoveTool registers ptm_ref_remove.
+func (s *Server) registerLegacyRefRemoveTool() {
 	// 34. ptm_ref_remove
 	s.registerTool(Tool{
 		Name:        "ptm_ref_remove",
@@ -1183,7 +1329,10 @@ func (s *Server) registerRelationAndStaleTools() {
 		}
 		return map[string]any{"removed": true, "from": fromKey, "to": toKey}, nil
 	})
+}
 
+// registerLegacyFlagUpdateTool registers ptm_flag_update.
+func (s *Server) registerLegacyFlagUpdateTool() {
 	// 35. ptm_flag_update
 	s.registerTool(Tool{
 		Name:        "ptm_flag_update",
@@ -1211,7 +1360,10 @@ func (s *Server) registerRelationAndStaleTools() {
 		}
 		return s.store.FlagNeedsUpdate(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, in.Reason, in.IncludeDone, in.CascadeDependents, s.opts.ActorRole, s.opts.ActorName)
 	})
+}
 
+// registerLegacyClearUpdateTool registers ptm_clear_update.
+func (s *Server) registerLegacyClearUpdateTool() {
 	// 36. ptm_clear_update
 	s.registerTool(Tool{
 		Name:        "ptm_clear_update",

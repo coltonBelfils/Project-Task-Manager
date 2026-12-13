@@ -356,171 +356,199 @@ func (s *Server) registerTeamTool() {
 		}),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(def, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in teamActionInput
-		if err := decodeArgs(raw, &in); err != nil {
-			return nil, err
-		}
-		me := store.AgentFrom(ctx)
-		ok := map[string]any{"ok": true}
+	s.registerTool(def, s.handleTeam)
+}
 
-		switch in.Action {
-		case "", "status":
-			project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
-			st, err := s.store.TeamStatus(ctx, project)
-			if err != nil {
-				return nil, err
-			}
-			return map[string]any{"project": st.ProjectKey, "agents": s.teamMembers(st.Agents, me, st.WakePaused), "claimed_without_agent": st.Unnamed,
-				"merge_turns": st.Merge, "waking_paused": st.WakePaused, "git_flow": st.GitFlow, "merge_strategy": st.MergeStrategy}, nil
-		case "join":
-			if me != "" {
-				return map[string]any{"agent": me, "note": "You already have a name."}, nil
-			}
-			project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
-			a, err := s.store.JoinTeam(ctx, model.JoinRequest{Project: project, Name: in.Name})
-			if err != nil {
-				return nil, err
-			}
-			st, err := s.store.TeamStatus(ctx, project)
-			if err != nil {
-				return nil, err
-			}
-			reply := map[string]any{"agent": a.Name, "agents": s.teamMembers(st.Agents, a.Name, st.WakePaused), "git_flow": st.GitFlow,
-				"note": fmt.Sprintf("Pass agent: %q on every ptm call. Messages to you arrive with the replies.", a.Name)}
-			if st.GitFlow {
-				reply["git_flow_note"] = s.gitFlowAdvice(store.WithAgent(ctx, a.Name))
-			}
-			return reply, nil
-		case "settings":
-			if in.LinkNotice != nil {
-				if err := s.store.DeclineLink(ctx, s.opts.ClientAddr, !*in.LinkNotice); err != nil || (in.GitFlow == nil && in.MergeStrategy == nil) {
-					return ok, err
+// handleTeam runs one ptm_team action.
+func (s *Server) handleTeam(ctx context.Context, raw json.RawMessage) (any, error) {
+	var in teamActionInput
+	if err := decodeArgs(raw, &in); err != nil {
+		return nil, err
+	}
+	me := store.AgentFrom(ctx)
+	ok := map[string]any{"ok": true}
+
+	switch in.Action {
+	case "", "status":
+		return s.teamStatus(ctx, in, me)
+	case "join":
+		return s.teamJoin(ctx, in, me)
+	case "settings":
+		return s.teamSettings(ctx, in)
+	case "ping":
+		return s.ping(ctx)
+	case "worker_token":
+		return s.workerToken(ctx, in)
+	case "tokens":
+		return s.listTokens(ctx)
+	case "revoke_token":
+		return s.revokeToken(ctx, in.Token)
+	case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume":
+	default:
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "")
+	}
+
+	if me == "" {
+		return nil, model.NewAppError(model.ErrCodeValidation, "agent is required for "+in.Action,
+			`Pass your agent name. If you have none, get one with ptm_team {action: "join"}.`)
+	}
+	switch in.Action {
+	case "leave":
+		return ok, s.store.LeaveTeam(ctx, me)
+	case "send":
+		return s.teamSend(ctx, in, me)
+	case "read":
+		return ok, nil // attachMessages adds them
+	case "wait":
+		timeout := maxWait
+		if in.Timeout > 0 {
+			timeout = min(timeout, time.Duration(in.Timeout)*time.Second)
+		}
+		return s.waitForMessage(ctx, me, timeout)
+	case "claim_files":
+		a, err := s.store.ClaimFiles(ctx, me, in.Files)
+		return map[string]any{"files": a.Files}, err
+	case "release_files":
+		return ok, s.store.ReleaseFiles(ctx, me, in.Files)
+	case "merge_start":
+		return s.teamMergeStart(ctx, in, me)
+	case "git_branch", "git_commit", "git_merge", "git_resume":
+		return s.runGitAction(ctx, me, in)
+	default: // merge_done
+		if (in.Commit == "") != in.GaveUp {
+			return nil, model.NewAppError(model.ErrCodeValidation, "pass commit if you merged, or gave_up: true if you did not", "")
+		}
+		return ok, s.store.MergeDone(ctx, store.MergeDoneInput{Agent: me, Branch: in.Branch, Commit: in.Commit, Task: in.Task, Files: in.Files})
+	}
+}
+
+// teamStatus reports the team: agents, merge turns and settings.
+func (s *Server) teamStatus(ctx context.Context, in teamActionInput, me string) (any, error) {
+	project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.store.TeamStatus(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"project": st.ProjectKey, "agents": s.teamMembers(st.Agents, me, st.WakePaused), "claimed_without_agent": st.Unnamed,
+		"merge_turns": st.Merge, "waking_paused": st.WakePaused, "git_flow": st.GitFlow, "merge_strategy": st.MergeStrategy}, nil
+}
+
+// teamJoin gives a session with no name an agent name in the project.
+func (s *Server) teamJoin(ctx context.Context, in teamActionInput, me string) (any, error) {
+	if me != "" {
+		return map[string]any{"agent": me, "note": "You already have a name."}, nil
+	}
+	project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+	if err != nil {
+		return nil, err
+	}
+	a, err := s.store.JoinTeam(ctx, model.JoinRequest{Project: project, Name: in.Name})
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.store.TeamStatus(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	reply := map[string]any{"agent": a.Name, "agents": s.teamMembers(st.Agents, a.Name, st.WakePaused), "git_flow": st.GitFlow,
+		"note": fmt.Sprintf("Pass agent: %q on every ptm call. Messages to you arrive with the replies.", a.Name)}
+	if st.GitFlow {
+		reply["git_flow_note"] = s.gitFlowAdvice(store.WithAgent(ctx, a.Name))
+	}
+	return reply, nil
+}
+
+// teamSettings changes the git flow, merge strategy or link notice settings.
+func (s *Server) teamSettings(ctx context.Context, in teamActionInput) (any, error) {
+	if in.LinkNotice != nil {
+		if err := s.store.DeclineLink(ctx, s.opts.ClientAddr, !*in.LinkNotice); err != nil || (in.GitFlow == nil && in.MergeStrategy == nil) {
+			return map[string]any{"ok": true}, err
+		}
+	}
+	if in.GitFlow == nil && in.MergeStrategy == nil {
+		return nil, model.NewAppError(model.ErrCodeValidation, "git_flow, merge_strategy or link_notice is required for settings", "")
+	}
+	project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, in.MergeStrategy, s.opts.ActorRole, s.opts.ActorName)
+}
+
+// teamSend sends a message and, when it needs a reply, says whether the recipient can be woken.
+func (s *Server) teamSend(ctx context.Context, in teamActionInput, me string) (any, error) {
+	m, err := s.store.SendTeamMessage(ctx, store.SendInput{From: me, To: in.To, Task: in.Task, Body: in.Message, NeedsReply: in.NeedsReply})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"id": m.ID, "to": "everyone"}
+	if m.To != "" {
+		out["to"] = m.To
+	}
+	if in.NeedsReply {
+		if m.To != "" {
+			if target, err := s.store.GetAgent(ctx, m.To); err == nil {
+				wakePaused := false
+				if st, err := s.store.TeamStatus(ctx, m.ProjectKey); err == nil {
+					wakePaused = st.WakePaused
+				}
+				issue := s.wakeIssue(target, wakePaused)
+				out["recipient_state"] = target.State
+				out["recipient_last_active"] = store.FormatAgo(target.LastActiveAt)
+				out["recipient_can_wake"] = issue == ""
+				if issue != "" {
+					out["recipient_wake_note"] = issue
+				}
+				if target.WakeError != "" {
+					out["recipient_wake_error"] = target.WakeError
+				}
+				if target.StatusNote != "" {
+					out["recipient_status_note"] = target.StatusNote
+				}
+				if target.ResumeAt != "" {
+					out["recipient_resume_at"] = target.ResumeAt
 				}
 			}
-			if in.GitFlow == nil && in.MergeStrategy == nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "git_flow, merge_strategy or link_notice is required for settings", "")
-			}
-			project, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
-			return ok, s.store.SetTeamSettings(ctx, project, nil, in.GitFlow, in.MergeStrategy, s.opts.ActorRole, s.opts.ActorName)
-		case "ping":
-			return s.ping(ctx)
-		case "worker_token":
-			return s.workerToken(ctx, in)
-		case "tokens":
-			return s.listTokens(ctx)
-		case "revoke_token":
-			return s.revokeToken(ctx, in.Token)
-		case "leave", "send", "read", "wait", "claim_files", "release_files", "merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume":
+		}
+		hasPush, canWake := s.callerDelivery(ctx, me)
+		switch {
+		case canWake:
+			out["note"] = "Carry on with work that does not depend on the answer. It will reach you (and wake you if you end your turn); use wait only if you are stuck without it."
+		case hasPush:
+			out["note"] = "Carry on with work that does not depend on the answer. Messages arrive between steps while you work, but this session cannot be woken after ending its turn; check ptm_team {action: \"read\"} or use wait before stopping."
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "")
+			out["note"] = "Carry on with work that does not depend on the answer. This session has no ptm-link hooks, so messages arrive only on your next ptm call (do not end your turn expecting to be woken); check ptm_team {action: \"read\"} or use wait when you need the reply."
 		}
+	}
+	return out, nil
+}
 
-		if me == "" {
-			return nil, model.NewAppError(model.ErrCodeValidation, "agent is required for "+in.Action,
-				`Pass your agent name. If you have none, get one with ptm_team {action: "join"}.`)
+// teamMergeStart takes a merge turn, or says who is ahead.
+func (s *Server) teamMergeStart(ctx context.Context, in teamActionInput, me string) (any, error) {
+	ahead, expired, err := s.store.MergeStart(ctx, me, in.Branch)
+	if err != nil {
+		return nil, err
+	}
+	branch := strings.TrimSpace(in.Branch)
+	if branch == "" {
+		branch = "main"
+	}
+	if len(ahead) > 0 {
+		_, canWake := s.callerDelivery(ctx, me)
+		note := "Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: \"read\"} or merge_start again later."
+		if canWake {
+			note = "Do not merge yet. You will get a message when it is your turn; end your turn or do other work meanwhile."
 		}
-		switch in.Action {
-		case "leave":
-			return ok, s.store.LeaveTeam(ctx, me)
-		case "send":
-			m, err := s.store.SendTeamMessage(ctx, store.SendInput{From: me, To: in.To, Task: in.Task, Body: in.Message, NeedsReply: in.NeedsReply})
-			if err != nil {
-				return nil, err
-			}
-			out := map[string]any{"id": m.ID, "to": "everyone"}
-			if m.To != "" {
-				out["to"] = m.To
-			}
-			if in.NeedsReply {
-				if m.To != "" {
-					if target, err := s.store.GetAgent(ctx, m.To); err == nil {
-						wakePaused := false
-						if st, err := s.store.TeamStatus(ctx, m.ProjectKey); err == nil {
-							wakePaused = st.WakePaused
-						}
-						issue := s.wakeIssue(target, wakePaused)
-						out["recipient_state"] = target.State
-						out["recipient_last_active"] = store.FormatAgo(target.LastActiveAt)
-						out["recipient_can_wake"] = issue == ""
-						if issue != "" {
-							out["recipient_wake_note"] = issue
-						}
-						if target.WakeError != "" {
-							out["recipient_wake_error"] = target.WakeError
-						}
-						if target.StatusNote != "" {
-							out["recipient_status_note"] = target.StatusNote
-						}
-						if target.ResumeAt != "" {
-							out["recipient_resume_at"] = target.ResumeAt
-						}
-					}
-				}
-				hasPush, canWake := s.callerDelivery(ctx, me)
-				switch {
-				case canWake:
-					out["note"] = "Carry on with work that does not depend on the answer. It will reach you (and wake you if you end your turn); use wait only if you are stuck without it."
-				case hasPush:
-					out["note"] = "Carry on with work that does not depend on the answer. Messages arrive between steps while you work, but this session cannot be woken after ending its turn; check ptm_team {action: \"read\"} or use wait before stopping."
-				default:
-					out["note"] = "Carry on with work that does not depend on the answer. This session has no ptm-link hooks, so messages arrive only on your next ptm call (do not end your turn expecting to be woken); check ptm_team {action: \"read\"} or use wait when you need the reply."
-				}
-			}
-			return out, nil
-		case "read":
-			return ok, nil // attachMessages adds them
-		case "wait":
-			timeout := maxWait
-			if in.Timeout > 0 {
-				timeout = min(timeout, time.Duration(in.Timeout)*time.Second)
-			}
-			return s.waitForMessage(ctx, me, timeout)
-		case "claim_files":
-			a, err := s.store.ClaimFiles(ctx, me, in.Files)
-			return map[string]any{"files": a.Files}, err
-		case "release_files":
-			return ok, s.store.ReleaseFiles(ctx, me, in.Files)
-		case "merge_start":
-			ahead, expired, err := s.store.MergeStart(ctx, me, in.Branch)
-			if err != nil {
-				return nil, err
-			}
-			branch := strings.TrimSpace(in.Branch)
-			if branch == "" {
-				branch = "main"
-			}
-			if len(ahead) > 0 {
-				_, canWake := s.callerDelivery(ctx, me)
-				note := "Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: \"read\"} or merge_start again later."
-				if canWake {
-					note = "Do not merge yet. You will get a message when it is your turn; end your turn or do other work meanwhile."
-				}
-				return map[string]any{"your_turn": false, "ahead_of_you": ahead, "note": note}, nil
-			}
-			out := map[string]any{"your_turn": true, "branch": branch, "steps": mergeSteps(me, branch)}
-			if expired != "" {
-				out["warning"] = fmt.Sprintf("%s's turn expired part-way. Check the state of %s before you start.", expired, branch)
-			}
-			return out, nil
-		case "git_branch", "git_commit", "git_merge", "git_resume":
-			return s.runGitAction(ctx, me, in)
-		default: // merge_done
-			if (in.Commit == "") != in.GaveUp {
-				return nil, model.NewAppError(model.ErrCodeValidation, "pass commit if you merged, or gave_up: true if you did not", "")
-			}
-			return ok, s.store.MergeDone(ctx, store.MergeDoneInput{Agent: me, Branch: in.Branch, Commit: in.Commit, Task: in.Task, Files: in.Files})
-		}
-	})
+		return map[string]any{"your_turn": false, "ahead_of_you": ahead, "note": note}, nil
+	}
+	out := map[string]any{"your_turn": true, "branch": branch, "steps": mergeSteps(me, branch)}
+	if expired != "" {
+		out["warning"] = fmt.Sprintf("%s's turn expired part-way. Check the state of %s before you start.", expired, branch)
+	}
+	return out, nil
 }
 
 // waitForMessage holds the call until the agent has an unread message. attachMessages then

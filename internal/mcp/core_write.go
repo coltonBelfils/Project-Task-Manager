@@ -385,6 +385,16 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 }
 
 func (s *Server) registerCoreWriteTools() {
+	s.registerAddTool()
+	s.registerAskTool()
+	s.registerStartTool()
+	s.registerDoneTool()
+	s.registerUpdateTool()
+	s.registerNoteTool()
+}
+
+// registerAddTool registers ptm_add.
+func (s *Server) registerAddTool() {
 	// ptm_add: one task, a batch with @tmp_id wiring, or a split of an existing task.
 	addProps := addToolProps()
 	addProps["tasks"] = batchTasksProp()
@@ -464,7 +474,10 @@ func (s *Server) registerCoreWriteTools() {
 			return withBundledDecisionWarnings(out, warnings)
 		}
 	})
+}
 
+// registerAskTool registers ptm_ask.
+func (s *Server) registerAskTool() {
 	// ptm_ask: a decision or question for the user, wired to the work that waits on it.
 	askDef := Tool{
 		Name:        "ptm_ask",
@@ -562,7 +575,10 @@ func (s *Server) registerCoreWriteTools() {
 			return writeOutcome{task: t, warnings: warnings}, nil
 		})
 	})
+}
 
+// registerStartTool registers ptm_start.
+func (s *Server) registerStartTool() {
 	// ptm_start: claim a task and get everything needed to work on it.
 	startProps := startToolProps()
 	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
@@ -627,7 +643,10 @@ func (s *Server) registerCoreWriteTools() {
 		}
 		return out, nil
 	})
+}
 
+// registerDoneTool registers ptm_done.
+func (s *Server) registerDoneTool() {
 	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
 	doneProps := doneToolProps()
 	doneProps["items"] = batchDoneItemsProp()
@@ -731,7 +750,10 @@ func (s *Server) registerCoreWriteTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")
 		}
 	})
+}
 
+// registerUpdateTool registers ptm_update.
+func (s *Server) registerUpdateTool() {
 	// ptm_update: every change to existing tasks.
 	itemProps := coreUpdateItemProps(s)
 	updProps := mergeProps(map[string]any{}, itemProps)
@@ -828,7 +850,10 @@ func (s *Server) registerCoreWriteTools() {
 		reply.WriteEffects = rec.Effects(keys...)
 		return reply, nil
 	})
+}
 
+// registerNoteTool registers ptm_note.
+func (s *Server) registerNoteTool() {
 	// ptm_note: project memory that is not tied to a task.
 	noteDef := Tool{
 		Name:        "ptm_note",

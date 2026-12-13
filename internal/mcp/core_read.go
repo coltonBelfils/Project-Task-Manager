@@ -141,6 +141,15 @@ func rawBool(m map[string]json.RawMessage, key string) bool {
 }
 
 func (s *Server) registerCoreReadTools() {
+	s.registerNextTool()
+	s.registerShowTool()
+	s.registerFindTool()
+	s.registerAuditTool()
+	s.registerProjectTool()
+}
+
+// registerNextTool registers ptm_next.
+func (s *Server) registerNextTool() {
 	// ptm_next: orientation.
 	nextDef := Tool{
 		Name:        "ptm_next",
@@ -196,7 +205,10 @@ func (s *Server) registerCoreReadTools() {
 		}
 		return s.addLinkNotice(ctx, map[string]any{"projects": projects, "next": next}), nil
 	})
+}
 
+// registerShowTool registers ptm_show.
+func (s *Server) registerShowTool() {
 	// ptm_show: one task, brief or full.
 	showDef := Tool{
 		Name:        "ptm_show",
@@ -268,7 +280,10 @@ func (s *Server) registerCoreReadTools() {
 		}
 		return out, nil
 	})
+}
 
+// registerFindTool registers ptm_find.
+func (s *Server) registerFindTool() {
 	// ptm_find: list, ready, search, tree, stale.
 	findDef := Tool{
 		Name:        "ptm_find",
@@ -368,7 +383,10 @@ func (s *Server) registerCoreReadTools() {
 				IncludeRolledUp: in.IncludeRolledUp, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
 		}
 	})
+}
 
+// registerAuditTool registers ptm_audit.
+func (s *Server) registerAuditTool() {
 	// ptm_audit: lint and activity.
 	auditDef := Tool{
 		Name:        "ptm_audit",
@@ -447,7 +465,10 @@ func (s *Server) registerCoreReadTools() {
 		}
 		return out, nil
 	})
+}
 
+// registerProjectTool registers ptm_project.
+func (s *Server) registerProjectTool() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",

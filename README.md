@@ -57,6 +57,14 @@ make install     # Installs to ~/.local/bin/ptm
 make deploy      # On the server: vet, test, install ptm and ptm-link, publish ptm-link builds, restart services
 ```
 
+Checks before merging:
+
+```sh
+make test        # go test ./... (with -race, except on 16K-page Linux kernels such as the Raspberry Pi 5)
+make vet         # gofmt and go vet
+make lint        # staticcheck and deadcode (pinned versions; first run downloads them)
+```
+
 ## MCP Server Setup (Recommended for Agents)
 
 Add `ptm mcp` to your MCP client configuration (for Antigravity, `~/.gemini/config/mcp_config.json`). Using the full path to `~/.local/bin/ptm` avoids `PATH` issues in GUI apps:

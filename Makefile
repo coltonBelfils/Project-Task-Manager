@@ -8,7 +8,7 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-link install-link publish-link deploy build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
+.PHONY: build build-link install-link publish-link deploy build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet lint install clean \
 	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
 
 build:
@@ -72,6 +72,17 @@ test-cover:
 vet:
 	@unformatted="$$(gofmt -l ./cmd ./internal)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
+
+# Static analysis beyond go vet: staticcheck, and deadcode for functions nothing (tests
+# included) reaches. Separate from vet because the first run downloads the pinned tools.
+# deadcode needs GOROOT to match the toolchain go.mod selects, or it cannot type-check std.
+STATICCHECK_VERSION ?= v0.8.2
+DEADCODE_VERSION ?= v0.54.0
+
+lint:
+	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
+	@out="$$(GOROOT=$$(go env GOROOT) go run golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION) -test ./...)" || exit 1; \
+	if [ -n "$$out" ]; then echo "Unreachable functions (delete them or use them):"; echo "$$out"; exit 1; fi
 
 install: build
 	mkdir -p $(INSTALL_DIR)

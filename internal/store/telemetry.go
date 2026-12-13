@@ -524,6 +524,176 @@ func loadTaskTelemetrySummaryTx(ctx context.Context, tx *Tx, taskID int64) (*mod
 	return sum, nil
 }
 
+// updateAttemptTelemetryTx merges in into the existing attempt cur: fields in sets replace
+// cur's, and an attempt with no agent yet takes the calling agent.
+func updateAttemptTelemetryTx(ctx context.Context, tx *Tx, cur model.TaskAttempt, ag *model.Agent, in model.TelemetryInput, now string) error {
+	inProv := cleanProvider(in.Provider)
+	inMod := cleanModel(in.Model)
+	inReason := cleanEscalationReason(in.EscalationReason)
+	inEffort := cleanEffort(in.Effort)
+	prov := cur.Provider
+	if inProv != "" {
+		prov = inProv
+	} else if prov == "" && ag != nil {
+		prov = cleanProvider(ag.Provider)
+	}
+	mod := cur.Model
+	if inMod != "" {
+		mod = inMod
+	} else if mod == "" && ag != nil {
+		mod = cleanModel(ag.Model)
+	}
+	dur := cur.DurationMs
+	if in.DurationMs != nil {
+		dur = *in.DurationMs
+	}
+	inTok := cur.InputTokens
+	if in.InputTokens != nil {
+		inTok = *in.InputTokens
+	}
+	outTok := cur.OutputTokens
+	if in.OutputTokens != nil {
+		outTok = *in.OutputTokens
+	}
+	cachedTok := cur.CachedTokens
+	if in.CachedTokens != nil {
+		cachedTok = *in.CachedTokens
+	}
+	cacheWrite := cur.CacheWriteTokens
+	if in.CacheWriteTokens != nil {
+		cacheWrite = *in.CacheWriteTokens
+	}
+	effort := nonEmptyOr(inEffort, cur.Effort)
+	verifyAtt := cur.VerifyAttempts
+	if in.VerifyAttempts != nil {
+		verifyAtt = *in.VerifyAttempts
+	} else if in.VerifyPassed != nil && verifyAtt == 0 {
+		verifyAtt = 1
+	}
+	var verifyPassedVal any
+	if in.VerifyPassed != nil {
+		verifyPassedVal = boolToInt(*in.VerifyPassed)
+	} else if cur.VerifyPassed != nil {
+		verifyPassedVal = boolToInt(*cur.VerifyPassed)
+	}
+	escalated := cur.Escalated
+	if in.Escalated != nil {
+		escalated = *in.Escalated
+	}
+	outcome := cur.Outcome
+	if escalated && outcome == model.AttemptReleased {
+		outcome = model.AttemptEscalated
+	}
+	reason := cur.EscalationReason
+	if inReason != "" {
+		reason = inReason
+	}
+	var agID any
+	agName := cur.AgentName
+	if ag != nil && agName == "" {
+		agID = nullID(ag.ID)
+		agName = ag.Name
+	}
+	if _, err := tx.ExecContext(ctx, `
+			UPDATE task_attempts
+			SET agent_id = COALESCE(agent_id, ?),
+			    agent_name = COALESCE(NULLIF(agent_name, ''), ?),
+			    provider = ?,
+			    model = ?,
+			    outcome = ?,
+			    duration_ms = ?,
+			    input_tokens = ?,
+			    output_tokens = ?,
+			    cached_tokens = ?,
+			    cache_write_tokens = ?,
+			    effort = ?,
+			    verify_attempts = ?,
+			    verify_passed = ?,
+			    escalated = ?,
+			    escalation_reason = ?,
+			    updated_at = ?
+			WHERE id = ?
+		`, agID, agName, prov, mod, outcome, dur, inTok, outTok, cachedTok, cacheWrite, effort, verifyAtt, verifyPassedVal, boolToInt(escalated), reason, now, cur.ID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// insertAttemptTelemetryTx records in as the task's first attempt, its outcome taken from the
+// task's status, and returns the attempt id.
+func insertAttemptTelemetryTx(ctx context.Context, tx *Tx, t model.Task, ag *model.Agent, in model.TelemetryInput, now string) (int64, error) {
+	inProv := cleanProvider(in.Provider)
+	inMod := cleanModel(in.Model)
+	inReason := cleanEscalationReason(in.EscalationReason)
+	inEffort := cleanEffort(in.Effort)
+	outcome := model.AttemptRecorded
+	var endedAt any = now
+	switch t.Status {
+	case model.StatusInProgress:
+		outcome = model.AttemptInProgress
+		endedAt = nil
+	case model.StatusDone:
+		outcome = model.AttemptDone
+	case model.StatusBlocked:
+		outcome = model.AttemptBlocked
+	case model.StatusCancelled:
+		outcome = model.AttemptCancelled
+	default:
+		if in.Escalated != nil && *in.Escalated {
+			outcome = model.AttemptEscalated
+		}
+	}
+	agID, agName, agProv, agMod := agentMeta(ag)
+	prov := nonEmptyOr(inProv, agProv)
+	mod := nonEmptyOr(inMod, agMod)
+	var dur, inTok, outTok, cachedTok, cacheWrite int64
+	if in.CacheWriteTokens != nil {
+		cacheWrite = *in.CacheWriteTokens
+	}
+	if in.DurationMs != nil {
+		dur = *in.DurationMs
+	}
+	if in.InputTokens != nil {
+		inTok = *in.InputTokens
+	}
+	if in.OutputTokens != nil {
+		outTok = *in.OutputTokens
+	}
+	if in.CachedTokens != nil {
+		cachedTok = *in.CachedTokens
+	}
+	verifyAtt := 0
+	if in.VerifyAttempts != nil {
+		verifyAtt = *in.VerifyAttempts
+	} else if in.VerifyPassed != nil {
+		verifyAtt = 1
+	}
+	var verifyPassedVal any
+	if in.VerifyPassed != nil {
+		verifyPassedVal = boolToInt(*in.VerifyPassed)
+	}
+	escalated := outcome == model.AttemptEscalated
+	if in.Escalated != nil {
+		escalated = *in.Escalated
+	}
+	res, err := tx.ExecContext(ctx, `
+			INSERT INTO task_attempts(
+				task_id, project_id, attempt_num, agent_id, agent_name, provider, model,
+				task_difficulty, outcome, started_at, ended_at, duration_ms,
+				input_tokens, output_tokens, cached_tokens, cache_write_tokens, effort,
+				verify_attempts, verify_passed, escalated, escalation_reason,
+				created_at, updated_at
+			) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, t.ID, t.ProjectID, agID, agName, prov, mod,
+		string(t.Difficulty), outcome, now, endedAt, dur,
+		inTok, outTok, cachedTok, cacheWrite, inEffort, verifyAtt, verifyPassedVal, boolToInt(escalated), inReason,
+		now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
 // RecordTaskTelemetry records or updates execution telemetry on a task's active or latest attempt.
 func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string, in model.TelemetryInput) (model.TaskAttempt, error) {
 	if in.Empty() {
@@ -545,10 +715,7 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 		}
 
 		now := nowUTC()
-		inProv := cleanProvider(in.Provider)
 		inMod := cleanModel(in.Model)
-		inReason := cleanEscalationReason(in.EscalationReason)
-		inEffort := cleanEffort(in.Effort)
 
 		cur, err := scanTaskAttempt(tx.QueryRowContext(ctx, `
 			SELECT `+taskAttemptSelectCols+`
@@ -560,160 +727,15 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 		`, t.ID))
 		switch {
 		case err == nil:
-			prov := cur.Provider
-			if inProv != "" {
-				prov = inProv
-			} else if prov == "" && ag != nil {
-				prov = cleanProvider(ag.Provider)
-			}
-			mod := cur.Model
-			if inMod != "" {
-				mod = inMod
-			} else if mod == "" && ag != nil {
-				mod = cleanModel(ag.Model)
-			}
-			dur := cur.DurationMs
-			if in.DurationMs != nil {
-				dur = *in.DurationMs
-			}
-			inTok := cur.InputTokens
-			if in.InputTokens != nil {
-				inTok = *in.InputTokens
-			}
-			outTok := cur.OutputTokens
-			if in.OutputTokens != nil {
-				outTok = *in.OutputTokens
-			}
-			cachedTok := cur.CachedTokens
-			if in.CachedTokens != nil {
-				cachedTok = *in.CachedTokens
-			}
-			cacheWrite := cur.CacheWriteTokens
-			if in.CacheWriteTokens != nil {
-				cacheWrite = *in.CacheWriteTokens
-			}
-			effort := nonEmptyOr(inEffort, cur.Effort)
-			verifyAtt := cur.VerifyAttempts
-			if in.VerifyAttempts != nil {
-				verifyAtt = *in.VerifyAttempts
-			} else if in.VerifyPassed != nil && verifyAtt == 0 {
-				verifyAtt = 1
-			}
-			var verifyPassedVal any
-			if in.VerifyPassed != nil {
-				verifyPassedVal = boolToInt(*in.VerifyPassed)
-			} else if cur.VerifyPassed != nil {
-				verifyPassedVal = boolToInt(*cur.VerifyPassed)
-			}
-			escalated := cur.Escalated
-			if in.Escalated != nil {
-				escalated = *in.Escalated
-			}
-			outcome := cur.Outcome
-			if escalated && outcome == model.AttemptReleased {
-				outcome = model.AttemptEscalated
-			}
-			reason := cur.EscalationReason
-			if inReason != "" {
-				reason = inReason
-			}
-			var agID any
-			agName := cur.AgentName
-			if ag != nil && agName == "" {
-				agID = nullID(ag.ID)
-				agName = ag.Name
-			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE task_attempts
-				SET agent_id = COALESCE(agent_id, ?),
-				    agent_name = COALESCE(NULLIF(agent_name, ''), ?),
-				    provider = ?,
-				    model = ?,
-				    outcome = ?,
-				    duration_ms = ?,
-				    input_tokens = ?,
-				    output_tokens = ?,
-				    cached_tokens = ?,
-				    cache_write_tokens = ?,
-				    effort = ?,
-				    verify_attempts = ?,
-				    verify_passed = ?,
-				    escalated = ?,
-				    escalation_reason = ?,
-				    updated_at = ?
-				WHERE id = ?
-			`, agID, agName, prov, mod, outcome, dur, inTok, outTok, cachedTok, cacheWrite, effort, verifyAtt, verifyPassedVal, boolToInt(escalated), reason, now, cur.ID); err != nil {
+			if err := updateAttemptTelemetryTx(ctx, tx, cur, ag, in, now); err != nil {
 				return err
 			}
 			outID = cur.ID
 
 		case errors.Is(err, sql.ErrNoRows):
-			outcome := model.AttemptRecorded
-			var endedAt any = now
-			switch t.Status {
-			case model.StatusInProgress:
-				outcome = model.AttemptInProgress
-				endedAt = nil
-			case model.StatusDone:
-				outcome = model.AttemptDone
-			case model.StatusBlocked:
-				outcome = model.AttemptBlocked
-			case model.StatusCancelled:
-				outcome = model.AttemptCancelled
-			default:
-				if in.Escalated != nil && *in.Escalated {
-					outcome = model.AttemptEscalated
-				}
-			}
-			agID, agName, agProv, agMod := agentMeta(ag)
-			prov := nonEmptyOr(inProv, agProv)
-			mod := nonEmptyOr(inMod, agMod)
-			var dur, inTok, outTok, cachedTok, cacheWrite int64
-			if in.CacheWriteTokens != nil {
-				cacheWrite = *in.CacheWriteTokens
-			}
-			if in.DurationMs != nil {
-				dur = *in.DurationMs
-			}
-			if in.InputTokens != nil {
-				inTok = *in.InputTokens
-			}
-			if in.OutputTokens != nil {
-				outTok = *in.OutputTokens
-			}
-			if in.CachedTokens != nil {
-				cachedTok = *in.CachedTokens
-			}
-			verifyAtt := 0
-			if in.VerifyAttempts != nil {
-				verifyAtt = *in.VerifyAttempts
-			} else if in.VerifyPassed != nil {
-				verifyAtt = 1
-			}
-			var verifyPassedVal any
-			if in.VerifyPassed != nil {
-				verifyPassedVal = boolToInt(*in.VerifyPassed)
-			}
-			escalated := outcome == model.AttemptEscalated
-			if in.Escalated != nil {
-				escalated = *in.Escalated
-			}
-			res, err := tx.ExecContext(ctx, `
-				INSERT INTO task_attempts(
-					task_id, project_id, attempt_num, agent_id, agent_name, provider, model,
-					task_difficulty, outcome, started_at, ended_at, duration_ms,
-					input_tokens, output_tokens, cached_tokens, cache_write_tokens, effort,
-					verify_attempts, verify_passed, escalated, escalation_reason,
-					created_at, updated_at
-				) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, t.ID, t.ProjectID, agID, agName, prov, mod,
-				string(t.Difficulty), outcome, now, endedAt, dur,
-				inTok, outTok, cachedTok, cacheWrite, inEffort, verifyAtt, verifyPassedVal, boolToInt(escalated), inReason,
-				now, now)
-			if err != nil {
+			if outID, err = insertAttemptTelemetryTx(ctx, tx, t, ag, in, now); err != nil {
 				return err
 			}
-			outID, _ = res.LastInsertId()
 
 		default:
 			return err

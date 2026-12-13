@@ -181,82 +181,78 @@ func (s *Store) SetWaitChecker(c WaitChecker) {
 	s.waitChecker = c
 }
 
-// EvaluateWaits checks active self-clearing waits in scope, unblocking any whose condition cleared
-// and surfacing any whose wait reached a terminal non-success state (e.g., closed PR, failed CI run).
-// Checker errors (e.g. offline, missing `gh`, rate limits) are skipped without failing the caller.
-func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProjects bool) ([]model.ClearedWait, error) {
-	checker := s.waitChecker
-	if checker == nil {
-		checker = LocalWaitChecker{}
-	}
+// waitCandidate is a blocked task with an active self-clearing wait.
+type waitCandidate struct {
+	id            int64
+	projectID     int64
+	key           string
+	title         string
+	blockedReason string
+	reviewAfter   string
+	waitKind      model.WaitKind
+	waitTarget    string
+	waitThen      string
+	projectKey    string
+	resolution    string
+}
 
-	type waitCandidate struct {
-		id            int64
-		projectID     int64
-		key           string
-		title         string
-		blockedReason string
-		reviewAfter   string
-		waitKind      model.WaitKind
-		waitTarget    string
-		waitThen      string
-		projectKey    string
-		resolution    string
-	}
+// waitResolution is a candidate whose wait cleared or failed, with the note to record.
+type waitResolution struct {
+	waitCandidate
+	outcome WaitOutcome
+	note    string
+}
+
+// loadWaitCandidatesTx lists the blocked tasks with an active wait in scope. Archived
+// projects are skipped.
+func loadWaitCandidatesTx(ctx context.Context, tx *Tx, projectKey string, allProjects bool) ([]waitCandidate, error) {
 	var candidates []waitCandidate
-
-	err := s.withReadTx(ctx, func(tx *Tx) error {
-		where := []string{ownedBy, "t.status = 'blocked'", "t.wait_kind != ''"}
-		args := []any{tx.userID}
-		if !allProjects {
-			if strings.TrimSpace(projectKey) == "" {
-				return nil
-			}
-			p, err := resolveProjectTx(ctx, tx, projectKey)
-			if err != nil {
-				return err
-			}
-			if p.Archived {
-				return nil // archived projects are read-only: their waits stay as they are
-			}
-			where = append(where, "t.project_id = ?")
-			args = append(args, p.ID)
-		} else {
-			where = append(where, "p.archived = 0")
+	where := []string{ownedBy, "t.status = 'blocked'", "t.wait_kind != ''"}
+	args := []any{tx.userID}
+	if !allProjects {
+		if strings.TrimSpace(projectKey) == "" {
+			return nil, nil
 		}
-		rows, err := tx.QueryContext(ctx, `
-			SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
-			       t.wait_then, p.key, t.resolution
-			FROM tasks t
-			JOIN projects p ON p.id = t.project_id
-			WHERE `+strings.Join(where, " AND ")+`
-			ORDER BY t.id ASC
-		`, args...)
+		p, err := resolveProjectTx(ctx, tx, projectKey)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var c waitCandidate
-			var wk string
-			if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget,
-				&c.waitThen, &c.projectKey, &c.resolution); err != nil {
-				return err
-			}
-			c.waitKind = model.WaitKind(wk)
-			candidates = append(candidates, c)
+		if p.Archived {
+			return nil, nil // archived projects are read-only: their waits stay as they are
 		}
-		return rows.Err()
-	})
-	if err != nil || len(candidates) == 0 {
+		where = append(where, "t.project_id = ?")
+		args = append(args, p.ID)
+	} else {
+		where = append(where, "p.archived = 0")
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
+		       t.wait_then, p.key, t.resolution
+		FROM tasks t
+		JOIN projects p ON p.id = t.project_id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY t.id ASC
+	`, args...)
+	if err != nil {
 		return nil, err
 	}
-
-	type waitResolution struct {
-		waitCandidate
-		outcome WaitOutcome
-		note    string
+	defer rows.Close()
+	for rows.Next() {
+		var c waitCandidate
+		var wk string
+		if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget,
+			&c.waitThen, &c.projectKey, &c.resolution); err != nil {
+			return nil, err
+		}
+		c.waitKind = model.WaitKind(wk)
+		candidates = append(candidates, c)
 	}
+	return candidates, rows.Err()
+}
+
+// checkWaits asks checker about each candidate and keeps those that cleared or failed.
+// Checker errors (offline, missing `gh`, rate limits) leave the wait as it is.
+func checkWaits(ctx context.Context, checker WaitChecker, candidates []waitCandidate) []waitResolution {
 	var toApply []waitResolution
 	for _, c := range candidates {
 		outcome, note, err := checker.CheckWait(ctx, c.waitKind, c.waitTarget)
@@ -278,108 +274,91 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		}
 		toApply = append(toApply, waitResolution{waitCandidate: c, outcome: outcome, note: note})
 	}
-	if len(toApply) == 0 {
-		return nil, nil
-	}
+	return toApply
+}
 
-	var clearedOut []model.ClearedWait
-	var toComplete []waitResolution
-	err = s.withTx(ctx, func(tx *Tx) error {
-		now := nowUTC()
-		today := Today()
-		for _, c := range toApply {
-			switch c.outcome {
-			case WaitCleared:
-				res, err := tx.ExecContext(ctx, `
-					UPDATE tasks
-					SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '',
-					    version = version + 1, updated_at = ?
-					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
-				`, now, c.id, string(c.waitKind), c.waitTarget)
-				if err != nil {
-					return err
-				}
-				n, _ := res.RowsAffected()
-				if n == 0 {
-					continue
-				}
-				if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
-					return err
-				}
-				if err := restoreAfterUnblockTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-					VALUES (?, 'agent', 'ptm-wait', ?, ?)
-				`, c.id, c.note, now); err != nil {
-					return err
-				}
-				if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_cleared", map[string]any{
-					"key":         c.key,
-					"wait_kind":   c.waitKind,
-					"wait_target": c.waitTarget,
-					"note":        c.note,
-				}); err != nil {
-					return err
-				}
-				if c.waitThen == model.WaitThenDone {
-					toComplete = append(toComplete, c)
-				}
-				clearedOut = append(clearedOut, model.ClearedWait{
-					Key:        c.key,
-					Title:      c.title,
-					WaitKind:   c.waitKind,
-					WaitTarget: c.waitTarget,
-					Note:       c.note,
-				})
-			case WaitFailed:
-				newReason := failedWaitReason(c.blockedReason, c.waitKind, c.waitTarget, c.note)
-				reviewAfter := today
-				if c.reviewAfter != "" && c.reviewAfter < today {
-					reviewAfter = c.reviewAfter
-				}
-				res, err := tx.ExecContext(ctx, `
-					UPDATE tasks
-					SET blocked_reason = ?,
-					    review_after = CASE WHEN review_after = '' OR review_after > ? THEN ? ELSE review_after END,
-					    wait_kind = '', wait_target = '', wait_then = '',
-					    version = version + 1, updated_at = ?
-					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
-				`, newReason, today, today, now, c.id, string(c.waitKind), c.waitTarget)
-				if err != nil {
-					return err
-				}
-				n, _ := res.RowsAffected()
-				if n == 0 {
-					continue
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-					VALUES (?, 'agent', 'ptm-wait', ?, ?)
-				`, c.id, c.note, now); err != nil {
-					return err
-				}
-				if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_failed", map[string]any{
-					"key":          c.key,
-					"wait_kind":    c.waitKind,
-					"wait_target":  c.waitTarget,
-					"note":         c.note,
-					"review_after": reviewAfter,
-				}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+// applyClearedWaitTx unblocks a task whose wait cleared. It reports false when the task
+// changed since it was read (no longer blocked on that wait).
+func applyClearedWaitTx(ctx context.Context, tx *Tx, c waitResolution, now string) (bool, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '',
+		    version = version + 1, updated_at = ?
+		WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
+	`, now, c.id, string(c.waitKind), c.waitTarget)
 	if err != nil {
-		return clearedOut, err
+		return false, err
 	}
-	// A wait with wait_then done completes its task once it cleared: the work is in (for a
-	// gh_pr wait set by git_merge's PR mode, the merged PR is the work landing). Completion runs
-	// the normal done path (parents, dependents, staleness). A task that cannot be completed
-	// now (an open child, unfinished dependency) stays unblocked and says why.
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, nil
+	}
+	if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
+		return false, err
+	}
+	if err := restoreAfterUnblockTx(ctx, tx, c.id, string(model.OwnerAgent), "ptm-wait"); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+		VALUES (?, 'agent', 'ptm-wait', ?, ?)
+	`, c.id, c.note, now); err != nil {
+		return false, err
+	}
+	if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_cleared", map[string]any{
+		"key":         c.key,
+		"wait_kind":   c.waitKind,
+		"wait_target": c.waitTarget,
+		"note":        c.note,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// applyFailedWaitTx keeps a task whose wait failed blocked, says why in its reason, and
+// brings its review date forward to today.
+func applyFailedWaitTx(ctx context.Context, tx *Tx, c waitResolution, now, today string) error {
+	newReason := failedWaitReason(c.blockedReason, c.waitKind, c.waitTarget, c.note)
+	reviewAfter := today
+	if c.reviewAfter != "" && c.reviewAfter < today {
+		reviewAfter = c.reviewAfter
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET blocked_reason = ?,
+		    review_after = CASE WHEN review_after = '' OR review_after > ? THEN ? ELSE review_after END,
+		    wait_kind = '', wait_target = '', wait_then = '',
+		    version = version + 1, updated_at = ?
+		WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
+	`, newReason, today, today, now, c.id, string(c.waitKind), c.waitTarget)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+		VALUES (?, 'agent', 'ptm-wait', ?, ?)
+	`, c.id, c.note, now); err != nil {
+		return err
+	}
+	if err := logActivityTx(ctx, tx, c.projectID, &c.id, string(model.OwnerAgent), "ptm-wait", "wait_failed", map[string]any{
+		"key":          c.key,
+		"wait_kind":    c.waitKind,
+		"wait_target":  c.waitTarget,
+		"note":         c.note,
+		"review_after": reviewAfter,
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// completeClearedWaits completes the tasks whose cleared wait had wait_then done.
+func (s *Store) completeClearedWaits(ctx context.Context, toComplete []waitResolution) {
 	for _, c := range toComplete {
 		resolution := strings.TrimSpace(c.resolution)
 		if resolution == "" {
@@ -399,13 +378,79 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		if cErr != nil {
 			_ = s.withTx(ctx, func(tx *Tx) error {
 				_, err := tx.ExecContext(ctx, `
-					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-					VALUES (?, 'agent', 'ptm-wait', ?, ?)
-				`, c.id, "Could not mark the task done after the wait cleared: "+cErr.Error(), nowUTC())
+				INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+				VALUES (?, 'agent', 'ptm-wait', ?, ?)
+			`, c.id, "Could not mark the task done after the wait cleared: "+cErr.Error(), nowUTC())
 				return err
 			})
 		}
 	}
+}
+
+// EvaluateWaits checks active self-clearing waits in scope, unblocking any whose condition cleared
+// and surfacing any whose wait reached a terminal non-success state (e.g., closed PR, failed CI run).
+// Checker errors (e.g. offline, missing `gh`, rate limits) are skipped without failing the caller.
+func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProjects bool) ([]model.ClearedWait, error) {
+	checker := s.waitChecker
+	if checker == nil {
+		checker = LocalWaitChecker{}
+	}
+
+	var candidates []waitCandidate
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var err error
+		candidates, err = loadWaitCandidatesTx(ctx, tx, projectKey, allProjects)
+		return err
+	})
+	if err != nil || len(candidates) == 0 {
+		return nil, err
+	}
+	toApply := checkWaits(ctx, checker, candidates)
+	if len(toApply) == 0 {
+		return nil, nil
+	}
+
+	var clearedOut []model.ClearedWait
+	var toComplete []waitResolution
+	err = s.withTx(ctx, func(tx *Tx) error {
+		now := nowUTC()
+		today := Today()
+		for _, c := range toApply {
+			switch c.outcome {
+			case WaitCleared:
+				cleared, err := applyClearedWaitTx(ctx, tx, c, now)
+				if err != nil {
+					return err
+				}
+				if !cleared {
+					continue
+				}
+				if c.waitThen == model.WaitThenDone {
+					toComplete = append(toComplete, c)
+				}
+				clearedOut = append(clearedOut, model.ClearedWait{
+					Key:        c.key,
+					Title:      c.title,
+					WaitKind:   c.waitKind,
+					WaitTarget: c.waitTarget,
+					Note:       c.note,
+				})
+			case WaitFailed:
+				if err := applyFailedWaitTx(ctx, tx, c, now, today); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return clearedOut, err
+	}
+	// A wait with wait_then done completes its task once it cleared: the work is in (for a
+	// gh_pr wait set by git_merge's PR mode, the merged PR is the work landing). Completion runs
+	// the normal done path (parents, dependents, staleness). A task that cannot be completed
+	// now (an open child, unfinished dependency) stays unblocked and says why.
+	s.completeClearedWaits(ctx, toComplete)
 	return clearedOut, nil
 }
 

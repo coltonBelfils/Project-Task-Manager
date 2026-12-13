@@ -307,7 +307,7 @@ func (o *Orchestrator) leaveConsult(ctx context.Context, consult model.DispatchR
 // consultFailed continues escalation without the consult's advice.
 func (o *Orchestrator) consultFailed(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
 	if isReview(consult) {
-		run, err := o.reviewEnded(ctx, consult, "failed ("+f.Trigger+"): "+f.Reason)
+		run, err := o.reviewEnded(ctx, consult, "failed ("+f.Trigger+"): "+f.Reason, true)
 		_, _ = o.finishFailed(ctx, consult, "review failed: "+f.Reason) // the worker has moved on either way
 		return run, err
 	}
@@ -321,7 +321,7 @@ func (o *Orchestrator) consultFailed(ctx context.Context, consult model.Dispatch
 // withoutAdvice makes the failed run's escalation move after its consult ended without advice.
 func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
 	if isReview(consult) {
-		return o.reviewEnded(ctx, consult, "stopped without a verdict: "+f.Reason)
+		return o.reviewEnded(ctx, consult, "stopped without a verdict: "+f.Reason, false) // the user cancelled it
 	}
 	o.leaveConsult(ctx, consult)
 	if consult.ParentRunID == nil {
@@ -481,7 +481,7 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 	switch run.Move {
 	case model.MoveConsult:
 		if isReview(run) {
-			return reviewBrief(run, prev), nil
+			return reviewBrief(run, prev, o.earlierReviews(ctx, prev, run.ID)), nil
 		}
 		fmt.Fprintf(&b, "## You are a read-only consult\nAn attempt at %s by %s/%s (%s effort, band %d) failed. Diagnose why and plan the fix. "+
 			"Read the code in this worktree, but do not edit files, commit or run anything that changes state.\n\n%s\n\n"+

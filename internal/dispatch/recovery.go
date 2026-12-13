@@ -153,7 +153,7 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: why}, nil)
 	}
 	if isReview(run) {
-		w, err := o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")")
+		w, err := o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")", true)
 		_, _ = o.finishFailed(ctx, run, what+": "+note) // the worker has moved on either way
 		return w, err
 	}

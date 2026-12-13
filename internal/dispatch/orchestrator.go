@@ -1059,6 +1059,15 @@ func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) e
 	switch rv.Status {
 	case model.StatusDone:
 		if rv.OwnerRole != model.OwnerUser {
+			// An agent closed the review (the user had handed it to agents, PTM-521): that is
+			// not an approval, so say so on the run instead of waiting in silence.
+			note := fmt.Sprintf("%s was completed with owner %s, not by the user, so ptm does not merge on it: set its owner back to "+
+				"User to approve the change as the user, or cancel the run", rv.Key, orDefault(string(rv.OwnerRole), "agent"))
+			if run.StatusNote != note {
+				_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: &note,
+					ExpectState: run.State, ExpectErrorCode: ptr(ErrCodeAwaitingReview)})
+				return err
+			}
 			return nil
 		}
 		t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)

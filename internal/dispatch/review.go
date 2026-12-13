@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"ptm/internal/model"
@@ -25,8 +26,12 @@ import (
 //   - approve: the worker's change merges through the normal path; the resolution names the reviewer;
 //   - request_changes: the changes go back to the worker as a verify failure does (counting
 //     against max_verify_retries), and its next finish is reviewed again;
-//   - defer, no verdict, a failed, cancelled or rate-limited reviewer, or no reviewer available:
-//     the PTM-420 user review, with the reviewer's notes.
+//   - no verdict, or a reviewer that failed, escalated, was rate-limited or vanished: another
+//     reviewer one band above it reviews the change (PTM-521: review decisions go to a
+//     higher-level model before the user), with the earlier reviewers' notes in its brief, up to
+//     MaxReviewersPerRound reviewers for one finish of the worker;
+//   - defer, a reviewer the user cancelled, no reviewer left up to band 9, or the round's
+//     reviewers used up: the PTM-420 user review, with every reviewer's notes.
 
 // ErrCodeReviewing marks a verifying worker run whose change a reviewer run is reviewing.
 const ErrCodeReviewing = "REVIEWING"
@@ -164,16 +169,20 @@ func reviewStartBand(workerBand int, settings model.DispatchSettings) int {
 // errReviewGated: the reviewer candidate would need the user's go-ahead to launch.
 var errReviewGated = errors.New("the reviewer would need the user's approval to launch")
 
-// reviewer picks the reviewer of worker's change: from the start band up to 9, the first band
+// reviewer picks the reviewer of worker's change: from the start band (or from, when higher:
+// the band above a reviewer that gave no verdict) up to 9, the first band
 // with a candidate that needs no launch approval, preferring another model company. It returns
 // why there is none when ok is false.
-func (o *Orchestrator) reviewer(ctx context.Context, worker model.DispatchRun, t model.Task, settings model.DispatchSettings) (plan Plan, c Candidate, why string, ok bool, err error) {
+func (o *Orchestrator) reviewer(ctx context.Context, worker model.DispatchRun, t model.Task, settings model.DispatchSettings, from int) (plan Plan, c Candidate, why string, ok bool, err error) {
 	profiles, err := o.Store.Profiles(ctx, t.ProjectKey)
 	if err != nil {
 		return Plan{}, Candidate{}, "", false, err
 	}
 	other := CompanyExclusions(profiles, ModelCompany(worker.Model))
-	start := reviewStartBand(worker.Band, settings)
+	start := max(reviewStartBand(worker.Band, settings), from)
+	if start > model.BandMax {
+		return Plan{}, Candidate{}, fmt.Sprintf("no reviewer band is left above band %d", model.BandMax), false, nil
+	}
 	var notes []string
 	for b := start; b <= model.BandMax; b++ {
 		gated := false
@@ -213,24 +222,33 @@ func (o *Orchestrator) startReview(ctx context.Context, worker model.DispatchRun
 	if err != nil {
 		return worker, err
 	}
-	plan, c, why, ok, err := o.reviewer(ctx, worker, t, settings)
+	plan, c, why, ok, err := o.reviewer(ctx, worker, t, settings, 0)
 	if err != nil {
 		return o.awaitReview(ctx, worker, t, "ptm could not pick a reviewer model: "+err.Error())
 	}
 	if !ok {
 		return o.awaitReview(ctx, worker, t, why)
 	}
+	return o.launchReviewer(ctx, worker, t, plan, c, "")
+}
+
+// launchReviewer starts the reviewer c of worker's change. earlier says what this round's
+// earlier reviewers found, for the user's review if this one cannot start.
+func (o *Orchestrator) launchReviewer(ctx context.Context, worker model.DispatchRun, t model.Task, plan Plan, c Candidate, earlier string) (model.DispatchRun, error) {
 	// Mark the worker first: a reviewer whose launch fails falls back to the user at once.
-	worker, err = o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeReviewing),
-		StatusNote:  ptr("checks passed; no verify_cmds, so a reviewer model reviews the diff"),
-		ExpectState: worker.State, ExpectErrorCode: &worker.ErrorCode})
-	if err != nil {
-		return worker, err
+	var err error
+	if worker.ErrorCode != ErrCodeReviewing {
+		worker, err = o.Store.UpdateRun(ctx, worker.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeReviewing),
+			StatusNote:  ptr("checks passed; no verify_cmds, so a reviewer model reviews the diff"),
+			ExpectState: worker.State, ExpectErrorCode: &worker.ErrorCode})
+		if err != nil {
+			return worker, err
+		}
 	}
 	rv, err := o.start(ctx, t, plan, c, startOpts{prev: &worker, role: model.RoleConsult, move: model.MoveConsult, purpose: model.PurposeReview})
 	if err != nil {
 		if cur, rerr := o.Store.Run(ctx, worker.ID); rerr == nil && cur.ErrorCode == ErrCodeReviewing {
-			return o.awaitReview(ctx, cur, t, "the reviewer run could not start: "+err.Error())
+			return o.awaitReview(ctx, cur, t, joinNotes(earlier, "the reviewer run could not start: "+err.Error()))
 		}
 		return o.Store.Run(ctx, worker.ID)
 	}
@@ -314,25 +332,26 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 		}
 		return o.verifyFailed(ctx, w, text, false, "")
 	}
-	notes := who + " deferred to you"
 	if !parsed {
-		notes = who + " gave no verdict"
-	}
-	if parsed {
-		if r := strings.TrimSpace(string(v.Reasons)); r != "" {
-			notes += ": " + r
+		notes := who + " gave no verdict"
+		if summary != "" {
+			notes += ". Its report:\n" + clip(summary, 1500)
 		}
-		if c := strings.TrimSpace(string(v.Changes)); c != "" {
-			notes += "\nSuggested changes: " + c
-		}
-	} else if summary != "" {
-		notes += ". Its report:\n" + clip(summary, 1500)
+		return o.nextReviewer(ctx, w, t, rv, notes)
 	}
-	return o.awaitReview(ctx, w, t, notes)
+	notes := who + " deferred to you"
+	if r := strings.TrimSpace(string(v.Reasons)); r != "" {
+		notes += ": " + r
+	}
+	if c := strings.TrimSpace(string(v.Changes)); c != "" {
+		notes += "\nSuggested changes: " + c
+	}
+	return o.awaitReview(ctx, w, t, joinNotes(o.earlierReviews(ctx, w, rv.ID), notes))
 }
 
-// reviewEnded falls back to the user's review when a reviewer stopped without a verdict.
-func (o *Orchestrator) reviewEnded(ctx context.Context, rv model.DispatchRun, why string) (model.DispatchRun, error) {
+// reviewEnded moves a worker on after its reviewer stopped without a verdict: with climb, to a
+// reviewer one band higher (PTM-521); without (the user cancelled the reviewer), to the user.
+func (o *Orchestrator) reviewEnded(ctx context.Context, rv model.DispatchRun, why string, climb bool) (model.DispatchRun, error) {
 	o.leaveConsult(ctx, rv)
 	w, ok := o.reviewedWorker(ctx, rv)
 	if !ok {
@@ -342,7 +361,102 @@ func (o *Orchestrator) reviewEnded(ctx context.Context, rv model.DispatchRun, wh
 	if err != nil {
 		return w, err
 	}
-	return o.awaitReview(ctx, w, t, reviewerName(rv)+" "+why)
+	note := reviewerName(rv) + " " + why
+	if climb {
+		return o.nextReviewer(ctx, w, t, rv, note)
+	}
+	return o.awaitReview(ctx, w, t, joinNotes(o.earlierReviews(ctx, w, rv.ID), note))
+}
+
+// MaxReviewersPerRound is how many reviewers one finish of a worker gets, each a band above the
+// last, before a change no reviewer gave a verdict on goes to the user (PTM-521).
+const MaxReviewersPerRound = 3
+
+// nextReviewer hands worker w's change to a reviewer one band above rv, which ended without a
+// verdict (note says how). The user reviews it instead when this round already had
+// MaxReviewersPerRound reviewers or no higher reviewer is available; every reviewer's notes go
+// with it.
+func (o *Orchestrator) nextReviewer(ctx context.Context, w model.DispatchRun, t model.Task, rv model.DispatchRun, note string) (model.DispatchRun, error) {
+	earlier := o.roundReviewers(ctx, w, rv.ID)
+	notes := joinNotes(formatReviews(earlier), note)
+	if len(earlier)+1 >= MaxReviewersPerRound {
+		return o.awaitReview(ctx, w, t, joinNotes(notes, fmt.Sprintf("ptm stopped after %d reviewers gave no verdict.", len(earlier)+1)))
+	}
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return w, err
+	}
+	plan, c, why, ok, err := o.reviewer(ctx, w, t, settings, rv.Band+1)
+	if err != nil {
+		return o.awaitReview(ctx, w, t, joinNotes(notes, "ptm could not pick a higher reviewer model: "+err.Error()))
+	}
+	if !ok {
+		return o.awaitReview(ctx, w, t, joinNotes(notes, why))
+	}
+	// rv is marked ended only after the worker has moved on (so Tick never sees a worker
+	// waiting on no reviewer); until then its note is what the next reviewer's brief reads.
+	_, _ = o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{StatusNote: &note})
+	return o.launchReviewer(ctx, w, t, plan, c, notes)
+}
+
+// roundReviewers are worker w's reviewers of its current finish, oldest first, leaving out run
+// skip: the newest ones back to the last that gave a verdict (which ended the previous round).
+// One may still be ending (nextReviewer moves the worker on first).
+func (o *Orchestrator) roundReviewers(ctx context.Context, w model.DispatchRun, skip int64) []model.DispatchRun {
+	runs, err := o.Store.Runs(ctx, w.ProjectKey, w.TaskKey, false)
+	if err != nil {
+		return nil
+	}
+	var mine []model.DispatchRun
+	for _, r := range runs {
+		if isReview(r) && r.ParentRunID != nil && *r.ParentRunID == w.ID && r.ID != skip {
+			mine = append(mine, r)
+		}
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].ID < mine[j].ID })
+	i := len(mine)
+	for i > 0 && !strings.HasPrefix(mine[i-1].StatusNote, "verdict: ") {
+		i--
+	}
+	return mine[i:]
+}
+
+// earlierReviews is what this round's reviewers other than skip found, for the user's review.
+func (o *Orchestrator) earlierReviews(ctx context.Context, w model.DispatchRun, skip int64) string {
+	return formatReviews(o.roundReviewers(ctx, w, skip))
+}
+
+// formatReviews says, for each reviewer, how it ended and what it reported.
+func formatReviews(rs []model.DispatchRun) string {
+	var parts []string
+	for _, r := range rs {
+		if !model.RunStateTerminal(r.State) { // still ending: its note says how (nextReviewer)
+			if n := strings.TrimSpace(r.StatusNote); n != "" {
+				parts = append(parts, n)
+			}
+			continue
+		}
+		s := reviewerName(r) + " ended " + string(r.State)
+		if n := strings.TrimSpace(r.StatusNote); n != "" {
+			s += " (" + n + ")"
+		}
+		if sum := strings.TrimSpace(r.Summary); sum != "" {
+			s += ". Its report:\n" + clip(sum, 800)
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func joinNotes(a, b string) string {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + "\n\n" + b
 }
 
 // checkReviewer is Tick's safety net for a worker waiting on a reviewer: if no reviewer run of
@@ -359,6 +473,11 @@ func (o *Orchestrator) checkReviewer(ctx context.Context, w model.DispatchRun) e
 	}
 	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
 	if err != nil {
+		return err
+	}
+	if round := o.roundReviewers(ctx, w, 0); len(round) > 0 {
+		last := round[len(round)-1]
+		_, err = o.nextReviewer(ctx, w, t, last, reviewerName(last)+" ended without a verdict")
 		return err
 	}
 	_, err = o.awaitReview(ctx, w, t, "the reviewer run ended without a verdict")
@@ -388,10 +507,13 @@ func (o *Orchestrator) withdrawReviewers(ctx context.Context, w model.DispatchRu
 }
 
 // reviewBrief is a reviewer's instructions, after the task's packet.
-func reviewBrief(rv, w model.DispatchRun) string {
+func reviewBrief(rv, w model.DispatchRun, earlier string) string {
 	report := clip(strings.TrimSpace(w.Summary), 3000)
 	if report == "" {
 		report = "(none)"
+	}
+	if e := strings.TrimSpace(earlier); e != "" {
+		report += "\n\nEarlier reviewers of this change gave no verdict, so you review it at a higher band. What they found:\n" + clip(e, 3000)
 	}
 	return fmt.Sprintf("## You are a read-only reviewer\n"+
 		"Dispatch run %d (%s/%s %s, band %d) finished this task on branch %s. The task has no verify_cmds, so nothing tested the change: "+

@@ -2,11 +2,13 @@ package dispatch_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 // PTM-428: a reviewer model reviews a change whose task has no verify_cmds before the user does.
@@ -260,48 +262,138 @@ func TestReviewerRequestedChangesExhaustVerifyRetries(t *testing.T) {
 
 // (5) A deferral, no verdict, or a failed, rate-limited or cancelled reviewer ends in the
 // PTM-420 user review, with the reviewer's notes.
-func TestReviewerDeferralOrFailureGoesToTheUser(t *testing.T) {
-	cases := []struct {
-		name string
-		end  func(e *env, rv model.DispatchRun)
-		want string
-	}{
-		{"defer", func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Summary: verdict("defer", "the tone is a product call", "maybe shorter")})
-		}, "deferred to you: the tone is a product call"},
-		{"no verdict", func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Summary: "Looks fine to me, I think."})
-		}, "gave no verdict"},
-		{"unknown verdict", func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Summary: verdict("lgtm", "", "")})
-		}, "gave no verdict"},
-		{"reviewer escalates", func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot read the diff"})
-		}, "cannot read the diff"},
-		{"reviewer rate limited", func(e *env, rv model.DispatchRun) {
-			if _, err := e.o.RateLimited(e.ctx, rv.ID, "429 too many requests", ""); err != nil {
-				e.t.Fatal(err)
-			}
-		}, "rate limited"},
-		{"reviewer cancelled", func(e *env, rv model.DispatchRun) {
-			if _, err := e.o.Cancel(e.ctx, rv.ID, "not this one"); err != nil {
-				e.t.Fatal(err)
-			}
-		}, "not this one"},
-		{"reviewer vanished", func(e *env, rv model.DispatchRun) {
-			if _, err := e.o.Store.UpdateRun(e.ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunFailed)}); err != nil {
-				e.t.Fatal(err)
-			}
-			e.tick()
-		}, "ended without a verdict"},
+// ends are the ways a reviewer can stop without a verdict, and what its notes then say.
+var reviewerEnds = []struct {
+	name string
+	end  func(e *env, rv model.DispatchRun)
+	want string
+}{
+	{"no verdict", func(e *env, rv model.DispatchRun) {
+		e.finished(rv, dispatch.Report{Summary: "Looks fine to me, I think."})
+	}, "gave no verdict"},
+	{"unknown verdict", func(e *env, rv model.DispatchRun) {
+		e.finished(rv, dispatch.Report{Summary: verdict("lgtm", "", "")})
+	}, "gave no verdict"},
+	{"reviewer escalates", func(e *env, rv model.DispatchRun) {
+		e.finished(rv, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot read the diff"})
+	}, "cannot read the diff"},
+	{"reviewer rate limited", func(e *env, rv model.DispatchRun) {
+		if _, err := e.o.RateLimited(e.ctx, rv.ID, "429 too many requests", ""); err != nil {
+			e.t.Fatal(err)
+		}
+	}, "rate limited"},
+	{"reviewer vanished", func(e *env, rv model.DispatchRun) {
+		if _, err := e.o.Store.UpdateRun(e.ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunFailed)}); err != nil {
+			e.t.Fatal(err)
+		}
+		e.tick()
+	}, "ended without a verdict"},
+}
+
+// launchedPrompt is the prompt run id was launched with.
+func (e *env) launchedPrompt(id int64) string {
+	e.t.Helper()
+	e.link.mu.Lock()
+	defer e.link.mu.Unlock()
+	for _, p := range e.link.launched {
+		if p.RunID == id {
+			return p.Prompt
+		}
 	}
-	for _, c := range cases {
+	e.t.Fatalf("run %d was never launched", id)
+	return ""
+}
+
+func (e *env) noMerge() {
+	e.t.Helper()
+	for _, k := range e.link.kinds() {
+		if k == model.LinkCmdGitMerge {
+			e.t.Fatal("merged without approval")
+		}
+	}
+}
+
+// approveAsUser resolves the review decision as the user and checks that it merges w.
+func (e *env) approveAsUser(w model.DispatchRun, d model.Task) {
+	e.t.Helper()
+	if _, err := e.st.CompleteTask(e.ctx, "DSP", d.Key, "fine", true, false, false, model.OwnerUser, "user"); err != nil {
+		e.t.Fatal(err)
+	}
+	e.tick()
+	if w = e.run(w.ID); w.State != model.RunSucceeded {
+		e.t.Fatalf("after the user's approval: %+v", w)
+	}
+}
+
+// PTM-521: a reviewer that ends without a verdict hands the change to a reviewer one band
+// higher, whose brief carries what the first found, before the user ever sees it; that
+// reviewer's approval merges.
+func TestReviewerWithoutVerdictGoesToAHigherReviewer(t *testing.T) {
+	for _, c := range reviewerEnds {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
 			tk := e.unverifiedTask("Reword the README")
 			w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
 			rv := e.reviewerOf(w)
 			c.end(e, rv)
+			e.noUserReview(tk.Key)
+			rv2 := e.reviewerOf(w)
+			if rv2.ID == rv.ID || rv2.Band <= rv.Band || model.RunStateTerminal(rv2.State) {
+				t.Fatalf("no higher reviewer after %+v: %+v", rv, rv2)
+			}
+			if rv = e.run(rv.ID); !model.RunStateTerminal(rv.State) {
+				t.Fatalf("first reviewer still active: %+v", rv)
+			}
+			if w = e.run(w.ID); w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeReviewing {
+				t.Fatalf("worker while the higher reviewer runs: %+v", w)
+			}
+			if p := e.launchedPrompt(rv2.ID); !strings.Contains(p, "Earlier reviewers of this change gave no verdict") || !strings.Contains(p, c.want) {
+				t.Fatalf("the higher reviewer's brief lacks the first reviewer's notes (%q):\n%s", c.want, p)
+			}
+			e.noMerge()
+			e.finished(rv2, dispatch.Report{Summary: verdict("approve", "meets the criteria", "")})
+			if w = e.run(w.ID); w.State != model.RunSucceeded {
+				t.Fatalf("worker after the higher reviewer's approval: %+v", w)
+			}
+			e.noUserReview(tk.Key)
+		})
+	}
+}
+
+// A deferral, or a reviewer the user cancelled, still goes straight to the user (the user's
+// choice, 2026-12-13); so does a no-verdict reviewer with nobody above it.
+func TestReviewerDeferralOrCancelGoesToTheUser(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(e *env)
+		end     func(e *env, rv model.DispatchRun)
+		want    string
+	}{
+		{"defer", nil, func(e *env, rv model.DispatchRun) {
+			e.finished(rv, dispatch.Report{Summary: verdict("defer", "the tone is a product call", "maybe shorter")})
+		}, "deferred to you: the tone is a product call"},
+		{"reviewer cancelled", nil, func(e *env, rv model.DispatchRun) {
+			if _, err := e.o.Cancel(e.ctx, rv.ID, "not this one"); err != nil {
+				e.t.Fatal(err)
+			}
+		}, "not this one"},
+		{"no higher reviewer", func(e *env) { e.disableBands(6, 9) }, func(e *env, rv model.DispatchRun) {
+			e.finished(rv, dispatch.Report{Summary: "Looks fine to me, I think."})
+		}, "no reviewer model was available from band 6 to 9"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			if c.prepare != nil {
+				c.prepare(e)
+			}
+			tk := e.unverifiedTask("Reword the README")
+			w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+			rv := e.reviewerOf(w)
+			c.end(e, rv)
+			if n := len(e.reviewers(tk.Key)); n != 1 {
+				t.Fatalf("%d reviewers, want only the first", n)
+			}
 			d := e.reviewDecision(e.run(w.ID))
 			if !strings.Contains(d.Description, "Automated review: ") || !strings.Contains(d.Description, c.want) {
 				t.Fatalf("review decision lacks %q:\n%s", c.want, d.Description)
@@ -309,20 +401,70 @@ func TestReviewerDeferralOrFailureGoesToTheUser(t *testing.T) {
 			if rv = e.run(rv.ID); !model.RunStateTerminal(rv.State) {
 				t.Fatalf("reviewer still active: %+v", rv)
 			}
-			for _, k := range e.link.kinds() {
-				if k == model.LinkCmdGitMerge {
-					t.Fatal("merged without approval")
-				}
-			}
-			// The user's approval still merges it.
-			if _, err := e.st.CompleteTask(e.ctx, "DSP", d.Key, "fine", true, false, false, model.OwnerUser, "user"); err != nil {
-				t.Fatal(err)
-			}
-			e.tick()
-			if w = e.run(w.ID); w.State != model.RunSucceeded {
-				t.Fatalf("after the user's approval: %+v", w)
-			}
+			e.noMerge()
+			e.approveAsUser(w, d)
 		})
+	}
+}
+
+// At most MaxReviewersPerRound reviewers try one finish; then the user reviews it with every
+// reviewer's notes.
+func TestReviewersWithoutVerdictsStopAtTheRoundLimit(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	w := e.finished(e.dispatchAt(tk.Key, 1), dispatch.Report{Summary: "Reworded."})
+	var notes []string
+	for i := 1; i <= dispatch.MaxReviewersPerRound; i++ {
+		rv := e.reviewerOf(w)
+		if n := len(e.reviewers(tk.Key)); n != i {
+			t.Fatalf("reviewer %d: %d reviewers so far", i, n)
+		}
+		note := fmt.Sprintf("unsure, take %d", i)
+		notes = append(notes, note)
+		e.finished(rv, dispatch.Report{Summary: note})
+	}
+	d := e.reviewDecision(e.run(w.ID))
+	for _, n := range notes {
+		if !strings.Contains(d.Description, n) {
+			t.Fatalf("the user's review lacks %q:\n%s", n, d.Description)
+		}
+	}
+	if !strings.Contains(d.Description, fmt.Sprintf("ptm stopped after %d reviewers gave no verdict", dispatch.MaxReviewersPerRound)) {
+		t.Fatalf("the user's review does not say why it stopped:\n%s", d.Description)
+	}
+	e.noMerge()
+	e.approveAsUser(w, d)
+}
+
+// A review decision an agent completes (the user handed it to agents) merges nothing and
+// says why on the run; the user taking it back as theirs then merges it.
+func TestAgentCompletedReviewDecisionDoesNotMerge(t *testing.T) {
+	e := newEnv(t)
+	e.disableBands(5, 9)
+	tk := e.unverifiedTask("Reword the README")
+	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	d := e.reviewDecision(w)
+	// As the user did with PTM-517 from the web inspector: owner agent, kind task.
+	agent, kind := model.OwnerAgent, model.Kind("task")
+	if _, err := e.st.UpdateTask(e.ctx, "DSP", d.Key, store.UpdateTaskInput{OwnerRole: &agent, Kind: &kind, ActorRole: model.OwnerUser, ActorName: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.CompleteTask(e.ctx, "DSP", d.Key, "looks fine", false, false, false, model.OwnerAgent, "maple"); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	e.noMerge()
+	if w = e.run(w.ID); w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeAwaitingReview ||
+		!strings.Contains(w.StatusNote, d.Key+" was completed with owner agent, not by the user") {
+		t.Fatalf("worker after an agent closed its review: %+v", w)
+	}
+	user := model.OwnerUser
+	if _, err := e.st.UpdateTask(e.ctx, "DSP", d.Key, store.UpdateTaskInput{OwnerRole: &user, ActorRole: model.OwnerUser, ActorName: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	if w = e.run(w.ID); w.State != model.RunSucceeded {
+		t.Fatalf("after the user took the review back: %+v", w)
 	}
 }
 
@@ -415,5 +557,26 @@ func TestParseVerdict(t *testing.T) {
 		if ok != c.ok || got != c.want {
 			t.Errorf("ParseVerdict(%q) = %+v, %v; want %+v, %v", c.in, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+// Requested changes end a round: the worker's next finish gets MaxReviewersPerRound reviewers
+// of its own, and their briefs do not carry the earlier round's notes.
+func TestReviewRoundsStartAfterRequestedChanges(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	w := e.finished(e.dispatchAt(tk.Key, 1), dispatch.Report{Summary: "Reworded."})
+	e.finished(e.reviewerOf(w), dispatch.Report{Summary: verdict("request_changes", "round one notes", "1. Put the install step back.")})
+	w = e.finished(e.run(w.ID), dispatch.Report{Summary: "Put the install step back."})
+	for i := 1; i < dispatch.MaxReviewersPerRound; i++ {
+		e.finished(e.reviewerOf(w), dispatch.Report{Summary: fmt.Sprintf("unsure, take %d", i)})
+	}
+	last := e.reviewerOf(w)
+	if model.RunStateTerminal(last.State) || len(e.reviewers(tk.Key)) != 1+dispatch.MaxReviewersPerRound {
+		t.Fatalf("round two did not get %d reviewers: %+v", dispatch.MaxReviewersPerRound, e.reviewers(tk.Key))
+	}
+	e.noUserReview(tk.Key)
+	if p := e.launchedPrompt(last.ID); strings.Contains(p, "round one notes") || !strings.Contains(p, "unsure, take 1") {
+		t.Fatalf("round two's brief:\n%s", p)
 	}
 }

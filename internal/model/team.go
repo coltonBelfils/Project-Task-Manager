@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 // CleanPath normalizes a repository-relative path. It returns "" for anything else: an
@@ -151,6 +152,53 @@ type TeamStatus struct {
 	Finished   []Agent `json:"finished,omitempty"`
 	WakePaused bool    `json:"wake_paused"`
 	GitFlow    bool    `json:"git_flow"`
+	// MergeStrategy is how git_merge lands a task branch: MergeDirect or MergePR.
+	MergeStrategy string `json:"merge_strategy"`
+}
+
+// Merge strategies for a project's git_merge (PTM-472).
+const (
+	// MergeDirect fast-forwards and pushes the merged task branch to its parent branch.
+	MergeDirect = "direct"
+	// MergePR pushes the task branch and opens a pull request against the parent branch,
+	// for repositories whose parent branch is protected.
+	MergePR = "pr"
+)
+
+// PullRequestText is the title and body of the pull request the pr merge strategy opens for
+// a task: "KEY: title", and the task's description (cut to about 2000 bytes) with a footer.
+func PullRequestText(key, title, description string) (string, string) {
+	prTitle := strings.TrimSpace(title)
+	if key != "" {
+		prTitle = strings.TrimSpace(key + ": " + prTitle)
+	}
+	body := strings.TrimSpace(description)
+	if len(body) > 2000 {
+		cut := 2000
+		for cut > 0 && !utf8.RuneStart(body[cut]) {
+			cut--
+		}
+		body = body[:cut] + "…"
+	}
+	footer := "Opened by ptm"
+	if key != "" {
+		footer += " for " + key + "; ptm marks the task done when this pull request merges"
+	}
+	if body == "" {
+		return prTitle, footer + "."
+	}
+	return prTitle, body + "\n\n---\n" + footer + "."
+}
+
+// NormalizeMergeStrategy returns the canonical strategy ("" means direct) and whether it is valid.
+func NormalizeMergeStrategy(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", MergeDirect:
+		return MergeDirect, true
+	case MergePR:
+		return MergePR, true
+	}
+	return "", false
 }
 
 // Overlap names an agent whose files overlap a task's.
@@ -371,6 +419,10 @@ type GitMergePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
+	Strategy string `json:"strategy,omitempty"`
+	PRTitle  string `json:"pr_title,omitempty"`
+	PRBody   string `json:"pr_body,omitempty"`
 }
 
 // GitResumePayload configures git.resume on ptm-link.
@@ -387,6 +439,10 @@ type GitResumePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
+	Strategy string `json:"strategy,omitempty"`
+	PRTitle  string `json:"pr_title,omitempty"`
+	PRBody   string `json:"pr_body,omitempty"`
 }
 
 // GitStatusPayload configures git.status on ptm-link.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ type savedWorker struct {
 	Messages  []chatMessage  `json:"messages"`
 	MaxTurns  int            `json:"max_turns"`
 	TimeoutMS int64          `json:"timeout_ms"`
+	Review    bool           `json:"review,omitempty"` // OptFinish review (PTM-519)
 }
 
 // DefaultRunStateDir is $XDG_STATE_HOME/ptm/runs, or ~/.local/state/ptm/runs.
@@ -107,7 +109,7 @@ func (r *OpenAICompatRunner) save(run *openaiRun) {
 	if w := run.conv; w != nil {
 		s.Worker = &savedWorker{Provider: w.cfg.provider, URL: w.cfg.url, Model: w.cfg.model, Effort: w.cfg.effort,
 			Extra: w.cfg.extra, Root: w.tools.root, Changed: w.changed, Messages: w.msgs,
-			MaxTurns: w.maxTurns, TimeoutMS: w.timeout.Milliseconds()}
+			MaxTurns: w.maxTurns, TimeoutMS: w.timeout.Milliseconds(), Review: w.tools.review}
 	}
 	b, err := json.Marshal(s)
 	run.mu.Unlock()
@@ -204,6 +206,7 @@ func (r *OpenAICompatRunner) restore(path string, now time.Time) (*openaiRun, er
 	if sw := s.Worker; sw != nil {
 		if w, err := r.restoreWorker(sw); err == nil {
 			run.conv, run.worker = w, w
+			run.calls = syntheticCallCount(w.msgs)
 		} else {
 			run.status.Error = strings.TrimSpace(run.status.Error + "; cannot resume: " + err.Error())
 		}
@@ -222,6 +225,7 @@ func (r *OpenAICompatRunner) restoreWorker(sw *savedWorker) (*workerConversation
 	for _, f := range sw.Changed {
 		tools.changed[f] = true
 	}
+	tools.review = sw.Review
 	cfg := callConfig{provider: sw.Provider, url: sw.URL, model: sw.Model, effort: sw.Effort, extra: sw.Extra}
 	if cfg.extra == nil {
 		cfg.extra = map[string]any{}
@@ -279,4 +283,25 @@ func (r *OpenAICompatRunner) Close(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// syntheticCallCount is the highest n among the call_<n> tool_call ids in msgs: the value a
+// restored run's id counter must start from, so nextCallID never hands out an id its history
+// already holds (PTM-516). A saved run does not keep the counter; its messages do, and so do
+// files written before the counter existed.
+func syntheticCallCount(msgs []chatMessage) int {
+	max := 0
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			digits, ok := strings.CutPrefix(tc.ID, "call_")
+			if !ok || digits == "" || digits[0] == '0' {
+				continue
+			}
+			n, err := strconv.Atoi(digits)
+			if err == nil && n > max {
+				max = n
+			}
+		}
+	}
+	return max
 }

@@ -98,7 +98,7 @@ func TestOpenAIRunSurvivesRestart(t *testing.T) {
 	if err != nil || st.State != StateMissing || !st.Interrupted || st.Usage == nil {
 		t.Fatalf("reopened Inspect = %+v, %v", st, err)
 	}
-	if u := st.Usage; u.Requests != 1 || u.InputTokens != 60 || u.CachedTokens != 40 || u.OutputTokens != 10 || u.Model != "served-model" {
+	if u := st.Usage; u.Requests != 1 || u.InputTokens != 60 || u.CachedTokens != 40 || u.OutputTokens != 10 || u.Model != "m" {
 		t.Fatalf("reopened usage = %+v", u)
 	}
 	if err := r2.Deliver(ctx, h, "ptm-link restarted; carry on"); err != nil {
@@ -219,5 +219,94 @@ func TestOpenAIRunStateCleanup(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s kept: %v", name, err)
 		}
+	}
+}
+
+// A run reloaded from StateDir carries on numbering its synthetic tool_call ids after the
+// ones already in its history, so a resume after a ptm-link restart never repeats one
+// (PTM-516; PTM-456 kept the counter only in memory).
+func TestOpenAIRestoredRunKeepsSyntheticToolCallIDsUnique(t *testing.T) {
+	noID := func(w http.ResponseWriter, name, args string) {
+		msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": name, "arguments": args}},
+		}}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": msg}},
+		})
+	}
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		switch n {
+		case 1: // first leg: an id-less tool call
+			noID(w, "write_file", `{"path":"a.txt","content":"one"}`)
+		case 2:
+			reply(w, "", "finish", `{"outcome":"done","report":"first"}`)
+		case 3: // after the restart: another id-less tool call
+			if !req.hasMessage("user", "go on") {
+				t.Errorf("resumed request lacks the delivered message")
+			}
+			noID(w, "write_file", `{"path":"a.txt","content":"two"}`)
+		case 4:
+			var calls []string
+			answered := map[string]int{}
+			for _, m := range req.Messages {
+				for _, tc := range m.ToolCalls {
+					calls = append(calls, tc.ID)
+				}
+				if m.Role == "tool" {
+					answered[m.ToolCallID]++
+				}
+			}
+			seen := map[string]bool{}
+			for _, id := range calls {
+				if id == "" || seen[id] {
+					t.Errorf("tool call ids across the restart = %v, want distinct non-empty ids", calls)
+					break
+				}
+				seen[id] = true
+				if answered[id] != 1 {
+					t.Errorf("id %s answered %d times", id, answered[id])
+				}
+			}
+			reply(w, "", "finish", `{"outcome":"done","report":"second"}`)
+		default:
+			t.Errorf("unexpected request %d", n)
+			reply(w, "", "finish", `{"outcome":"done","report":"extra"}`)
+		}
+	})
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r1 := newTestRunner(srv.URL)
+	r1.StateDir = dir
+	h, err := r1.Launch(ctx, LaunchSpec{Provider: "testprov", Model: "m", Prompt: "p", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := r1.Wait(ctx, h); err != nil || st.State != StateSucceeded {
+		t.Fatalf("first leg = %+v, %v", st, err)
+	}
+	r1.Close(ctx)
+
+	r2 := newTestRunner(srv.URL)
+	r2.StateDir = dir
+	if err := r2.Deliver(ctx, h, "go on"); err != nil {
+		t.Fatalf("Deliver after the restart: %v", err)
+	}
+	if st, err := r2.Wait(ctx, h); err != nil || st.State != StateSucceeded {
+		t.Fatalf("resumed leg = %+v, %v", st, err)
+	}
+}
+
+func TestSyntheticCallCount(t *testing.T) {
+	tc := func(id string) toolCall { return toolCall{ID: id} }
+	msgs := []chatMessage{
+		{Role: "assistant", ToolCalls: []toolCall{tc("call_3"), tc("call_12")}},
+		{Role: "assistant", ToolCalls: []toolCall{tc("call_x"), tc("call_"), tc("c0"), tc("call_-4"), tc("call_07")}},
+	}
+	if got := syntheticCallCount(msgs); got != 12 {
+		t.Fatalf("syntheticCallCount = %d, want 12", got)
+	}
+	if got := syntheticCallCount(nil); got != 0 {
+		t.Fatalf("syntheticCallCount(nil) = %d", got)
 	}
 }

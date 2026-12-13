@@ -1672,6 +1672,9 @@ type BlockOptions struct {
 	// WaitKind and WaitTarget configure an optional self-clearing wait (date, gh_pr, gh_run).
 	WaitKind   model.WaitKind
 	WaitTarget string
+	// WaitThen is what clearing the wait does: "" unblocks the task, model.WaitThenDone
+	// completes it (a task waiting on its own pull request, PTM-472). Needs WaitKind.
+	WaitThen string
 }
 
 // NormalizeReviewDate validates a YYYY-MM-DD review date ("" means none).
@@ -1709,6 +1712,10 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	if waitKind != "" && reason == "" {
 		reason = defaultWaitReason(waitKind, waitTarget)
 	}
+	waitThen := strings.TrimSpace(opts.WaitThen)
+	if waitThen != "" && (waitThen != model.WaitThenDone || waitKind == "") {
+		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid wait_then %q", opts.WaitThen), "wait_then done needs a wait_kind.")
+	}
 	if waitKind == model.WaitDate && reviewAfter == "" {
 		reviewAfter = waitTarget
 	}
@@ -1735,8 +1742,8 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, wait_kind = ?, wait_target = ?, version = version + 1, updated_at = ? WHERE id = ?
-		`, reason, reviewAfter, string(waitKind), waitTarget, now, t.ID); err != nil {
+			UPDATE tasks SET status = 'blocked', blocked_reason = ?, review_after = ?, wait_kind = ?, wait_target = ?, wait_then = ?, version = version + 1, updated_at = ? WHERE id = ?
+		`, reason, reviewAfter, string(waitKind), waitTarget, waitThen, now, t.ID); err != nil {
 			return err
 		}
 		if t.Status == model.StatusInProgress {
@@ -1776,6 +1783,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		if waitKind != "" {
 			payload["wait_kind"] = waitKind
 			payload["wait_target"] = waitTarget
+		}
+		if waitThen != "" {
+			payload["wait_then"] = waitThen
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_blocked", payload); err != nil {
 			return err

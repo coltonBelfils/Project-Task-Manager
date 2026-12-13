@@ -107,6 +107,15 @@ func (o Orchestration) Complete(ctx context.Context, project, task, agent, resol
 	return err
 }
 
+func (o Orchestration) MergeStrategy(ctx context.Context, project string) (string, error) {
+	return o.S.MergeStrategy(ctx, project)
+}
+
+func (o Orchestration) AwaitPR(ctx context.Context, project, task, agent string, pr dispatch.PullRequest, resolution string) error {
+	_, err := o.S.AwaitPullRequest(WithAgent(ctx, agent), project, task, pr.Repo, pr.Number, pr.URL, resolution, model.OwnerAgent, agent)
+	return err
+}
+
 // Ask creates a for:user decision that the given tasks wait on, as ptm_ask does.
 func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Question) (string, error) {
 	var desc strings.Builder

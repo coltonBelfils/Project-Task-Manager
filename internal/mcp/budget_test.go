@@ -41,7 +41,7 @@ func TestTokenBudget(t *testing.T) {
 		return b
 	}
 	check("initialize", len(result(srv, "initialize")), 1350)
-	check("tools/list", len(result(srv, "tools/list")), 38850) // +150: ptm_team tokens/revoke_token (PTM-496)
+	check("tools/list", len(result(srv, "tools/list")), 39000) // +150: ptm_team tokens/revoke_token (PTM-496); +150: settings merge_strategy (PTM-472)
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1150)
 	check("SKILL.md", len(docs.SkillMD), 1050)

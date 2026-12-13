@@ -192,6 +192,9 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		reviewAfter   string
 		waitKind      model.WaitKind
 		waitTarget    string
+		waitThen      string
+		projectKey    string
+		resolution    string
 	}
 	var candidates []waitCandidate
 
@@ -215,7 +218,8 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 			where = append(where, "p.archived = 0")
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target
+			SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
+			       t.wait_then, p.key, t.resolution
 			FROM tasks t
 			JOIN projects p ON p.id = t.project_id
 			WHERE `+strings.Join(where, " AND ")+`
@@ -228,7 +232,8 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		for rows.Next() {
 			var c waitCandidate
 			var wk string
-			if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget); err != nil {
+			if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget,
+				&c.waitThen, &c.projectKey, &c.resolution); err != nil {
 				return err
 			}
 			c.waitKind = model.WaitKind(wk)
@@ -271,6 +276,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 	}
 
 	var clearedOut []model.ClearedWait
+	var toComplete []waitResolution
 	err = s.withTx(ctx, func(tx *Tx) error {
 		now := nowUTC()
 		today := Today()
@@ -279,7 +285,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 			case WaitCleared:
 				res, err := tx.ExecContext(ctx, `
 					UPDATE tasks
-					SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
+					SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '',
 					    version = version + 1, updated_at = ?
 					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
 				`, now, c.id, string(c.waitKind), c.waitTarget)
@@ -310,6 +316,9 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 				}); err != nil {
 					return err
 				}
+				if c.waitThen == model.WaitThenDone {
+					toComplete = append(toComplete, c)
+				}
 				clearedOut = append(clearedOut, model.ClearedWait{
 					Key:        c.key,
 					Title:      c.title,
@@ -327,7 +336,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 					UPDATE tasks
 					SET blocked_reason = ?,
 					    review_after = CASE WHEN review_after = '' OR review_after > ? THEN ? ELSE review_after END,
-					    wait_kind = '', wait_target = '',
+					    wait_kind = '', wait_target = '', wait_then = '',
 					    version = version + 1, updated_at = ?
 					WHERE id = ? AND status = 'blocked' AND wait_kind = ? AND wait_target = ?
 				`, newReason, today, today, now, c.id, string(c.waitKind), c.waitTarget)
@@ -357,5 +366,54 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 		}
 		return nil
 	})
-	return clearedOut, err
+	if err != nil {
+		return clearedOut, err
+	}
+	// A wait with wait_then done completes its task once it cleared: the work is in (for a
+	// gh_pr wait set by git_merge's PR mode, the merged PR is the work landing). Completion runs
+	// the normal done path (parents, dependents, staleness). A task that cannot be completed
+	// now (an open child, unfinished dependency) stays unblocked and says why.
+	for _, c := range toComplete {
+		resolution := strings.TrimSpace(c.resolution)
+		if resolution == "" {
+			resolution = c.note
+		} else if !strings.Contains(resolution, c.note) {
+			resolution += "\n\n" + c.note + "."
+		}
+		if _, cErr := s.CompleteTask(ctx, c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait"); cErr != nil {
+			_ = s.withTx(ctx, func(tx *Tx) error {
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+					VALUES (?, 'agent', 'ptm-wait', ?, ?)
+				`, c.id, "Could not mark the task done after the wait cleared: "+cErr.Error(), nowUTC())
+				return err
+			})
+		}
+	}
+	return clearedOut, nil
+}
+
+// AwaitPullRequest blocks a task until its pull request merges, then ptm completes it
+// (PTM-472): the git_merge PR strategy opened repo#number for the task's branch. A non-empty
+// resolution is stored now, so the completion later has it. Calling it again for the same PR
+// (review fixes pushed) keeps the task waiting on it.
+func (s *Store) AwaitPullRequest(ctx context.Context, project, task, repo string, number int, url, resolution string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
+	if strings.TrimSpace(repo) == "" || number <= 0 {
+		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "a pull request needs owner/repo and a number", "")
+	}
+	if r := strings.TrimSpace(resolution); r != "" {
+		if _, err := s.UpdateTask(ctx, project, task, UpdateTaskInput{Resolution: &r, ActorRole: actorRole, ActorName: actorName}); err != nil {
+			return model.Task{}, err
+		}
+	}
+	reason := fmt.Sprintf("Waiting for pull request %s to merge; ptm marks the task done when it does", strings.TrimSpace(url))
+	if strings.TrimSpace(url) == "" {
+		reason = fmt.Sprintf("Waiting for pull request %s#%d to merge; ptm marks the task done when it does", repo, number)
+	}
+	return s.BlockTaskWithOptions(ctx, project, task, BlockOptions{
+		Reason:     reason,
+		WaitKind:   model.WaitGHPR,
+		WaitTarget: fmt.Sprintf("%s#%d", strings.TrimSpace(repo), number),
+		WaitThen:   model.WaitThenDone,
+	}, actorRole, actorName)
 }

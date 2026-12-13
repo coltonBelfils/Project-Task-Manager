@@ -18,6 +18,15 @@ const (
 	MergeStatusConflict     = "conflict"
 	MergeStatusVerifyFailed = "verify_failed"
 	MergeStatusAborted      = "aborted"
+	// MergeStatusPROpened: the pr strategy pushed the task branch and opened (or found) a
+	// pull request against the parent branch; the parent branch itself is untouched.
+	MergeStatusPROpened = "pr_opened"
+)
+
+// Merge strategies (model.MergeDirect, model.MergePR).
+const (
+	StrategyDirect = "direct"
+	StrategyPR     = "pr"
 )
 
 // MergeTurnResult mirrors the server's merge-start response.
@@ -75,6 +84,12 @@ type MergeOptions struct {
 	KeepBranch      bool
 	RemoveUnmanaged bool
 	MaxPushRetries  int
+	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
+	// merges the parent into the task branch and verifies it, then pushes the task branch and
+	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
+	Strategy string
+	PRTitle  string
+	PRBody   string
 }
 
 // ResumeMergeOptions configures Engine.ResumeMerge.
@@ -95,6 +110,12 @@ type ResumeMergeOptions struct {
 	KeepBranch      bool
 	RemoveUnmanaged bool
 	MaxPushRetries  int
+	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
+	// merges the parent into the task branch and verifies it, then pushes the task branch and
+	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
+	Strategy string
+	PRTitle  string
+	PRBody   string
 }
 
 // MergeResult reports the outcome of Engine.Merge or Engine.ResumeMerge.
@@ -116,6 +137,12 @@ type MergeResult struct {
 	Verify         *VerifyOutcome  `json:"verify,omitempty"`
 	Teardown       *TeardownResult `json:"teardown,omitempty"`
 	CleanupWarning string          `json:"cleanup_warning,omitempty"`
+	// PR* describe the pull request of a pr_opened merge.
+	PRNumber int    `json:"pr_number,omitempty"`
+	PRURL    string `json:"pr_url,omitempty"`
+	PRRepo   string `json:"pr_repo,omitempty"`
+	// PRExisting is true when an open pull request for the branch already existed.
+	PRExisting bool `json:"pr_existing,omitempty"`
 }
 
 type mergeContext struct {
@@ -133,6 +160,14 @@ type mergeContext struct {
 // Merge runs the deterministic merge, conflict-packet, verify gate, fast-forward,
 // non-force push with retry, merge_done, and teardown pipeline.
 func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, error) {
+	prMode, err := normalizeStrategy(opts.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	if prMode {
+		// A pull request lands nothing on the parent branch here, so no merge turn is needed.
+		opts.TurnClient = nil
+	}
 	mc, err := e.resolveMergeContext(ctx, opts.WorktreeDir, opts.Branch, opts.ParentBranch, opts.Remote, opts.TaskKey, opts.Agent)
 	if err != nil {
 		return nil, err
@@ -164,8 +199,10 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 		return nil, err
 	}
 
-	if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
-		return nil, err
+	if !prMode {
+		if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
+			return nil, err
+		}
 	}
 
 	turnHeld := false
@@ -235,6 +272,10 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 		if err != nil {
 			releaseTurn()
 			return nil, err
+		}
+		if prMode && !hasRemote {
+			return nil, newError(ErrRemoteFailed, fmt.Sprintf("the pr merge strategy needs a remote, and %q is not configured", mc.remote),
+				"add the GitHub remote, or set the project's merge_strategy back to direct")
 		}
 		if hasRemote {
 			if _, err := e.Fetch(ctx, mc.info.MainRoot, FetchOptions{Remote: mc.remote}); err != nil {
@@ -341,6 +382,32 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 					Verify:       vOut,
 				}, nil
 			}
+		}
+
+		if prMode {
+			pr, err := e.pushAndOpenPR(ctx, mc, opts.PRTitle, opts.PRBody)
+			if err != nil {
+				return nil, err
+			}
+			_, _ = deleteMergeState(mc.info.GitCommonDir, mc.branch)
+			return &MergeResult{
+				Status:       MergeStatusPROpened,
+				MainRoot:     mc.info.MainRoot,
+				WorktreePath: mc.worktreePath,
+				Branch:       mc.branch,
+				ParentBranch: mc.parentBranch,
+				Remote:       mc.remote,
+				CommitSHA:    mergedSHA,
+				ShortSHA:     shortSHA,
+				Files:        changedFiles,
+				Pushed:       true,
+				PushAttempts: 1,
+				Verify:       lastVerify,
+				PRNumber:     pr.Number,
+				PRURL:        pr.URL,
+				PRRepo:       pr.Repo,
+				PRExisting:   pr.Existing,
+			}, nil
 		}
 
 		if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
@@ -526,6 +593,11 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 	if err != nil {
 		return nil, err
 	}
+	if prMode, err := normalizeStrategy(opts.Strategy); err != nil {
+		return nil, err
+	} else if prMode {
+		opts.TurnClient = nil
+	}
 
 	if opts.Abort {
 		if st.MergeInProgress {
@@ -701,6 +773,9 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 		KeepBranch:      opts.KeepBranch,
 		RemoveUnmanaged: opts.RemoveUnmanaged,
 		MaxPushRetries:  opts.MaxPushRetries,
+		Strategy:        opts.Strategy,
+		PRTitle:         opts.PRTitle,
+		PRBody:          opts.PRBody,
 	})
 }
 

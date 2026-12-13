@@ -152,6 +152,15 @@ func TestTeamFilesAndMergeTurn(t *testing.T) {
 	if got := rawTool(t, srv, "ptm_next", map[string]any{"project": "FB"}); !strings.Contains(got, "git_flow") {
 		t.Fatalf("next lacks git_flow after re-enabling: %s", got)
 	}
+	// merge_strategy (PTM-472): direct by default, pr settable alone, unknown values refused.
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"direct"`) {
+		t.Fatalf("status lacks default merge_strategy: %s", got)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "pr"}, nil)
+	if got := rawTool(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "status"}); !strings.Contains(got, `"merge_strategy":"pr"`) || !strings.Contains(got, `"git_flow":true`) {
+		t.Fatalf("status after merge_strategy pr: %s", got)
+	}
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "rebase"}, model.ErrCodeValidation)
 }
 
 func TestStartWithoutAgentJoins(t *testing.T) {
@@ -623,6 +632,35 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	if !sentResume.Abort {
 		t.Fatalf("expected Abort=true on gave_up, got %+v", sentResume)
 	}
+
+	// 5. merge_strategy pr (PTM-472): git_merge sends strategy pr with the PR text, and a
+	// pr_opened reply blocks the task on the PR's gh_pr wait, to complete when it merges.
+	if sentResume.Strategy != model.MergeDirect {
+		t.Fatalf("direct project should send strategy direct, got %+v", sentResume)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "pr"}, nil)
+	nextReply = model.LinkCommandResult{
+		OK: true,
+		Result: json.RawMessage(`{"status":"pr_opened","branch":"fb-1","parent_branch":"release/v1","commit_sha":"5566","short_sha":"556",
+			"pushed":true,"files":["a.go"],"pr_number":12,"pr_url":"https://github.com/acme/w/pull/12","pr_repo":"acme/w"}`),
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, &mergeResp)
+	if mergeResp["status"] != "pr_opened" || mergeResp["task_status"] != "blocked" || !strings.Contains(mergeResp["note"].(string), "Do not call ptm_done") {
+		t.Fatalf("pr_opened resp = %+v", mergeResp)
+	}
+	var sentMerge model.GitMergePayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentMerge)
+	if sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
+		t.Fatalf("pr git.merge payload = %+v", sentMerge)
+	}
+	d, err := srv.store.GetTask(context.Background(), "FB", tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked := d.Task; blocked.Status != model.StatusBlocked || blocked.WaitKind != model.WaitGHPR || blocked.WaitTarget != "acme/w#12" {
+		t.Fatalf("task after pr_opened = %+v", d.Task)
+	}
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "settings", "merge_strategy": "direct"}, nil)
 
 	// Command failure maps error codes cleanly.
 	nextReply = model.LinkCommandResult{OK: false, ErrorCode: "SECRET_DETECTED", Error: "potential secret", Hint: "remove it"}

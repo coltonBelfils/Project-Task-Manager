@@ -402,6 +402,13 @@ func TestParseVerdict(t *testing.T) {
 		{`{"verdict": "maybe"}`, dispatch.Verdict{}, false},
 		{`no json here`, dispatch.Verdict{}, false},
 		{`{"diagnosis": "x", "plan": "y"}`, dispatch.Verdict{}, false},
+		// PTM-519: prose verdicts, when the report has no verdict object.
+		{"Looks right. Verdict: approve.", dispatch.Verdict{Verdict: "approve", Reasons: "Looks right. Verdict: approve."}, true},
+		{"Checked.\n**Verdict:** request changes\n", dispatch.Verdict{Verdict: "request_changes", Changes: "Checked.\n**Verdict:** request changes"}, true},
+		{"Verdict: defer\nTaste call.", dispatch.Verdict{Verdict: "defer", Reasons: "Verdict: defer\nTaste call."}, true},
+		{"Verdict: approve would be premature; the tests are missing.", dispatch.Verdict{}, false},
+		{"I would not approve this.", dispatch.Verdict{}, false},
+		{"Verdict: maybe", dispatch.Verdict{}, false},
 	}
 	for _, c := range cases {
 		got, ok := dispatch.ParseVerdict(c.in)

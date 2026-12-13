@@ -53,6 +53,7 @@ type savedWorker struct {
 	Messages  []chatMessage  `json:"messages"`
 	MaxTurns  int            `json:"max_turns"`
 	TimeoutMS int64          `json:"timeout_ms"`
+	Review    bool           `json:"review,omitempty"` // OptFinish review (PTM-519)
 }
 
 // DefaultRunStateDir is $XDG_STATE_HOME/ptm/runs, or ~/.local/state/ptm/runs.
@@ -108,7 +109,7 @@ func (r *OpenAICompatRunner) save(run *openaiRun) {
 	if w := run.conv; w != nil {
 		s.Worker = &savedWorker{Provider: w.cfg.provider, URL: w.cfg.url, Model: w.cfg.model, Effort: w.cfg.effort,
 			Extra: w.cfg.extra, Root: w.tools.root, Changed: w.changed, Messages: w.msgs,
-			MaxTurns: w.maxTurns, TimeoutMS: w.timeout.Milliseconds()}
+			MaxTurns: w.maxTurns, TimeoutMS: w.timeout.Milliseconds(), Review: w.tools.review}
 	}
 	b, err := json.Marshal(s)
 	run.mu.Unlock()
@@ -224,6 +225,7 @@ func (r *OpenAICompatRunner) restoreWorker(sw *savedWorker) (*workerConversation
 	for _, f := range sw.Changed {
 		tools.changed[f] = true
 	}
+	tools.review = sw.Review
 	cfg := callConfig{provider: sw.Provider, url: sw.URL, model: sw.Model, effort: sw.Effort, extra: sw.Extra}
 	if cfg.extra == nil {
 		cfg.extra = map[string]any{}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"ptm/internal/model"
@@ -77,11 +78,18 @@ func (f *flexText) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// ParseVerdict finds the last JSON object in a reviewer's report with a known verdict.
+// proseVerdict is a reviewer's verdict written as a line of text, "Verdict: approve." (PTM-519).
+// The verdict word must end the line, so "Verdict: approve would be premature" is not one.
+var proseVerdict = regexp.MustCompile(`(?im)^[\s>*_#-]*verdict[\s*_]*[:=][\s*_]*(approve|request[_ ]changes|defer)[\s*_]*[.!]?[\s*_]*$|` +
+	`(?i)\bverdict[\s*_]*[:=][\s*_]*(approve|request[_ ]changes|defer)[\s*_]*[.!]?[\s*_]*\z`)
+
+// ParseVerdict finds the last JSON object in a reviewer's report with a known verdict. Failing
+// that, it reads the last "Verdict: approve|request_changes|defer" line, or such a verdict
+// ending the report, since models given a single report string write it as prose (PTM-519).
 func ParseVerdict(report string) (Verdict, bool) {
 	raw, ok := lastObject(report, func(m map[string]json.RawMessage) bool { _, has := m["verdict"]; return has })
 	if !ok {
-		return Verdict{}, false
+		return parseProseVerdict(report)
 	}
 	var v Verdict
 	if json.Unmarshal(raw, &v) != nil {
@@ -93,6 +101,23 @@ func ParseVerdict(report string) (Verdict, bool) {
 		return v, true
 	}
 	return Verdict{}, false
+}
+
+// parseProseVerdict reads the last prose verdict in report; reasons are the report itself.
+func parseProseVerdict(report string) (Verdict, bool) {
+	ms := proseVerdict.FindAllStringSubmatch(report, -1)
+	if len(ms) == 0 {
+		return Verdict{}, false
+	}
+	m := ms[len(ms)-1]
+	word := strings.ToLower(m[1] + m[2])
+	v := Verdict{Verdict: strings.ReplaceAll(word, " ", "_")}
+	if v.Verdict == VerdictRequestChanges {
+		v.Changes = flexText(strings.TrimSpace(report))
+	} else {
+		v.Reasons = flexText(clip(strings.TrimSpace(report), 1000))
+	}
+	return v, true
 }
 
 // lastObject finds the last JSON object in text that want accepts.
@@ -376,11 +401,23 @@ func reviewBrief(rv, w model.DispatchRun) string {
 		"The worker's report:\n%s\n\n"+
 		"Approve only if the change meets the acceptance criteria and you found no bug or regression. Request changes when there are concrete fixes the worker can make. "+
 		"Defer when the user must judge: taste, a product decision, or a risk you cannot assess from the diff.\n\n"+
-		"%s End your report with one JSON object, and nothing after it:\n"+
-		"{\"verdict\": \"approve\" | \"request_changes\" | \"defer\", \"reasons\": \"why, briefly\", "+
-		"\"changes\": \"numbered changes the worker must make (request_changes only)\"}\n",
+		"%s\n",
 		w.ID, orDefault(w.Provider, "-"), orDefault(w.Model, "-"), orDefault(w.Effort, "default"), w.Band, w.TaskBranch, w.ParentBranch,
-		w.ParentBranch, w.TaskBranch, report, consultStop(rv.Adapter))
+		w.ParentBranch, w.TaskBranch, report, reviewStop(rv.Adapter))
+}
+
+// reviewStop tells a reviewer how to hand in its verdict. An openai_compat reviewer's finish
+// tool has verdict, reasons and changes arguments (PTM-519): asking it for JSON inside the
+// report string as well made models split the object across the two and lose the verdict.
+func reviewStop(adapter string) string {
+	if adapter == adapterOpenAICompat {
+		return "Finish with finish: outcome done, what you checked and found in report, and your verdict in its verdict " +
+			"(approve, request_changes or defer), reasons (why, briefly) and changes (numbered changes the worker must make, " +
+			"request_changes only) arguments."
+	}
+	return consultStop(adapter) + " End your report with one JSON object, and nothing after it:\n" +
+		"{\"verdict\": \"approve\" | \"request_changes\" | \"defer\", \"reasons\": \"why, briefly\", " +
+		"\"changes\": \"numbered changes the worker must make (request_changes only)\"}"
 }
 
 func clip(s string, n int) string {

@@ -5,6 +5,11 @@ import "fmt"
 // Adapters whose workers end a run in their own way (the names match link/runner).
 const (
 	adapterOpenAICompat = "openai_compat"
+
+	// optFinish and finishReview are the openai_compat runner's OptFinish option and its review
+	// value (internal/link/runner): a reviewer's finish tool takes verdict, reasons and changes.
+	optFinish    = "finish"
+	finishReview = "review"
 )
 
 // WorkerStop is the "When finished" section of a dispatched worker's launch prompt: how a worker

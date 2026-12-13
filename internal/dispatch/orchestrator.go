@@ -674,6 +674,13 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		RepoPath: repo.RootPath, WorktreePath: worktree, ParentBranch: run.ParentBranch, TaskBranch: run.TaskBranch,
 		StartPoint: startPoint, Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
 	}
+	if isReview(run) && run.Adapter == adapterOpenAICompat {
+		// The reviewer gives its verdict as finish arguments (PTM-519).
+		if payload.Options == nil {
+			payload.Options = map[string]string{}
+		}
+		payload.Options[optFinish] = finishReview
+	}
 	if script {
 		var opts struct {
 			Command []string `json:"command"`

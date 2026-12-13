@@ -104,7 +104,14 @@ const (
 	OptTemperature     = "temperature"
 	OptReasoningEffort = "reasoning_effort"
 	OptMaxTurns        = "max_turns"
+	// OptFinish "review" gives the finish tool verdict, reasons and changes arguments for a
+	// reviewer run (PTM-519): the verdict then reaches the excerpt as a JSON object instead of
+	// depending on the model writing JSON inside its report string.
+	OptFinish = "finish"
 )
+
+// FinishReview is the OptFinish value for a reviewer run.
+const FinishReview = "review"
 
 // DefaultWorkerTimeout applies to runs whose LaunchSpec names no timeout.
 const DefaultWorkerTimeout = 30 * time.Minute
@@ -325,6 +332,7 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 		if tools, err = newWorktreeTools(spec.Dir(), r); err != nil {
 			return Handle{}, err
 		}
+		tools.review = spec.Options[OptFinish] == FinishReview
 	}
 	maxTurns := intOr(r.MaxTurns, 40)
 	if v, err := strconv.Atoi(spec.Options[OptMaxTurns]); err == nil && v > 0 && v < maxTurns {

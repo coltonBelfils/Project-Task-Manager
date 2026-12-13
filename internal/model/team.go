@@ -394,6 +394,10 @@ type GitBranchPayload struct {
 	WorktreeDir  string `json:"worktree_dir,omitempty"`
 	Fetch        bool   `json:"fetch,omitempty"`
 	BindExisting bool   `json:"bind_existing,omitempty"`
+	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
+	// what the outermost one forks from (hierarchical task branches, PTM-529).
+	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch string           `json:"base_branch,omitempty"`
 }
 
 // GitCommitPayload configures git.commit on ptm-link.
@@ -419,6 +423,10 @@ type GitMergePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
+	// what the outermost one forks from (hierarchical task branches, PTM-529).
+	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch string           `json:"base_branch,omitempty"`
 	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
 	Strategy string `json:"strategy,omitempty"`
 	PRTitle  string `json:"pr_title,omitempty"`
@@ -439,6 +447,10 @@ type GitResumePayload struct {
 	KeepBranch      bool   `json:"keep_branch,omitempty"`
 	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
 	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
+	// what the outermost one forks from (hierarchical task branches, PTM-529).
+	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch string           `json:"base_branch,omitempty"`
 	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
 	Strategy string `json:"strategy,omitempty"`
 	PRTitle  string `json:"pr_title,omitempty"`

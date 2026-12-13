@@ -822,6 +822,40 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 	return res, nil
 }
 
+// TaskAncestors returns the tasks above ref, nearest parent first (empty for a top-level
+// task). Hierarchical task branches (PTM-529) build a child's branch chain from it.
+func (s *Store) TaskAncestors(ctx context.Context, projectKey, ref string) ([]model.Task, error) {
+	var out []model.Task
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		seen := map[int64]bool{t.ID: true}
+		cur := t.ParentID
+		for cur != nil && !seen[*cur] { // never loop on a corrupt cycle
+			seen[*cur] = true
+			anc, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, *cur)
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			out = append(out, anc)
+			cur = anc.ParentID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []model.Task{}
+	}
+	return out, nil
+}
+
 // GetTask returns a task and its direct children, dependencies, dependents, references, and comments.
 func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.TaskDetail, error) {
 	var detail model.TaskDetail

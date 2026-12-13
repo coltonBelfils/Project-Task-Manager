@@ -1,0 +1,87 @@
+package model
+
+import "strings"
+
+// TaskBranchName derives the git branch name for a task key ("PTM-271" -> "ptm-271").
+// ptm-link's git.DefaultBranchName uses the same rule.
+func TaskBranchName(taskKey string) string {
+	s := strings.ToLower(strings.TrimSpace(taskKey))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if valid {
+			if r == '-' {
+				if prevDash {
+					continue
+				}
+				prevDash = true
+			} else {
+				prevDash = false
+			}
+			b.WriteRune(r)
+			continue
+		}
+		if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.ReplaceAll(b.String(), "..", "-")
+	out = strings.Trim(out, ".-")
+	out = strings.TrimSuffix(out, ".lock")
+	out = strings.Trim(out, ".-")
+	return out
+}
+
+// BranchAncestor is one parent task's integration branch in a child's branch chain
+// (hierarchical task branches, PTM-529).
+type BranchAncestor struct {
+	TaskKey string `json:"task_key"`
+	Branch  string `json:"branch"`
+}
+
+// BranchChain is where a task's branch forks from and merges back into.
+type BranchChain struct {
+	// ParentBranch is the branch the task's own branch is cut from and merges into.
+	ParentBranch string
+	// Ancestors are the parent tasks' integration branches, nearest first. Ancestors[0]
+	// is ParentBranch when it is set. Empty for a top-level task.
+	Ancestors []BranchAncestor
+	// BaseBranch is what the outermost ancestor branch forks from and lands in; empty
+	// means the ancestor's recorded parent, else the main checkout's branch.
+	BaseBranch string
+}
+
+// ResolveBranchChain works out a task's branch chain from its ancestor keys (nearest
+// first) and an explicit parent_branch, if one was given:
+//   - a top-level task: the explicit parent branch, unchanged, and no ancestors;
+//   - no explicit parent: the nearest ancestor's branch, the whole chain;
+//   - explicit parent naming an ancestor's branch: that ancestor and those above it
+//     (the nearer ancestors are skipped);
+//   - any other explicit parent: the whole chain, with the explicit branch as the base
+//     the outermost ancestor forks from.
+func ResolveBranchChain(ancestorKeys []string, explicitParent string) BranchChain {
+	explicitParent = strings.TrimSpace(explicitParent)
+	var chain []BranchAncestor
+	for _, k := range ancestorKeys {
+		if b := TaskBranchName(k); b != "" {
+			chain = append(chain, BranchAncestor{TaskKey: k, Branch: b})
+		}
+	}
+	if len(chain) == 0 {
+		return BranchChain{ParentBranch: explicitParent}
+	}
+	if explicitParent == "" {
+		return BranchChain{ParentBranch: chain[0].Branch, Ancestors: chain}
+	}
+	for i, a := range chain {
+		if a.Branch == explicitParent {
+			return BranchChain{ParentBranch: explicitParent, Ancestors: chain[i:]}
+		}
+	}
+	return BranchChain{ParentBranch: chain[0].Branch, Ancestors: chain, BaseBranch: explicitParent}
+}

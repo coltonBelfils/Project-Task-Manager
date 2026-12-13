@@ -9,41 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ptm/internal/model"
 )
 
 // DefaultBranchName derives a git branch name from a task key (e.g. "PTM-271" -> "ptm-271").
-func DefaultBranchName(taskKey string) string {
-	s := strings.ToLower(strings.TrimSpace(taskKey))
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	prevDash := false
-	for _, r := range s {
-		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
-		if valid {
-			if r == '-' {
-				if prevDash {
-					continue
-				}
-				prevDash = true
-			} else {
-				prevDash = false
-			}
-			b.WriteRune(r)
-			continue
-		}
-		if !prevDash {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	out := strings.ReplaceAll(b.String(), "..", "-")
-	out = strings.Trim(out, ".-")
-	out = strings.TrimSuffix(out, ".lock")
-	out = strings.Trim(out, ".-")
-	return out
-}
+func DefaultBranchName(taskKey string) string { return model.TaskBranchName(taskKey) }
 
 // PrepareWorktreeOptions configures Engine.PrepareWorktree.
 type PrepareWorktreeOptions struct {

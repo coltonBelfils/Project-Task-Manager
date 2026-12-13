@@ -690,6 +690,23 @@ type teamActionInput struct {
 	CWD           string   `json:"cwd"`
 }
 
+// taskBranchChain resolves where taskKey's branch forks from and merges into: the
+// nearest parent task's branch, or the explicit parent branch (model.ResolveBranchChain).
+func (s *Server) taskBranchChain(ctx context.Context, projectKey, taskKey, explicitParent string) (model.BranchChain, error) {
+	if taskKey == "" {
+		return model.BranchChain{ParentBranch: strings.TrimSpace(explicitParent)}, nil
+	}
+	ancestors, err := s.store.TaskAncestors(ctx, projectKey, taskKey)
+	if err != nil {
+		return model.BranchChain{}, err
+	}
+	keys := make([]string, 0, len(ancestors))
+	for _, a := range ancestors {
+		keys = append(keys, a.Key)
+	}
+	return model.ResolveBranchChain(keys, explicitParent), nil
+}
+
 func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput) (any, error) {
 	ag, err := s.store.GetAgent(ctx, me)
 	if err != nil {
@@ -736,6 +753,19 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 		}
 	}
 
+	// Hierarchical task branches (PTM-529): a child task branches from and merges into
+	// its parent task's integration branch, which ptm-link creates from its own parent.
+	// git_branch defaults its parent branch to the chain's; a merge keeps the branch's
+	// recorded parent (so branches cut before this keep their target) and uses the chain
+	// to sync ancestor branches.
+	var chain model.BranchChain
+	if in.Action == "git_branch" || in.Action == "git_merge" || in.Action == "git_resume" {
+		chain, err = s.taskBranchChain(ctx, ag.ProjectKey, taskKey, in.ParentBranch)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// The project's merge strategy (PTM-472): pr pushes the task branch and opens a pull
 	// request, and the task then waits on it, so it needs to know the task.
 	strategy, prTitle, prBody := model.MergeDirect, "", ""
@@ -772,7 +802,9 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			RepoDir:      dir,
 			TaskKey:      taskKey,
 			Branch:       strings.TrimSpace(in.Branch),
-			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			ParentBranch: chain.ParentBranch,
+			Ancestors:    chain.Ancestors,
+			BaseBranch:   chain.BaseBranch,
 			Fetch:        true,
 		}
 	case "git_commit":
@@ -792,6 +824,8 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			WorktreeDir:  dir,
 			Branch:       strings.TrimSpace(in.Branch),
 			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			Ancestors:    chain.Ancestors,
+			BaseBranch:   chain.BaseBranch,
 			TaskKey:      taskKey,
 			Strategy:     strategy,
 			PRTitle:      prTitle,
@@ -804,6 +838,8 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			WorktreeDir:  dir,
 			Branch:       strings.TrimSpace(in.Branch),
 			ParentBranch: strings.TrimSpace(in.ParentBranch),
+			Ancestors:    chain.Ancestors,
+			BaseBranch:   chain.BaseBranch,
 			TaskKey:      taskKey,
 			Abort:        in.GaveUp,
 			Strategy:     strategy,

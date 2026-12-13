@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -740,5 +741,68 @@ func TestTeamTokens(t *testing.T) {
 	}
 	if got := allText(t, srv, "ptm_team", map[string]any{"action": "revoke_token", "token": " "}); !strings.Contains(got, "token is required") {
 		t.Fatalf("blank token: %s", got)
+	}
+}
+
+// Hierarchical task branches (PTM-529, PTM-530): git_branch for a child task sends its
+// parent tasks' branches nearest first and defaults its parent branch to the nearest one;
+// a merge keeps the recorded parent and carries the chain.
+func TestGitActionsSendAncestorBranchChain(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic", "kind": "epic"})
+	mid := addTask(t, srv, map[string]any{"title": "Middle", "parent": epic.Key})
+	leaf := addTask(t, srv, map[string]any{"title": "Leaf", "parent": mid.Key})
+	top := addTask(t, srv, map[string]any{"title": "Top-level"})
+
+	ag, err := srv.store.JoinTeam(context.Background(), model.JoinRequest{
+		Project: "FB", SessionKey: "t3:th-chain", Provider: "claude", Machine: "mac", Worktree: "/repo", Thread: "th-chain",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []model.LinkCommand
+	srv.opts.LinkState = func() (bool, bool) { return true, false }
+	srv.opts.MachineLinked = func(m string) bool { return m == "mac" }
+	srv.opts.RunLinkCommand = func(_ context.Context, _ string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+		seen = append(seen, cmd)
+		if cmd.Kind == model.LinkCmdGitMerge {
+			return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"status":"queued"}`)}, nil
+		}
+		return model.LinkCommandResult{OK: true, Result: json.RawMessage(`{"branch":"x","parent_branch":"y"}`)}, nil
+	}
+	lastBranch := func() model.GitBranchPayload {
+		var p model.GitBranchPayload
+		if err := json.Unmarshal(seen[len(seen)-1].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	want := []model.BranchAncestor{
+		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key)},
+		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key)},
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key}, nil)
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" {
+		t.Fatalf("leaf git.branch payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key, "parent_branch": "develop"}, nil)
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "develop" {
+		t.Fatalf("leaf git.branch with base payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": top.Key, "parent_branch": "release/v1"}, nil)
+	if p := lastBranch(); len(p.Ancestors) != 0 || p.ParentBranch != "release/v1" || p.BaseBranch != "" {
+		t.Fatalf("top-level git.branch payload = %+v", p)
+	}
+
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": leaf.Key}, nil)
+	var mp model.GitMergePayload
+	if err := json.Unmarshal(seen[len(seen)-1].Payload, &mp); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(mp.Ancestors, want) || mp.ParentBranch != "" {
+		t.Fatalf("leaf git.merge payload = %+v", mp)
 	}
 }

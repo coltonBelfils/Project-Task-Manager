@@ -106,3 +106,10 @@ func (s *Server) depTree(ctx context.Context, in taskArgs, direction string) (*m
 	}
 	return s.store.GetDependencyTree(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.Task, dir)
 }
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}

@@ -158,8 +158,6 @@ func rawBool(m map[string]json.RawMessage, key string) bool {
 }
 
 func (s *Server) registerCoreReadTools() {
-	scope := []string{"project", "cwd"}
-
 	// ptm_next: orientation.
 	nextDef := Tool{
 		Name:        "ptm_next",
@@ -321,12 +319,39 @@ func (s *Server) registerCoreReadTools() {
 		Annotations: roHints(),
 	}
 	s.registerTool(findDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, findDef)
-		if err != nil {
+		if _, err := argMap(raw, findDef); err != nil {
 			return nil, err
 		}
+		var in struct {
+			scopeArgs
+			Query           string   `json:"query"`
+			Match           string   `json:"match"`
+			Ready           bool     `json:"ready"`
+			Stale           bool     `json:"stale"`
+			View            string   `json:"view"`
+			Parent          string   `json:"parent"`
+			Status          *string  `json:"status"`
+			OwnerRole       *string  `json:"owner_role"`
+			Kind            *string  `json:"kind"`
+			Priority        *int     `json:"priority"`
+			Difficulty      *string  `json:"difficulty"`
+			Tag             string   `json:"tag"`
+			LeavesOnly      bool     `json:"leaves_only"`
+			TopLevel        bool     `json:"top_level"`
+			BlockedOnly     bool     `json:"blocked_only"`
+			IncludeRolledUp bool     `json:"include_rolled_up"`
+			MaxDepth        *int     `json:"max_depth"`
+			Limit           int      `json:"limit"`
+			Offset          int      `json:"offset"`
+			Fields          []string `json:"fields"`
+			Compact         *bool    `json:"compact"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		query, tree := strings.TrimSpace(in.Query), strings.TrimSpace(in.View) == "tree"
 		modes := 0
-		for _, set := range []bool{rawString(m, "query") != "", rawBool(m, "ready"), rawBool(m, "stale"), rawString(m, "view") == "tree"} {
+		for _, set := range []bool{query != "", in.Ready, in.Stale, tree} {
 			if set {
 				modes++
 			}
@@ -335,23 +360,29 @@ func (s *Server) registerCoreReadTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "query, ready, stale and view:\"tree\" are separate modes",
 				"Pick one; combine the other filters with a plain list instead.")
 		}
-		if rawBool(m, "all_projects") {
+		if in.AllProjects {
 			_, _ = s.store.EvaluateWaits(ctx, "", true)
-		} else if projKey, err := s.resolveProjectRequired(ctx, rawString(m, "project"), rawString(m, "cwd")); err == nil {
+		} else if projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD); err == nil {
 			_, _ = s.store.EvaluateWaits(ctx, projKey, false)
 		}
 		switch {
-		case rawString(m, "view") == "tree":
-			return s.forward(ctx, "ptm_tree", m, append(scope, "parent>root", "max_depth", "status", "include_rolled_up", "compact")...)
-		case rawBool(m, "stale"):
-			return s.forward(ctx, "ptm_stale", m, append(scope, "all_projects", "compact")...)
-		case rawString(m, "query") != "":
-			return s.forward(ctx, "ptm_search", m, append(scope, "all_projects", "query", "match", "limit", "offset", "fields", "compact")...)
-		case rawBool(m, "ready"):
-			return s.forward(ctx, "ptm_ready", m, append(scope, "all_projects", "owner_role", "difficulty", "parent>under", "limit", "offset", "fields", "compact")...)
+		case tree:
+			return s.taskTree(ctx, treeArgs{Project: in.Project, CWD: in.CWD, Root: in.Parent, MaxDepth: in.MaxDepth,
+				Status: in.Status, IncludeRolledUp: in.IncludeRolledUp, Compact: in.Compact})
+		case in.Stale:
+			return s.staleTasks(ctx, staleArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Compact: in.Compact})
+		case query != "":
+			return s.searchTasks(ctx, searchArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Query: in.Query,
+				Match: in.Match, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
+		case in.Ready:
+			return s.readyTasks(ctx, readyArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects,
+				OwnerRole: deref(in.OwnerRole), Difficulty: deref(in.Difficulty), Under: in.Parent,
+				Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
 		default:
-			return s.forward(ctx, "ptm_list", m, append(scope, "all_projects", "parent", "status", "owner_role", "kind", "priority",
-				"difficulty", "tag", "leaves_only", "top_level", "blocked_only", "include_rolled_up", "limit", "offset", "fields", "compact")...)
+			return s.listTasks(ctx, listArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Parent: in.Parent,
+				Status: in.Status, OwnerRole: in.OwnerRole, Kind: in.Kind, Priority: in.Priority, Difficulty: in.Difficulty,
+				Tag: in.Tag, LeavesOnly: in.LeavesOnly, TopLevel: in.TopLevel, BlockedOnly: in.BlockedOnly,
+				IncludeRolledUp: in.IncludeRolledUp, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
 		}
 	})
 
@@ -373,16 +404,24 @@ func (s *Server) registerCoreReadTools() {
 		Annotations: roHints(),
 	}
 	s.registerTool(auditDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, auditDef)
-		if err != nil {
+		if _, err := argMap(raw, auditDef); err != nil {
+			return nil, err
+		}
+		var in struct {
+			scopeArgs
+			Include json.RawMessage `json:"include"`
+			Limit   int             `json:"limit"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
 		var include []string
-		if v, ok := m["include"]; ok {
-			if err := json.Unmarshal(v, &include); err != nil {
+		if len(in.Include) > 0 {
+			if err := json.Unmarshal(in.Include, &include); err != nil {
 				return nil, model.NewAppError(model.ErrCodeValidation, "include must be a list of strings", "")
 			}
 		}
+		var err error
 		if len(include) == 0 {
 			include = []string{"lint"}
 		}
@@ -390,22 +429,22 @@ func (s *Server) registerCoreReadTools() {
 		for _, sec := range include {
 			switch sec {
 			case "lint":
-				v, err := s.forward(ctx, "ptm_lint", m, "project", "cwd", "all_projects")
+				v, err := s.lintReport(ctx, lintArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects})
 				if err != nil {
 					return nil, err
 				}
 				out["lint"] = v
 			case "activity":
-				v, err := s.forward(ctx, "ptm_activity", m, "project", "cwd", "all_projects", "limit")
+				v, err := s.activityLog(ctx, activityArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Limit: in.Limit})
 				if err != nil {
 					return nil, err
 				}
 				out["activity"] = v
 			case "efficiency", "cost":
 				projKey := ""
-				all := rawBool(m, "all_projects")
+				all := in.AllProjects
 				if !all {
-					if projKey, err = s.resolveProjectRequired(ctx, rawString(m, "project"), rawString(m, "cwd")); err != nil {
+					if projKey, err = s.resolveProjectRequired(ctx, in.Project, in.CWD); err != nil {
 						return nil, err
 					}
 				}

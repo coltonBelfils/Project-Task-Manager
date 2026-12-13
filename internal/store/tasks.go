@@ -212,38 +212,205 @@ type ListTasksFilter struct {
 	IncludeRolledUp bool
 }
 
-// CreateTask creates a new task (and optional tags/dependencies), reopening any done ancestors.
-func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task, error) {
-	title := strings.TrimSpace(in.Title)
+// newTaskFields is what CreateTask and BatchCreateTasks validate for every new task.
+type newTaskFields struct {
+	Title              string
+	Description        string
+	AcceptanceCriteria string
+	Kind               model.Kind
+	OwnerRole          model.OwnerRole
+	Priority           *model.Priority
+	Difficulty         model.Difficulty
+	FileRefs           []string
+	VerifyCmds         []string
+	FileScopePolicy    model.FileScopePolicy
+	SortOrder          *float64
+}
+
+// validNewTask is a newTaskFields after defaults and validation.
+type validNewTask struct {
+	title, description, acceptance string
+	kind                           model.Kind
+	owner                          model.OwnerRole
+	prio                           model.Priority
+	diff                           model.Difficulty
+	scopePolicy                    model.FileScopePolicy
+	fileRefs, verifyCmds           []string
+	sortOrder                      *float64
+}
+
+// validateNewTask applies defaults and validates f. prefix ("tasks[2]: ") names the batch
+// item in error messages; it is empty for a single task.
+func validateNewTask(f newTaskFields, prefix string) (validNewTask, error) {
+	title := strings.TrimSpace(f.Title)
 	if title == "" {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "task title is required", "")
+		msg := "task title is required"
+		if prefix != "" {
+			msg = prefix + "title is required"
+		}
+		return validNewTask{}, model.NewAppError(model.ErrCodeValidation, msg, "")
 	}
-	kind := in.Kind
+	kind := f.Kind
 	if kind == "" {
 		kind = model.KindTask
 	}
 	if !kind.Valid() {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", kind), "Valid kinds: task, decision, question, bug, chore, epic.")
+		return validNewTask{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%sinvalid kind %q", prefix, kind), "Valid kinds: task, decision, question, bug, chore, epic.")
 	}
-	owner := in.OwnerRole
+	owner := f.OwnerRole
 	if owner == "" {
 		owner = model.OwnerAgent
 	}
 	if !owner.Valid() {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", owner), "Valid values: agent, user.")
+		return validNewTask{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%sinvalid owner_role %q", prefix, owner), "Valid values: agent, user.")
 	}
 	prio := model.PriorityMedium
-	if in.Priority != nil {
-		prio = *in.Priority
+	if f.Priority != nil {
+		prio = *f.Priority
 	}
 	if !prio.Valid() {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", prio), "Priority must be 0 (critical), 1 (high), 2 (medium), or 3 (low).")
+		return validNewTask{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%sinvalid priority %d", prefix, prio), "Priority must be 0 (critical), 1 (high), 2 (medium), or 3 (low).")
 	}
-	diff, err := model.NormalizeDifficulty(string(in.Difficulty))
+	diff, err := model.NormalizeDifficulty(string(f.Difficulty))
 	if err != nil {
-		return model.Task{}, err
+		return validNewTask{}, err
 	}
-	scopePolicy, err := model.NormalizeFileScopePolicy(string(in.FileScopePolicy))
+	scopePolicy, err := model.NormalizeFileScopePolicy(string(f.FileScopePolicy))
+	if err != nil {
+		return validNewTask{}, err
+	}
+	return validNewTask{
+		title:       title,
+		description: strings.TrimSpace(f.Description),
+		acceptance:  strings.TrimSpace(f.AcceptanceCriteria),
+		kind:        kind,
+		owner:       owner,
+		prio:        prio,
+		diff:        diff,
+		scopePolicy: scopePolicy,
+		fileRefs:    f.FileRefs,
+		verifyCmds:  f.VerifyCmds,
+		sortOrder:   f.SortOrder,
+	}, nil
+}
+
+// insertNewTaskTx inserts v as a todo task numbered taskNum (its sort order too, unless
+// v sets one) and returns its id. The caller advances projects.next_task_num.
+func insertNewTaskTx(ctx context.Context, tx *Tx, projID int64, taskNum int64, key string, parentID any, v validNewTask, now string) (int64, error) {
+	sortOrder := float64(taskNum)
+	if v.sortOrder != nil {
+		sortOrder = *v.sortOrder
+	}
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO tasks(
+			project_id, task_num, key, parent_id, title, description, acceptance_criteria,
+			kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+	`, projID, taskNum, key, parentID, v.title, v.description, v.acceptance,
+		string(v.kind), string(v.owner), int(v.prio), string(v.diff),
+		marshalFileRefs(v.fileRefs), marshalVerifyCmds(v.verifyCmds), string(v.scopePolicy), sortOrder, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// resolveCreateTargetTx resolves the project and optional parent a new task goes in. With
+// no project key the parent's project is used; the parent must be in the same project.
+func resolveCreateTargetTx(ctx context.Context, tx *Tx, projectKey, parentRef string) (model.Project, *model.Task, error) {
+	var proj model.Project
+	var parentTask *model.Task
+	if strings.TrimSpace(parentRef) != "" {
+		par, err := resolveTaskTx(ctx, tx, projectKey, parentRef)
+		if err != nil {
+			return proj, nil, err
+		}
+		if err := ensureNotInCancelledTx(ctx, tx, par, "cannot add subtask under"); err != nil {
+			return proj, nil, err
+		}
+		parentTask = &par
+		if strings.TrimSpace(projectKey) == "" {
+			if proj, err = resolveProjectTx(ctx, tx, par.ProjectKey); err != nil {
+				return proj, nil, err
+			}
+		}
+	}
+	if proj.ID == 0 {
+		p, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return proj, nil, err
+		}
+		proj = p
+	}
+	if err := ensureWritableProject(proj); err != nil {
+		return proj, nil, err
+	}
+	if parentTask != nil && parentTask.ProjectID != proj.ID {
+		return proj, nil, model.NewAppError(
+			model.ErrCodeValidation,
+			fmt.Sprintf("parent %s belongs to project %s, not %s", parentTask.Key, parentTask.ProjectKey, proj.Key),
+			"Subtasks must belong to the same project as their parent.",
+		)
+	}
+	return proj, parentTask, nil
+}
+
+// addCreateDependenciesTx makes the new task taskID depend on each of depRefs.
+func addCreateDependenciesTx(ctx context.Context, tx *Tx, projKey string, taskID int64, depRefs []string, now string) error {
+	for _, depRef := range depRefs {
+		if strings.TrimSpace(depRef) == "" {
+			continue
+		}
+		depTask, err := resolveWritableTaskTx(ctx, tx, projKey, depRef)
+		if err != nil {
+			return err
+		}
+		if depTask.Status == model.StatusCancelled {
+			return model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("cannot depend on cancelled task %s", depTask.Key),
+				"Reopen the prerequisite task first or remove it from --depends-on.",
+			)
+		}
+		if err := validateCombinedGraphTx(ctx, tx, &[2]int64{taskID, depTask.ID}, nil); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at)
+			VALUES (?, ?, ?)
+		`, taskID, depTask.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addCreateRefsTx records the new task's inline refs and reports whether one of them is
+// discovered_from.
+func addCreateRefsTx(ctx context.Context, tx *Tx, projKey string, taskID int64, key string, refs []normalizedInlineRef, now string) (bool, error) {
+	hasDiscoveredFrom := false
+	for _, r := range refs {
+		toTask, err := resolveTaskTx(ctx, tx, projKey, r.to)
+		if err != nil {
+			return false, err
+		}
+		if err := upsertReferenceTx(ctx, tx, taskID, toTask.ID, key, r.rt, r.note, now); err != nil {
+			return false, err
+		}
+		if r.rt == model.RelDiscoveredFrom {
+			hasDiscoveredFrom = true
+		}
+	}
+	return hasDiscoveredFrom, nil
+}
+
+// CreateTask creates a new task (and optional tags/dependencies), reopening any done ancestors.
+func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task, error) {
+	v, err := validateNewTask(newTaskFields{
+		Title: in.Title, Description: in.Description, AcceptanceCriteria: in.AcceptanceCriteria,
+		Kind: in.Kind, OwnerRole: in.OwnerRole, Priority: in.Priority, Difficulty: in.Difficulty,
+		FileRefs: in.FileRefs, VerifyCmds: in.VerifyCmds, FileScopePolicy: in.FileScopePolicy, SortOrder: in.SortOrder,
+	}, "")
 	if err != nil {
 		return model.Task{}, err
 	}
@@ -256,46 +423,13 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 
 	var outKey string
 	err = s.withTx(ctx, func(tx *Tx) error {
-		var proj model.Project
-		var parentID any
-		var parentTask *model.Task
-
-		if strings.TrimSpace(in.ParentRef) != "" {
-			par, err := resolveTaskTx(ctx, tx, in.ProjectKey, in.ParentRef)
-			if err != nil {
-				return err
-			}
-			if err := ensureNotInCancelledTx(ctx, tx, par, "cannot add subtask under"); err != nil {
-				return err
-			}
-			parentTask = &par
-			parentID = par.ID
-			if strings.TrimSpace(in.ProjectKey) == "" {
-				p, err := resolveProjectTx(ctx, tx, par.ProjectKey)
-				if err != nil {
-					return err
-				}
-				proj = p
-			}
-		}
-
-		if proj.ID == 0 {
-			p, err := resolveProjectTx(ctx, tx, in.ProjectKey)
-			if err != nil {
-				return err
-			}
-			proj = p
-		}
-		if err := ensureWritableProject(proj); err != nil {
+		proj, parentTask, err := resolveCreateTargetTx(ctx, tx, in.ProjectKey, in.ParentRef)
+		if err != nil {
 			return err
 		}
-
-		if parentTask != nil && parentTask.ProjectID != proj.ID {
-			return model.NewAppError(
-				model.ErrCodeValidation,
-				fmt.Sprintf("parent %s belongs to project %s, not %s", parentTask.Key, parentTask.ProjectKey, proj.Key),
-				"Subtasks must belong to the same project as their parent.",
-			)
+		var parentID any
+		if parentTask != nil {
+			parentID = parentTask.ID
 		}
 
 		taskNum := proj.NextTaskNum
@@ -308,23 +442,10 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			return err
 		}
 
-		sortOrder := float64(taskNum)
-		if in.SortOrder != nil {
-			sortOrder = *in.SortOrder
-		}
-
-		res, err := tx.ExecContext(ctx, `
-			INSERT INTO tasks(
-				project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-				kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-		`, proj.ID, taskNum, key, parentID, title, strings.TrimSpace(in.Description),
-			strings.TrimSpace(in.AcceptanceCriteria), string(kind), string(owner), int(prio), string(diff),
-			marshalFileRefs(in.FileRefs), marshalVerifyCmds(in.VerifyCmds), string(scopePolicy), sortOrder, now, now)
+		taskID, err := insertNewTaskTx(ctx, tx, proj.ID, taskNum, key, parentID, v, now)
 		if err != nil {
 			return err
 		}
-		taskID, _ := res.LastInsertId()
 		if err := reconcileInheritedStalenessTx(ctx, tx, taskID, nil); err != nil {
 			return err
 		}
@@ -335,44 +456,12 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			}
 		}
 
-		for _, depRef := range in.DependsOn {
-			if strings.TrimSpace(depRef) == "" {
-				continue
-			}
-			depTask, err := resolveWritableTaskTx(ctx, tx, proj.Key, depRef)
-			if err != nil {
-				return err
-			}
-			if depTask.Status == model.StatusCancelled {
-				return model.NewAppError(
-					model.ErrCodeValidation,
-					fmt.Sprintf("cannot depend on cancelled task %s", depTask.Key),
-					"Reopen the prerequisite task first or remove it from --depends-on.",
-				)
-			}
-			if err := validateCombinedGraphTx(ctx, tx, &[2]int64{taskID, depTask.ID}, nil); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at)
-				VALUES (?, ?, ?)
-			`, taskID, depTask.ID, now); err != nil {
-				return err
-			}
+		if err := addCreateDependenciesTx(ctx, tx, proj.Key, taskID, in.DependsOn, now); err != nil {
+			return err
 		}
-
-		hasDiscoveredFrom := false
-		for _, r := range normRefs {
-			toTask, err := resolveTaskTx(ctx, tx, proj.Key, r.to)
-			if err != nil {
-				return err
-			}
-			if err := upsertReferenceTx(ctx, tx, taskID, toTask.ID, key, r.rt, r.note, now); err != nil {
-				return err
-			}
-			if r.rt == model.RelDiscoveredFrom {
-				hasDiscoveredFrom = true
-			}
+		hasDiscoveredFrom, err := addCreateRefsTx(ctx, tx, proj.Key, taskID, key, normRefs, now)
+		if err != nil {
+			return err
 		}
 
 		if !in.DisableAutoDiscoveredFrom && !hasDiscoveredFrom && model.OwnerRole(actorRole) == model.OwnerAgent {
@@ -389,10 +478,10 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 
 		if err := logActivityTx(ctx, tx, proj.ID, &taskID, actorRole, actorName, "task_created", map[string]any{
 			"key":        key,
-			"title":      title,
-			"owner":      owner,
-			"kind":       kind,
-			"difficulty": diff,
+			"title":      v.title,
+			"owner":      v.owner,
+			"kind":       v.kind,
+			"difficulty": v.diff,
 		}); err != nil {
 			return err
 		}
@@ -573,251 +662,254 @@ func (s *Store) loadTasksByIDsOrdered(ctx context.Context, ids []int64) ([]model
 	return ordered, err
 }
 
+// batchItem is one validated BatchTaskItem.
+type batchItem struct {
+	item  BatchTaskItem
+	tmpID string
+	v     validNewTask
+	refs  []normalizedInlineRef
+}
+
+// batchCreate carries one BatchCreateTasks transaction's state between its passes.
+type batchCreate struct {
+	proj              model.Project
+	items             []batchItem
+	now               string
+	createdIDs        []int64
+	createdKeys       []string
+	tmpMap            map[string]batchRefTarget
+	idMap             map[string]string
+	externalParentIDs []int64
+}
+
+// validateBatchItems validates every item before the transaction opens.
+func validateBatchItems(tasks []BatchTaskItem) ([]batchItem, error) {
+	seenTmpIDs := make(map[string]bool)
+	items := make([]batchItem, len(tasks))
+	for i, raw := range tasks {
+		v, err := validateNewTask(newTaskFields{
+			Title: raw.Title, Description: raw.Description, AcceptanceCriteria: raw.AcceptanceCriteria,
+			Kind: raw.Kind, OwnerRole: raw.OwnerRole, Priority: raw.Priority, Difficulty: raw.Difficulty,
+			FileRefs: raw.FileRefs, VerifyCmds: raw.VerifyCmds, FileScopePolicy: raw.FileScopePolicy, SortOrder: raw.SortOrder,
+		}, fmt.Sprintf("tasks[%d]: ", i))
+		if err != nil {
+			return nil, err
+		}
+		tmpID, err := validateTmpID(raw.TmpID, seenTmpIDs)
+		if err != nil {
+			return nil, err
+		}
+		normRefs, err := normalizeInlineRefs(raw.Refs)
+		if err != nil {
+			return nil, err
+		}
+		items[i] = batchItem{item: raw, tmpID: tmpID, v: v, refs: normRefs}
+	}
+	return items, nil
+}
+
+// resolveExternalParentTx resolves a non-symbolic parent ref of a batch item, remembering
+// each distinct parent so its ancestors are synced at the end.
+func (b *batchCreate) resolveExternalParentTx(ctx context.Context, tx *Tx, parRef string, seen map[int64]bool) (int64, error) {
+	par, err := resolveTaskTx(ctx, tx, b.proj.Key, parRef)
+	if err != nil {
+		return 0, err
+	}
+	if par.ProjectID != b.proj.ID {
+		return 0, model.NewAppError(
+			model.ErrCodeValidation,
+			fmt.Sprintf("parent %s belongs to project %s, not %s", par.Key, par.ProjectKey, b.proj.Key),
+			"Subtasks must belong to the same project as their parent.",
+		)
+	}
+	if err := ensureNotInCancelledTx(ctx, tx, par, "cannot add subtask under"); err != nil {
+		return 0, err
+	}
+	if !seen[par.ID] {
+		seen[par.ID] = true
+		b.externalParentIDs = append(b.externalParentIDs, par.ID)
+	}
+	return par.ID, nil
+}
+
+// insertTasksTx is pass 1: allocate keys, insert tasks, attach tags, and resolve existing
+// non-symbolic parents.
+func (b *batchCreate) insertTasksTx(ctx context.Context, tx *Tx) error {
+	b.externalParentIDs = nil
+	seenExtParents := make(map[int64]bool)
+	for i, v := range b.items {
+		var parentID any
+		parRef := strings.TrimSpace(v.item.ParentRef)
+		if parRef != "" && !strings.HasPrefix(parRef, "@") {
+			id, err := b.resolveExternalParentTx(ctx, tx, parRef, seenExtParents)
+			if err != nil {
+				return err
+			}
+			parentID = id
+		}
+
+		taskNum := b.proj.NextTaskNum
+		b.proj.NextTaskNum++
+		key := fmt.Sprintf("%s-%d", b.proj.Key, taskNum)
+		taskID, err := insertNewTaskTx(ctx, tx, b.proj.ID, taskNum, key, parentID, v.v, b.now)
+		if err != nil {
+			return err
+		}
+		b.createdIDs[i] = taskID
+		b.createdKeys[i] = key
+		if v.tmpID != "" {
+			b.tmpMap[v.tmpID] = batchRefTarget{id: taskID, key: key, status: model.StatusTodo}
+			b.idMap[v.tmpID] = key
+		}
+		if len(v.item.Tags) > 0 {
+			if err := setTaskTagsTx(ctx, tx, b.proj.ID, taskID, v.item.Tags); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?
+	`, b.proj.NextTaskNum, b.now, b.proj.ID)
+	return err
+}
+
+// wireSymbolicParentsTx sets the parents given as @tmp_id.
+func (b *batchCreate) wireSymbolicParentsTx(ctx context.Context, tx *Tx) error {
+	for i, v := range b.items {
+		parRef := strings.TrimSpace(v.item.ParentRef)
+		if !strings.HasPrefix(parRef, "@") {
+			continue
+		}
+		parID, _, _, err := resolveSymbolicRefTx(ctx, tx, b.proj.Key, parRef, b.tmpMap, false)
+		if err != nil {
+			return err
+		}
+		if parID == b.createdIDs[i] {
+			return model.NewAppError(model.ErrCodeCycle, "a task cannot be its own parent", "")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET parent_id = ? WHERE id = ?`, parID, b.createdIDs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// wireDependenciesTx inserts every item's depends_on and validates the combined graph.
+func (b *batchCreate) wireDependenciesTx(ctx context.Context, tx *Tx) error {
+	var newDeps [][2]int64
+	for i, v := range b.items {
+		for _, depRef := range v.item.DependsOn {
+			if strings.TrimSpace(depRef) == "" {
+				continue
+			}
+			depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, b.proj.Key, depRef, b.tmpMap, true)
+			if err != nil {
+				return err
+			}
+			if depStatus == model.StatusCancelled {
+				return model.NewAppError(
+					model.ErrCodeValidation,
+					fmt.Sprintf("cannot depend on cancelled task %s", depKey),
+					"Reopen the prerequisite task first or remove it from depends_on.",
+				)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at)
+				VALUES (?, ?, ?)
+			`, b.createdIDs[i], depID, b.now); err != nil {
+				return err
+			}
+			newDeps = append(newDeps, [2]int64{b.createdIDs[i], depID})
+		}
+	}
+	return validateBatchGraphTx(ctx, tx, b.createdIDs, newDeps)
+}
+
+// wireRefsTx records every item's inline refs.
+func (b *batchCreate) wireRefsTx(ctx context.Context, tx *Tx) error {
+	for i, v := range b.items {
+		for _, r := range v.refs {
+			toID, _, _, err := resolveSymbolicRefTx(ctx, tx, b.proj.Key, r.to, b.tmpMap, false)
+			if err != nil {
+				return err
+			}
+			if err := upsertReferenceTx(ctx, tx, b.createdIDs[i], toID, b.createdKeys[i], r.rt, r.note, b.now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // BatchCreateTasks atomically creates multiple tasks in one transaction, resolving symbolic @tmp_id
 // references for parent, depends_on, and refs, and validating the combined graph for cycles.
 func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) (BatchCreateResult, error) {
 	if len(in.Tasks) == 0 {
 		return BatchCreateResult{}, model.NewAppError(model.ErrCodeValidation, "tasks list cannot be empty", "Pass at least one task object in tasks.")
 	}
-
-	type validatedItem struct {
-		item        BatchTaskItem
-		tmpID       string
-		title       string
-		kind        model.Kind
-		owner       model.OwnerRole
-		prio        model.Priority
-		diff        model.Difficulty
-		scopePolicy model.FileScopePolicy
-		refs        []normalizedInlineRef
-	}
-
-	seenTmpIDs := make(map[string]bool)
-	items := make([]validatedItem, len(in.Tasks))
-	for i, raw := range in.Tasks {
-		title := strings.TrimSpace(raw.Title)
-		if title == "" {
-			return BatchCreateResult{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("tasks[%d]: title is required", i), "")
-		}
-		kind := raw.Kind
-		if kind == "" {
-			kind = model.KindTask
-		}
-		if !kind.Valid() {
-			return BatchCreateResult{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("tasks[%d]: invalid kind %q", i, kind), "Valid kinds: task, decision, question, bug, chore, epic.")
-		}
-		owner := raw.OwnerRole
-		if owner == "" {
-			owner = model.OwnerAgent
-		}
-		if !owner.Valid() {
-			return BatchCreateResult{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("tasks[%d]: invalid owner_role %q", i, owner), "Valid values: agent, user.")
-		}
-		prio := model.PriorityMedium
-		if raw.Priority != nil {
-			prio = *raw.Priority
-		}
-		if !prio.Valid() {
-			return BatchCreateResult{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("tasks[%d]: invalid priority %d", i, prio), "Priority must be 0 (critical), 1 (high), 2 (medium), or 3 (low).")
-		}
-		diff, err := model.NormalizeDifficulty(string(raw.Difficulty))
-		if err != nil {
-			return BatchCreateResult{}, err
-		}
-		scopePolicy, err := model.NormalizeFileScopePolicy(string(raw.FileScopePolicy))
-		if err != nil {
-			return BatchCreateResult{}, err
-		}
-		tmpID, err := validateTmpID(raw.TmpID, seenTmpIDs)
-		if err != nil {
-			return BatchCreateResult{}, err
-		}
-		normRefs, err := normalizeInlineRefs(raw.Refs)
-		if err != nil {
-			return BatchCreateResult{}, err
-		}
-		items[i] = validatedItem{
-			item:        raw,
-			tmpID:       tmpID,
-			title:       title,
-			kind:        kind,
-			owner:       owner,
-			prio:        prio,
-			diff:        diff,
-			scopePolicy: scopePolicy,
-			refs:        normRefs,
-		}
+	items, err := validateBatchItems(in.Tasks)
+	if err != nil {
+		return BatchCreateResult{}, err
 	}
 
 	actorRole, actorName := normalizeActor(in.ActorRole, in.ActorName)
-	createdIDs := make([]int64, len(items))
-	createdKeys := make([]string, len(items))
-	idMap := make(map[string]string)
+	b := &batchCreate{
+		items:       items,
+		createdIDs:  make([]int64, len(items)),
+		createdKeys: make([]string, len(items)),
+		tmpMap:      make(map[string]batchRefTarget),
+		idMap:       make(map[string]string),
+	}
 
-	err := s.withTx(ctx, func(tx *Tx) error {
+	err = s.withTx(ctx, func(tx *Tx) error {
 		proj, err := resolveWritableProjectTx(ctx, tx, in.ProjectKey)
 		if err != nil {
 			return err
 		}
+		b.proj = proj
+		b.now = nowUTC()
 
-		now := nowUTC()
-		tmpMap := make(map[string]batchRefTarget)
-		var externalParentIDs []int64
-		seenExtParents := make(map[int64]bool)
-
-		// Pass 1: allocate keys, insert tasks, attach tags, and resolve existing non-symbolic parents.
-		for i, v := range items {
-			var parentID any
-			parRef := strings.TrimSpace(v.item.ParentRef)
-			if parRef != "" && !strings.HasPrefix(parRef, "@") {
-				par, err := resolveTaskTx(ctx, tx, proj.Key, parRef)
-				if err != nil {
-					return err
-				}
-				if par.ProjectID != proj.ID {
-					return model.NewAppError(
-						model.ErrCodeValidation,
-						fmt.Sprintf("parent %s belongs to project %s, not %s", par.Key, par.ProjectKey, proj.Key),
-						"Subtasks must belong to the same project as their parent.",
-					)
-				}
-				if err := ensureNotInCancelledTx(ctx, tx, par, "cannot add subtask under"); err != nil {
-					return err
-				}
-				parentID = par.ID
-				if !seenExtParents[par.ID] {
-					seenExtParents[par.ID] = true
-					externalParentIDs = append(externalParentIDs, par.ID)
-				}
-			}
-
-			taskNum := proj.NextTaskNum
-			proj.NextTaskNum++
-			key := fmt.Sprintf("%s-%d", proj.Key, taskNum)
-			sortOrder := float64(taskNum)
-			if v.item.SortOrder != nil {
-				sortOrder = *v.item.SortOrder
-			}
-
-			res, err := tx.ExecContext(ctx, `
-				INSERT INTO tasks(
-					project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-					kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, sort_order, version, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-			`, proj.ID, taskNum, key, parentID, v.title, strings.TrimSpace(v.item.Description),
-				strings.TrimSpace(v.item.AcceptanceCriteria), string(v.kind), string(v.owner), int(v.prio), string(v.diff),
-				marshalFileRefs(v.item.FileRefs), marshalVerifyCmds(v.item.VerifyCmds), string(v.scopePolicy), sortOrder, now, now)
-			if err != nil {
-				return err
-			}
-			taskID, _ := res.LastInsertId()
-			createdIDs[i] = taskID
-			createdKeys[i] = key
-			if v.tmpID != "" {
-				tmpMap[v.tmpID] = batchRefTarget{id: taskID, key: key, status: model.StatusTodo}
-				idMap[v.tmpID] = key
-			}
-			if len(v.item.Tags) > 0 {
-				if err := setTaskTagsTx(ctx, tx, proj.ID, taskID, v.item.Tags); err != nil {
-					return err
-				}
-			}
-		}
-
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?
-		`, proj.NextTaskNum, now, proj.ID); err != nil {
+		if err := b.insertTasksTx(ctx, tx); err != nil {
 			return err
 		}
-
 		// Pass 2: wire symbolic @tmp_id parents, dependencies, combined graph validation, and refs.
-		for i, v := range items {
-			parRef := strings.TrimSpace(v.item.ParentRef)
-			if strings.HasPrefix(parRef, "@") {
-				parID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, parRef, tmpMap, false)
-				if err != nil {
-					return err
-				}
-				if parID == createdIDs[i] {
-					return model.NewAppError(model.ErrCodeCycle, "a task cannot be its own parent", "")
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET parent_id = ? WHERE id = ?`, parID, createdIDs[i]); err != nil {
-					return err
-				}
-			}
+		if err := b.wireSymbolicParentsTx(ctx, tx); err != nil {
+			return err
 		}
-
-		var newDeps [][2]int64
-		for i, v := range items {
-			for _, depRef := range v.item.DependsOn {
-				if strings.TrimSpace(depRef) == "" {
-					continue
-				}
-				depID, depKey, depStatus, err := resolveSymbolicRefTx(ctx, tx, proj.Key, depRef, tmpMap, true)
-				if err != nil {
-					return err
-				}
-				if depStatus == model.StatusCancelled {
-					return model.NewAppError(
-						model.ErrCodeValidation,
-						fmt.Sprintf("cannot depend on cancelled task %s", depKey),
-						"Reopen the prerequisite task first or remove it from depends_on.",
-					)
-				}
-				if _, err := tx.ExecContext(ctx, `
-					INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at)
-					VALUES (?, ?, ?)
-				`, createdIDs[i], depID, now); err != nil {
-					return err
-				}
-				newDeps = append(newDeps, [2]int64{createdIDs[i], depID})
-			}
+		if err := b.wireDependenciesTx(ctx, tx); err != nil {
+			return err
 		}
-
-		if err := validateBatchGraphTx(ctx, tx, createdIDs, newDeps); err != nil {
+		if err := b.wireRefsTx(ctx, tx); err != nil {
 			return err
 		}
 
-		for i, v := range items {
-			for _, r := range v.refs {
-				toID, _, _, err := resolveSymbolicRefTx(ctx, tx, proj.Key, r.to, tmpMap, false)
-				if err != nil {
-					return err
-				}
-				if err := upsertReferenceTx(ctx, tx, createdIDs[i], toID, createdKeys[i], r.rt, r.note, now); err != nil {
-					return err
-				}
-			}
-		}
-
-		for _, pid := range externalParentIDs {
+		for _, pid := range b.externalParentIDs {
 			pidCopy := pid
 			if _, _, err := syncAncestorsTx(ctx, tx, &pidCopy, actorRole, actorName); err != nil {
 				return err
 			}
 		}
-
-		for _, id := range createdIDs {
+		for _, id := range b.createdIDs {
 			if err := reconcileInheritedStalenessTx(ctx, tx, id, nil); err != nil {
 				return err
 			}
 		}
 		return logActivityTx(ctx, tx, proj.ID, nil, actorRole, actorName, "tasks_batch_created", map[string]any{
-			"count": len(createdKeys),
-			"keys":  createdKeys,
+			"count": len(b.createdKeys),
+			"keys":  b.createdKeys,
 		})
 	})
 	if err != nil {
 		return BatchCreateResult{}, err
 	}
 
-	tasks, err := s.loadTasksByIDsOrdered(ctx, createdIDs)
+	tasks, err := s.loadTasksByIDsOrdered(ctx, b.createdIDs)
 	if err != nil {
 		return BatchCreateResult{}, err
 	}
 	res := BatchCreateResult{Tasks: tasks}
-	if len(idMap) > 0 {
-		res.IDMap = idMap
+	if len(b.idMap) > 0 {
+		res.IDMap = b.idMap
 	}
 	return res, nil
 }

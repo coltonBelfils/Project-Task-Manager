@@ -208,50 +208,11 @@ func (s *Server) registerBatchTools() {
 		}, "items"),
 		Annotations: writeHints(false),
 	}, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var in struct {
-			Items   []completeArgs `json:"items"`
-			Project string         `json:"project"`
-			CWD     string         `json:"cwd"`
-			Verbose bool           `json:"verbose"`
-		}
+		var in batchDoneArgs
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		if len(in.Items) == 0 {
-			return nil, model.NewAppError(model.ErrCodeValidation, "items is empty", "Pass at least one {task, resolution} item.")
-		}
-		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
-		ctx, rec := store.WithEffects(ctx)
-		var results []model.CompleteResult
-		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
-			for i, item := range in.Items {
-				res, err := s.completeOne(ctx, projKey, item)
-				if err != nil {
-					return itemError(i, item.Task, err)
-				}
-				results = append(results, res)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		// Re-read final states: an early item's state may have changed due to a later one.
-		reply := multiWriteReply{Tasks: make([]itemSummary, 0, len(results))}
-		var keys []string
-		for _, r := range results {
-			t := r.Task
-			if detail, err := s.store.GetTask(ctx, projKey, r.Task.Key); err == nil {
-				t = detail.Task
-			}
-			keys = append(keys, t.Key)
-			reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(t), MissingFileRefs: r.MissingFileRefs, PossiblyStale: r.PossiblyStale, PossiblyStaleDirs: r.PossiblyStaleDirs, SkippedHubFiles: r.SkippedHubFiles})
-			if in.Verbose {
-				reply.Full = append(reply.Full, t)
-			}
-		}
-		reply.WriteEffects = rec.Effects(keys...)
-		return reply, nil
+		return s.batchDone(ctx, in)
 	})
 
 	s.registerTool(Tool{

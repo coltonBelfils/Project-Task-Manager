@@ -411,18 +411,38 @@ func (s *Server) registerCoreWriteTools() {
 		if err != nil {
 			return nil, err
 		}
+		var in struct {
+			addArgs
+			Tasks json.RawMessage `json:"tasks"`
+			Split string          `json:"split"`
+			Chain bool            `json:"chain"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
 		_, hasTasks := m["tasks"]
 		switch {
-		case rawString(m, "split") != "":
+		case strings.TrimSpace(in.Split) != "":
 			if !hasTasks {
 				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [\"Step A\", \"Step B\"] or rich objects.")
 			}
-			return s.forward(ctx, "ptm_split", m, "split>task", "tasks>subtasks", "chain", "owner_role", "project", "cwd", "verbose")
+			args := splitArgs{Task: in.Split, Chain: in.Chain, Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if _, ok := m["owner_role"]; ok {
+				args.OwnerRole = &in.OwnerRole
+			}
+			if err := decodeArgs(in.Tasks, &args.Subtasks); err != nil {
+				return nil, err
+			}
+			return s.splitTask(ctx, args)
 		case hasTasks:
 			if _, ok := m["title"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "pass either title (one task) or tasks (several), not both", "")
 			}
-			res, err := s.forward(ctx, "ptm_batch_add", m, "tasks", "project", "cwd", "verbose")
+			args := batchAddArgs{Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if err := decodeArgs(in.Tasks, &args.Tasks); err != nil {
+				return nil, err
+			}
+			res, err := s.batchAdd(ctx, args)
 			if err != nil {
 				return nil, err
 			}
@@ -431,8 +451,7 @@ func (s *Server) registerCoreWriteTools() {
 			if _, ok := m["chain"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
 			}
-			res, err := s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
-				"difficulty", "file_refs", "verify_cmds", "file_scope_policy", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
+			res, err := s.addTask(ctx, in.addArgs)
 			if err != nil {
 				return res, err
 			}
@@ -574,8 +593,18 @@ func (s *Server) registerCoreWriteTools() {
 		if rawBool(m, "take_over") {
 			ctx = store.WithTakeOver(ctx)
 		}
+		var in struct {
+			startArgs
+			Brief        bool  `json:"brief"`
+			Compact      bool  `json:"compact"`
+			IncludeNotes *bool `json:"include_notes"`
+			TakeOver     bool  `json:"take_over"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
 		ctx, joined := s.joinForStart(ctx, m)
-		res, err := s.forward(ctx, "ptm_start", m, "task", "ack_stale", "project", "cwd", "verbose")
+		res, err := s.startTask(ctx, in.startArgs)
 		if err != nil && joined != "" {
 			_ = s.store.LeaveTeam(ctx, joined) // the name was only for this claim
 		}
@@ -591,28 +620,17 @@ func (s *Server) registerCoreWriteTools() {
 		if err != nil {
 			return nil, err
 		}
-		ctxArgs := map[string]json.RawMessage{"task": m["task"]}
+		ref := taskArgs{Task: in.Task, Project: in.Project, CWD: in.CWD}
 		if k, ok := out["key"].(string); ok && k != "" {
-			ctxArgs["task"], _ = json.Marshal(k)
+			ref.Task = k
 		}
-		for _, f := range []string{"project", "cwd"} {
-			if v, ok := m[f]; ok {
-				ctxArgs[f] = v
-			}
-		}
-		dossier, err := s.forward(ctx, "ptm_context", ctxArgs, "task", "project", "cwd")
+		d, err := s.taskContext(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
-		includeNotes := true
-		if _, ok := m["include_notes"]; ok {
-			includeNotes = rawBool(m, "include_notes")
-		}
-		d, ok := dossier.(model.ContextDossier)
+		includeNotes := in.IncludeNotes == nil || *in.IncludeNotes
 		switch {
-		case !ok:
-			out["context"] = dossier
-		case rawBool(m, "compact"):
+		case in.Compact:
 			out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
 		default:
 			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
@@ -646,10 +664,27 @@ func (s *Server) registerCoreWriteTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass exactly one of task, items or title", "")
 		}
 		switch {
-		case hasItems:
-			return s.forward(ctx, "ptm_batch_done", m, "items", "project", "cwd", "verbose")
-		case hasTask:
-			return s.forward(ctx, "ptm_done", m, "task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "telemetry", "project", "cwd", "verbose")
+		case hasItems, hasTask:
+			var in struct {
+				doneArgs
+				Items json.RawMessage `json:"items"`
+				// Fields that apply only with title; ignored here, as before.
+				Parent      json.RawMessage `json:"parent"`
+				Kind        json.RawMessage `json:"kind"`
+				Tags        json.RawMessage `json:"tags"`
+				Description json.RawMessage `json:"description"`
+			}
+			if err := decodeArgs(raw, &in); err != nil {
+				return nil, err
+			}
+			if !hasItems {
+				return s.doneTask(ctx, in.doneArgs)
+			}
+			args := batchDoneArgs{Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if err := decodeArgs(in.Items, &args.Items); err != nil {
+				return nil, err
+			}
+			return s.batchDone(ctx, args)
 		case hasTitle:
 			var in struct {
 				Title       string                `json:"title"`

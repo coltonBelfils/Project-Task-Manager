@@ -124,23 +124,6 @@ func argMap(raw json.RawMessage, def Tool) (map[string]json.RawMessage, error) {
 	return m, nil
 }
 
-// forward calls a legacy handler with the selected fields. A field spec is "name" (same
-// name) or "new>old" (renamed).
-func (s *Server) forward(ctx context.Context, legacyName string, m map[string]json.RawMessage, fields ...string) (any, error) {
-	out := map[string]json.RawMessage{}
-	for _, f := range fields {
-		from, to := f, f
-		if i := strings.Index(f, ">"); i > 0 {
-			from, to = f[:i], f[i+1:]
-		}
-		if v, ok := m[from]; ok {
-			out[to] = v
-		}
-	}
-	b, _ := json.Marshal(out)
-	return s.legacy[legacyName].handler(ctx, b)
-}
-
 func rawString(m map[string]json.RawMessage, key string) string {
 	var v string
 	if raw, ok := m[key]; ok {

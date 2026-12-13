@@ -30,11 +30,6 @@ import (
 	"ptm/internal/store"
 )
 
-// dbIdentityCheckEvery rate-limits how often a request re-checks that the database file at
-// DBPath is still the one this process has open (dbidentity.go). A replacement is rare, so
-// one stat per interval keeps the cost negligible on a hot request path.
-const dbIdentityCheckEvery = 2 * time.Second
-
 // Bootstrap names the first admin of a hosted deployment and the SHA-256 digest of their
 // token, so a new deployment is usable without a plaintext token stored anywhere on the
 // server. See store.Accounts.EnsureBootstrapAdmin.
@@ -179,7 +174,10 @@ func (a *App) open() error {
 		_ = handle.Close()
 		return err
 	}
-	a.identity = NewDBIdentityWatch(a.cfg.DBPath, handle, dbIdentityCheckEvery, nil)
+	if a.identity != nil {
+		a.identity.Close()
+	}
+	a.identity = NewDBIdentityWatch(a.cfg.DBPath, handle, 0, nil)
 	a.conn, a.accounts = conn, accounts
 	return nil
 }
@@ -205,23 +203,15 @@ func (a *App) Close() error {
 	a.feedbackMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.closeIdentityHandle()
+	if a.identity != nil {
+		a.identity.Close()
+	}
 	if a.conn == nil {
 		return nil
 	}
 	err := a.conn.Close()
 	a.conn = nil
 	return err
-}
-
-// closeIdentityHandle closes the read-only handle the identity watcher compares against and
-// detaches it, so a later open starts from a fresh identity. The caller holds mu.
-func (a *App) closeIdentityHandle() {
-	if a.identity == nil || a.identity.openFile == nil {
-		return
-	}
-	_ = a.identity.openFile.Close()
-	a.identity.openFile = nil
 }
 
 // refreshIfReplaced reopens the database when the file at DBPath is no longer the one this
@@ -242,7 +232,9 @@ func (a *App) refreshIfReplaced() error {
 		_ = a.conn.Close()
 		a.conn = nil
 	}
-	a.closeIdentityHandle()
+	if a.identity != nil {
+		a.identity.Close()
+	}
 	return a.open()
 }
 

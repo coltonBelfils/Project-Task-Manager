@@ -78,7 +78,28 @@ func (w *DBIdentityWatch) Replaced() bool {
 	return !w.same
 }
 
-// String formats the watch for a log line.
-func (w *DBIdentityWatch) String() string {
-	return "db identity watch on " + w.path
+// Rebind adopts the file now at path as the open database. It returns false, changing
+// nothing, when there is no file there yet.
+func (w *DBIdentityWatch) Rebind() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	f, err := os.Open(w.path)
+	if err != nil {
+		return false
+	}
+	if w.openFile != nil {
+		_ = w.openFile.Close()
+	}
+	w.openFile, w.same, w.lastStat = f, true, time.Time{}
+	return true
+}
+
+// Close releases the handle on the database file.
+func (w *DBIdentityWatch) Close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.openFile != nil {
+		_ = w.openFile.Close()
+		w.openFile = nil
+	}
 }

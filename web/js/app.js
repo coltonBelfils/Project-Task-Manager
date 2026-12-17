@@ -6,6 +6,7 @@ import { renderTreeView } from './tree.js';
 import { renderInboxView } from './inbox.js';
 import { renderStaleView } from './stale.js';
 import { renderGraphView } from './graph.js';
+import { renderNotesView } from './notes.js';
 import { renderFeedbackView } from './feedback.js';
 import { renderTeamView } from './team.js';
 import { renderDispatchView } from './dispatch.js';
@@ -179,6 +180,10 @@ async function renderMain() {
       case 'graph':
         titleEl.textContent = 'Dependency Graph';
         await renderGraphView(container, state, cb);
+        break;
+      case 'notes':
+        titleEl.textContent = 'Notes';
+        await renderNotesView(container, state, cb);
         break;
       case 'team':
         titleEl.textContent = 'Agent Team';

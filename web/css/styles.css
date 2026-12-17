@@ -466,6 +466,23 @@ dialog::backdrop {
 .form-error { color: var(--danger-color); margin: 0; }
 .form-error:empty { display: none; }
 
+/* Project notes */
+.note-card { margin-bottom: 10px; border-left: 3px solid var(--border); overflow-wrap: anywhere; }
+.note-card.is-pinned { border-left-color: var(--wip-color); }
+.note-card.is-archived { opacity: 0.7; }
+.note-head { display: flex; align-items: center; gap: 8px; }
+.note-head h3 { margin: 0; font-size: 14.5px; }
+.note-actions { margin-left: auto; display: flex; gap: 6px; }
+.note-meta { font-size: 12px; margin-top: 2px; }
+.note-summary { margin: 8px 0 0; font-style: italic; }
+.note-body { font-size: 13.5px; }
+.note-body pre { overflow-x: auto; }
+.note-new { margin-left: auto; }
+.note-form { padding: 0; }
+.note-form textarea { field-sizing: content; min-height: 3.5em; }
+.note-form textarea[name=body] { min-height: 14em; }
+.note-conflict-text { margin: 4px 0; }
+
 /* Agent team */
 .team { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.4fr); gap: 20px; align-items: start; }
 @media (max-width: 1000px) { .team { grid-template-columns: minmax(0, 1fr); } }

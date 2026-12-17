@@ -152,6 +152,7 @@ export function initModals(state, cb) {
       { label: 'Go to: Task Outline', fn: () => cb.switchTab('tree') },
       { label: 'Go to: Needs Update Triage', fn: () => cb.switchTab('stale') },
       { label: 'Go to: Dependency Graph', fn: () => cb.switchTab('graph') },
+      { label: 'Go to: Notes', fn: () => cb.switchTab('notes') },
       { label: 'Action: Create New Task', fn: () => openTaskModal(state, '') },
       { label: 'Action: Create New Project', fn: () => openProjectModal() },
     ];

@@ -82,6 +82,10 @@ export const api = {
   getUserQueue: (projKey = '') => request('GET', `/api/v1/user-queue${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   getStale: (projKey = '') => request('GET', `/api/v1/stale${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
   search: (q, projKey = '') => request('GET', `/api/v1/search?q=${encodeURIComponent(q)}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
+  listNotes: (key) => request('GET', `/api/v1/projects/${encodeURIComponent(key)}/notes?archived=1`),
+  addNote: (key, note) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes`, note),
+  updateNote: (key, id, patch) => request('PATCH', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}`, patch),
+  archiveNote: (key, id, expected_updated_at) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}/archive`, { expected_updated_at }),
   listFeedback: (f = {}) => {
     const q = new URLSearchParams();
     for (const [k, v] of Object.entries(f)) if (v) q.set(k, v);

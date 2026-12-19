@@ -3,8 +3,7 @@
 // Every request except the health check authenticates with a per-user API token
 // ("Authorization: Bearer ptm_..."), checked against the database. The request then runs as
 // that user: MCP tools see only that user's projects, the /v1 account API applies the
-// account policy (see store.Accounts), and the database backup and restore endpoints are
-// admin only.
+// account policy (see store.Accounts), and the database backup endpoints are admin only.
 package remote
 
 import (
@@ -15,7 +14,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -81,16 +79,13 @@ type Config struct {
 	DispatchRequestPoll time.Duration
 }
 
-// App is the HTTP application. It owns the database connection and reopens it when the file
-// is replaced (by a restore here or on another instance sharing the same filesystem).
+// App is the HTTP application. It owns the database connection.
 type App struct {
 	cfg Config
 
 	mu       sync.RWMutex
 	conn     *sql.DB
 	accounts *store.Accounts
-	// identity detects a database file that was replaced under this App (dbidentity.go).
-	identity *DBIdentityWatch
 
 	feedbackMu sync.Mutex
 	feedback   *feedback.Store
@@ -164,21 +159,11 @@ func (a *App) open() error {
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", a.cfg.DBPath, err)
 	}
-	handle, err := os.Open(a.cfg.DBPath)
-	if err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("open database handle %s: %w", a.cfg.DBPath, err)
-	}
 	accounts := store.NewAccounts(conn)
 	if err := applyBootstrap(context.Background(), accounts, a.cfg.Bootstrap); err != nil {
 		_ = conn.Close()
-		_ = handle.Close()
 		return err
 	}
-	if a.identity != nil {
-		a.identity.Close()
-	}
-	a.identity = NewDBIdentityWatch(a.cfg.DBPath, handle, 0, nil)
 	a.conn, a.accounts = conn, accounts
 	return nil
 }
@@ -204,39 +189,12 @@ func (a *App) Close() error {
 	a.feedbackMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.identity != nil {
-		a.identity.Close()
-	}
 	if a.conn == nil {
 		return nil
 	}
 	err := a.conn.Close()
 	a.conn = nil
 	return err
-}
-
-// refreshIfReplaced reopens the database when the file at DBPath is no longer the one this
-// App has open, so a warm instance never keeps serving a database another instance replaced.
-func (a *App) refreshIfReplaced() error {
-	a.mu.RLock()
-	identity := a.identity
-	a.mu.RUnlock()
-	if identity != nil && !identity.Replaced() {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.identity != nil && !a.identity.Replaced() {
-		return nil
-	}
-	if a.conn != nil {
-		_ = a.conn.Close()
-		a.conn = nil
-	}
-	if a.identity != nil {
-		a.identity.Close()
-	}
-	return a.open()
 }
 
 // Handler returns the HTTP routes:
@@ -262,8 +220,6 @@ func (a *App) refreshIfReplaced() error {
 //	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
 //	GET    /v1/admin/feedback-db            gzip snapshot of the separate feedback database (admin)
 //	GET    /v1/admin/db                     gzip snapshot of the whole database (admin)
-//	PUT    /v1/admin/db                     replace the whole database (admin; ?replace=1
-//	                                        when the current one has data)
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -299,8 +255,6 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))
 	mux.Handle("GET /v1/admin/feedback-db", a.guard(false, a.serveFeedbackBackup))
 	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
-	// Restore swaps the database file, so it takes the locks it needs itself.
-	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, model.NewAppError(model.ErrCodeNotFound,
 			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
@@ -330,10 +284,9 @@ func principal(ctx context.Context) model.User {
 	return u
 }
 
-// guard enforces the Origin allowlist, makes sure the current database is open, and
-// authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
+// guard enforces the Origin allowlist and authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
 // request uses the same database it authenticated against; an exclusive handler (the
-// restore, the team stream) takes the locks it needs itself.
+// team stream) takes the locks it needs itself.
 //
 // A worker token (PTM-335) is refused on every route; guardScoped lets one through where
 // the handler enforces its scope itself (only /mcp).
@@ -345,11 +298,6 @@ func (a *App) guardScoped(exclusive, allowWorker bool, next http.HandlerFunc) ht
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
 			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
-			return
-		}
-		if err := a.refreshIfReplaced(); err != nil {
-			a.logf("database unavailable: %v", err)
-			writeJSON(w, http.StatusServiceUnavailable, errorBody(model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")))
 			return
 		}
 		a.mu.RLock()

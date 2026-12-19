@@ -34,8 +34,8 @@ Respects global --db ($PTM_DB), -p/--project, --actor ($PTM_ACTOR), --actor-name
 and --cwd for default project auto-detection. Writes strictly JSON-RPC frames to stdout.
 
 With --http ADDR it serves the MCP Streamable HTTP transport at POST /mcp instead (stateless,
-JSON responses), plus GET /healthz, the /v1 account API and the admin-only GET/PUT /v1/admin/db
-backup and restore endpoints. Every request authenticates with "Authorization: Bearer <token>"
+JSON responses), plus GET /healthz, the /v1 account API and the admin-only GET /v1/admin/db
+backup endpoint. Every request authenticates with "Authorization: Bearer <token>"
 using a per-user API token from the database (create one with ` + "`ptm token create`" + `) and runs
 as that user, seeing only that user's projects. $PTM_BOOTSTRAP_TOKEN_SHA256 (and optionally
 $PTM_BOOTSTRAP_ADMIN, default "admin") creates a first admin holding the token with that SHA-256

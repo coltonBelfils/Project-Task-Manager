@@ -370,27 +370,14 @@ func gunzip(t *testing.T, b []byte) []byte {
 	return out
 }
 
-func gzipBytes(t *testing.T, b []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(b); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func TestBackupRestoreRoundTrip(t *testing.T) {
+func TestBackup(t *testing.T) {
 	src := newApp(t, filepath.Join(t.TempDir(), "src.db"))
 	srcH := src.Handler()
 	alice := newUser(t, srcH, "alice")
 	callToolAs(t, srcH, alice, "ptm_project_create", `{"name":"Remote","key":"REM"}`)
 	callToolAs(t, srcH, alice, "ptm_add", `{"project":"REM","title":"Ship it"}`)
 
-	// Only admins can download or replace the database.
+	// Only admins can download the database.
 	if rec := do(t, srcH, http.MethodGet, "/v1/admin/db", nil, auth(alice)); rec.Code != http.StatusForbidden {
 		t.Fatalf("non-admin backup status = %d", rec.Code)
 	}
@@ -398,130 +385,29 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/gzip" {
 		t.Fatalf("backup status = %d type = %q: %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 	}
-	snapshot := rec.Body.Bytes()
-	if !bytes.HasPrefix(gunzip(t, snapshot), []byte("SQLite format 3\x00")) {
+	raw := gunzip(t, rec.Body.Bytes())
+	if !bytes.HasPrefix(raw, []byte("SQLite format 3\x00")) {
 		t.Fatal("backup is not a SQLite file")
 	}
-	if rec := do(t, srcH, http.MethodPut, "/v1/admin/db", bytes.NewReader(snapshot), auth(alice)); rec.Code != http.StatusForbidden {
-		t.Fatalf("non-admin restore status = %d", rec.Code)
+	snapPath := filepath.Join(t.TempDir(), "snap.db")
+	if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+		t.Fatal(err)
 	}
-
-	// A fresh deployment with the same bootstrap admin; a second App on the same file stands
-	// in for another Lambda instance.
-	dstPath := filepath.Join(t.TempDir(), "dst.db")
-	dst := newApp(t, dstPath)
-	peer := newApp(t, dstPath)
-	dstH, peerH := dst.Handler(), peer.Handler()
-	api(t, peerH, alice, http.MethodGet, "/v1/me", "", http.StatusUnauthorized, nil)
-
-	var res RestoreResult
-	api(t, dstH, tokA, http.MethodPut, "/v1/admin/db", string(snapshot), http.StatusOK, &res)
-	if res.Projects != 1 || res.Tasks != 1 || res.Users != 3 || !res.CallerTokenValid {
-		t.Fatalf("restore result = %+v", res)
-	}
-	if out := callToolAs(t, dstH, alice, "ptm_list", `{"project":"REM"}`); !strings.Contains(out, "Ship it") {
-		t.Fatalf("restored database missing alice's task: %s", out)
-	}
-	// The peer still had the old file open; it must notice the replacement, users included.
-	if out := callToolAs(t, peerH, alice, "ptm_list", `{"project":"REM"}`); !strings.Contains(out, "Ship it") {
-		t.Fatalf("peer did not reopen the replaced database: %s", out)
-	}
-
-	var jm string
-	conn, err := sql.Open("sqlite", dstPath)
+	conn, err := sql.Open("sqlite", snapPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := conn.QueryRow(`PRAGMA journal_mode`).Scan(&jm); err != nil || jm != "delete" {
-		t.Fatalf("restored journal_mode = %q (%v), want delete", jm, err)
+	var title string
+	if err := conn.QueryRow(`SELECT title FROM tasks`).Scan(&title); err != nil || title != "Ship it" {
+		t.Fatalf("snapshot task = %q (%v), want Ship it", title, err)
 	}
 
-	// Overwriting a database with data needs ?replace=1.
-	api(t, dstH, tokA, http.MethodPut, "/v1/admin/db", string(snapshot), http.StatusConflict, nil)
-	api(t, dstH, tokA, http.MethodPut, "/v1/admin/db?replace=1", string(snapshot), http.StatusOK, &res)
-	if res.ReplacedProjects != 1 || res.ReplacedUsers != 1 {
-		t.Fatalf("forced restore result = %+v", res)
+	// The live restore endpoint is gone (PTM-875): restores replace the file with the server stopped.
+	if rec := do(t, srcH, http.MethodPut, "/v1/admin/db", bytes.NewReader(rec.Body.Bytes()), auth(tokA)); rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT /v1/admin/db status = %d, want 404 or 405: %s", rec.Code, rec.Body.String())
 	}
-	callToolAs(t, dstH, alice, "ptm_list", `{"project":"REM"}`)
-}
-
-func TestRestoreReportsLostCallerAccess(t *testing.T) {
-	// A database from a deployment with a different bootstrap token: after restoring it the
-	// caller's token is gone, but this deployment's bootstrap admin token is re-registered.
-	otherTok := mustToken()
-	src := newApp(t, filepath.Join(t.TempDir(), "src.db"), func(c *Config) {
-		c.Bootstrap = &Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(otherTok)}
-	})
-	rec := do(t, src.Handler(), http.MethodGet, "/v1/admin/db", nil, auth(otherTok))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("backup = %d", rec.Code)
+	if out := callToolAs(t, srcH, alice, "ptm_list", `{"project":"REM"}`); !strings.Contains(out, "Ship it") {
+		t.Fatalf("database changed after refused PUT: %s", out)
 	}
-	dst := newApp(t, filepath.Join(t.TempDir(), "dst.db"))
-	h := dst.Handler()
-	caller := newUser(t, h, "ops")
-	api(t, h, tokA, http.MethodPatch, "/v1/users/ops", `{"admin":true}`, http.StatusOK, nil)
-
-	var res RestoreResult
-	api(t, h, caller, http.MethodPut, "/v1/admin/db?replace=1", rec.Body.String(), http.StatusOK, &res)
-	if res.CallerTokenValid {
-		t.Fatalf("caller token reported valid after restore: %+v", res)
-	}
-	api(t, h, tokA, http.MethodGet, "/v1/me", "", http.StatusOK, nil)
-	api(t, h, otherTok, http.MethodGet, "/v1/me", "", http.StatusOK, nil)
-}
-
-func TestRestoreRejectsBadUploads(t *testing.T) {
-	a := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
-	h := a.Handler()
-
-	foreign := filepath.Join(t.TempDir(), "foreign.db")
-	fconn, err := sql.Open("sqlite", foreign)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fconn.Exec(`CREATE TABLE notes(x TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	_ = fconn.Close()
-	foreignBytes, err := os.ReadFile(foreign)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// A ptm database where this deployment's bootstrap token belongs to someone else.
-	hijackPath := filepath.Join(t.TempDir(), "hijack.db")
-	hconn, err := db.Open(hijackPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.NewAccounts(hconn).EnsureBootstrapAdmin(t.Context(), "mallory", store.HashToken(tokA)); err != nil {
-		t.Fatal(err)
-	}
-	_ = hconn.Close()
-	hijackBytes, err := os.ReadFile(hijackPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cases := []struct {
-		name   string
-		body   []byte
-		status int
-	}{
-		{"not gzip", []byte("plain text"), http.StatusBadRequest},
-		{"gzip garbage", gzipBytes(t, []byte("definitely not sqlite")), http.StatusUnprocessableEntity},
-		{"foreign sqlite", gzipBytes(t, foreignBytes), http.StatusUnprocessableEntity},
-		{"bootstrap token owned by another user", gzipBytes(t, hijackBytes), http.StatusUnprocessableEntity},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := do(t, h, http.MethodPut, "/v1/admin/db?replace=1", bytes.NewReader(tc.body), auth(tokA))
-			if rec.Code != tc.status {
-				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
-			}
-		})
-	}
-	// The live database must still work after rejected uploads.
-	callTool(t, h, "ptm_project_create", `{"name":"Still","key":"STL"}`)
 }

@@ -16,7 +16,7 @@ import (
 )
 
 // feedbackStore opens the separate feedback database on first use. It is not part of the main
-// database's backup and restore (GET/PUT /v1/admin/db); GET /v1/admin/feedback-db backs it up.
+// database's backup (GET /v1/admin/db); GET /v1/admin/feedback-db backs it up.
 func (a *App) feedbackStore() (*feedback.Store, error) {
 	a.feedbackMu.Lock()
 	defer a.feedbackMu.Unlock()

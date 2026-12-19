@@ -165,7 +165,7 @@ func TestTeamStream(t *testing.T) {
 		t.Fatal("wake refused")
 	}
 
-	// Open streams do not hold the lock a restore needs.
+	// Open streams do not hold the database lock.
 	locked := make(chan struct{})
 	go func() {
 		app.mu.Lock()

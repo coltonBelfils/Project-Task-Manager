@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,13 +17,11 @@ import (
 	"path"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"ptm/internal/feedback"
 	"ptm/internal/model"
-	"ptm/internal/remote"
 	"ptm/internal/store"
 )
 
@@ -37,72 +34,6 @@ type Server struct {
 	anyHost     bool
 	noAuth      bool // tests only: run every request as store's user
 	feedback    feedback.Opener
-	// identity detects the database file being replaced underneath the server (a restore by
-	// another ptm process renaming a new file over it). Nil means never check.
-	identity   *remote.DBIdentityWatch
-	identityMu sync.Mutex
-}
-
-// dbIdentityCheckEvery rate-limits the os.Stat behind the database replacement check.
-const dbIdentityCheckEvery = 2 * time.Second
-
-// watchDBFile makes the server reopen its database when the file behind it is replaced, so a
-// PUT /v1/admin/db restore by another process cannot leave it writing into an unlinked inode.
-// It does nothing for in-memory stores. Call it before serving; close releases the handle.
-func (s *Server) watchDBFile(ctx context.Context, checkEvery time.Duration) (close func(), err error) {
-	var path string
-	if err := s.store.DB().QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
-		return nil, fmt.Errorf("find database file: %w", err)
-	}
-	if path == "" {
-		return func() {}, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open database handle %s: %w", path, err)
-	}
-	s.identity = remote.NewDBIdentityWatch(path, f, checkEvery, nil)
-	return func() {
-		s.identityMu.Lock()
-		defer s.identityMu.Unlock()
-		s.identity.Close()
-	}, nil
-}
-
-// dbReopenWait bounds how long a request waits for the busy pooled connection to come back
-// so it can be dropped; past it the request goes on and the next one tries again.
-const dbReopenWait = 5 * time.Second
-
-// reopenIfReplaced drops the pooled connection when the database file was replaced, so the
-// next query opens the new file. Every Store on the same *sql.DB follows.
-//
-// The pool has one connection (db.Open). It may be busy, held by another request or the
-// data_version poller, so taking it with Conn waits for it, and returning it as
-// driver.ErrBadConn makes database/sql close it rather than pool it again. Only then does
-// the watch adopt the new file: a connection still bound to the old one must never be marked
-// current, or the server would serve the replaced database for good.
-func (s *Server) reopenIfReplaced(ctx context.Context) {
-	s.identityMu.Lock()
-	defer s.identityMu.Unlock()
-	if s.identity == nil || !s.identity.Replaced() {
-		return
-	}
-	// Reopen only once the new file is there; opening a missing path would create an empty one.
-	if !s.identity.Exists() {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, dbReopenWait)
-	defer cancel()
-	c, err := s.store.DB().Conn(ctx)
-	if err != nil {
-		return // the connection stayed busy, or the request ended: the next request retries
-	}
-	_ = c.Raw(func(any) error { return driver.ErrBadConn })
-	_ = c.Close()
-	if !s.identity.Rebind() {
-		return
-	}
-	s.broadcaster.Publish(ChangeEvent{Source: "external", Action: "db_sync"})
 }
 
 // SetFeedback wires the separate feedback database behind /api/v1/feedback.
@@ -124,11 +55,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	h := s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.reopenIfReplaced(r.Context())
-		h.ServeHTTP(w, r)
-	})
+	return s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
 }
 
 // actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a
@@ -187,11 +114,6 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 		srv.AllowAnyHost()
 	}
 	fmt.Fprintln(os.Stderr, "Sign in with an API token; create one with `ptm token create --name web`.")
-	closeWatch, err := srv.watchDBFile(ctx, dbIdentityCheckEvery)
-	if err != nil {
-		return err
-	}
-	defer closeWatch()
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
 	StartDataVersionPoller(pollCtx, st, srv.broadcaster)

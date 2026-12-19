@@ -127,8 +127,8 @@ type Store struct {
 }
 
 // Open opens (creating and migrating if needed) the feedback database at path.
-func Open(path string, opts db.Options) (*Store, error) {
-	conn, err := db.OpenSet(path, opts, Migrations)
+func Open(path string) (*Store, error) {
+	conn, err := db.OpenSet(path, Migrations)
 	if err != nil {
 		return nil, fmt.Errorf("open feedback db: %w", err)
 	}

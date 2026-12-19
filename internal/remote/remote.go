@@ -39,8 +39,7 @@ type Bootstrap struct {
 
 // Config configures a remote App.
 type Config struct {
-	DBPath      string
-	JournalMode string
+	DBPath string
 	// FeedbackDBPath is the separate database for agent feedback about ptm; empty means
 	// $PTM_FEEDBACK_DB or "<name>-feedback.db" beside DBPath (config.ResolveFeedbackDBPath).
 	FeedbackDBPath string
@@ -155,7 +154,7 @@ func New(cfg Config) (*App, error) {
 
 // open opens the database at DBPath and applies the bootstrap. The caller holds mu (or is New).
 func (a *App) open() error {
-	conn, err := db.OpenWithOptions(a.cfg.DBPath, db.Options{JournalMode: a.cfg.JournalMode})
+	conn, err := db.Open(a.cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", a.cfg.DBPath, err)
 	}

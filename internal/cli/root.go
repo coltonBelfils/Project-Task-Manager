@@ -111,7 +111,7 @@ func (a *App) ensureFeedback() (*feedback.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	fb, err := feedback.Open(path, db.Options{JournalMode: config.ResolveJournalMode()})
+	fb, err := feedback.Open(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			return nil, model.NewAppError(model.ErrCodeForbidden, err.Error(),
@@ -131,7 +131,7 @@ func (a *App) ensureStore() (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := db.OpenWithOptions(dbPath, db.Options{JournalMode: config.ResolveJournalMode()})
+	conn, err := db.Open(dbPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			return nil, model.NewAppError(

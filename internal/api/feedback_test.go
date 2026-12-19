@@ -22,7 +22,7 @@ func newFeedbackAPI(t *testing.T) (*httptest.Server, *store.Store, *feedback.Sto
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	fb, err := feedback.Open(filepath.Join(dir, "ptm-feedback.db"), db.Options{})
+	fb, err := feedback.Open(filepath.Join(dir, "ptm-feedback.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -42,8 +42,7 @@ $PTM_BOOTSTRAP_ADMIN, default "admin") creates a first admin holding the token w
 digest. --no-auth runs every request as the local user and is only allowed on a loopback address.
 --public-url ($PTM_PUBLIC_URL) sets the canonical base URL embedded in install scripts and worker
 URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopback proxies unless
---trust-proxy ($PTM_TRUST_PROXY=1) is set.
-$PTM_JOURNAL_MODE=delete is required when the database lives on a network filesystem.`,
+--trust-proxy ($PTM_TRUST_PROXY=1) is set. The database must be on a local filesystem (SQLite WAL).`,
 		Example: `  ptm mcp
   ptm mcp --cwd ~/Developer/Lowlight
   ptm --db ~/.local/share/ptm/ptm.db mcp -p LOW
@@ -126,7 +125,6 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 			}
 			app, err := remote.New(remote.Config{
 				DBPath:         dbPath,
-				JournalMode:    config.ResolveJournalMode(),
 				Bootstrap:      bootstrap,
 				AllowNoAuth:    noAuth,
 				AllowedOrigins: allowOrigins,

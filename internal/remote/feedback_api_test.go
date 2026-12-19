@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/feedback"
 )
 
@@ -69,7 +68,7 @@ func TestHostedFeedbackSeparateDBAndVisibility(t *testing.T) {
 	if err := os.WriteFile(snap, gunzip(t, rec.Body.Bytes()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := feedback.Open(snap, db.Options{})
+	restored, err := feedback.Open(snap)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,7 +23,7 @@ func testFeedbackOpener(t *testing.T) FeedbackOpener {
 			return fb, nil
 		}
 		var err error
-		fb, err = feedback.Open(path, db.Options{})
+		fb, err = feedback.Open(path)
 		return fb, err
 	}
 }

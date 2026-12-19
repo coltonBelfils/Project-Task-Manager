@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/remote"
 	"ptm/internal/store"
@@ -122,9 +121,8 @@ func TestCLIUserAndTokenRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, err := remote.New(remote.Config{
-		DBPath:      filepath.Join(t.TempDir(), "hosted.db"),
-		JournalMode: db.JournalDelete,
-		Bootstrap:   &remote.Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(adminTok)},
+		DBPath:    filepath.Join(t.TempDir(), "hosted.db"),
+		Bootstrap: &remote.Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(adminTok)},
 	})
 	if err != nil {
 		t.Fatal(err)

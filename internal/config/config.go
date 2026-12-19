@@ -69,12 +69,6 @@ func ResolveFeedbackDBPath(mainDBPath string) (string, error) {
 	return filepath.Join(filepath.Dir(p), stem+"-feedback.db"), nil
 }
 
-// ResolveJournalMode returns the SQLite journal mode from $PTM_JOURNAL_MODE (empty means the
-// default, wal). It is not validated here; db.OpenWithOptions rejects unknown modes.
-func ResolveJournalMode() string {
-	return strings.TrimSpace(os.Getenv("PTM_JOURNAL_MODE"))
-}
-
 // ParseActorRole trims/lowercases a raw actor role string and validates it.
 func ParseActorRole(raw string) (model.OwnerRole, error) {
 	v := strings.TrimSpace(strings.ToLower(raw))

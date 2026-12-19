@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -63,7 +62,7 @@ func (p *ghLinkPlayer) serve(lines <-chan model.StreamLine) {
 // when it cannot, and with no ptm-link connected leaves them blocked without erroring.
 func TestHostedGHWaitsThroughLink(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

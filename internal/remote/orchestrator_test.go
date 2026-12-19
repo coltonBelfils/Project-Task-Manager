@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -113,7 +112,6 @@ func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
 func TestServerDrivesDispatchRuns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = 50 * time.Millisecond
 		c.DispatchRequestPoll = 20 * time.Millisecond
 	})
@@ -377,7 +375,6 @@ func TestBindLaunchedSessionIgnoresAMainCheckoutHandle(t *testing.T) {
 func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = 50 * time.Millisecond
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -433,7 +430,6 @@ func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = time.Hour
 		c.DispatchRequestPoll = 20 * time.Millisecond
 	})

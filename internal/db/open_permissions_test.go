@@ -51,11 +51,9 @@ func TestOpenReadOnlyLocationsWrapPermission(t *testing.T) {
 
 	t.Run("read-only db needing migration", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "old.db")
-		raw, err := sql.Open("sqlite", buildDSN(dbPath, JournalDelete))
+		// Delete mode leaves no -wal/-shm beside the read-only file.
+		raw, err := sql.Open("sqlite", deleteModeDSN(dbPath))
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := applyPragmas(raw, JournalDelete); err != nil {
 			t.Fatal(err)
 		}
 		if err := migrateTo(raw, 1); err != nil {
@@ -66,7 +64,7 @@ func TestOpenReadOnlyLocationsWrapPermission(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(dbPath, 0o644) })
-		_, err = OpenWithOptions(dbPath, Options{JournalMode: JournalDelete})
+		_, err = Open(dbPath)
 		if !errors.Is(err, fs.ErrPermission) {
 			t.Fatalf("want fs.ErrPermission, got %v", err)
 		}

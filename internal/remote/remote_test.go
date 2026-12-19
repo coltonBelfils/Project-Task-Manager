@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -32,9 +31,8 @@ func mustToken() string {
 func newApp(t *testing.T, dbPath string, mutate ...func(*Config)) *App {
 	t.Helper()
 	cfg := Config{
-		DBPath:      dbPath,
-		JournalMode: db.JournalDelete,
-		Bootstrap:   &Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(tokA)},
+		DBPath:    dbPath,
+		Bootstrap: &Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(tokA)},
 	}
 	for _, m := range mutate {
 		m(&cfg)

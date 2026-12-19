@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 )
 
 func openTest(t *testing.T) (*Store, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ptm-feedback.db")
-	s, err := Open(path, db.Options{})
+	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -57,7 +56,7 @@ func TestOpenCreatesSeparateDatabaseWithOnlyFeedbackSchema(t *testing.T) {
 	// Reopening applies nothing new and keeps data.
 	add(t, s, Input{UserID: 1, Category: "docs", Summary: "x"})
 	_ = s.Close()
-	s2, err := Open(path, db.Options{})
+	s2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

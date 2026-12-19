@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"ptm/internal/db"
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -77,7 +76,7 @@ func nextStreamType(ch <-chan model.StreamLine, typ string, d time.Duration) *mo
 
 func TestTeamStream(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -423,7 +422,7 @@ func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {
 
 func TestTeamStreamLinkCommands(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	app.linkCmdRedeliverAfter = 120 * time.Millisecond
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -583,7 +582,7 @@ func TestTeamStreamLinkCommands(t *testing.T) {
 
 func TestTeamStreamSurvivesAgentLeaving(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

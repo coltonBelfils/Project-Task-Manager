@@ -31,65 +31,20 @@ type MigrationSet struct {
 
 var mainMigrations = MigrationSet{FS: migrationsFS, Dir: "migrations"}
 
-// Journal modes accepted by Options.JournalMode.
-const (
-	JournalWAL      = "wal"
-	JournalDelete   = "delete"
-	JournalTruncate = "truncate"
-	JournalPersist  = "persist"
-)
-
-// ValidJournalModes lists the journal modes Options.JournalMode accepts.
-var ValidJournalModes = []string{JournalWAL, JournalDelete, JournalTruncate, JournalPersist}
-
-// Options tunes how Open configures the SQLite connection.
-type Options struct {
-	// JournalMode is the SQLite journal mode: wal (default), delete, truncate or persist.
-	// WAL needs shared memory between processes on one host, so it does not work on network
-	// filesystems (NFS, Amazon EFS); use a rollback-journal mode such as delete there.
-	JournalMode string
-}
-
-// NormalizeJournalMode lowercases and validates a journal mode; empty means wal.
-func NormalizeJournalMode(mode string) (string, error) {
-	m := strings.ToLower(strings.TrimSpace(mode))
-	if m == "" {
-		return JournalWAL, nil
-	}
-	for _, v := range ValidJournalModes {
-		if m == v {
-			return m, nil
-		}
-	}
-	return "", fmt.Errorf("invalid journal mode %q (valid: %s)", mode, strings.Join(ValidJournalModes, ", "))
-}
-
 // Open opens (or creates) the SQLite database with WAL, foreign keys, and busy timeout enabled,
-// and applies any pending embedded migrations.
+// and applies any pending embedded migrations. WAL needs shared memory between processes on one
+// host, so the database must live on a local filesystem.
 func Open(dbPath string) (*sql.DB, error) {
-	return OpenWithOptions(dbPath, Options{})
-}
-
-// OpenWithOptions is Open with a configurable journal mode.
-func OpenWithOptions(dbPath string, opts Options) (*sql.DB, error) {
-	mode, err := NormalizeJournalMode(opts.JournalMode)
-	if err != nil {
-		return nil, err
-	}
-	return openDB(dbPath, mode, mainMigrations, ensureDBDir)
+	return openDB(dbPath, mainMigrations, ensureDBDir)
 }
 
 // OpenSet opens (or creates) a SQLite database configured like the main ptm database and
 // applies the given migration set to it instead of the main schema.
-func OpenSet(dbPath string, opts Options, set MigrationSet) (*sql.DB, error) {
-	mode, err := NormalizeJournalMode(opts.JournalMode)
-	if err != nil {
-		return nil, err
-	}
-	return openDB(dbPath, mode, set, ensureDBDir)
+func OpenSet(dbPath string, set MigrationSet) (*sql.DB, error) {
+	return openDB(dbPath, set, ensureDBDir)
 }
 
-func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
+func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
 	var dirPermErr error
 	// SQLite URIs (file:...) and :memory: are not plain paths: filepath.Dir would create a
 	// bogus "file:" directory under the cwd, so leave them to SQLite.
@@ -101,7 +56,7 @@ func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(strin
 		}
 	}
 
-	dsn := buildDSN(dbPath, journalMode)
+	dsn := buildDSN(dbPath)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -125,7 +80,7 @@ func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(strin
 	if err := pingWithBusyRetry(conn, 5*time.Second); err != nil {
 		return fail("ping sqlite", err)
 	}
-	if err := applyPragmas(conn, journalMode); err != nil {
+	if err := applyPragmas(conn); err != nil {
 		return fail("", err)
 	}
 	if err := migrateWithBackup(conn, set, dbPath, 0); err != nil {
@@ -265,28 +220,20 @@ func ensureDBDirWith(
 	return nil, fmt.Errorf("create db directory %s: %w", dir, mkErr)
 }
 
-// synchronousFor returns NORMAL for WAL (durable enough there) and FULL for rollback
-// journals, where NORMAL can lose the last transactions on power loss.
-func synchronousFor(journalMode string) string {
-	if journalMode == JournalWAL {
-		return "NORMAL"
-	}
-	return "FULL"
-}
-
-func buildDSN(dbPath, journalMode string) string {
+// buildDSN adds the connection pragmas: WAL, with synchronous NORMAL (durable enough in WAL).
+func buildDSN(dbPath string) string {
 	sep := "?"
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	return dbPath + sep + "_pragma=journal_mode(" + strings.ToUpper(journalMode) + ")&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(" + synchronousFor(journalMode) + ")&_txlock=immediate"
+	return dbPath + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 }
 
-func applyPragmas(conn *sql.DB, journalMode string) error {
+func applyPragmas(conn *sql.DB) error {
 	pragmas := []string{
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA synchronous = " + synchronousFor(journalMode) + ";",
+		"PRAGMA synchronous = NORMAL;",
 	}
 	for _, p := range pragmas {
 		if _, err := conn.Exec(p); err != nil {
@@ -294,7 +241,7 @@ func applyPragmas(conn *sql.DB, journalMode string) error {
 		}
 	}
 	// Journal mode changes fail silently on :memory:, so run it best-effort for in-memory tests.
-	_, _ = conn.Exec("PRAGMA journal_mode = " + strings.ToUpper(journalMode) + ";")
+	_, _ = conn.Exec("PRAGMA journal_mode = WAL;")
 	return nil
 }
 

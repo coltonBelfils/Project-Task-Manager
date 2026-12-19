@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	"ptm/internal/db"
 	"ptm/internal/feedback"
 	"ptm/internal/model"
 )
@@ -23,7 +22,7 @@ func (a *App) feedbackStore() (*feedback.Store, error) {
 	if a.feedback != nil {
 		return a.feedback, nil
 	}
-	fb, err := feedback.Open(a.cfg.FeedbackDBPath, db.Options{JournalMode: a.cfg.JournalMode})
+	fb, err := feedback.Open(a.cfg.FeedbackDBPath)
 	if err != nil {
 		return nil, err
 	}

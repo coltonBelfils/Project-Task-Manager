@@ -21,6 +21,8 @@ type NoteInput struct {
 	Tags       *[]string
 	FileRefs   *[]string
 	Pinned     *bool
+	// ExpectedUpdatedAt, when set, makes UpdateNote refuse if the note changed since this copy.
+	ExpectedUpdatedAt string
 }
 
 // NoteFilter selects notes in one project.
@@ -172,6 +174,14 @@ func (s *Store) GetNote(ctx context.Context, projectKey string, id int64) (model
 	return n, err
 }
 
+// checkNoteUnchanged refuses a write made from an older copy of a note; "" skips the check.
+func checkNoteUnchanged(n model.Note, expectedUpdatedAt string) error {
+	if expectedUpdatedAt == "" || n.UpdatedAt == expectedUpdatedAt {
+		return nil
+	}
+	return model.NewAppError(model.ErrCodeVersionMismatch, fmt.Sprintf("note %d changed since you opened it", n.ID), "Read the latest note and retry.")
+}
+
 // UpdateNote applies the non-nil fields of in to a note.
 func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in NoteInput, actorRole model.OwnerRole, actorName string) (model.Note, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
@@ -181,6 +191,9 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 			return err
 		}
 		if err := ensureWritableProjectIDTx(ctx, tx, projectID); err != nil {
+			return err
+		}
+		if err := checkNoteUnchanged(before, in.ExpectedUpdatedAt); err != nil {
 			return err
 		}
 		var sets []string
@@ -240,6 +253,11 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 
 // ArchiveNote hides a note from listings and context (it stays searchable with IncludeArchived).
 func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, actorRole model.OwnerRole, actorName string) (model.Note, error) {
+	return s.ArchiveNoteAt(ctx, projectKey, id, "", actorRole, actorName)
+}
+
+// ArchiveNoteAt is ArchiveNote, refused if the note changed since the copy updated at expectedUpdatedAt.
+func (s *Store) ArchiveNoteAt(ctx context.Context, projectKey string, id int64, expectedUpdatedAt string, actorRole model.OwnerRole, actorName string) (model.Note, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	err := s.withTx(ctx, func(tx *Tx) error {
 		before, projectID, err := getNoteTx(ctx, tx, projectKey, id)
@@ -247,6 +265,9 @@ func (s *Store) ArchiveNote(ctx context.Context, projectKey string, id int64, ac
 			return err
 		}
 		if err := ensureWritableProjectIDTx(ctx, tx, projectID); err != nil {
+			return err
+		}
+		if err := checkNoteUnchanged(before, expectedUpdatedAt); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notes SET archived = 1, pinned = 0, updated_at = ? WHERE id = ?`, nowUTC(), id); err != nil {

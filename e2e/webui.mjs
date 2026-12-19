@@ -289,6 +289,64 @@ const tests = {
     await page.until(`!${text('#inspector-body')}.includes('Stale when AA-4')`);
   },
 
+  async 'reads, adds, edits and archives notes'() {
+    const note = (args) => mcp('ptm_note', { project: 'AA', ...args });
+    const shown = async (id) => { const r = await note({ action: 'show', id }); return r.note || r; };
+    const { id } = await note({ action: 'add', title: 'Release steps', body: 'Run **make install**', tags: ['ops'] }).then((r) => r.note || r);
+    await page.click(tab('notes'));
+    await page.until(`${text('.note-body strong')} === 'make install'`);
+
+    await page.click('.note-new');
+    await page.fill('.note-form [name=title]', 'Uses <b>SQLite</b>');
+    await page.fill('.note-form [name=body]', 'WAL mode');
+    await page.eval(`${$('.note-form [name=pinned]')}.click()`);
+    await page.click('.note-form [type=submit]');
+    await page.until(`${text('.note-card.is-pinned h3')} === 'Uses <b>SQLite</b>'`);
+
+    await page.fill('[aria-label="Filter notes"]', 'wal');
+    await page.until(`document.querySelectorAll('.note-card:not(.hidden)').length === 1`);
+    await page.fill('[aria-label="Filter notes"]', ' ');
+    await page.until(`document.querySelectorAll('.note-card:not(.hidden)').length === 2`);
+
+    // An agent changes the note mid-edit: the text typed here stays, and saving waits for a choice.
+    await page.click(`[aria-label="Edit note ${id}"]`);
+    await page.fill('.note-form [name=body]', 'Run make deploy');
+    await note({ action: 'update', id, body: 'Agent text', tags: ['agent'] });
+    await page.until(`${text('.note-form .stale-banner')}.includes('changed while you were editing')`);
+    assert.equal(await page.eval(`${$('.note-form [name=body]')}.value`), 'Run make deploy');
+    assert.equal(await page.eval(`${$('.note-form [name=tags]')}.value`), 'agent');
+    assert.equal(await page.eval('document.activeElement.name'), 'body');
+    assert.equal(await page.eval(`${$('.note-form [type=submit]')}.disabled`), true);
+    // Drafts also survive a visit to another page.
+    await page.click(tab('tree'));
+    await page.until(`${$('.tree-list')}`);
+    await page.click(tab('notes'));
+    await page.until(`${$('.note-form [name=body]')}?.value === 'Run make deploy'`);
+    if (process.env.NOTES_SCREENSHOT) {
+      const { data } = await page.send('Page.captureScreenshot');
+      (await import('node:fs')).writeFileSync(process.env.NOTES_SCREENSHOT, Buffer.from(data, 'base64'));
+    }
+    await page.click('.note-form button', 'Keep my edits');
+    await page.click('.note-form [type=submit]');
+    await page.until(`!${$('.note-form')} && ${text('#main-content')}.includes('Run make deploy')`);
+    const saved = await shown(id);
+    assert.equal(saved.body, 'Run make deploy');
+    assert.deepEqual(saved.tags, ['agent'], 'fields left alone keep the newer version');
+
+    // Discarding goes back to the saved note.
+    await page.click(`[aria-label="Edit note ${id}"]`);
+    await page.fill('.note-form [name=title]', 'Never mind');
+    await page.click('.note-form button', 'Cancel');
+    await page.until(`!${$('.note-form')} && !${text('#main-content')}.includes('Never mind')`);
+
+    page.answers.push(true);
+    await page.click(`[aria-label="Archive note ${id}"]`);
+    await page.until(`!${$(`[data-note-id="${id}"]`)} || ${$(`[data-note-id="${id}"]`)}.classList.contains('hidden')`);
+    assert.equal((await shown(id)).archived, true);
+    await page.click('[aria-label="Show archived notes"]');
+    await page.until(`!${$(`[data-note-id="${id}"]`)}.classList.contains('hidden') && !${$(`[aria-label="Edit note ${id}"]`)}`);
+  },
+
   async 'shows the agent team, and sends messages as the user'() {
     const { name } = await mcp('ptm_team', { action: 'join', project: 'AA' }).then((r) => ({ name: r.agent }));
     const key = cli('add', 'Team task', '-p', 'AA', '--files', 'src/a.go').key;

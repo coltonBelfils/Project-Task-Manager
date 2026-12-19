@@ -231,3 +231,28 @@ func TestLintStaleReady(t *testing.T) {
 		t.Fatalf("STALE_READY on %v, want only %s (not %s)", flagged, old.Key, fresh.Key)
 	}
 }
+
+// A web editor passes the updated_at it opened, so it never overwrites a newer change (PTM-881).
+func TestNoteWritesRefuseAStaleCopy(t *testing.T) {
+	s, ctx := setupProject(t)
+	n, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: strp("Release"), Body: strp("one")}, agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, err := s.UpdateNote(ctx, "RV", n.ID, NoteInput{Body: strp("two"), ExpectedUpdatedAt: n.UpdatedAt}, agent, "")
+	if err != nil {
+		t.Fatalf("update from the current copy: %v", err)
+	}
+	if _, err := s.UpdateNote(ctx, "RV", n.ID, NoteInput{Body: strp("mine"), ExpectedUpdatedAt: n.UpdatedAt}, agent, ""); appCode(err) != model.ErrCodeVersionMismatch {
+		t.Fatalf("stale update: want version mismatch, got %v", err)
+	}
+	if _, err := s.ArchiveNoteAt(ctx, "RV", n.ID, n.UpdatedAt, agent, ""); appCode(err) != model.ErrCodeVersionMismatch {
+		t.Fatalf("stale archive: want version mismatch, got %v", err)
+	}
+	if got, _ := s.GetNote(ctx, "RV", n.ID); got.Body != "two" || got.Archived {
+		t.Fatalf("a refused write changed the note: %+v", got)
+	}
+	if got, err := s.ArchiveNoteAt(ctx, "RV", n.ID, newer.UpdatedAt, agent, ""); err != nil || !got.Archived {
+		t.Fatalf("archive from the current copy: %+v %v", got, err)
+	}
+}

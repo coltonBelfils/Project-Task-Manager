@@ -127,6 +127,18 @@ func TestEveryRoute(t *testing.T) {
 		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/release-task", `{"task":"RT-999"}`, 404},
 		{"POST /api/v1/projects/{key}/team/{action}", "/api/v1/projects/RT/team/nope", `{}`, 404},
 
+		{"POST /api/v1/projects/{key}/notes", "/api/v1/projects/RT/notes", `{"title":"Release","body":"make install","tags":["ops"],"pinned":true}`, 201},
+		{"POST /api/v1/projects/{key}/notes", "/api/v1/projects/RT/notes", `{"title":" "}`, 400},
+		{"POST /api/v1/projects/{key}/notes", "/api/v1/projects/NONE/notes", `{"title":"x"}`, 404},
+		{"GET /api/v1/projects/{key}/notes", "/api/v1/projects/RT/notes", "", 200},
+		{"GET /api/v1/projects/{key}/notes", "/api/v1/projects/NONE/notes", "", 404},
+		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/1", `{"body":"make deploy"}`, 200},
+		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/1", `{"body":"x","expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
+		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/x", `{"body":"x"}`, 400},
+		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/999", `{"body":"x"}`, 404},
+		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
+		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{}`, 200},
+
 		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
 		{"GET /api/v1/feedback", "", "", 200},
 		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},

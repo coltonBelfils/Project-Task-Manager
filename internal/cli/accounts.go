@@ -81,12 +81,12 @@ func (a *App) newUserCmd() *cobra.Command {
 		Use:   "user",
 		Short: "Manage user accounts (for hosted, multi-user servers)",
 		Long: `Each user owns their projects and can see only those. Users authenticate to a hosted server
-(ptm mcp --http, AWS Lambda) with API tokens; see ` + "`ptm token`" + `.
+(ptm mcp --http) with API tokens; see ` + "`ptm token`" + `.
 
 ` + accountsLong,
 		Example: `  ptm user me
   ptm user add alice --name "Alice Doe"
-  ptm --json user list --remote https://abc.lambda-url.us-east-1.on.aws
+  ptm --json user list --remote https://ptm.example.com
   ptm user update alice --disable`,
 	}
 	rf.register(cmd)

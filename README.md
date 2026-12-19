@@ -30,7 +30,7 @@
   - The Web UI's Agent Team page shows who is doing what, every message, and whose turn it is to merge. You can write to agents there, pause waking, and release tasks.
   - A per-project git workflow (on by default, with an opt-out toggle) gives each agent its own worktree and branch, and one merge turn at a time; with `ptm-link`, `ptm_team` runs `git_branch`, `git_commit`, `git_merge`, and `git_resume` programmatically against the task's recorded parent branch.
 - **User hooks**: `ptm_ask` creates a `for: user` decision and blocks the work that waits on it, in one call. The answer is recorded with `ptm_resolve` (`by_user: true`), and the reply lists the work that became unblocked. If the user later changes their answer, the same call appends a dated amendment (the original stays) and flags every open task that depends on the decision `needs_update`. Decisions should be atomic, one question each: `ptm_ask`/`ptm_add` warn when one looks bundled, and a decision split into sub-decisions resolves itself once the user has answered every part.
-- **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects. `make aws-deploy` hosts it on AWS Lambda + EFS for near-zero cost (see below).
+- **Multi-user remote MCP over HTTP**: `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP. Each user authenticates with their own API token and sees only their own projects.
 - **Multi-Project SQLite Backend (WAL + FTS5)**: Manage multiple projects in one database (`~/.local/share/ptm/ptm.db` by default, or `$PTM_DB`). Running `ptm` inside a registered project directory auto-detects the active project (or pass `project` / `cwd` on MCP calls).
 - **Atomic Tasks & Composite Parents**: Tasks nest into arbitrary subtask trees, with optional `difficulty` (`trivial`, `easy`, `medium`, `hard`, `expert`), `priority` (`0`–`3`), `verify_cmds` (ordered executable shell verification commands), and `file_scope_policy` (`off`, `warn`, `strict`) metadata. Only **leaf tasks** are directly actionable; internal parent nodes roll up progress, bubble `in_progress`, and auto-complete when all non-cancelled children finish. Finished epics can be rolled up (`ptm rollup <id>` / `ptm_update {action: "rollup"}`) to summarize subtasks into the epic's resolution and hide leaves from default listings (`--include-rolled-up` / `include_rolled_up: true`).
 - **Token usage per model and effort**: `ptm-link` reads each model call's input, output, cache-read and cache-write tokens from the records Claude Code and Antigravity keep locally (only counts, model names and effort levels leave the machine), and ptm totals them by provider, model and effort (`usage` in the efficiency report). Antigravity records effort only sometimes.
@@ -107,8 +107,6 @@ HTTP endpoints: `GET /healthz`; `POST /mcp`; `GET /v1/me`; `GET|POST /v1/users`;
 ```bash
 claude mcp add --transport http ptm-remote https://<host>/mcp --header "Authorization: Bearer $(cat ~/.config/ptm/token)"
 ```
-
-**Hosting on AWS**: `make aws-deploy` deploys the HTTP server to AWS Lambda (arm64) behind a Function URL, with the database on EFS. It costs close to nothing on the free tier and needs only the AWS CLI and your credentials. `make aws-user` and `make aws-token` manage users and tokens, `make aws-backup` downloads a snapshot, and `make aws-restore` replaces the hosted database with a local one. See [deploy/aws/README.md](deploy/aws/README.md).
 
 ### Worker mode
 

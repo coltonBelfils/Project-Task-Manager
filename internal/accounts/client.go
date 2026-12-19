@@ -29,7 +29,7 @@ func NewClient(baseURL, token string, hc *http.Client) (*Client, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid server URL %q", baseURL),
-			"use the deployment's base URL, e.g. https://abc.lambda-url.us-east-1.on.aws")
+			"use the deployment's base URL, e.g. https://ptm.example.com")
 	}
 	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
 		return nil, model.NewAppError(model.ErrCodeValidation, "refusing to send a token over plain http to a non-loopback host",

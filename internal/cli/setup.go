@@ -42,7 +42,7 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 		Example: `  ptm prime
   ptm prime -p LOW
   ptm prime --format antigravity
-  ptm prime --remote https://example.lambda-url.us-east-1.on.aws`,
+  ptm prime --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if limit <= 0 {
@@ -642,7 +642,7 @@ func (a *App) newSetupAllCmd() *cobra.Command {
 		Short: "Configure Antigravity, Claude Code, and Codex together",
 		Example: `  ptm setup all
   ptm setup all --dir /path/to/repo -p LOW
-  ptm setup all --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm setup all --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, agyFiles, agyNotes, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
@@ -686,7 +686,7 @@ func (a *App) newSetupAntigravityCmd() *cobra.Command {
 		Short: "Configure Antigravity (.agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, mcp_config.json)",
 		Example: `  ptm setup antigravity
   ptm setup antigravity --dir /path/to/repo -p LOW
-  ptm setup antigravity --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm setup antigravity --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			primeCmd, files, notes, err := a.runSetupAntigravity(sf, mcpConfigPath, skipMCP)
@@ -710,7 +710,7 @@ func (a *App) newSetupClaudeCmd() *cobra.Command {
 		Short: "Configure Claude Code (.mcp.json, .claude/settings.json hooks, AGENTS.md)",
 		Example: `  ptm setup claude
   ptm setup claude --dir /path/to/repo -p LOW
-  ptm setup claude --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm setup claude --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			primeCmd, files, notes, err := a.runSetupClaude(sf)

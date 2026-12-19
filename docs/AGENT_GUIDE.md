@@ -222,7 +222,7 @@ Exit codes:
 
 ## Remote
 
-- `ptm mcp --http ADDR`, or the AWS Lambda deployment in `deploy/aws`, serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token. `ptm serve` (web UI and `/api/v1`) needs the same token. For `ptm mcp --http`, `--public-url` (`$PTM_PUBLIC_URL`) fixes the canonical base URL used in `/link/install.sh` and worker URLs; otherwise `X-Forwarded-*` headers are honored only from loopback proxies unless `--trust-proxy` (`$PTM_TRUST_PROXY=1`) is set.
+- `ptm mcp --http ADDR` serves the same tools over MCP Streamable HTTP at `POST /mcp`. Clients authenticate with a per-user bearer token. `ptm serve` (web UI and `/api/v1`) needs the same token. For `ptm mcp --http`, `--public-url` (`$PTM_PUBLIC_URL`) fixes the canonical base URL used in `/link/install.sh` and worker URLs; otherwise `X-Forwarded-*` headers are honored only from loopback proxies unless `--trust-proxy` (`$PTM_TRUST_PROXY=1`) is set.
 - Each user sees only their own projects. Another user's project or task looks like one that does not exist (`NOT_FOUND`).
 - The server cannot see your filesystem. `cwd` only resolves when it exactly matches a project's registered path, so on a hosted server pass `project`.
 - `ptm_feedback` works the same on a hosted server. The feedback goes to a separate database on the server, and only its admins (and you, for your own) can read it.

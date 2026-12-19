@@ -31,7 +31,7 @@ to a stable, diff-friendly directory (default .ptm/), one JSON object per line s
 With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 		Example: `  ptm export
   ptm export -p LOW --dir .ptm
-  ptm export -p LOW --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm export -p LOW --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(dir) == "" {
@@ -118,7 +118,7 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 		Example: `  ptm import
   ptm import --dir .ptm --force --dry-run
   ptm import --dir .ptm --force
-  ptm import --dir .ptm --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm import --dir .ptm --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(dir) == "" {

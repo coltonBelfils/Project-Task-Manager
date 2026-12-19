@@ -1,4 +1,4 @@
-// Package remote serves ptm over HTTP for hosted deployments (ptm mcp --http, AWS Lambda).
+// Package remote serves ptm over HTTP for hosted deployments (ptm mcp --http).
 //
 // Every request except the health check authenticates with a per-user API token
 // ("Authorization: Bearer ptm_..."), checked against the database. The request then runs as

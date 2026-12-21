@@ -157,6 +157,56 @@ func TestAuditAndProject(t *testing.T) {
 	}
 }
 
+// A padded action must run the action it names: these used to fall through to delete (PTM-827).
+func TestProjectLifecycleTrimsAction(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	projectKeys := func() []string {
+		var list []model.ProjectSummary
+		mustToolJSON(t, srv, "ptm_project", map[string]any{"include_archived": true}, &list)
+		var keys []string
+		for _, p := range list {
+			keys = append(keys, p.Key)
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	expectKeys := func(after string, want ...string) {
+		t.Helper()
+		if got := projectKeys(); !slices.Equal(got, want) {
+			t.Fatalf("projects after %s: %v, want %v", after, got, want)
+		}
+	}
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "TMP", "name": "Tmp"}, nil)
+	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "TMP", "title": "One"}, nil)
+
+	var r model.ProjectRemoval
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " reset ", "project": "TMP", "confirm": "TMP"}, &r)
+	if r.DryRun || r.Counts.Tasks != 1 {
+		t.Fatalf("padded reset: %+v", r)
+	}
+	expectKeys("reset", "FB", "TMP")
+
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " rename ", "project": "TMP", "key": "NEW"}, nil)
+	expectKeys("rename", "FB", "NEW")
+
+	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "NEW", "title": "Two"}, nil)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " merge ", "project": "NEW", "into": "FB"}, nil)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": "FB-1"}, nil)
+
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " delete ", "project": "NEW", "confirm": "NEW"}, nil)
+	expectKeys("delete", "FB")
+
+	// Nothing but "delete" may delete, even if the dispatch above it changes.
+	for _, action := range []string{"", "bogus", " delete "} {
+		_, err := srv.projectLifecycle(context.Background(), projectLifecycleArgs{Action: action, Project: "FB", Confirm: "FB"})
+		var appErr *model.AppError
+		if !errors.As(err, &appErr) || appErr.Code != model.ErrCodeValidation {
+			t.Fatalf("projectLifecycle(%q): %v, want a validation error", action, err)
+		}
+	}
+	expectKeys("unknown actions", "FB")
+}
+
 func TestAddSingleBatchAndSplit(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	one := addTask(t, srv, map[string]any{"title": "Single"})

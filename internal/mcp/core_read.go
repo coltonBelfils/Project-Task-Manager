@@ -520,38 +520,39 @@ func (s *Server) registerProjectTool() {
 			return s.projectUpdate(ctx, projectUpdateArgs{Project: in.Project, Name: in.Name, Slug: in.Slug,
 				Description: in.Description, RootPath: in.RootPath, Archived: in.Archived})
 		case "rename", "merge", "reset", "delete":
-			return s.projectLifecycle(ctx, raw)
+			return s.projectLifecycle(ctx, projectLifecycleArgs{Action: action, Project: in.Project, Key: in.Key,
+				Renumber: in.Renumber, Into: in.Into, Confirm: in.Confirm})
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", action), "Use list, create, update, rename, merge, reset or delete.")
 		}
 	})
 }
 
-func (s *Server) projectLifecycle(ctx context.Context, raw json.RawMessage) (any, error) {
-	var in struct {
-		Action   string `json:"action"`
-		Project  string `json:"project"`
-		Key      string `json:"key"`
-		Renumber bool   `json:"renumber"`
-		Into     string `json:"into"`
-		Confirm  string `json:"confirm"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, err
-	}
+type projectLifecycleArgs struct {
+	Action   string // already trimmed
+	Project  string
+	Key      string
+	Renumber bool
+	Into     string
+	Confirm  string
+}
+
+func (s *Server) projectLifecycle(ctx context.Context, in projectLifecycleArgs) (any, error) {
 	if strings.TrimSpace(in.Project) == "" {
 		return nil, model.NewAppError(model.ErrCodeValidation, "project is required for "+in.Action, "")
 	}
 	role, name := s.opts.ActorRole, s.opts.ActorName
+	remove := s.store.ResetProject
 	switch in.Action {
 	case "rename":
 		return s.store.RenameProject(ctx, in.Project, in.Key, in.Renumber, role, name)
 	case "merge":
 		return s.store.MergeProject(ctx, in.Project, in.Into, role, name)
-	}
-	remove := s.store.DeleteProject
-	if in.Action == "reset" {
-		remove = s.store.ResetProject
+	case "reset":
+	case "delete":
+		remove = s.store.DeleteProject
+	default:
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use rename, merge, reset or delete.")
 	}
 	preview, err := remove(ctx, in.Project, true, role, name)
 	if err != nil || in.Confirm == "" {

@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"ptm/internal/landing"
 	"ptm/internal/orchstore"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,10 +32,9 @@ import (
 //     offline and orphaned machines, and scripts and OpenAI-compatible workers, which run
 //     inside ptm-link with no hooks: Tick asks ptm-link about them with runner.inspect)
 //
-// Events run in the background, one at a time per run, so the hook or tool call that reported
-// them returns at once; Tick and Reconnected run one at a time per user, and take the same
-// per-run lock (Orchestrator.LockRun) for each run they handle, so a sweep and an event never
-// change one run at once (PTM-446). ptm serve (the web UI)
+// Events run in the background, so the hook or tool call that reported them returns at once;
+// Tick and Reconnected run one at a time per user. The orchestrator itself makes sure that only
+// one of them works on a task at a time (dispatch.Locks). ptm serve (the web UI)
 // is another process and does none of this: what it writes (an approval resolved, say) reaches
 // the orchestrator through the database on the next tick.
 
@@ -55,22 +53,15 @@ type dispatcher struct {
 	started time.Time
 
 	mu       sync.Mutex
-	runLocks map[int64]*runLock
 	sweeping map[int64]bool // users whose Tick or Reconnected is running
 	// gone is when each machine's last ptm-link stream closed. machine_capabilities keeps it
 	// across restarts (loadGone, saveGone).
 	gone map[linkMachine]time.Time
 	// goneSave makes saveGone store one machine's state at a time.
 	goneSave sync.Mutex
-	// taskLocks serialize starting a task: a dispatch request and auto-dispatch may race.
-	taskLocks map[string]*runLock
+	locks    dispatch.Locks // shared by every orchestrator this App builds
 	// landers has one Lander per user, shared by every request and tick (lander).
 	landers map[int64]*landing.Lander
-}
-
-type runLock struct {
-	mu   sync.Mutex
-	refs int
 }
 
 func (a *App) disp() *dispatcher {
@@ -78,36 +69,11 @@ func (a *App) disp() *dispatcher {
 	d.once.Do(func() {
 		d.ctx, d.cancel = context.WithCancel(context.Background())
 		d.started = time.Now().UTC()
-		d.runLocks = map[int64]*runLock{}
 		d.sweeping = map[int64]bool{}
 		d.gone = map[linkMachine]time.Time{}
-		d.taskLocks = map[string]*runLock{}
 		d.landers = map[int64]*landing.Lander{}
 	})
 	return d
-}
-
-// lockTask holds user's task until the returned func is called (Orchestrator.LockTask).
-func (a *App) lockTask(user int64, project, task string) func() {
-	d := a.disp()
-	key := strconv.FormatInt(user, 10) + "/" + strings.ToUpper(strings.TrimSpace(project)) + "/" + strings.ToUpper(strings.TrimSpace(task))
-	d.mu.Lock()
-	l := d.taskLocks[key]
-	if l == nil {
-		l = &runLock{}
-		d.taskLocks[key] = l
-	}
-	l.refs++
-	d.mu.Unlock()
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		d.mu.Lock()
-		if l.refs--; l.refs == 0 {
-			delete(d.taskLocks, key)
-		}
-		d.mu.Unlock()
-	}
 }
 
 // stopDispatch stops the background work and waits for it; Close calls it before it closes
@@ -133,8 +99,7 @@ func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
 		}),
 		Dossier:        st.GetContext,
 		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
-		LockTask:       func(project, task string) func() { return a.lockTask(user, project, task) },
-		LockRun:        a.lockRun,
+		Locks:          &a.disp().locks,
 		ReconnectGrace: a.cfg.ReconnectGrace,
 		OrphanAfter:    a.cfg.OrphanAfter,
 		WorkerToken: func(ctx context.Context, run model.DispatchRun) (model.WorkerMCP, error) {
@@ -268,49 +233,6 @@ func (a *App) background(user int64, what string, f func(context.Context, *dispa
 	}()
 }
 
-// lockRun holds a run until the returned func is called: runEvent holds it for each event, and
-// Tick and Reconnected for each run they handle (Orchestrator.LockRun). Run IDs are unique
-// across users, so one map serves them all.
-func (a *App) lockRun(runID int64) func() {
-	l := a.runLockRef(runID)
-	l.mu.Lock()
-	return func() { a.runUnlock(runID, l) }
-}
-
-// runLockRef returns run's lock with a reference taken, so it stays in the map until released.
-func (a *App) runLockRef(runID int64) *runLock {
-	d := a.disp()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	l := d.runLocks[runID]
-	if l == nil {
-		l = &runLock{}
-		d.runLocks[runID] = l
-	}
-	l.refs++
-	return l
-}
-
-// runUnlock releases a lock and the reference runLockRef took.
-func (a *App) runUnlock(runID int64, l *runLock) {
-	d := a.disp()
-	l.mu.Unlock()
-	d.mu.Lock()
-	if l.refs--; l.refs == 0 {
-		delete(d.runLocks, runID)
-	}
-	d.mu.Unlock()
-}
-
-// runEvent handles one event for a run in the background, after any earlier event for it.
-func (a *App) runEvent(user, runID int64, what string, f func(context.Context, *dispatch.Orchestrator) error) {
-	l := a.runLockRef(runID)
-	held := func(ctx context.Context, o *dispatch.Orchestrator) error {
-		return f(dispatch.HoldingRun(ctx, runID), o)
-	}
-	a.background(user, what, held, l.mu.Lock, func() { a.runUnlock(runID, l) })
-}
-
 // sweep runs Tick or Reconnected for user in the background, one at a time; a tick that finds
 // one running is skipped (wait false), a reconnect waits its turn.
 func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, *dispatch.Orchestrator) error) {
@@ -426,10 +348,10 @@ func (a *App) lander(user int64) *landing.Lander {
 // workerFinished is mcp.Options.WorkerFinished: a dispatched worker called ptm_finish.
 func (a *App) workerFinished(user, runID int64, rep model.WorkerReport) {
 	rep.InTurn = true
-	a.runEvent(user, runID, "worker finished", func(ctx context.Context, o *dispatch.Orchestrator) error {
+	a.background(user, "worker finished", func(ctx context.Context, o *dispatch.Orchestrator) error {
 		_, err := o.WorkerFinished(ctx, runID, rep)
 		return err
-	})
+	}, nil, nil)
 }
 
 // agentEvent passes on what ptm-link reported about a dispatched session's agent: a rate limit
@@ -445,20 +367,16 @@ func (a *App) agentEvent(ctx context.Context, user int64, st *store.Store, ev mo
 	runID := disp.RunID
 	if ev.State == model.AgentRateLimited {
 		note := orDefault(ev.StatusNote, "rate limited")
-		a.runEvent(user, runID, "rate limited", func(ctx context.Context, o *dispatch.Orchestrator) error {
+		a.background(user, "rate limited", func(ctx context.Context, o *dispatch.Orchestrator) error {
 			_, err := o.RateLimited(ctx, runID, note, ev.ResumeAt)
 			return err
-		})
+		}, nil, nil)
 		return
 	}
-	a.runEvent(user, runID, "turn ended", func(ctx context.Context, o *dispatch.Orchestrator) error {
-		finished, err := st.TakeFinishedTurn(ctx, runID)
-		if err != nil || finished { // finished: ptm_finish already reported this turn
-			return err
-		}
-		_, err = o.TurnEnded(ctx, runID, ev.LastMessage)
+	a.background(user, "turn ended", func(ctx context.Context, o *dispatch.Orchestrator) error {
+		_, err := o.TurnEnded(ctx, runID, ev.LastMessage)
 		return err
-	})
+	}, nil, nil)
 }
 
 // RunDispatch advances every user's waiting runs each Config.DispatchTick, and carries out

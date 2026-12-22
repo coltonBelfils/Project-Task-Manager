@@ -65,6 +65,10 @@ func (o Store) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch
 	return o.S.UpdateDispatchRun(ctx, id, p)
 }
 
+func (o Store) TakeFinishedTurn(ctx context.Context, runID int64) (bool, error) {
+	return o.S.TakeFinishedTurn(ctx, runID)
+}
+
 func (o Store) LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error) {
 	return o.S.LastLinkCommand(ctx, runID, kinds...)
 }

@@ -14,14 +14,14 @@ import (
 )
 
 // A consult's or reviewer's end changes the worker run that waits for it, so it takes that
-// run's lock too, as the worker's own events and Tick do (PTM-835).
+// task's lock, as the worker's own events and Tick do (PTM-835, PTM-865).
 
 // reviewing returns a finished worker run and the reviewer run it waits for.
 func (e *env) reviewing(title string) (model.Task, model.DispatchRun, model.DispatchRun) {
 	e.t.Helper()
 	tk := e.unverifiedTask(title)
 	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
-	if w.ErrorCode != dispatch.ErrCodeReviewing {
+	if w.Phase != model.PhaseReviewing {
 		e.t.Fatalf("worker: %+v", w)
 	}
 	return tk, w, e.reviewerOf(w)
@@ -39,7 +39,7 @@ func within(t *testing.T, what string, f func()) {
 	}
 }
 
-func TestChildEventsWaitForTheWorkersLock(t *testing.T) {
+func TestChildEventsWaitForTheWorkers(t *testing.T) {
 	approve := model.WorkerReport{Summary: verdict("approve", "fine", "")}
 	for name, event := range map[string]func(*env, int64) error{
 		"verdict": func(e *env, id int64) error { _, err := e.o.WorkerFinished(e.ctx, id, approve); return err },
@@ -52,28 +52,22 @@ func TestChildEventsWaitForTheWorkersLock(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			tk, w, rv := e.reviewing("Reword the README")
-			locks, asked := &runLocks{}, make(chan int64, 8)
-			unlock := locks.lock(w.ID) // an event of the worker is being handled
-			e.o.LockRun = func(id int64) func() {
-				asked <- id
-				return locks.lock(id)
-			}
 			done := make(chan error, 1)
-			go func() { done <- event(e, rv.ID) }()
-			select {
-			case id := <-asked:
-				if id != w.ID {
-					t.Fatalf("locked run %d, want the worker %d", id, w.ID)
+			e.link.hook = func(c model.LinkCommand) { // the worker's cancel is half way
+				if c.Kind != model.LinkCmdRunnerCancel || c.RunID != w.ID {
+					return
 				}
-			case err := <-done:
-				t.Fatalf("handled without the worker's lock: %v, worker %+v", err, e.run(w.ID))
-			case <-time.After(20 * time.Second):
-				t.Fatal("neither locked nor finished")
+				go func() { done <- event(e, rv.ID) }()
+				select {
+				case err := <-done:
+					t.Errorf("handled during the worker's cancel: %v, worker %+v", err, e.run(w.ID))
+					done <- err
+				case <-time.After(100 * time.Millisecond):
+				}
 			}
-			if _, err := e.o.Cancel(dispatch.HoldingRun(e.ctx, w.ID), w.ID, "changed my mind"); err != nil {
+			if _, err := e.o.Cancel(e.ctx, w.ID, "changed my mind"); err != nil {
 				t.Fatal(err)
 			}
-			unlock()
 			within(t, name, func() { <-done })
 			if got := e.run(w.ID); got.State != model.RunCancelled {
 				t.Fatalf("worker: %+v", got)
@@ -107,8 +101,6 @@ func TestChildFailingAtLaunchDoesNotDeadlock(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
-			locks := &runLocks{}
-			e.o.LockRun = locks.lock
 			key := ""
 			if tc.verified {
 				key = e.task("Work", model.DifficultyMedium).Key
@@ -126,8 +118,7 @@ func TestChildFailingAtLaunchDoesNotDeadlock(t *testing.T) {
 				}
 			}
 			within(t, name, func() {
-				defer locks.lock(w.ID)()
-				_, _ = e.o.WorkerFinished(dispatch.HoldingRun(e.ctx, w.ID), w.ID, tc.rep)
+				_, _ = e.o.WorkerFinished(e.ctx, w.ID, tc.rep)
 			})
 			if len(e.runs(key)) < 2 {
 				t.Fatal("no consult or reviewer was tried")
@@ -184,7 +175,7 @@ type flakyStore struct {
 }
 
 func (f flakyStore) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
-	if id == f.id && *f.left > 0 && p.ExpectErrorCode != nil && *p.ExpectErrorCode == dispatch.ErrCodeReviewing {
+	if id == f.id && *f.left > 0 && p.ExpectPhase != nil && *p.ExpectPhase == model.PhaseReviewing {
 		*f.left--
 		return model.DispatchRun{}, errors.New("database is locked")
 	}
@@ -214,29 +205,25 @@ func TestVerdictSurvivesATransientError(t *testing.T) {
 	}
 }
 
-// Whichever of a verdict and a cancel of the worker comes first wins, whole.
-func TestVerdictAndCancelOfTheWorkerRace(t *testing.T) {
+// Whichever of a verdict and a cancel of the worker comes first wins, whole, with the worker
+// reporting again and Tick running meanwhile. The server builds an orchestrator for each event,
+// so they share only the locks.
+func TestVerdictReportCancelAndTickRace(t *testing.T) {
 	for i := 0; i < 15; i++ {
 		e := newEnv(t)
-		locks := &runLocks{}
-		e.o.LockRun = locks.lock
+		e.o.Locks = &dispatch.Locks{}
 		tk, w, rv := e.reviewing("Reword the README")
-		handle := func(id int64, f func(context.Context)) func() {
-			return func() {
-				defer locks.lock(id)()
-				f(dispatch.HoldingRun(e.ctx, id))
-			}
-		}
+		approve := model.WorkerReport{Summary: verdict("approve", "fine", "")}
 		var wg sync.WaitGroup
-		for _, f := range []func(){
-			handle(rv.ID, func(ctx context.Context) {
-				_, _ = e.o.WorkerFinished(ctx, rv.ID, model.WorkerReport{Summary: verdict("approve", "fine", "")})
-			}),
-			handle(w.ID, func(ctx context.Context) { _, _ = e.o.Cancel(ctx, w.ID, "race") }),
-			func() { _ = e.o.Tick(e.ctx) },
+		for _, f := range []func(*dispatch.Orchestrator){
+			func(o *dispatch.Orchestrator) { _, _ = o.WorkerFinished(e.ctx, rv.ID, approve) },
+			func(o *dispatch.Orchestrator) { _, _ = o.Cancel(e.ctx, w.ID, "race") },
+			func(o *dispatch.Orchestrator) { _, _ = o.TurnEnded(e.ctx, w.ID, "again") },
+			func(o *dispatch.Orchestrator) { _ = o.Tick(e.ctx) },
 		} {
+			o := e.another(e.o.Locks)
 			wg.Add(1)
-			go func() { defer wg.Done(); f() }()
+			go func() { defer wg.Done(); f(o) }()
 		}
 		within(t, "race", wg.Wait)
 		got, task := e.run(w.ID), e.taskState(tk.Key)

@@ -311,6 +311,77 @@ func TestDispatchRunLifecycle(t *testing.T) {
 	}
 }
 
+// A phase says what a run waits for within one state (PTM-865), so it ends with that state.
+func TestDispatchRunPhaseBelongsToItsState(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Band: ptr(1), Effort: "low", Meta: model.RunMeta{ReviewRound: 2}})
+	if err != nil || r.Phase != "" || r.Meta != (model.RunMeta{ReviewRound: 2}) {
+		t.Fatalf("created = %+v, %v", r, err)
+	}
+	for _, bad := range []model.DispatchRunPatch{
+		{Phase: ptr(model.PhaseReviewing)},
+		{Phase: ptr(model.RunPhase("bogus"))},
+		{State: ptr(model.RunVerifying), Phase: ptr(model.PhaseMergeQueued)},
+	} {
+		if _, err := s.UpdateDispatchRun(ctx, r.ID, bad); appCode(err) != model.ErrCodeValidation {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), Phase: ptr(model.PhaseReviewing)})
+	if err != nil || r.Phase != model.PhaseReviewing {
+		t.Fatalf("reviewing = %+v, %v", r, err)
+	}
+	if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectState: model.RunVerifying,
+		ExpectPhase: ptr(model.RunPhase(""))}); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("expected no phase, but the run is in one: %v", err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{StatusNote: ptr("a note"), Meta: &model.RunMeta{MergePaused: true}})
+	if err != nil || r.Phase != model.PhaseReviewing || r.Meta != (model.RunMeta{MergePaused: true}) {
+		t.Fatalf("noted = %+v, %v", r, err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectPhase: ptr(model.PhaseReviewing)})
+	if err != nil || r.Phase != "" || !r.Meta.MergePaused {
+		t.Fatalf("merging = %+v, %v", r, err)
+	}
+}
+
+// Each decision raised for a run has its own link, and only the user's tasks can be one (PTM-865).
+func TestDispatchRunDecisionLinks(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Band: ptr(1), Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(title string) string {
+		d, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DSP", Title: title, Kind: model.KindDecision, OwnerRole: model.OwnerUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Key
+	}
+	for _, bad := range []model.DispatchRunPatch{{ReviewTaskKey: ptr(task.Key)}, {GiveUpTaskKey: ptr(task.Key)}} {
+		if _, err := s.UpdateDispatchRun(ctx, r.ID, bad); appCode(err) != model.ErrCodeValidation {
+			t.Errorf("an agent's task as the decision: %v", err)
+		}
+	}
+	launch, review, giveUp := ask("Launch?"), ask("Merge?"), ask("Continue?")
+	if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{ApprovalTaskKey: &launch, ReviewTaskKey: &review, GiveUpTaskKey: &giveUp}); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.GetDispatchRun(ctx, r.ID)
+	if err != nil || r.ApprovalTaskKey != launch || r.ReviewTaskKey != review || r.GiveUpTaskKey != giveUp {
+		t.Fatalf("run = %+v, %v", r, err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{ReviewTaskKey: ptr("")})
+	if err != nil || r.ApprovalTaskKey != launch || r.ReviewTaskKey != "" || r.GiveUpTaskKey != giveUp {
+		t.Fatalf("review unlinked: %+v, %v", r, err)
+	}
+}
+
 func TestDispatchRunR3NeedsUserApproval(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

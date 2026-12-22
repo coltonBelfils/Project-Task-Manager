@@ -855,19 +855,27 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 const dispatchRunCols = `r.id, p.key, t.key, r.task_id, r.parent_run_id, r.failover_from_run_id, r.attempt_num, r.execution_mode,
 	r.machine, r.adapter, r.provider, r.model, r.band, r.effort, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
 	r.thread_id, r.thread_url, r.agent_name, r.role, r.move, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
-	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at, r.explore_from_band, r.purpose`
+	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at, r.explore_from_band, r.purpose,
+	r.phase, COALESCE(rv.key, ''), COALESCE(gu.key, ''), r.meta_json`
 
 const dispatchRunFrom = ` FROM dispatch_runs r JOIN projects p ON p.id = r.project_id JOIN tasks t ON t.id = r.task_id
-	LEFT JOIN tasks a ON a.id = r.approval_task_id`
+	LEFT JOIN tasks a ON a.id = r.approval_task_id LEFT JOIN tasks rv ON rv.id = r.review_task_id
+	LEFT JOIN tasks gu ON gu.id = r.give_up_task_id`
 
 func scanDispatchRun(row rowScanner) (model.DispatchRun, error) {
 	var r model.DispatchRun
 	var parent, failover sql.NullInt64
-	var opts string
+	var opts, meta string
 	err := row.Scan(&r.ID, &r.ProjectKey, &r.TaskKey, &r.TaskID, &parent, &failover, &r.AttemptNum, &r.ExecutionMode,
 		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.Band, &r.Effort, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
 		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.Role, &r.Move, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
-		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt, &r.ExploreFromBand, &r.Purpose)
+		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt, &r.ExploreFromBand, &r.Purpose,
+		&r.Phase, &r.ReviewTaskKey, &r.GiveUpTaskKey, &meta)
+	if err == nil {
+		if err = json.Unmarshal([]byte(meta), &r.Meta); err != nil {
+			err = fmt.Errorf("dispatch run %d metadata: %w", r.ID, err)
+		}
+	}
 	if parent.Valid {
 		r.ParentRunID = &parent.Int64
 	}
@@ -1022,13 +1030,17 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(attempt_num), 0) + 1 FROM dispatch_runs WHERE task_id = ? AND owner_id = ?`, t.ID, tx.userID).Scan(&attempt); err != nil {
 			return err
 		}
+		meta, err := json.Marshal(in.Meta)
+		if err != nil {
+			return err
+		}
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `INSERT INTO dispatch_runs(owner_id, project_id, task_id, parent_run_id, failover_from_run_id,
 			attempt_num, execution_mode, machine, adapter, provider, model, band, effort, options_json, parent_branch, task_branch,
-			agent_name, role, move, purpose, state, risk_level, explore_from_band, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			agent_name, role, move, purpose, state, risk_level, explore_from_band, meta_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
 			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
-			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.Purpose, in.State, in.RiskLevel, in.ExploreFromBand, now, now)
+			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.Purpose, in.State, in.RiskLevel, in.ExploreFromBand, string(meta), now, now)
 		if err != nil && in.Role == model.RoleWorker && isActiveWorkerConflict(err) {
 			return activeWorkerConflictTx(ctx, tx, t)
 		}
@@ -1222,27 +1234,57 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 		if patch.ExpectState != "" && r.State != patch.ExpectState {
 			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d is %s, not %s", id, r.State, patch.ExpectState), "Re-read the run and retry.")
 		}
-		if patch.ExpectErrorCode != nil && r.ErrorCode != *patch.ExpectErrorCode {
-			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d has error code %q, not %q", id, r.ErrorCode, *patch.ExpectErrorCode), "Re-read the run and retry.")
+		if patch.ExpectPhase != nil && r.Phase != *patch.ExpectPhase {
+			return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d is in phase %q, not %q", id, r.Phase, *patch.ExpectPhase), "Re-read the run and retry.")
 		}
 		sets := []string{}
 		args := []any{}
 		set := func(col string, v any) { sets = append(sets, col+" = ?"); args = append(args, v) }
 		now := nowUTC()
-		if patch.ApprovalTaskKey != nil {
-			if *patch.ApprovalTaskKey == "" {
-				set("approval_task_id", nil)
-			} else {
-				at, err := resolveTaskTx(ctx, tx, r.ProjectKey, *patch.ApprovalTaskKey)
+		for _, d := range []struct {
+			col, what string
+			key       *string
+			cur       *string
+		}{
+			{"approval_task_id", "approval", patch.ApprovalTaskKey, &r.ApprovalTaskKey},
+			{"review_task_id", "review", patch.ReviewTaskKey, &r.ReviewTaskKey},
+			{"give_up_task_id", "give-up", patch.GiveUpTaskKey, &r.GiveUpTaskKey},
+		} {
+			switch {
+			case d.key == nil:
+			case *d.key == "":
+				set(d.col, nil)
+			default:
+				t, err := resolveTaskTx(ctx, tx, r.ProjectKey, *d.key)
 				if err != nil {
 					return err
 				}
-				if at.OwnerRole != model.OwnerUser {
-					return validationErr("approval task must be a for:user task")
+				if t.OwnerRole != model.OwnerUser {
+					return validationErr(d.what + " task must be a for:user task")
 				}
-				set("approval_task_id", at.ID)
-				r.ApprovalTaskKey = at.Key
+				set(d.col, t.ID)
+				*d.cur = t.Key
 			}
+		}
+		state, phase := r.State, r.Phase
+		if patch.State != nil && *patch.State != r.State {
+			state, phase = *patch.State, ""
+		}
+		if patch.Phase != nil {
+			phase = *patch.Phase
+		}
+		if phase != "" && model.PhaseState(phase) != state {
+			return validationErr(fmt.Sprintf("a %s dispatch run cannot be in phase %q", state, phase))
+		}
+		if phase != r.Phase {
+			set("phase", string(phase))
+		}
+		if patch.Meta != nil {
+			raw, err := json.Marshal(*patch.Meta)
+			if err != nil {
+				return err
+			}
+			set("meta_json", string(raw))
 		}
 		if patch.State != nil && *patch.State != r.State {
 			next := *patch.State

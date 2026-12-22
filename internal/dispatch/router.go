@@ -430,9 +430,9 @@ func occupiesMachine(r model.DispatchRun) bool {
 	case model.RunAwaitingApproval, model.RunPausedRateLimit, model.RunEscalating, model.RunFailingOver:
 		return false
 	case model.RunVerifying:
-		return r.ErrorCode != ErrCodeReviewing && r.ErrorCode != ErrCodeAwaitingReview
+		return r.Phase != model.PhaseReviewing && r.Phase != model.PhaseAwaitingReview
 	case model.RunMerging:
-		return r.ErrorCode != ErrCodeMergeQueued
+		return r.Phase != model.PhaseMergeQueued
 	}
 	return true
 }

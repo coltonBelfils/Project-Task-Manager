@@ -80,10 +80,10 @@ func (e *env) disableBands(lo, hi int) {
 
 func (e *env) reviewDecision(w model.DispatchRun) model.Task {
 	e.t.Helper()
-	if w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeAwaitingReview || w.ApprovalTaskKey == "" {
+	if w.State != model.RunVerifying || w.Phase != model.PhaseAwaitingReview || w.ReviewTaskKey == "" {
 		e.t.Fatalf("run %d does not wait for the user's review: %+v", w.ID, w)
 	}
-	return e.taskState(w.ApprovalTaskKey)
+	return e.taskState(w.ReviewTaskKey)
 }
 
 func (e *env) noUserReview(key string) {
@@ -100,7 +100,7 @@ func TestUnverifiedRunIsReviewedTwoBandsUp(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
 	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded the intro."})
-	if w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeReviewing || w.ApprovalTaskKey != "" {
+	if w.State != model.RunVerifying || w.Phase != model.PhaseReviewing || w.ReviewTaskKey != "" {
 		t.Fatalf("worker after finish: %+v", w)
 	}
 	e.noUserReview(tk.Key)
@@ -133,7 +133,7 @@ func TestUnverifiedRunIsReviewedTwoBandsUp(t *testing.T) {
 	}
 	// Tick leaves a worker alone while its reviewer runs.
 	e.tick()
-	if w = e.run(w.ID); w.ErrorCode != dispatch.ErrCodeReviewing {
+	if w = e.run(w.ID); w.Phase != model.PhaseReviewing {
 		t.Fatalf("worker after tick: %+v", w)
 	}
 }
@@ -239,7 +239,7 @@ func TestReviewerRequestedChangesGoBackToTheWorker(t *testing.T) {
 	}
 	w = e.finished(w, model.WorkerReport{Summary: "Put the install step back."})
 	second := e.reviewerOf(w)
-	if second.ID == first.ID || w.ErrorCode != dispatch.ErrCodeReviewing {
+	if second.ID == first.ID || w.Phase != model.PhaseReviewing {
 		t.Fatalf("not reviewed again: worker %+v reviewer %+v", w, second)
 	}
 	e.finished(second, model.WorkerReport{Summary: verdict("approve", "fixed", "")})
@@ -344,7 +344,7 @@ func TestReviewerWithoutVerdictGoesToAHigherReviewer(t *testing.T) {
 			if rv = e.run(rv.ID); !model.RunStateTerminal(rv.State) {
 				t.Fatalf("first reviewer still active: %+v", rv)
 			}
-			if w = e.run(w.ID); w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeReviewing {
+			if w = e.run(w.ID); w.State != model.RunVerifying || w.Phase != model.PhaseReviewing {
 				t.Fatalf("worker while the higher reviewer runs: %+v", w)
 			}
 			if p := e.launchedPrompt(rv2.ID); !strings.Contains(p, "Earlier reviewers of this change gave no verdict") || !strings.Contains(p, c.want) {
@@ -454,7 +454,7 @@ func TestAgentCompletedReviewDecisionDoesNotMerge(t *testing.T) {
 	}
 	e.tick()
 	e.noMerge()
-	if w = e.run(w.ID); w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeAwaitingReview ||
+	if w = e.run(w.ID); w.State != model.RunVerifying || w.Phase != model.PhaseAwaitingReview ||
 		!strings.Contains(w.StatusNote, d.Key+" was completed with owner agent, not by the user") {
 		t.Fatalf("worker after an agent closed its review: %+v", w)
 	}

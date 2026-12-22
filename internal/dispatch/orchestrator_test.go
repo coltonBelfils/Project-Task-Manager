@@ -50,6 +50,8 @@ type fakeLink struct {
 	cancelWhy   []string // runner.cancel reasons, in step with cancelled
 	tornDown    []string
 	offline     map[string]bool
+	aborted     []string // branches whose paused merge was aborted (git.resume with abort)
+	abortErr    string   // makes every abort fail
 	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
 	// runner (against a mock API) in apiDir, as ptm-link would.
 	api    runner.Runner
@@ -103,6 +105,14 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		}
 		return ok(map[string]any{"status": "passed", "passed": true})
 	case model.LinkCmdGitMerge, model.LinkCmdGitResume:
+		var rp model.GitResumePayload
+		if _ = json.Unmarshal(cmd.Payload, &rp); rp.Abort {
+			f.aborted = append(f.aborted, rp.Branch)
+			if f.abortErr != "" {
+				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: f.abortErr}, nil
+			}
+			return ok(map[string]any{"status": model.MergeStatusAborted})
+		}
 		st := pop(&f.merge, "merged")
 		if st == "in_progress" { // git.merge on a worktree whose merge is paused on conflicts
 			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "MERGE_IN_PROGRESS",
@@ -266,6 +276,12 @@ func newEnv(t *testing.T, machines ...string) *env {
 			return packetFor(task, ""), nil
 		}}
 	return e
+}
+
+// another is a second orchestrator on the same store and link. The server builds one for each
+// event, all with the same locks; nil locks play another process.
+func (e *env) another(locks *dispatch.Locks) *dispatch.Orchestrator {
+	return &dispatch.Orchestrator{Store: e.o.Store, Link: e.o.Link, Now: e.o.Now, Dossier: e.o.Dossier, Online: e.o.Online, Locks: locks}
 }
 
 // packetFor is a dossier whose worker brief starts with packetHead(task).
@@ -582,7 +598,7 @@ func TestQueuedMergeRetriesOnTick(t *testing.T) {
 	e.link.merge = []string{"queued", "merged"}
 	r := e.dispatch(tk.Key)
 	r = e.finished(r, model.WorkerReport{Summary: "done"})
-	if r.State != model.RunMerging || r.ErrorCode != dispatch.ErrCodeMergeQueued {
+	if r.State != model.RunMerging || r.Phase != model.PhaseMergeQueued {
 		t.Fatalf("queued merge: %+v", r)
 	}
 	if err := e.o.Tick(e.ctx); err != nil {
@@ -600,7 +616,7 @@ func TestLaunchRefusedByUpdatingLinkIsRetriedOnTick(t *testing.T) {
 	tk := e.task("Launch during an update", model.DifficultyMedium)
 	e.link.updating = 2
 	r := e.dispatch(tk.Key)
-	if r.State != model.RunQueued || r.ErrorCode != model.ErrCodeLinkUpdating {
+	if r.State != model.RunQueued || r.Phase != model.PhaseLinkUpdating {
 		t.Fatalf("refused launch: %+v", r)
 	}
 	for range 2 {
@@ -670,7 +686,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 		t.Fatalf("launched run: %+v", r)
 	}
 	r = e.reviewDefers(e.finished(r, model.WorkerReport{Summary: "Reworded the intro."})) // PTM-428: the reviewer model goes first
-	if r.State != model.RunVerifying || r.ErrorCode != dispatch.ErrCodeAwaitingReview || r.ApprovalTaskKey == "" {
+	if r.State != model.RunVerifying || r.Phase != model.PhaseAwaitingReview || r.ReviewTaskKey == "" {
 		t.Fatalf("run after finish: %+v", r)
 	}
 	for _, k := range e.link.kinds() {
@@ -678,7 +694,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 			t.Fatal("merged before the review")
 		}
 	}
-	rv := e.taskState(r.ApprovalTaskKey)
+	rv := e.taskState(r.ReviewTaskKey)
 	if rv.OwnerRole != model.OwnerUser || !strings.Contains(rv.Description, "git diff main..."+r.TaskBranch) ||
 		!strings.Contains(rv.Description, "Reworded the intro.") {
 		t.Fatalf("review decision: %+v", rv)
@@ -693,7 +709,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 	if r = e.finished(r, model.WorkerReport{Summary: "again"}); r.State != model.RunVerifying {
 		t.Fatalf("after tick and duplicate report: %+v", r)
 	}
-	if _, err := e.st.CompleteTask(e.ctx, "DSP", r.ApprovalTaskKey, "looks good", true, false, false, model.OwnerUser, "user"); err != nil {
+	if _, err := e.st.CompleteTask(e.ctx, "DSP", r.ReviewTaskKey, "looks good", true, false, false, model.OwnerUser, "user"); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.o.Tick(e.ctx); err != nil {
@@ -712,7 +728,7 @@ func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
 	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), model.WorkerReport{Summary: "Reworded."}))
-	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "too terse", false, model.OwnerUser, "user"); err != nil {
+	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ReviewTaskKey, "too terse", false, model.OwnerUser, "user"); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.o.Tick(e.ctx); err != nil {
@@ -748,7 +764,7 @@ func TestCancellingARunInReviewWithdrawsTheReview(t *testing.T) {
 	if _, err := e.o.Cancel(e.ctx, r.ID, "not now"); err != nil {
 		t.Fatal(err)
 	}
-	if rv := e.taskState(r.ApprovalTaskKey); rv.Status != model.StatusCancelled {
+	if rv := e.taskState(r.ReviewTaskKey); rv.Status != model.StatusCancelled {
 		t.Fatalf("review after cancel: %s", rv.Status)
 	}
 	if got := e.taskState(tk.Key); got.Status != model.StatusTodo {
@@ -859,8 +875,7 @@ func TestConcurrentDispatchOfOneTaskCreatesOneRun(t *testing.T) {
 				e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(3)})
 			}
 			tk := e.task("Raced", model.DifficultyMedium)
-			other := *e.o // same store and link, separate (nil) task lock
-			orchs := []*dispatch.Orchestrator{e.o, &other}
+			orchs := []*dispatch.Orchestrator{e.o, e.another(nil)}
 			errs := make([]error, len(orchs))
 			runs := make([]model.DispatchRun, len(orchs))
 			var wg sync.WaitGroup

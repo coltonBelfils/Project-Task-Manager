@@ -17,22 +17,19 @@ import (
 // such a run from the last command it sent. It holds the run while it does, as every other
 // handler does, so a run it finds in one of these states is not being handled.
 
-// waitingFor is the status note of a run that waits for the result of command c.
-func waitingFor(c *model.LinkCommand) string {
-	return "waiting for " + c.Machine + " to finish " + c.Kind
-}
-
-// waitingToReconnect is waitingFor while the machine is away.
-func waitingToReconnect(c *model.LinkCommand) string {
-	return "waiting for " + c.Machine + " to reconnect and finish " + c.Kind
-}
-
-// note sets run's status note unless it says so already, so its updated_at is when it began to.
-func (o *Orchestrator) note(ctx context.Context, run model.DispatchRun, note string) error {
-	if run.StatusNote == note {
+// note sets run's status note unless it says so already.
+func (o *Orchestrator) note(ctx context.Context, run model.DispatchRun, text string) error {
+	if run.StatusNote == text {
 		return nil
 	}
-	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: &note, ExpectState: run.State, ExpectErrorCode: &run.ErrorCode})
+	_, err := o.transition(ctx, run, Transition{Set: withNote(text)})
+	return err
+}
+
+// await records that run waits for the result of command c ("" = none), and since when its
+// machine is away ("" = it is not).
+func (o *Orchestrator) await(ctx context.Context, run model.DispatchRun, c, offlineSince, text string) error {
+	_, err := o.transition(ctx, run, Transition{Set: withNote(text), Meta: func(m *model.RunMeta) { m.AwaitCommand, m.OfflineSince = c, offlineSince }})
 	return err
 }
 
@@ -43,11 +40,15 @@ func (o *Orchestrator) resumeStep(ctx context.Context, run model.DispatchRun) er
 	if err != nil {
 		return err
 	}
-	if !o.online(run.Machine) {
-		if c != nil && sentIn(run, c) {
-			return o.note(ctx, run, waitingToReconnect(c))
+	if online, since := o.machineOnline(run.Machine); !online {
+		if run.Meta.OfflineSince != "" {
+			return nil
 		}
-		return o.note(ctx, run, "waiting for "+run.Machine+" to reconnect")
+		gone := since.UTC().Format(time.RFC3339)
+		if c != nil && sentIn(run, c) {
+			return o.await(ctx, run, c.ID, gone, "waiting for "+c.Machine+" to reconnect and finish "+c.Kind)
+		}
+		return o.await(ctx, run, "", gone, "waiting for "+run.Machine+" to reconnect")
 	}
 	if c != nil && (c.Status == model.CommandQueued || c.Status == model.CommandDispatched) {
 		return o.awaitStep(ctx, run, c)
@@ -80,8 +81,8 @@ func (o *Orchestrator) resumeStep(ctx context.Context, run model.DispatchRun) er
 // or merge beside it could break both. The wait counts from when the machine was seen with the
 // command open, and past the command's own timeout the user decides.
 func (o *Orchestrator) awaitStep(ctx context.Context, run model.DispatchRun, c *model.LinkCommand) error {
-	if run.StatusNote != waitingFor(c) {
-		return o.note(ctx, run, waitingFor(c))
+	if run.Meta.AwaitCommand != c.ID || run.Meta.OfflineSince != "" {
+		return o.await(ctx, run, c.ID, "", "waiting for "+c.Machine+" to finish "+c.Kind)
 	}
 	since, err := time.Parse(time.RFC3339Nano, run.UpdatedAt)
 	limit := time.Duration(c.TimeoutSec)*time.Second + StuckAfter
@@ -110,7 +111,7 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 			return false, nil
 		}
 		// The worker has the failure or the conflict: only the run's state is behind.
-		next := model.RunRunning
+		next := stepRunning
 		if merging {
 			mc, err := o.Store.LastCommand(ctx, run.ID, model.LinkCmdGitMerge, model.LinkCmdGitResume)
 			if err != nil {
@@ -121,11 +122,11 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 				_ = json.Unmarshal(mc.Result, &m)
 			}
 			if m.Status != model.MergeStatusVerifyFailed {
-				next = model.RunResolvingConflict
+				next = stepConflict
 			}
 		}
-		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: &next, ExpectState: run.State, ExpectErrorCode: &run.ErrorCode,
-			StatusNote: ptr("sent back to the worker")})
+		_, err := o.transition(ctx, run, Transition{To: next, Set: withNote("sent back to the worker"),
+			Meta: func(m *model.RunMeta) { m.MergePaused = next == stepConflict }})
 		return true, err
 	case !merging && c.Kind == model.LinkCmdVerifyRun && sentIn(run, c):
 		var v model.VerifyResult
@@ -150,9 +151,9 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 }
 
 // sentIn reports whether c was sent since run last changed, so in the step it is in now. The
-// only change recovery makes meanwhile is a note that names c.
+// only change recovery makes meanwhile is to record that run waits for c.
 func sentIn(run model.DispatchRun, c *model.LinkCommand) bool {
-	if run.StatusNote == waitingFor(c) || run.StatusNote == waitingToReconnect(c) {
+	if run.Meta.AwaitCommand == c.ID {
 		return true
 	}
 	sent, err := time.Parse(time.RFC3339Nano, c.CreatedAt)

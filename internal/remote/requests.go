@@ -70,10 +70,6 @@ func (a *App) carryOut(user int64, r model.DispatchRequest) {
 		}
 		return err
 	}
-	if r.RunID != nil {
-		a.runEvent(user, *r.RunID, what, f)
-		return
-	}
 	a.background(user, what, f, nil, nil)
 }
 

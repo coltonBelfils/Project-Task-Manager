@@ -64,6 +64,9 @@ type Store interface {
 	MarkEscalated(ctx context.Context, runID int64, reason string) error
 	// CoolPool puts a quota pool (model.QuotaPool) in cooldown until resumeAt ("" = default).
 	CoolPool(ctx context.Context, pool, note, resumeAt string) error
+	// TakeFinishedTurn reports, once, that the run's worker called ptm_finish in the turn that
+	// just ended.
+	TakeFinishedTurn(ctx context.Context, runID int64) (bool, error)
 	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its
 	// running total, of which only the growth since the last call is counted.
 	RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error
@@ -137,15 +140,10 @@ type Orchestrator struct {
 	// ReconnectGrace and OrphanAfter default to DefaultReconnectGrace and DefaultOrphanAfter.
 	ReconnectGrace time.Duration
 	OrphanAfter    time.Duration
-	// LockTask, when set, serializes starting a task between Dispatch and auto-dispatch, which
-	// run concurrently in the server.
-	LockTask func(project, task string) (unlock func())
-	// LockRun, when set, holds one run while Tick or Reconnected handles it. The server takes the
-	// same per-run lock for every event it hands a run (a worker's report, a cancel, a redirect),
-	// so a sweep never moves a run while an event is changing it (PTM-446), and marks the
-	// event's context with HoldingRun. An event about a consult or reviewer also takes the lock
-	// of the worker run that waits for it (enter). It is not reentrant.
-	LockRun func(runID int64) (unlock func())
+	// Locks serializes the work on each task. Orchestrators that share a database must share it;
+	// nil gives this one its own.
+	Locks    *Locks
+	ownLocks Locks
 	// SettleDelay is the pause between reads of a thread still running when its turn ended
 	// (TurnEnded); 0 = 2s.
 	SettleDelay time.Duration
@@ -196,15 +194,6 @@ type Failure struct {
 	Evidence string
 }
 
-// Error codes recorded on runs.
-const (
-	ErrCodeMergeQueued = "MERGE_QUEUED"
-	// ErrCodeAwaitingReview marks a verifying run that passed its checks but whose task has no
-	// verify_cmds: nothing tested the change, so it waits for the user to review the diff
-	// (ApprovalTaskKey) before it merges (PTM-420).
-	ErrCodeAwaitingReview = "AWAITING_REVIEW"
-)
-
 func (o *Orchestrator) now() time.Time {
 	if o.Now != nil {
 		return o.Now().UTC()
@@ -214,18 +203,9 @@ func (o *Orchestrator) now() time.Time {
 
 func ptr[T any](v T) *T { return &v }
 
-// lockRun holds run id until the returned func is called (Orchestrator.LockRun).
-func (o *Orchestrator) lockRun(id int64) func() {
-	if o.LockRun == nil {
-		return func() {}
-	}
-	return o.LockRun(id)
-}
-
 // moved reports whether err is the store refusing a run update because the run is no longer
-// in the state (or has no longer the error code, or is already finished) the caller read:
-// another event moved it first. Every state-changing UpdateRun is such a compare-and-set
-// (ExpectState); a sweep that loses one skips the run.
+// in the step the caller read: something else, such as another process, moved it first. Every
+// transition is such a compare-and-set; a sweep that loses one skips the run.
 func moved(err error) bool {
 	var ae *model.AppError
 	return errors.As(err, &ae) && ae.Code == model.ErrCodeConflict
@@ -234,9 +214,13 @@ func moved(err error) bool {
 // Dispatch routes and starts one task. A run that needs the user's approval is created
 // awaiting_approval behind a for:user decision; Tick launches it once the user resolves it.
 func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.DispatchRun, error) {
-	defer o.lockTask(req.Project, req.Task)()
 	t, err := o.Store.Task(ctx, req.Project, req.Task)
 	if err != nil {
+		return model.DispatchRun{}, err
+	}
+	ctx, release := o.hold(ctx, t.ID)
+	defer release()
+	if t, err = o.Store.Task(ctx, t.ProjectKey, t.Key); err != nil {
 		return model.DispatchRun{}, err
 	}
 	settings, err := o.Store.Settings(ctx, t.ProjectKey)
@@ -483,6 +467,9 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 			in.ParentRunID = &id
 		}
 		in.ParentBranch, in.TaskBranch = so.prev.ParentBranch, so.prev.TaskBranch
+		if so.purpose == model.PurposeReview {
+			in.Meta.ReviewRound = so.prev.Meta.ReviewRound
+		}
 	} else {
 		// A child task works on its parent task's integration branch (PTM-529, PTM-535).
 		in.ParentBranch = o.chainFor(ctx, t.ProjectKey, t.Key, so.parentBranch).ParentBranch
@@ -514,16 +501,15 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		}
 		// A parked run with no decision to resolve would wait for ever: drop it instead.
 		drop := func(err error) (model.DispatchRun, error) {
-			_, _ = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
-				StatusNote: ptr("could not ask for the user's approval: " + err.Error()), ExpectState: model.RunAwaitingApproval})
+			_, _ = o.transition(ctx, run, Transition{To: stepCancelled, Set: withNote("could not ask for the user's approval: " + err.Error())})
 			return model.DispatchRun{}, fmt.Errorf("ask for approval of run %d: %w", run.ID, err)
 		}
 		key, err := o.Store.Ask(ctx, t.ProjectKey, approvalQuestion(t, run, d))
 		if err != nil {
 			return drop(err)
 		}
-		parked, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
-			StatusNote: ptr("waiting for the user's approval (" + key + ")"), ExpectState: model.RunAwaitingApproval})
+		parked, err := o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ApprovalTaskKey: &key,
+			StatusNote: ptr("waiting for the user's approval (" + key + ")")}})
 		if err != nil {
 			_ = o.Store.Withdraw(ctx, t.ProjectKey, key, "dispatch run "+itoa(run.ID)+" was dropped")
 			return drop(err)
@@ -663,8 +649,7 @@ func (o *Orchestrator) runChain(ctx context.Context, run model.DispatchRun) mode
 // except on an adapter that makes its own worktree (T3), where every run gets a new one
 // started from the latest earlier run's branch (ownWorktreeBranch).
 func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t model.Task, prev *model.DispatchRun) (model.DispatchRun, error) {
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunLaunching), StatusNote: ptr(""), ErrorCode: ptr(""),
-		ExpectState: run.State})
+	run, err := o.transition(ctx, run, Transition{To: stepLaunching, Set: withNote("")})
 	if err != nil {
 		return run, err
 	}
@@ -755,17 +740,15 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	if !res.OK {
 		if res.ErrorCode == model.ErrCodeLinkUpdating {
 			// Nothing started: the run waits, and Tick launches it once ptm-link has restarted.
-			return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunQueued), TaskBranch: &run.TaskBranch,
-				ErrorCode: ptr(model.ErrCodeLinkUpdating), StatusNote: ptr("waiting for ptm-link on " + run.Machine + " to finish updating"),
-				ExpectState: model.RunLaunching})
+			return o.transition(ctx, run, Transition{To: stepLinkUpdating, Set: model.DispatchRunPatch{TaskBranch: &run.TaskBranch,
+				StatusNote: ptr("waiting for ptm-link on " + run.Machine + " to finish updating")}})
 		}
 		if IsRateLimitError(res.ErrorCode, res.Error) || IsTooLargeError(res.ErrorCode, res.Error) {
 			return o.RateLimited(ctx, run.ID, res.Error, "")
 		}
 		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: cmdError(res)})
 	}
-	patch := model.DispatchRunPatch{State: ptr(model.RunRunning), ThreadID: &h.ExternalID, TaskBranch: &run.TaskBranch,
-		StatusNote: ptr(""), ExpectState: model.RunLaunching}
+	patch := model.DispatchRunPatch{ThreadID: &h.ExternalID, TaskBranch: &run.TaskBranch, StatusNote: ptr("")}
 	if h.ThreadURL != "" {
 		patch.ThreadURL = &h.ThreadURL
 	}
@@ -778,7 +761,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	if worktree != "" {
 		patch.WorktreePath = &worktree
 	}
-	out, err := o.Store.UpdateRun(ctx, run.ID, patch)
+	out, err := o.transition(ctx, run, Transition{To: stepRunning, Set: patch})
 	if moved(err) {
 		// The run was cancelled (or otherwise ended) while it launched: stop the worker that
 		// just started, which nothing else knows the handle of.
@@ -980,6 +963,9 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep mode
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}
+	if rep.Outcome == model.OutcomeEscalate && !canEscalate(run) {
+		return run, nil // its successor is already on the way
+	}
 	if run.Role == model.RoleConsult && rep.Outcome != model.OutcomeEscalate {
 		return o.consultFinished(ctx, run, rep)
 	}
@@ -994,7 +980,7 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep mode
 		return run, nil // already verifying or merging: a duplicate report
 	}
 	if rep.Summary != "" {
-		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{Summary: &rep.Summary, ExpectState: run.State}); err != nil {
+		if run, err = o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{Summary: &rep.Summary}}); err != nil {
 			return run, err
 		}
 	}
@@ -1005,11 +991,17 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep mode
 	if run.ExecutionMode == model.ExecScript {
 		return o.succeed(ctx, run, t, "script run "+fmt.Sprint(run.ID)+" passed: "+rep.Summary)
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), TurnFinished: rep.InTurn, ExpectState: run.State})
+	run, err = o.transition(ctx, run, Transition{To: stepVerifying, Set: model.DispatchRunPatch{TurnFinished: rep.InTurn}})
 	if err != nil {
 		return run, err
 	}
 	return o.check(ctx, run, t)
+}
+
+// canEscalate reports whether run may still give up on its task: not once ptm is starting its
+// successor, nor before it was launched.
+func canEscalate(run model.DispatchRun) bool {
+	return run.State != model.RunEscalating && CanMove(stepOf(run), stepEscalating)
 }
 
 // check commits what the worker left and verifies it.
@@ -1052,10 +1044,11 @@ func reviewTitle(run model.DispatchRun) string {
 }
 
 // awaitReview parks a checked-in, scope-verified run whose task has no verify_cmds behind a
-// for:user review of its diff. The run stays verifying with ErrCodeAwaitingReview; Tick merges
+// for:user review of its diff. The run stays verifying, in PhaseAwaitingReview; Tick merges
 // it once the user resolves the review and stops it if they cancel the review. notes says what
-// the automated reviewer (PTM-428) found, or why there was none.
-func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task, notes string) (model.DispatchRun, error) {
+// the automated reviewer (PTM-428) found, or why there was none; by is that reviewer's run if it
+// has yet to end.
+func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task, notes string, by int64) (model.DispatchRun, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Dispatch run %d (%s/%s %s, band %d on %s) finished %s (%s), and it passed the file-scope check. "+
 		"The task has no verify_cmds, so nothing tested the change: ptm will not merge it until you review the diff.\n\n",
@@ -1084,8 +1077,7 @@ func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t
 		"; cancel it to stop the run, keep the branch, and decide what happens next.")
 	// Claim the run for the user's review before asking, so two routes to the same fallback (a
 	// reviewer's report and Tick's checkReviewer) never raise the review twice.
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeAwaitingReview), ApprovalTaskKey: ptr(""),
-		ExpectState: run.State, ExpectErrorCode: &run.ErrorCode})
+	run, err := o.transition(ctx, run, Transition{To: stepAwaitingReview, Set: model.DispatchRunPatch{ReviewTaskKey: ptr("")}, By: by})
 	if err != nil {
 		return run, err
 	}
@@ -1098,18 +1090,17 @@ func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t
 	if err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not ask for a review: " + err.Error()})
 	}
-	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
-		StatusNote:  ptr("checks passed; no verify_cmds, so waiting for the user's review of the diff (" + key + ")"),
-		ExpectState: run.State, ExpectErrorCode: ptr(ErrCodeAwaitingReview)})
+	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ReviewTaskKey: &key,
+		StatusNote: ptr("checks passed; no verify_cmds, so waiting for the user's review of the diff (" + key + ")")}})
 }
 
 // checkReview merges a run awaiting review once the user resolved the review, and stops it if
 // they cancelled it: the task goes back to todo and the user decides what happens next.
 func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) error {
-	if run.ApprovalTaskKey == "" {
+	if run.ReviewTaskKey == "" {
 		return nil
 	}
-	rv, err := o.Store.Task(ctx, run.ProjectKey, run.ApprovalTaskKey)
+	rv, err := o.Store.Task(ctx, run.ProjectKey, run.ReviewTaskKey)
 	if err != nil {
 		return err
 	}
@@ -1118,14 +1109,8 @@ func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) e
 		if rv.OwnerRole != model.OwnerUser {
 			// An agent closed the review (the user had handed it to agents, PTM-521): that is
 			// not an approval, so say so on the run instead of waiting in silence.
-			note := fmt.Sprintf("%s was completed with owner %s, not by the user, so ptm does not merge on it: set its owner back to "+
-				"User to approve the change as the user, or cancel the run", rv.Key, orDefault(string(rv.OwnerRole), "agent"))
-			if run.StatusNote != note {
-				_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: &note,
-					ExpectState: run.State, ExpectErrorCode: ptr(ErrCodeAwaitingReview)})
-				return err
-			}
-			return nil
+			return o.note(ctx, run, fmt.Sprintf("%s was completed with owner %s, not by the user, so ptm does not merge on it: set its owner back to "+
+				"User to approve the change as the user, or cancel the run", rv.Key, orDefault(string(rv.OwnerRole), "agent")))
 		}
 		t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 		if err != nil {
@@ -1229,7 +1214,7 @@ func (o *Orchestrator) verify(ctx context.Context, run model.DispatchRun, t mode
 // verifyFailed sends the failure back to the worker while retries remain, else escalates.
 func (o *Orchestrator) verifyFailed(ctx context.Context, run model.DispatchRun, excerpt string, scopeRejected bool, outOfScope string) (model.DispatchRun, error) {
 	attempts := run.VerifyAttempts + 1
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{VerifyAttempts: &attempts, ExpectState: run.State})
+	run, err := o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{VerifyAttempts: &attempts}})
 	if err != nil {
 		return run, err
 	}
@@ -1248,14 +1233,12 @@ func (o *Orchestrator) verifyFailed(ctx context.Context, run model.DispatchRun, 
 	if err := o.deliver(ctx, run, msg); err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerVerify, Reason: "could not deliver the verify failure: " + err.Error(), Evidence: excerpt})
 	}
-	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning),
-		StatusNote:  ptr(fmt.Sprintf("verify failed (%d/%d), sent back to the worker", attempts, settings.MaxVerifyRetries+1)),
-		ExpectState: run.State})
+	return o.transition(ctx, run, Transition{To: stepRunning,
+		Set: withNote(fmt.Sprintf("verify failed (%d/%d), sent back to the worker", attempts, settings.MaxVerifyRetries+1))})
 }
 
 func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ErrorCode: ptr(""),
-		ExpectState: run.State, ExpectErrorCode: &run.ErrorCode})
+	run, err := o.transition(ctx, run, Transition{To: stepMerging})
 	if err != nil {
 		return run, err
 	}
@@ -1322,7 +1305,7 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 	if err != nil {
 		return run, err
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), TurnFinished: rep.InTurn, ExpectState: model.RunResolvingConflict})
+	run, err = o.transition(ctx, run, Transition{To: stepMerging, Set: model.DispatchRunPatch{TurnFinished: rep.InTurn}})
 	if err != nil {
 		return run, err
 	}
@@ -1334,10 +1317,9 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 func (o *Orchestrator) afterResume(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m model.MergeResult, err error) (model.DispatchRun, error) {
 	if err == nil && res.OK && m.Status == model.MergeStatusConflict {
 		// Still conflicted: the turn counts as a failed attempt, so a worker that cannot resolve
-		// it is not asked forever. The paused merge cannot be checkpointed for a successor, so
-		// the user gets it.
+		// it is not asked forever. The user gets it: a successor would hit the same conflict.
 		attempts := run.VerifyAttempts + 1
-		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{VerifyAttempts: &attempts, ExpectState: run.State}); err != nil {
+		if run, err = o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{VerifyAttempts: &attempts}}); err != nil {
 			return run, err
 		}
 		settings, err := o.Store.Settings(ctx, run.ProjectKey)
@@ -1403,6 +1385,11 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 	if !res.OK {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: cmdError(res)})
 	}
+	if paused := m.Status == model.MergeStatusConflict; paused != run.Meta.MergePaused {
+		if run, err = o.transition(ctx, run, Transition{Meta: func(m *model.RunMeta) { m.MergePaused = paused }}); err != nil {
+			return run, err
+		}
+	}
 	switch m.Status {
 	case model.MergeStatusMerged:
 		note := fmt.Sprintf("merged %s into %s", orDefault(m.ShortSHA, m.CommitSHA), run.ParentBranch)
@@ -1419,8 +1406,7 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 	case model.MergeStatusPROpened:
 		return o.awaitPR(ctx, run, t, m)
 	case model.MergeStatusQueued:
-		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
-			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch), ExpectState: model.RunMerging})
+		return o.transition(ctx, run, Transition{To: stepMergeQueued, Set: withNote("waiting for the merge turn on " + run.ParentBranch)})
 	case model.MergeStatusConflict:
 		text := conflictText(run, m)
 		if run.Band <= 2 {
@@ -1431,8 +1417,7 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		if err := o.deliver(ctx, run, text); err != nil {
 			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not deliver the conflict packet: " + err.Error(), Evidence: text})
 		}
-		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunResolvingConflict),
-			StatusNote: ptr("merge conflict sent to the worker"), ExpectState: model.RunMerging})
+		return o.transition(ctx, run, Transition{To: stepConflict, Set: withNote("merge conflict sent to the worker")})
 	case model.MergeStatusVerifyFailed:
 		ex := ""
 		scope := ""
@@ -1470,8 +1455,7 @@ func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t mod
 		return o.landed(ctx, run, t, note, fmt.Errorf("await pull request for %s: %w", t.Key, err))
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
-	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
-		ExpectState: run.State})
+	return o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
 }
 
 func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
@@ -1480,8 +1464,7 @@ func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t mod
 		return o.landed(ctx, run, t, note, fmt.Errorf("complete %s: %w", t.Key, err))
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
-	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
-		ExpectState: run.State})
+	return o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
 }
 
 // landed ends a run whose work landed (note says how) but whose task ptm could not close: the
@@ -1495,17 +1478,11 @@ func (o *Orchestrator) landed(ctx context.Context, run model.DispatchRun, t mode
 		"), so do not dispatch it again; only the task could not be closed: " + err.Error()}, o.history(ctx, t))
 }
 
-// giveUpTitle is the title of the decision giveUp raises for a task.
-func giveUpTitle(task string) string {
-	return fmt.Sprintf("Dispatch of %s failed: how should it continue?", task)
-}
-
 // giveUp stops automated work on the task: the run fails, the task goes back to todo, and the
 // user decides what happens next.
 func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Failure, history string) (model.DispatchRun, error) {
 	summary := fmt.Sprintf("%s: %s", f.Trigger, f.Reason)
-	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed), ErrorCode: ptr(strings.ToUpper(f.Trigger)),
-		StatusNote: &summary, ExpectState: run.State})
+	run, err := o.transition(ctx, run, Transition{To: stepFailed, Set: model.DispatchRunPatch{ErrorCode: ptr(strings.ToUpper(f.Trigger)), StatusNote: &summary}})
 	if err != nil {
 		return run, err
 	}
@@ -1531,13 +1508,14 @@ func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Fail
 	if run.WorktreePath != "" {
 		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
 	}
-	if _, err := o.Store.Ask(ctx, run.ProjectKey, Question{
-		Title:   giveUpTitle(run.TaskKey),
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
 		Context: ctxText,
 		Options: []string{"Refine or split the task, then dispatch it again", "Dispatch it at a stronger band", "Take it over by hand", "Drop it"},
 		Blocks:  []string{run.TaskKey},
-	}); err != nil {
+	})
+	if err != nil {
 		return run, err
 	}
-	return run, nil
+	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{GiveUpTaskKey: &key}})
 }

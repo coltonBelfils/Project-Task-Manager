@@ -66,7 +66,7 @@ func TestFollowUpRunsFitOnAFullMachine(t *testing.T) {
 		e.oneSlot()
 		tk := e.unverifiedTask("Reword the README")
 		w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
-		if w.ErrorCode != dispatch.ErrCodeReviewing || e.reviewerOf(w).State != model.RunRunning {
+		if w.Phase != model.PhaseReviewing || e.reviewerOf(w).State != model.RunRunning {
 			t.Fatalf("worker: %+v", w)
 		}
 	})
@@ -120,22 +120,23 @@ func TestMachineLoadCountsExecutingRunsOfEveryProject(t *testing.T) {
 		t.Fatalf("another project's run is not counted: %+v", p)
 	}
 
-	set := func(from, to, code string) {
+	set := func(from, to string, phase model.RunPhase) {
 		t.Helper()
-		if _, err := e.st.UpdateDispatchRun(e.ctx, r.ID, model.DispatchRunPatch{State: &to, ErrorCode: &code, ExpectState: from}); err != nil {
+		if _, err := e.st.UpdateDispatchRun(e.ctx, r.ID, model.DispatchRunPatch{State: &to, Phase: &phase, ExpectState: from}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	state := r.State
 	for _, tc := range []struct {
-		state, code string
-		busy        bool
+		state string
+		phase model.RunPhase
+		busy  bool
 	}{
 		{model.RunVerifying, "", true},
-		{model.RunVerifying, dispatch.ErrCodeReviewing, false},
-		{model.RunVerifying, dispatch.ErrCodeAwaitingReview, false},
+		{model.RunVerifying, model.PhaseReviewing, false},
+		{model.RunVerifying, model.PhaseAwaitingReview, false},
 		{model.RunMerging, "", true},
-		{model.RunMerging, dispatch.ErrCodeMergeQueued, false},
+		{model.RunMerging, model.PhaseMergeQueued, false},
 		{model.RunResolvingConflict, "", true},
 		{model.RunOrphaned, "", true},
 		{model.RunPausedRateLimit, "", false},
@@ -145,11 +146,11 @@ func TestMachineLoadCountsExecutingRunsOfEveryProject(t *testing.T) {
 		{model.RunQueued, "", true},
 		{model.RunCancelling, "", true},
 	} {
-		set(state, tc.state, tc.code)
+		set(state, tc.state, tc.phase)
 		state = tc.state
 		// The same file in another project is no overlap, so a free machine means a plan.
 		if p := preview(); p.Deferred != tc.busy {
-			t.Errorf("%s %s: busy=%v, want %v (%s %v)", tc.state, tc.code, p.Deferred, tc.busy, p.DeferCode, p.Reasons)
+			t.Errorf("%s %s: busy=%v, want %v (%s %v)", tc.state, tc.phase, p.Deferred, tc.busy, p.DeferCode, p.Reasons)
 		}
 	}
 }

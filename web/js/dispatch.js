@@ -125,7 +125,7 @@ function needsYouCard(approvals, reviews, failedReqs, cb) {
       approvals.map((r) => chip(r.approval_task_key || r.task_key))) : null,
     reviews.length ? row(`${reviews.length} run(s) need your review before they merge.`,
       'Their tasks have no verify commands, so nothing tested the change. Read the diff, then resolve the review decision to merge or cancel it to stop:',
-      reviews.map((r) => chip(r.approval_task_key || r.task_key))) : null,
+      reviews.map((r) => chip(r.review_task_key || r.task_key))) : null,
     ...failedReqs.map((q) => row(`A ${q.action} request failed:`, q.error || 'no reason given.', q.task_key ? [chip(q.task_key)] : [])),
   ]);
 }
@@ -345,7 +345,7 @@ function runCard(r, titles, act, cb) {
     meaning ? el('div', { text: meaning }) : null,
     r.status_note || r.summary ? el('div', { class: 'dispatch-note', text: r.status_note || r.summary }) : null,
     el('div', { class: 'team-head muted' }, [facts.join(' · '), url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null,
-      r.approval_task_key ? button(`decision ${r.approval_task_key}`, () => cb.selectTask(r.approval_task_key), 'chip') : null]),
+      ...[r.approval_task_key, r.review_task_key].filter(Boolean).map((key) => button(`decision ${key}`, () => cb.selectTask(key), 'chip'))]),
     runControls(r, act, cb),
   ]);
 }
@@ -517,7 +517,7 @@ export async function renderDispatchView(container, state, cb) {
   const finished = runs.filter((r) => TERMINAL.has(r.state));
   const approvals = live.filter((r) => r.state === 'awaiting_approval');
   // PTM-420: a run on a task without verify_cmds waits for the user's review before it merges.
-  const reviews = live.filter((r) => r.error_code === 'AWAITING_REVIEW');
+  const reviews = live.filter((r) => r.phase === 'awaiting_review');
   const failedReqs = reqs.filter((q) => q.state === 'failed').slice(0, 5);
   const cooling = (models.health || []).filter((h) => h.state !== 'healthy');
   // Runs that need the user first, then the rest by most recent activity.

@@ -72,3 +72,21 @@ func TestDependencyTreeIsCapped(t *testing.T) {
 		t.Fatalf("%d children, %d omitted, first child omits %d", len(root.Children), root.Omitted, root.Children[0].Omitted)
 	}
 }
+
+// A task is shown in full where it is nearest to the one asked about.
+func TestDependencyTreeExpandsATaskNearTheRoot(t *testing.T) {
+	s, ctx := setupProject(t)
+	base := add(t, s, ctx, CreateTaskInput{Title: "base"})
+	shared := add(t, s, ctx, CreateTaskInput{Title: "shared", DependsOn: []string{base.Key}})
+	long := add(t, s, ctx, CreateTaskInput{Title: "long", DependsOn: []string{shared.Key}})
+	top := add(t, s, ctx, CreateTaskInput{Title: "top", DependsOn: []string{long.Key, shared.Key}})
+	root, err := s.GetDependencyTree(ctx, "", top.Key, "up")
+	if err != nil || len(root.Children) != 2 {
+		t.Fatalf("%+v %v", root, err)
+	}
+	for _, c := range root.Children {
+		if c.Repeated || len(c.Children) != 1 || c.Children[0].Repeated != (c.Key == long.Key) {
+			t.Errorf("%s: %+v", c.Key, c)
+		}
+	}
+}

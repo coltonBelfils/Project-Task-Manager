@@ -450,8 +450,13 @@ func TestImportKeepsWhatAWaitDoesWhenItClears(t *testing.T) {
 		t.Fatalf("after the merge the task is %s", got.Status)
 	}
 
+	bad := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "bad.db")))
 	exp.Tasks[0].WaitThen = "explode"
-	if _, err := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "bad.db"))).ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
+	if _, err := bad.ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
 		t.Fatalf("a bad wait_then: %v", err)
+	}
+	exp.Tasks[0].WaitKind, exp.Tasks[0].WaitTarget, exp.Tasks[0].WaitThen = "", "", model.WaitThenDone
+	if _, err := bad.ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("a wait_then without a wait: %v", err)
 	}
 }

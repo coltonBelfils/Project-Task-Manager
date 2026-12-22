@@ -283,4 +283,7 @@ func TestADecisionUnderABlockedEpicStaysVisible(t *testing.T) {
 	if inQueue(t, s, ctx, own.Key) != nil {
 		t.Fatal("a decision the user put off is still in the queue")
 	}
+	if _, err := s.CompleteTask(ctx, "", own.Key, "x", false, false, false, user, ""); appCode(err) != model.ErrCodeGuardrailBlocked {
+		t.Fatalf("completing a blocked decision: %v", err)
+	}
 }

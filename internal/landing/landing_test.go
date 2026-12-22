@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -204,6 +205,10 @@ func TestPRLandingWaitsOnThePullRequestThenCascades(t *testing.T) {
 		l.Go(Request{Project: project, Task: task, Machine: "mac"})
 	})
 
+	summary := "What the middle did"
+	if _, err := st.UpdateTask(ctx, "LD", mid.Key, store.UpdateTaskInput{Resolution: &summary}); err != nil {
+		t.Fatal(err)
+	}
 	done(t, st, a.Key)
 	out, err := l.AfterDone(ctx, Request{Project: "LD", Task: a.Key, Machine: "mac"})
 	if err != nil || len(out) != 1 || out[0].Status != model.LandPROpened {
@@ -215,6 +220,9 @@ func TestPRLandingWaitsOnThePullRequestThenCascades(t *testing.T) {
 	d, _ := st.GetTask(ctx, "LD", mid.Key)
 	if d.Task.Status != model.StatusBlocked || d.Task.WaitKind != model.WaitGHPR || d.Task.WaitTarget != "acme/w#5" {
 		t.Fatalf("%s should wait on its PR: %+v", mid.Key, d.Task)
+	}
+	if d.Task.Resolution != summary || slices.ContainsFunc(d.Comments, func(c model.Comment) bool { return strings.Contains(c.Body, summary) }) {
+		t.Fatalf("resolution %q, comments %+v", d.Task.Resolution, d.Comments)
 	}
 	if status(t, st, epic.Key) == model.StatusDone {
 		t.Fatalf("%s done while its child waits on a PR", epic.Key)

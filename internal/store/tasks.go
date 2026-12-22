@@ -2420,7 +2420,7 @@ func amendResolutionTx(ctx context.Context, tx *Tx, t model.Task, amendment, rec
 
 // ReopenOptions says what else reopening a task does.
 type ReopenOptions struct {
-	FlagDependents bool // flag the tasks built on it needs_update, done ones too
+	FlagDependents bool // flag the tasks built on it needs_update, done ones too, and their open subtasks
 	KeepResolution bool // the work stands, as when ptm reopens a parent to wait for its pull request
 }
 
@@ -2502,7 +2502,7 @@ func (s *Store) ReopenTaskWithOptions(ctx context.Context, projectKey, ref strin
 			}
 			if opts.FlagDependents {
 				for _, dep := range dependents {
-					if _, err := flagSubtreeTx(ctx, tx, dep.ID, dep.ID, fmt.Sprintf("%s was reopened", t.Key), true, roleStr, nameStr); err != nil {
+					if _, err := flagSubtreeTx(ctx, tx, dep.ID, dep.ID, fmt.Sprintf("%s was reopened", t.Key), false, roleStr, nameStr); err != nil {
 						return err
 					}
 				}

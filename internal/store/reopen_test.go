@@ -135,17 +135,19 @@ func TestParentIsReadyAgainWhenItsOnlyChildGoes(t *testing.T) {
 	}
 }
 
+// A parent someone started themselves, once its subtasks were cancelled, stays theirs when one of
+// those is deleted.
 func TestParentAnAgentStartedStaysItsOwn(t *testing.T) {
 	s, ctx := setupProject(t)
 	parent := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+	child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+	if _, _, err := s.CancelTask(ctx, "", child.Key, "no", false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.StartTask(ctx, "", parent.Key, false, agent, ""); err != nil {
 		t.Fatal(err)
 	}
-	child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
-	if status(t, s, ctx, parent.Key).Status != model.StatusInProgress {
-		t.Skip("adding a child already released the parent")
-	}
-	if _, _, err := s.CancelTask(ctx, "", child.Key, "no", false, agent, ""); err != nil {
+	if _, err := s.DeleteTask(ctx, "", child.Key, false, false, agent, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := status(t, s, ctx, parent.Key); got.Status != model.StatusInProgress {

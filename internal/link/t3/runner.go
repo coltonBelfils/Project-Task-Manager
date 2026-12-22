@@ -49,9 +49,11 @@ var _ runner.Runner = (*Runner)(nil)
 // SessionKey is the agent session key ptm uses for a T3 thread.
 func SessionKey(threadID string) string { return "t3:" + threadID }
 
+// cancels returns the cancel registry. It never sets r.Cancels: command workers share r. The
+// registry is only a path to a file, so a new one each time is the same registry.
 func (r *Runner) cancels() *runner.CancelRegistry {
 	if r.Cancels == nil {
-		r.Cancels = runner.NewCancelRegistry("")
+		return runner.NewCancelRegistry("")
 	}
 	return r.Cancels
 }

@@ -78,15 +78,23 @@ func TestDependencyTreeExpandsATaskNearTheRoot(t *testing.T) {
 	s, ctx := setupProject(t)
 	base := add(t, s, ctx, CreateTaskInput{Title: "base"})
 	shared := add(t, s, ctx, CreateTaskInput{Title: "shared", DependsOn: []string{base.Key}})
-	long := add(t, s, ctx, CreateTaskInput{Title: "long", DependsOn: []string{shared.Key}})
-	top := add(t, s, ctx, CreateTaskInput{Title: "top", DependsOn: []string{long.Key, shared.Key}})
-	root, err := s.GetDependencyTree(ctx, "", top.Key, "up")
-	if err != nil || len(root.Children) != 2 {
-		t.Fatalf("%+v %v", root, err)
-	}
-	for _, c := range root.Children {
-		if c.Repeated || len(c.Children) != 1 || c.Children[0].Repeated != (c.Key == long.Key) {
-			t.Errorf("%s: %+v", c.Key, c)
+	mid := add(t, s, ctx, CreateTaskInput{Title: "mid", DependsOn: []string{shared.Key}})
+	first := add(t, s, ctx, CreateTaskInput{Title: "first", DependsOn: []string{mid.Key}})
+	last := add(t, s, ctx, CreateTaskInput{Title: "last", DependsOn: []string{shared.Key}})
+	for _, order := range [][]string{{first.Key, last.Key}, {last.Key, first.Key}} {
+		top := add(t, s, ctx, CreateTaskInput{Title: "top", DependsOn: order})
+		root, err := s.GetDependencyTree(ctx, "", top.Key, "up")
+		if err != nil || len(root.Children) != 2 {
+			t.Fatalf("%+v %v", root, err)
+		}
+		for _, c := range root.Children {
+			at := c.Children[0]
+			if c.Key == first.Key {
+				at = at.Children[0]
+			}
+			if at.Key != shared.Key || at.Repeated != (c.Key == first.Key) {
+				t.Errorf("order %v, under %s: %+v", order, c.Key, at)
+			}
 		}
 	}
 }

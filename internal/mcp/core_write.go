@@ -715,8 +715,20 @@ func (s *Server) registerDoneTool() {
 				CWD         string                `json:"cwd"`
 				Verbose     bool                  `json:"verbose"`
 			}
-			if err := decodeArgs(raw, &in); err != nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "with title, only resolution, parent, kind, tags, description, file_refs, telemetry, project, cwd and verbose apply", "")
+			for _, k := range []string{"by_user", "complete_children", "ack_stale"} {
+				if _, ok := m[k]; ok {
+					return nil, model.NewAppError(model.ErrCodeValidation, k+" does not apply with title",
+						"With title, only resolution, parent, kind, tags, description, file_refs, telemetry, project, cwd and verbose apply.")
+				}
+			}
+			// An empty task beside title means task was not used.
+			delete(m, "task")
+			args, err := json.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			if err := decodeArgs(args, &in); err != nil {
+				return nil, err
 			}
 			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {

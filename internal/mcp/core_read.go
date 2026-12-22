@@ -139,8 +139,12 @@ func (s *Server) registerNextTool() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(in.Section) == "user" {
+		switch section := strings.TrimSpace(in.Section); section {
+		case "":
+		case "user":
 			return s.userQueue(ctx, in.scopeArgs)
+		default:
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid section %q", section), "Use user, or leave section out for the overview.")
 		}
 		next, err := s.nextReport(ctx, in.scopeArgs, in.Limit, in.Compact)
 		if err != nil {
@@ -307,7 +311,11 @@ func (s *Server) registerFindTool() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		query, tree := strings.TrimSpace(in.Query), strings.TrimSpace(in.View) == "tree"
+		query, view := strings.TrimSpace(in.Query), strings.TrimSpace(in.View)
+		if view != "" && view != "list" && view != "tree" {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid view %q", view), "Use list or tree.")
+		}
+		tree := view == "tree"
 		modes := 0
 		for _, set := range []bool{query != "", in.Ready, in.Stale, tree} {
 			if set {

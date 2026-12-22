@@ -853,3 +853,47 @@ func TestWorktreeToolsReadAndEdit(t *testing.T) {
 		t.Fatalf("absolute path = %q", out)
 	}
 }
+
+// A message that arrives while the run's last request is being answered is read when the run
+// resumes, before the message that resumes it (PTM-458).
+func TestOpenAIDeliverKeepsMessageQueuedAsTheLegEnded(t *testing.T) {
+	asked, release := make(chan struct{}), make(chan struct{})
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		if n == 1 {
+			close(asked)
+			<-release
+		} else {
+			var users []string
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					users = append(users, contentText(m.Content))
+				}
+			}
+			if n != 2 || len(users) != 3 || users[1] != "queued late" || users[2] != "verification failed" {
+				t.Errorf("request %d has user messages %q", n, users)
+			}
+		}
+		reply(w, "", "finish", `{"outcome":"done","report":"ok"}`)
+	})
+	r := newTestRunner(srv.URL)
+	h, err := r.Launch(context.Background(), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "p", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	<-asked
+	if err := r.Deliver(ctx, h, "queued late"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if st, err := r.Wait(ctx, h); err != nil || st.State != StateSucceeded {
+		t.Fatalf("first leg = %+v, %v", st, err)
+	}
+	if err := r.Deliver(ctx, h, "verification failed"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := r.Wait(ctx, h); err != nil || st.State != StateSucceeded || st.Usage == nil || st.Usage.Requests != 2 {
+		t.Fatalf("resumed leg = %+v, %v", st, err)
+	}
+}

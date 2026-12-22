@@ -59,6 +59,10 @@ const ErrCodeProviderError = "PROVIDER_ERROR"
 // escalation then goes on without advice.
 const MaxConsultTries = 3
 
+// StuckAfter is how long a run may stay between two steps (escalating with no consult going, or
+// failing over) before Tick takes the next step itself.
+const StuckAfter = 2 * time.Minute
+
 // ProviderErrorCooldown is how long a provider-side API error cools the run's pool: long enough
 // that other tasks skip a broken provider for a while, short enough that a blip costs little.
 const ProviderErrorCooldown = 10 * time.Minute
@@ -310,6 +314,13 @@ func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.failover(ctx, r, t)
 		}
+	case r.State == model.RunEscalating:
+		err = o.resumeEscalation(ctx, r)
+	case r.State == model.RunFailingOver && o.stuck(r):
+		var t model.Task
+		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+			_, err = o.failover(ctx, r, t)
+		}
 	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
 		err = o.checkReview(ctx, r)
 	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeReviewing:
@@ -335,8 +346,12 @@ func (o *Orchestrator) checkApproval(ctx context.Context, run model.DispatchRun)
 	}
 	switch at.Status {
 	case model.StatusCancelled:
-		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
-			StatusNote: ptr("the user rejected the run (" + at.Key + " cancelled)"), ExpectState: model.RunAwaitingApproval})
+		why := "the user rejected the run (" + at.Key + " cancelled)"
+		run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &why,
+			ExpectState: model.RunAwaitingApproval})
+		if err == nil && run.Role == model.RoleConsult {
+			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "no consult: " + why})
+		}
 		return err
 	case model.StatusDone:
 		_, err := o.Approved(ctx, run.ID)
@@ -552,7 +567,7 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 	}
 	var errs []string
 	for _, r := range runs {
-		if r.Machine != machine || !liveOnMachine(r.State) || r.ThreadID == "" {
+		if !reconcilable(r, machine) {
 			continue
 		}
 		if err := o.reconcile(ctx, machine, r.ID); err != nil && !moved(err) {
@@ -565,12 +580,21 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 	return nil
 }
 
+// reconcilable reports whether a reconnected machine has run to reconcile. A run with no thread
+// is still launching, which its launch settles, unless it was orphaned meanwhile.
+func reconcilable(run model.DispatchRun, machine string) bool {
+	return run.Machine == machine && liveOnMachine(run.State) && (run.ThreadID != "" || run.State == model.RunOrphaned)
+}
+
 // reconcile is Reconnected for one run: like tickRun it holds the run and reads it again first.
 func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) error {
 	defer o.lockRun(id)()
 	run, err := o.Store.Run(ctx, id)
-	if err != nil || run.Machine != machine || !liveOnMachine(run.State) || run.ThreadID == "" {
+	if err != nil || !reconcilable(run, machine) {
 		return err
+	}
+	if run.ThreadID == "" {
+		return o.reconcileStatus(ctx, run, runnerStatus{State: "missing", Error: "it was still launching"})
 	}
 	st, err := o.inspect(ctx, run)
 	if err != nil {

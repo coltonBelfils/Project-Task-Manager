@@ -516,12 +516,23 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		if err != nil {
 			return model.DispatchRun{}, err
 		}
+		// A parked run with no decision to resolve would wait for ever: drop it instead.
+		drop := func(err error) (model.DispatchRun, error) {
+			_, _ = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
+				StatusNote: ptr("could not ask for the user's approval: " + err.Error()), ExpectState: model.RunAwaitingApproval})
+			return model.DispatchRun{}, fmt.Errorf("ask for approval of run %d: %w", run.ID, err)
+		}
 		key, err := o.Store.Ask(ctx, t.ProjectKey, approvalQuestion(t, run, d))
 		if err != nil {
-			return run, err
+			return drop(err)
 		}
-		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
+		parked, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ApprovalTaskKey: &key,
 			StatusNote: ptr("waiting for the user's approval (" + key + ")"), ExpectState: model.RunAwaitingApproval})
+		if err != nil {
+			_ = o.Store.Withdraw(ctx, t.ProjectKey, key, "dispatch run "+itoa(run.ID)+" was dropped")
+			return drop(err)
+		}
+		return parked, nil
 	}
 	if err := o.join(ctx, t, agent, c.Machine, so.role); err != nil {
 		return model.DispatchRun{}, err
@@ -579,11 +590,17 @@ func approvalQuestion(t model.Task, run model.DispatchRun, d Decision) Question 
 	if run.RiskLevel != model.RiskR3 || d.Gate == GateUserApproval {
 		why = d.Reason
 	}
+	blocks := []string{t.Key}
+	if run.Role == model.RoleConsult {
+		// The failed worker holds the task, and goes on without the consult if the user says no:
+		// a cancelled decision would keep the task blocked. The store still gates the run on it.
+		blocks = nil
+	}
 	return Question{
 		Title:   fmt.Sprintf("Approve dispatching %s to %s?", t.Key, orDefault(run.Model, "a script")),
 		Context: fmt.Sprintf("Dispatch run %d for %s (%s) would run %s. It needs your approval because %s.\nResolve this to launch it; cancel it to drop the run.", run.ID, t.Key, t.Title, what, why),
 		Options: []string{"Approve: resolve this decision", "Reject: cancel this decision"},
-		Blocks:  []string{t.Key},
+		Blocks:  blocks,
 	}
 }
 
@@ -1463,7 +1480,7 @@ func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t mod
 	note := fmt.Sprintf("opened pull request %s for %s; the task completes when it merges", orDefault(m.PRURL, fmt.Sprintf("%s#%d", m.PRRepo, m.PRNumber)), run.ParentBranch)
 	if err := o.Store.AwaitPR(ctx, t.ProjectKey, t.Key, run.AgentName, PullRequest{Repo: m.PRRepo, Number: m.PRNumber, URL: m.PRURL},
 		runResolution(run, note)); err != nil {
-		return run, fmt.Errorf("await pull request for %s: %w", t.Key, err)
+		return o.landed(ctx, run, t, note, fmt.Errorf("await pull request for %s: %w", t.Key, err))
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
 	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
@@ -1473,11 +1490,22 @@ func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t mod
 func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t model.Task, note string) (model.DispatchRun, error) {
 	resolution := runResolution(run, note)
 	if err := o.Store.Complete(ctx, t.ProjectKey, t.Key, run.AgentName, resolution); err != nil {
-		return run, fmt.Errorf("complete %s: %w", t.Key, err)
+		return o.landed(ctx, run, t, note, fmt.Errorf("complete %s: %w", t.Key, err))
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
 	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), StatusNote: &note, ErrorCode: ptr(""),
 		ExpectState: run.State})
+}
+
+// landed ends a run whose work landed (note says how) but whose task ptm could not close: the
+// user gets it, since nothing would take the run any further. A run that never merged (a
+// script) keeps its state and returns err, so its next poll tries again.
+func (o *Orchestrator) landed(ctx context.Context, run model.DispatchRun, t model.Task, note string, err error) (model.DispatchRun, error) {
+	if run.State != model.RunMerging {
+		return run, err
+	}
+	return o.giveUp(ctx, run, Failure{Trigger: TriggerMerge, Reason: "the work has already landed (" + note +
+		"), so do not dispatch it again; only the task could not be closed: " + err.Error()}, o.history(ctx, t))
 }
 
 // giveUpTitle is the title of the decision giveUp raises for a task.

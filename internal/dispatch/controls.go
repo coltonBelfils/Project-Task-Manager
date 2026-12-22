@@ -109,7 +109,10 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 		if run.ApprovalTaskKey != "" {
 			_ = o.Store.Withdraw(ctx, run.ProjectKey, run.ApprovalTaskKey, "dispatch run "+itoa(run.ID)+" was cancelled")
 		}
-		return run, nil
+		if run.Role == model.RoleConsult { // as below: the failed worker still waits on it
+			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "the consult was " + note})
+		}
+		return run, err
 	}
 	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {

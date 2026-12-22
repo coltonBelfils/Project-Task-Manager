@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -311,8 +312,8 @@ func (o *Orchestrator) consultFinished(ctx context.Context, consult model.Dispat
 		return consult, nil
 	}
 	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
-	if err != nil {
-		return consult, err
+	if err != nil || failed.State != model.RunEscalating {
+		return consult, err // the failed worker moved on (cancelled, say): the advice is moot
 	}
 	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
 	if err != nil {
@@ -350,7 +351,7 @@ func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.Dispatch
 		return consult, nil
 	}
 	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
-	if err != nil {
+	if err != nil || failed.State != model.RunEscalating {
 		return consult, err
 	}
 	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
@@ -362,6 +363,56 @@ func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.Dispatch
 		return consult, err
 	}
 	return o.move(ctx, failed, t, f, settings)
+}
+
+// resumeEscalation takes the next step of a run that stayed escalating for StuckAfter while no
+// consult of it was going (the server stopped between two steps, or a step failed): the retry
+// its last consult advised, the move when that consult gave no advice, else what fail would do.
+func (o *Orchestrator) resumeEscalation(ctx context.Context, failed model.DispatchRun) error {
+	if !o.stuck(failed) {
+		return nil
+	}
+	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
+	if err != nil {
+		return err
+	}
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return err
+	}
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return err
+	}
+	f := Failure{Trigger: TriggerVerify, Reason: orDefault(failed.StatusNote, "the escalation was interrupted")}
+	for _, r := range runs { // newest first
+		if r.Role != model.RoleConsult || isReview(r) || r.ParentRunID == nil || *r.ParentRunID != failed.ID {
+			continue
+		}
+		switch {
+		case !model.RunStateTerminal(r.State) || !o.stuck(r):
+			return nil // still going, or whoever ended it is taking the next step
+		case r.State == model.RunSucceeded:
+			var a Advice
+			_ = json.Unmarshal([]byte(r.Summary), &a)
+			_, err = o.retry(ctx, failed, t, model.MovePlanRetry, a.ModelSpecific, "")
+			return err
+		}
+		_, err = o.move(ctx, failed, t, f, settings)
+		return err
+	}
+	if s := o.stage(ctx, failed); s == model.MovePlanRetry || s == model.MoveJump || s == model.MoveLateral {
+		_, err = o.move(ctx, failed, t, f, settings)
+		return err
+	}
+	_, err = o.consult(ctx, failed, t, settings, f)
+	return err
+}
+
+// stuck reports whether nothing has changed run for StuckAfter.
+func (o *Orchestrator) stuck(run model.DispatchRun) bool {
+	at, err := time.Parse(time.RFC3339Nano, run.UpdatedAt)
+	return err == nil && o.now().Sub(at) >= StuckAfter
 }
 
 // move makes the one escalation move: lateral if the consult said so, else a jump to the

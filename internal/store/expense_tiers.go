@@ -7,12 +7,12 @@ import (
 	"errors"
 	"strings"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
 // Expense tier recalibration (PTM-332, spec §5.4 "Expense ladder"). Tiers start from list
-// price and move to follow observed cost per attempt (dispatch.ProposeTierMoves). Every move
+// price and move to follow observed cost per attempt (calibrate.ProposeTierMoves). Every move
 // is logged in expense_tier_changes with its evidence. A move that would stop a model needing
 // approval under any approval line waits for the user (DecideExpenseTierChange).
 
@@ -22,7 +22,7 @@ const ExpenseRecalibrateEvery = 5
 
 // attemptSlot names the profile slot an attempt ran in. Agents report model names with a
 // context window ("[1m]"), a date or an effort suffix; the effort suffix fills in a missing effort.
-func attemptSlot(provider, name, effort string) dispatch.SlotKey {
+func attemptSlot(provider, name, effort string) model.SlotKey {
 	name = strings.ToLower(strings.TrimSpace(name))
 	name, _, _ = strings.Cut(name, "[")
 	name = modelDateSuffix.ReplaceAllString(name, "")
@@ -32,7 +32,7 @@ func attemptSlot(provider, name, effort string) dispatch.SlotKey {
 			effort = m[1]
 		}
 	}
-	return dispatch.SlotKey{Provider: cleanProvider(provider), Model: name, Effort: cleanEffort(effort)}
+	return model.SlotKey{Provider: cleanProvider(provider), Model: name, Effort: cleanEffort(effort)}
 }
 
 const finishedAttemptsWhere = `FROM task_attempts ta JOIN projects p ON p.id = ta.project_id
@@ -40,7 +40,7 @@ const finishedAttemptsWhere = `FROM task_attempts ta JOIN projects p ON p.id = t
 	WHERE ` + ownedBy + ` AND ta.ended_at IS NOT NULL AND ta.model != ''`
 
 // expenseSamplesTx prices the user's finished attempts that name a model.
-func expenseSamplesTx(ctx context.Context, tx *Tx) (attempts, priced int, out []dispatch.CostSample, err error) {
+func expenseSamplesTx(ctx context.Context, tx *Tx) (attempts, priced int, out []calibrate.CostSample, err error) {
 	atts, err := queryTaskAttemptsTx(ctx, tx, `SELECT `+taskAttemptSelectCols+` `+finishedAttemptsWhere, tx.userID)
 	if err != nil {
 		return 0, 0, nil, err
@@ -52,7 +52,7 @@ func expenseSamplesTx(ctx context.Context, tx *Tx) (attempts, priced int, out []
 		if a.CostUSD == nil {
 			continue
 		}
-		out = append(out, dispatch.CostSample{Slot: attemptSlot(a.Provider, a.Model, a.Effort),
+		out = append(out, calibrate.CostSample{Slot: attemptSlot(a.Provider, a.Model, a.Effort),
 			Difficulty: string(a.TaskDifficulty), CostUSD: *a.CostUSD})
 	}
 	return len(atts), len(out), out, nil
@@ -89,11 +89,11 @@ func approvalLinesTx(ctx context.Context, tx *Tx) (global []int, byProject map[i
 }
 
 type tierProfile struct {
-	slot      dispatch.TierSlot
+	slot      calibrate.TierSlot
 	projectID *int64
 }
 
-func tierProfilesTx(ctx context.Context, tx *Tx) (map[int64]tierProfile, []dispatch.TierSlot, error) {
+func tierProfilesTx(ctx context.Context, tx *Tx) (map[int64]tierProfile, []calibrate.TierSlot, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id, project_id, provider, model_slug, effort, cost_weight, expense_tier
 		FROM model_profiles WHERE owner_id = ? ORDER BY id`, tx.userID)
 	if err != nil {
@@ -101,10 +101,10 @@ func tierProfilesTx(ctx context.Context, tx *Tx) (map[int64]tierProfile, []dispa
 	}
 	defer rows.Close()
 	byID := map[int64]tierProfile{}
-	var slots []dispatch.TierSlot
+	var slots []calibrate.TierSlot
 	for rows.Next() {
 		var p tierProfile
-		var s dispatch.TierSlot
+		var s calibrate.TierSlot
 		if err := rows.Scan(&s.ID, &p.projectID, &s.Slot.Provider, &s.Slot.Model, &s.Slot.Effort, &s.CostWeight, &s.Tier); err != nil {
 			return nil, nil, err
 		}
@@ -137,7 +137,7 @@ func pendingTierChangesTx(ctx context.Context, tx *Tx) (map[int64][2]int64, erro
 
 // rejectedBeforeTx reports whether the user rejected this same move for the profile and there
 // is not yet twice the evidence they turned down.
-func rejectedBeforeTx(ctx context.Context, tx *Tx, mv dispatch.TierMove) (bool, error) {
+func rejectedBeforeTx(ctx context.Context, tx *Tx, mv calibrate.TierMove) (bool, error) {
 	var ev string
 	err := tx.QueryRowContext(ctx, `SELECT evidence_json FROM expense_tier_changes
 		WHERE owner_id = ? AND profile_id = ? AND status = 'rejected' AND to_tier = ? AND from_tier IS ?
@@ -148,7 +148,7 @@ func rejectedBeforeTx(ctx context.Context, tx *Tx, mv dispatch.TierMove) (bool, 
 	if err != nil {
 		return false, err
 	}
-	var old dispatch.TierEvidence
+	var old calibrate.TierEvidence
 	_ = json.Unmarshal([]byte(ev), &old)
 	return mv.Evidence.Samples < 2*old.Samples, nil
 }
@@ -180,7 +180,7 @@ func recalibrateExpenseTiersTx(ctx context.Context, tx *Tx) (model.ExpenseRecali
 		return rep, err
 	}
 	var changeIDs []int64
-	for _, mv := range dispatch.ProposeTierMoves(slots, samples) {
+	for _, mv := range calibrate.ProposeTierMoves(slots, samples) {
 		p := profiles[mv.ID]
 		lines := globalLines
 		if p.projectID != nil {
@@ -195,7 +195,7 @@ func recalibrateExpenseTiersTx(ctx context.Context, tx *Tx) (model.ExpenseRecali
 			return rep, err
 		}
 		status := model.TierChangeApplied
-		if dispatch.RemovesApproval(mv.From, mv.To, lines) {
+		if calibrate.RemovesApproval(mv.From, mv.To, lines) {
 			status = model.TierChangePending
 			if cur, ok := pending[mv.ID]; ok && cur[1] == int64(mv.To) {
 				// Still the right move: refresh its evidence and keep waiting for the user.

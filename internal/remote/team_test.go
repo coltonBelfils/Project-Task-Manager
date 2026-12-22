@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -286,7 +286,7 @@ func TestTeamVerifyReportRecheck(t *testing.T) {
 	if a := attempts[0]; a.VerifyAttempts != 1 {
 		t.Fatalf("verify_attempts = %d, want 1", a.VerifyAttempts)
 	}
-	if firstPass, failed, counted := dispatch.AttemptOutcome(attempts[0]); !firstPass || failed || !counted {
+	if firstPass, failed, counted := calibrate.AttemptOutcome(attempts[0]); !firstPass || failed || !counted {
 		t.Fatalf("AttemptOutcome = %v %v %v, want first-pass", firstPass, failed, counted)
 	}
 

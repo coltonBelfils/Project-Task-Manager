@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/dispatch"
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 // Dispatch commands (script.run, runner.*) sent by the Pi over the team stream, and the
@@ -191,11 +191,11 @@ func guardRisk(argv []string, shell string, approved bool) error {
 	if approved {
 		return nil
 	}
-	class, why := dispatch.ClassifyCommand(argv)
+	class, why := risk.ClassifyCommand(argv)
 	if shell != "" {
-		class, why = dispatch.ClassifyShell(shell)
+		class, why = risk.ClassifyShell(shell)
 	}
-	if class == dispatch.ClassDestructive || class == dispatch.ClassDeploy {
+	if class == risk.ClassDestructive || class == risk.ClassDeploy {
 		return newCmdError("APPROVAL_REQUIRED", fmt.Sprintf("refusing a %s command without the user's approval: %s", class, why),
 			"Dispatch it as an R3 run so the user approves it first.")
 	}
@@ -294,7 +294,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if err := d.adoptRunnerWorktree(ctx, r, p.Agent, spec, h); err != nil {
 			return nil, err
 		}
-		return model.RunnerHandle(h), nil
+		return h, nil
 
 	case model.LinkCmdRunnerInspect, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerCancel:
 		var p struct { // the widest of the three: {handle, text, reason}
@@ -311,7 +311,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if err != nil {
 			return nil, err
 		}
-		h := runner.Handle(p.Handle)
+		h := p.Handle
 		switch cmd.Kind {
 		case model.LinkCmdRunnerInspect:
 			st, err := r.Inspect(ctx, h)

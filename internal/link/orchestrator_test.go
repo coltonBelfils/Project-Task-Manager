@@ -15,6 +15,7 @@ import (
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
 	"ptm/internal/store"
 )
 
@@ -119,7 +120,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 	}
 
 	o := &dispatch.Orchestrator{
-		Store: store.Orchestration{S: w.st},
+		Store: orchstore.Store{S: w.st},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return w.app.RunLinkCommand(ctx, w.userID, machine, cmd)
 		}),
@@ -140,7 +141,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 		if run.State != model.RunRunning || run.ParentBranch != parent || run.WorktreePath == "" || run.WorktreePath == root {
 			t.Fatalf("launched run: %+v", run)
 		}
-		run, err = o.WorkerFinished(ctx, run.ID, dispatch.Report{Summary: "Wrote the file."})
+		run, err = o.WorkerFinished(ctx, run.ID, model.WorkerReport{Summary: "Wrote the file."})
 		if err != nil {
 			t.Fatal(err)
 		}

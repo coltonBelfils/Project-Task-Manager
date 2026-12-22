@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"ptm/docs"
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -90,7 +89,7 @@ type Options struct {
 	// WorkerFinished, when set, hands a dispatched worker's ptm_finish to the dispatch
 	// orchestrator, which verifies, merges and completes the task (remote.App). It must return
 	// at once. nil: the report is only left as a comment on the task.
-	WorkerFinished func(runID int64, rep dispatch.Report)
+	WorkerFinished func(runID int64, rep model.WorkerReport)
 	// WorkerTokens mints a worker token (PTM-335) for one of the caller's tasks, for
 	// ptm_team {action: "worker_token"}. nil (stdio): worker tokens need the ptm server.
 	WorkerTokens func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error)

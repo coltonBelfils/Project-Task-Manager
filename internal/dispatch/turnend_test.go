@@ -30,7 +30,7 @@ func TestConsultTurnEndCarriesItsAdvice(t *testing.T) {
 
 func TestTurnEndReportWithoutAMessage(t *testing.T) {
 	rep := dispatch.TurnEndReport("  ")
-	if rep.Outcome != dispatch.OutcomeDone || strings.Contains(rep.Summary, "final message") || !strings.Contains(rep.Summary, "without ptm_finish") {
+	if rep.Outcome != model.OutcomeDone || strings.Contains(rep.Summary, "final message") || !strings.Contains(rep.Summary, "without ptm_finish") {
 		t.Fatalf("report: %+v", rep)
 	}
 	if _, ok := dispatch.ParseAdvice(rep.Summary); ok {

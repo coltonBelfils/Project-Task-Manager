@@ -36,25 +36,6 @@ type PrepareWorktreeOptions struct {
 	BaseBranch string
 }
 
-// WorktreeResult describes the prepared or bound task worktree and recorded parent branch.
-type WorktreeResult struct {
-	MainRoot        string `json:"main_root"`
-	WorktreePath    string `json:"worktree_path"`
-	Branch          string `json:"branch"`
-	ParentBranch    string `json:"parent_branch"`
-	Remote          string `json:"remote,omitempty"`
-	BaseCommit      string `json:"base_commit"`
-	HeadCommit      string `json:"head_commit"`
-	ManagedWorktree bool   `json:"managed_worktree"`
-	ReusedBranch    bool   `json:"reused_branch,omitempty"`
-	ReusedWorktree  bool   `json:"reused_worktree,omitempty"`
-	Fetched         bool   `json:"fetched,omitempty"`
-	MainDirty       bool   `json:"main_dirty,omitempty"`
-	// Ancestors are the parent tasks' integration branches, outermost first, with
-	// Created set on the ones this call made (PTM-529).
-	Ancestors []AncestorBranchResult `json:"ancestors,omitempty"`
-}
-
 // PrepareWorktree creates or reuses a ptm-managed worktree and branch from the
 // current (parent) branch, or binds a pre-existing linked worktree (e.g. from T3),
 // recording the parent branch for later merge and cleanup.

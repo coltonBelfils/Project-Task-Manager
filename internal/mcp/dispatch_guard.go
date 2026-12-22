@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -57,7 +56,7 @@ func (s *Server) reportEscalations(runs []*model.DispatchRun, items []coreUpdate
 		if run == nil {
 			continue
 		}
-		rep := dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: items[i].Reason}
+		rep := model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: items[i].Reason}
 		if e := items[i].Evidence; e != nil {
 			rep.Evidence = e.Output
 		}

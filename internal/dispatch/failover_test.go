@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 )
 
@@ -110,7 +109,7 @@ func TestAllPoolsCooledPausesThenResumes(t *testing.T) {
 	if p, _ := e.st.GetDispatchRun(e.ctx, r.ID); p.State != model.RunFailed {
 		t.Fatalf("paused run after resume: %+v", p)
 	}
-	if next = e.finished(next, dispatch.Report{Summary: "finished after the pause"}); next.State != model.RunSucceeded {
+	if next = e.finished(next, model.WorkerReport{Summary: "finished after the pause"}); next.State != model.RunSucceeded {
 		t.Fatalf("finish: %+v", next)
 	}
 }
@@ -135,7 +134,7 @@ func TestFailoverMergesTheSuccessorBranchAndTearsDownThePredecessor(t *testing.T
 	if !e.continues(next, first) {
 		t.Fatalf("failover: %+v (from %+v)", next, first)
 	}
-	done := e.finished(next, dispatch.Report{Summary: "Finished after the failover."})
+	done := e.finished(next, model.WorkerReport{Summary: "Finished after the failover."})
 	if done.State != model.RunSucceeded {
 		t.Fatalf("run after finish: %+v", done)
 	}

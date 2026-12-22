@@ -6,11 +6,30 @@ package verify
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
 	"ptm/internal/link/git"
+	"ptm/internal/model"
+)
+
+// A run's result crosses the wire to the server, so model defines it.
+type (
+	Result      = model.VerifyResult
+	CmdResult   = model.VerifyCmdResult
+	ScopeResult = model.VerifyScopeResult
+)
+
+// Result statuses. A command is also "skipped" after an earlier one failed.
+const (
+	StatusPassed    = model.VerifyStatusPassed
+	StatusFailed    = model.VerifyStatusFailed
+	StatusTimedOut  = model.VerifyStatusTimedOut
+	StatusCancelled = model.VerifyStatusCancelled
+	StatusError     = model.VerifyStatusError
+	StatusSkipped   = model.VerifyStatusSkipped
+	StatusWarned    = model.VerifyStatusWarned
+	StatusNoChecks  = model.VerifyStatusNoChecks
 )
 
 // Defaults for Spec.
@@ -18,18 +37,6 @@ const (
 	DefaultCmdTimeout = 10 * time.Minute
 	DefaultTimeout    = 30 * time.Minute
 	maxOutOfScope     = 50 // paths listed in a result; the count is always exact
-)
-
-// Result statuses. A command is also "skipped" after an earlier one failed.
-const (
-	StatusPassed    = "passed"
-	StatusFailed    = "failed"
-	StatusTimedOut  = "timed_out"
-	StatusCancelled = "cancelled"
-	StatusError     = "error"
-	StatusSkipped   = "skipped"
-	StatusWarned    = "warned"    // scope: files outside file_refs under policy warn
-	StatusNoChecks  = "no_checks" // overall: no verify_cmds and no scope check ran
 )
 
 // Spec says what to check.
@@ -61,8 +68,8 @@ type Outcome struct {
 
 // Confinement values for Outcome and CmdResult.
 const (
-	ConfinementSandbox = "sandbox" // bubblewrap or Seatbelt: no network, nothing writable outside the checkout
-	ConfinementNone    = "none"    // no working sandbox on this machine: the command ran unconfined
+	ConfinementSandbox = model.ConfinementSandbox
+	ConfinementNone    = model.ConfinementNone
 )
 
 // Exec runs one shell command in dir.
@@ -72,42 +79,6 @@ type Exec func(ctx context.Context, dir, command string, env map[string]string, 
 type Differ interface {
 	ChangedSince(ctx context.Context, dir, base string) (*git.ChangedFiles, error)
 }
-
-// CmdResult is the result of one verify command.
-type CmdResult struct {
-	Cmd        string `json:"cmd"`
-	Status     string `json:"status"`
-	ExitCode   int    `json:"exit_code"`
-	DurationMs int64  `json:"duration_ms"`
-	Summary    string `json:"summary,omitempty"` // passing command: one line
-	Excerpt    string `json:"excerpt,omitempty"` // failing command: output tail
-	// Confinement: sandbox, none (ran unconfined), or empty when unknown.
-	Confinement string `json:"confinement,omitempty"`
-}
-
-// ScopeResult is the diff-scope check.
-type ScopeResult struct {
-	Policy     string   `json:"policy"`
-	Status     string   `json:"status"` // passed, warned, failed, skipped, error
-	Reason     string   `json:"reason,omitempty"`
-	Base       string   `json:"base,omitempty"`
-	Changed    int      `json:"changed"`
-	OutOfScope []string `json:"out_of_scope,omitempty"` // at most maxOutOfScope
-	OutCount   int      `json:"out_of_scope_count,omitempty"`
-}
-
-// Result is the whole verification.
-type Result struct {
-	TaskKey    string      `json:"task_key,omitempty"`
-	Status     string      `json:"status"` // passed, failed, no_checks
-	Passed     bool        `json:"passed"`
-	DurationMs int64       `json:"duration_ms"`
-	Commands   []CmdResult `json:"commands,omitempty"`
-	Scope      ScopeResult `json:"scope"`
-}
-
-// Ran reports whether any check ran, so the result says something about the work.
-func (r Result) Ran() bool { return r.Status != StatusNoChecks }
 
 // Run checks spec. Exec runs the commands and Differ lists the changed files.
 func Run(ctx context.Context, spec Spec, exec Exec, differ Differ) Result {
@@ -226,96 +197,4 @@ func firstLine(s string) string {
 		s = s[:200] + "…"
 	}
 	return s
-}
-
-// Text renders r compactly for a person or an agent.
-func (r Result) Text() string {
-	var b strings.Builder
-	head := "verify"
-	if r.TaskKey != "" {
-		head = r.TaskKey + " verify"
-	}
-	passed := 0
-	for _, c := range r.Commands {
-		if c.Status == StatusPassed {
-			passed++
-		}
-	}
-	switch r.Status {
-	case StatusNoChecks:
-		fmt.Fprintf(&b, "%s: nothing to check (no verify_cmds; scope %s)\n", head, r.Scope.Reason)
-		return b.String()
-	case StatusPassed:
-		fmt.Fprintf(&b, "%s: PASSED", head)
-	default:
-		fmt.Fprintf(&b, "%s: FAILED", head)
-	}
-	fmt.Fprintf(&b, " (%d/%d commands passed, %s)\n", passed, len(r.Commands), dur(r.DurationMs))
-	for _, c := range r.Commands {
-		switch c.Status {
-		case StatusPassed:
-			fmt.Fprintf(&b, "ok    %s (%s)", c.Cmd, dur(c.DurationMs))
-			if c.Summary != "" {
-				fmt.Fprintf(&b, ": %s", c.Summary)
-			}
-			b.WriteByte('\n')
-		case StatusSkipped:
-			fmt.Fprintf(&b, "skip  %s\n", c.Cmd)
-		default:
-			fmt.Fprintf(&b, "FAIL  %s: %s", c.Cmd, c.Status)
-			if c.Status == StatusFailed {
-				fmt.Fprintf(&b, " (exit %d)", c.ExitCode)
-			}
-			fmt.Fprintf(&b, " after %s\n", dur(c.DurationMs))
-			for _, l := range strings.Split(c.Excerpt, "\n") {
-				if l != "" {
-					b.WriteString("    " + l + "\n")
-				}
-			}
-		}
-	}
-	sandboxFailed, unconfined := false, false
-	for _, c := range r.Commands {
-		switch {
-		case c.Confinement == ConfinementNone:
-			unconfined = true
-		case c.Confinement == ConfinementSandbox && c.Status != StatusPassed && c.Status != StatusSkipped:
-			sandboxFailed = true
-		}
-	}
-	if sandboxFailed {
-		b.WriteString("note: verify commands run sandboxed: no network (GOPROXY=off, so missing modules fail), only the checkout, HOME and the temporary directory writable\n")
-	}
-	if unconfined {
-		b.WriteString("warning: no working sandbox on this computer: verify commands ran unconfined (network and files outside the checkout reachable)\n")
-	}
-	s := r.Scope
-	switch s.Status {
-	case StatusSkipped:
-		fmt.Fprintf(&b, "scope: skipped (%s)\n", s.Reason)
-	case StatusError:
-		fmt.Fprintf(&b, "scope: ERROR %s\n", s.Reason)
-	case StatusPassed:
-		fmt.Fprintf(&b, "scope (%s): all %d changed files are in file_refs\n", s.Policy, s.Changed)
-	default:
-		label := "warning"
-		if s.Status == StatusFailed {
-			label = "FAIL"
-		}
-		fmt.Fprintf(&b, "scope (%s) %s: %d of %d changed files are outside file_refs:\n", s.Policy, label, s.OutCount, s.Changed)
-		for _, p := range s.OutOfScope {
-			b.WriteString("    " + p + "\n")
-		}
-		if s.OutCount > len(s.OutOfScope) {
-			fmt.Fprintf(&b, "    … and %d more\n", s.OutCount-len(s.OutOfScope))
-		}
-	}
-	return b.String()
-}
-
-func dur(ms int64) string {
-	if ms < 1000 {
-		return fmt.Sprintf("%dms", ms)
-	}
-	return fmt.Sprintf("%.1fs", float64(ms)/1000)
 }

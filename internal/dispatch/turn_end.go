@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -22,8 +21,8 @@ func (o *Orchestrator) TurnEnded(ctx context.Context, runID int64, last string) 
 	if err != nil || !workerTurn(run.State) || run.ThreadID == "" {
 		return run, err // only a launched worker's own turn counts
 	}
-	if run.Adapter == runner.AdapterT3 && run.Provider != "claude" {
-		if st, ok := o.settled(ctx, run); ok && st.State == runner.StateRateLimited {
+	if run.Adapter == model.AdapterT3 && run.Provider != "claude" {
+		if st, ok := o.settled(ctx, run); ok && st.State == model.RunnerStateRateLimited {
 			return o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited"), st.ResumeAt)
 		}
 	}
@@ -38,7 +37,7 @@ func workerTurn(state string) bool {
 // settled reads run's thread once its turn is over: T3 records a failed turn a moment after
 // the harness's Stop hook fires, so a thread still running is read again. ok is false when the
 // thread could not be read.
-func (o *Orchestrator) settled(ctx context.Context, run model.DispatchRun) (st runnerStatus, ok bool) {
+func (o *Orchestrator) settled(ctx context.Context, run model.DispatchRun) (st model.RunnerStatus, ok bool) {
 	delay := o.SettleDelay
 	if delay <= 0 {
 		delay = 2 * time.Second
@@ -48,7 +47,7 @@ func (o *Orchestrator) settled(ctx context.Context, run model.DispatchRun) (st r
 		if err != nil {
 			return st, false
 		}
-		if st.State != runner.StateRunning || read == settleReads {
+		if st.State != model.RunnerStateRunning || read == settleReads {
 			return st, true
 		}
 		select {

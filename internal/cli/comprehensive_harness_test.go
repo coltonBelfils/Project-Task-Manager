@@ -12,9 +12,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"ptm/internal/config"
 	"ptm/internal/db"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // cliTestEnv provides an isolated SQLite database and clean environment per test.
@@ -250,7 +250,7 @@ func seedRichFixture(t *testing.T) (*cliTestEnv, richFixture) {
 
 	env.mustJSON("project", "create", "Alpha Core", "--key", "ALPHA", "--slug", "alpha-core", "--desc", "Primary alpha project", "--path", alphaDir)
 	env.mustJSON("project", "create", "Beta Runtime", "--key", "BETA", "--slug", "beta-runtime", "--desc", "Cross-project companion")
-	if err := os.WriteFile(filepath.Join(betaMarkerDir, config.MarkerFileName), []byte("BETA\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(betaMarkerDir, projpath.MarkerFileName), []byte("BETA\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	env.mustJSON("project", "create", "Archived Legacy", "--key", "ARCH")

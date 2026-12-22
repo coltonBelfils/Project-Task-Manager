@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
@@ -62,7 +62,7 @@ func TestRecalibrateBands(t *testing.T) {
 		t.Fatalf("seed bands moved: sonnet/low %d, haiku/high %d", failing.Band, easy.Band)
 	}
 	// Under the minimum nothing moves.
-	seedDispatchedAttempts(t, s, ctx, "claude", "claude-sonnet-5-5", "low", "medium", failing.Band, dispatch.BandMinSamples-1, 0, dispatch.BandMinSamples-1)
+	seedDispatchedAttempts(t, s, ctx, "claude", "claude-sonnet-5-5", "low", "medium", failing.Band, calibrate.BandMinSamples-1, 0, calibrate.BandMinSamples-1)
 	rep, err := s.RecalibrateBands(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -84,14 +84,14 @@ func TestRecalibrateBands(t *testing.T) {
 			placements[*c.ProfileID] = c
 		}
 	}
-	if c := placements[failing.ID]; c.ToBand != failing.Band-1 || c.Status != model.BandChangeApplied || c.Reason != dispatch.BandReasonFailing {
+	if c := placements[failing.ID]; c.ToBand != failing.Band-1 || c.Status != model.BandChangeApplied || c.Reason != calibrate.BandReasonFailing {
 		t.Fatalf("failing change = %+v (all %+v)", c, rep.Changes)
 	}
-	var ev dispatch.BandEvidence
+	var ev calibrate.BandEvidence
 	if err := json.Unmarshal(placements[failing.ID].Evidence, &ev); err != nil || ev.Samples != 10 || ev.Failed != 10 {
 		t.Fatalf("evidence = %s, %v", placements[failing.ID].Evidence, err)
 	}
-	if c := placements[easy.ID]; c.ToBand != easy.Band+1 || c.Reason != dispatch.BandReasonEasyPass {
+	if c := placements[easy.ID]; c.ToBand != easy.Band+1 || c.Reason != calibrate.BandReasonEasyPass {
 		t.Fatalf("easy change = %+v", c)
 	}
 	if p := findProfile(t, s, ctx, "claude", "claude-sonnet-5-5", "low"); p.Band != failing.Band-1 {

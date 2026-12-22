@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 )
 
@@ -24,7 +23,7 @@ func (e *env) apiRunInBand3() (model.Task, model.DispatchRun) {
 func (e *env) inConflict(r model.DispatchRun) model.DispatchRun {
 	e.t.Helper()
 	e.link.merge = append([]string{"conflict"}, e.link.merge...)
-	r = e.finished(r, dispatch.Report{Summary: "done"})
+	r = e.finished(r, model.WorkerReport{Summary: "done"})
 	if r.State != model.RunResolvingConflict {
 		e.t.Fatalf("conflict: %+v", r)
 	}

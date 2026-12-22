@@ -13,22 +13,41 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-	"time"
 
 	"ptm/internal/model"
 )
 
+// The contract's data types cross the wire to the server, so model defines them.
+type (
+	Capabilities     = model.RunnerCapabilities
+	ProviderOffering = model.ProviderOffering
+	Handle           = model.RunnerHandle
+	RunStatus        = model.RunnerStatus
+)
+
 // Adapter names reported in Capabilities.Adapter and Handle.Adapter.
 const (
-	AdapterScript    = "script"
-	AdapterT3        = "t3"
-	AdapterClaudeCLI = "claude_cli"
-	AdapterAgyCLI    = "agy_cli"
-	AdapterCodexCLI  = "codex_cli"
-	AdapterLocalLLM  = "local_llm"
-	AdapterPTMNative = "ptm_native"
-	// AdapterOpenAICompat is OpenAICompatRunner: any OpenAI-compatible /chat/completions API.
-	AdapterOpenAICompat = "openai_compat"
+	AdapterScript       = model.AdapterScript
+	AdapterT3           = model.AdapterT3
+	AdapterClaudeCLI    = model.AdapterClaudeCLI
+	AdapterAgyCLI       = model.AdapterAgyCLI
+	AdapterCodexCLI     = model.AdapterCodexCLI
+	AdapterLocalLLM     = model.AdapterLocalLLM
+	AdapterPTMNative    = model.AdapterPTMNative
+	AdapterOpenAICompat = model.AdapterOpenAICompat
+)
+
+// Run states reported in RunStatus.State.
+const (
+	StateLaunching   = model.RunnerStateLaunching
+	StateRunning     = model.RunnerStateRunning
+	StateIdle        = model.RunnerStateIdle
+	StateSucceeded   = model.RunnerStateSucceeded
+	StateFailed      = model.RunnerStateFailed
+	StateTimedOut    = model.RunnerStateTimedOut
+	StateRateLimited = model.RunnerStateRateLimited
+	StateCancelled   = model.RunnerStateCancelled
+	StateMissing     = model.RunnerStateMissing
 )
 
 // Cancel modes. A hard kill stops the work itself; a soft hook stop marks the run cancelled
@@ -38,54 +57,12 @@ const (
 	CancelSoftHookStop = "soft_hook_stop"
 )
 
-// Run states reported in RunStatus.State.
-const (
-	StateLaunching   = "launching"
-	StateRunning     = "running"
-	StateIdle        = "idle"
-	StateSucceeded   = "succeeded"
-	StateFailed      = "failed"
-	StateTimedOut    = "timed_out"
-	StateRateLimited = "rate_limited"
-	StateCancelled   = "cancelled"
-	StateMissing     = "missing"
-)
-
 // ErrUnsupported is returned by an adapter for an operation it cannot perform (for example
 // Deliver on a script run).
 var ErrUnsupported = errors.New("runner: operation not supported by this adapter")
 
 // ErrUnknownHandle is returned when a Handle does not name a run this adapter knows.
 var ErrUnknownHandle = errors.New("runner: unknown run handle")
-
-// Capabilities describes what an adapter on this machine can do. ptm-link reports it to
-// the Pi so the router can place work without hard-coding machine setups.
-type Capabilities struct {
-	Adapter          string `json:"adapter"`
-	Available        bool   `json:"available"`
-	Version          string `json:"version,omitempty"`
-	SupportsLaunch   bool   `json:"supports_launch"`
-	SupportsCancel   bool   `json:"supports_cancel"`
-	CancelMode       string `json:"cancel_mode"`
-	SupportsWorktree bool   `json:"supports_worktree"`
-	LiveUI           bool   `json:"live_ui"`
-	// WorkerMCP means the adapter connects its session to ptm's worker MCP profile with the
-	// run-bound token it gets in LaunchSpec.WorkerMCP, so the orchestrator mints one (PTM-494).
-	WorkerMCP bool               `json:"worker_mcp,omitempty"`
-	Providers []ProviderOffering `json:"providers,omitempty"`
-}
-
-// ProviderOffering is one provider (and its models) an adapter can launch.
-type ProviderOffering struct {
-	Provider string   `json:"provider"`
-	Models   []string `json:"models,omitempty"`
-	// Status, ModelsTotal and CheckedAt come from a live key probe (PTM-371), when the adapter
-	// runs one: Status is ok or rate_limited, ModelsTotal counts chat models before Models'
-	// cap, CheckedAt is when the probe ran.
-	Status      string     `json:"status,omitempty"`
-	ModelsTotal int        `json:"models_total,omitempty"`
-	CheckedAt   *time.Time `json:"checked_at,omitempty"`
-}
 
 // LaunchSpec is everything an adapter needs to start one dispatched attempt.
 type LaunchSpec struct {
@@ -120,46 +97,6 @@ func (s LaunchSpec) Dir() string {
 		return s.WorktreePath
 	}
 	return s.RepoPath
-}
-
-// Handle identifies a launched run to the adapter that launched it.
-type Handle struct {
-	Adapter      string `json:"adapter"`
-	ExternalID   string `json:"external_id"` // T3 threadId, process run ID, ...
-	ThreadURL    string `json:"thread_url,omitempty"`
-	WorktreePath string `json:"worktree_path,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	SessionKey   string `json:"session_key,omitempty"` // e.g. "t3:<threadId>"
-	CancelMode   string `json:"cancel_mode"`
-}
-
-// RunStatus is a point-in-time view of a run.
-type RunStatus struct {
-	State       string `json:"state"`
-	ActiveRunID string `json:"active_run_id,omitempty"`
-	Archived    bool   `json:"archived,omitempty"`
-	ExitCode    *int   `json:"exit_code,omitempty"`
-	Error       string `json:"error,omitempty"`   // sanitized
-	Excerpt     string `json:"excerpt,omitempty"` // sanitized output tail (failure) or one-line summary (success)
-	DurationMS  int64  `json:"duration_ms,omitempty"`
-	// ResumeAt is when a rate-limited provider expects to accept work again (UTC RFC3339),
-	// if it said.
-	ResumeAt string `json:"resume_at,omitempty"`
-	// Usage is the run's token usage, for adapters that can count it exactly.
-	Usage *model.UsageDelta `json:"usage,omitempty"`
-	// Interrupted marks a StateMissing run that ptm-link stopped mid-run (a restart or
-	// crash) and reloaded from disk: Usage holds what it counted, and Deliver resumes it
-	// from its last whole turn instead of starting over (openai_compat, PTM-471).
-	Interrupted bool `json:"interrupted,omitempty"`
-}
-
-// Terminal reports whether the run has finished and will not change state again.
-func (s RunStatus) Terminal() bool {
-	switch s.State {
-	case StateSucceeded, StateFailed, StateTimedOut, StateCancelled, StateMissing:
-		return true
-	}
-	return false
 }
 
 // Runner is the swappable adapter contract the dispatch orchestrator talks to.

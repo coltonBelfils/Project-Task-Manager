@@ -10,7 +10,7 @@ import (
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
-	"ptm/internal/store"
+	"ptm/internal/orchstore"
 )
 
 // A consult's or reviewer's end changes the worker run that waits for it, so it takes that
@@ -20,7 +20,7 @@ import (
 func (e *env) reviewing(title string) (model.Task, model.DispatchRun, model.DispatchRun) {
 	e.t.Helper()
 	tk := e.unverifiedTask(title)
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 	if w.ErrorCode != dispatch.ErrCodeReviewing {
 		e.t.Fatalf("worker: %+v", w)
 	}
@@ -40,7 +40,7 @@ func within(t *testing.T, what string, f func()) {
 }
 
 func TestChildEventsWaitForTheWorkersLock(t *testing.T) {
-	approve := dispatch.Report{Summary: verdict("approve", "fine", "")}
+	approve := model.WorkerReport{Summary: verdict("approve", "fine", "")}
 	for name, event := range map[string]func(*env, int64) error{
 		"verdict": func(e *env, id int64) error { _, err := e.o.WorkerFinished(e.ctx, id, approve); return err },
 		"rate limit": func(e *env, id int64) error {
@@ -100,10 +100,10 @@ func TestChildEventsWaitForTheWorkersLock(t *testing.T) {
 func TestChildFailingAtLaunchDoesNotDeadlock(t *testing.T) {
 	for name, tc := range map[string]struct {
 		verified bool
-		rep      dispatch.Report
+		rep      model.WorkerReport
 	}{
-		"reviewer": {false, dispatch.Report{Summary: "Reworded."}},
-		"consult":  {true, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"}},
+		"reviewer": {false, model.WorkerReport{Summary: "Reworded."}},
+		"consult":  {true, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -170,7 +170,7 @@ func TestReviewerIsDoneBeforeTheMerge(t *testing.T) {
 			during = e.run(rv.ID).State
 		}
 	}
-	e.finished(rv, dispatch.Report{Summary: verdict("approve", "fine", "")})
+	e.finished(rv, model.WorkerReport{Summary: verdict("approve", "fine", "")})
 	if during != model.RunSucceeded || e.run(w.ID).State != model.RunSucceeded {
 		t.Fatalf("reviewer during the merge: %q, worker %+v", during, e.run(w.ID))
 	}
@@ -178,7 +178,7 @@ func TestReviewerIsDoneBeforeTheMerge(t *testing.T) {
 
 // flakyStore refuses the first update of run id that expects it to be under review.
 type flakyStore struct {
-	store.Orchestration
+	orchstore.Store
 	id   int64
 	left *int
 }
@@ -188,7 +188,7 @@ func (f flakyStore) UpdateRun(ctx context.Context, id int64, p model.DispatchRun
 		*f.left--
 		return model.DispatchRun{}, errors.New("database is locked")
 	}
-	return f.Orchestration.UpdateRun(ctx, id, p)
+	return f.Store.UpdateRun(ctx, id, p)
 }
 
 func TestVerdictSurvivesATransientError(t *testing.T) {
@@ -196,8 +196,8 @@ func TestVerdictSurvivesATransientError(t *testing.T) {
 		t.Run(v, func(t *testing.T) {
 			e := newEnv(t)
 			tk, w, rv := e.reviewing("Reword the README")
-			e.o.Store = flakyStore{store.Orchestration{S: e.st}, w.ID, ptr(1)}
-			if _, err := e.o.WorkerFinished(e.ctx, rv.ID, dispatch.Report{Summary: verdict(v, "because", "say it better")}); err == nil {
+			e.o.Store = flakyStore{orchstore.Store{S: e.st}, w.ID, ptr(1)}
+			if _, err := e.o.WorkerFinished(e.ctx, rv.ID, model.WorkerReport{Summary: verdict(v, "because", "say it better")}); err == nil {
 				t.Fatal("the error was swallowed")
 			}
 			if got := e.run(rv.ID); model.RunStateTerminal(got.State) {
@@ -230,7 +230,7 @@ func TestVerdictAndCancelOfTheWorkerRace(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, f := range []func(){
 			handle(rv.ID, func(ctx context.Context) {
-				_, _ = e.o.WorkerFinished(ctx, rv.ID, dispatch.Report{Summary: verdict("approve", "fine", "")})
+				_, _ = e.o.WorkerFinished(ctx, rv.ID, model.WorkerReport{Summary: verdict("approve", "fine", "")})
 			}),
 			handle(w.ID, func(ctx context.Context) { _, _ = e.o.Cancel(ctx, w.ID, "race") }),
 			func() { _ = e.o.Tick(e.ctx) },

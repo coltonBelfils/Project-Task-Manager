@@ -2,9 +2,11 @@ package dispatch
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
@@ -138,12 +140,22 @@ func TestSelectExploresOneBandLower(t *testing.T) {
 // LearnStartBands keeps hard at 5; once explored tasks that started at band 4 meet the target,
 // hard's starting band drops to 4, and the router then explores band 3 from there.
 func TestExplorationLowersLearnedStartBand(t *testing.T) {
-	samples := outcomes(slotA, 5, "hard", 30, 27, 0, true)
-	if ev := learned(LearnStartBands(samples, 0), model.DifficultyHard); ev.Learned != 5 {
+	starts := func(band, n, pass int) (out []calibrate.OutcomeSample) {
+		for i := range n {
+			out = append(out, calibrate.OutcomeSample{Band: band, Difficulty: "hard", First: true, FirstPass: i < pass})
+		}
+		return out
+	}
+	learned := func(samples []calibrate.OutcomeSample) calibrate.StartBandEvidence {
+		evs := calibrate.LearnStartBands(samples, 0)
+		return evs[slices.IndexFunc(evs, func(e calibrate.StartBandEvidence) bool { return e.Difficulty == "hard" })]
+	}
+	samples := starts(5, 30, 27)
+	if ev := learned(samples); ev.Learned != 5 {
 		t.Fatalf("before exploring: %+v", ev)
 	}
-	samples = append(samples, outcomes(slotB, 4, "hard", StartBandMinSamples, 6, 2, true)...)
-	ev := learned(LearnStartBands(samples, 0), model.DifficultyHard)
+	samples = append(samples, starts(4, calibrate.StartBandMinSamples, 6)...)
+	ev := learned(samples)
 	if ev.Learned != 4 {
 		t.Fatalf("after exploring: %+v", ev)
 	}
@@ -157,5 +169,22 @@ func TestExplorationLowersLearnedStartBand(t *testing.T) {
 	in.Task.Key = sampledKey(t, in.Settings.ExploreRate, true)
 	if p := Select(in); p.Band != 3 || p.ExploredFrom != 4 {
 		t.Fatalf("sampled task below the learned band: %+v", p)
+	}
+}
+
+// The router starts a task at its difficulty's learned band when the settings carry one.
+func TestRouterUsesLearnedStartBand(t *testing.T) {
+	in := RouteInput{Task: model.Task{Key: "X-1", Difficulty: model.DifficultyHard},
+		Settings: model.DispatchSettings{StartBands: map[string]int{"hard": 8}}}
+	if plan := Select(in); plan.Band != 8 {
+		t.Fatalf("band = %d, reasons %v", plan.Band, plan.Reasons)
+	}
+	in.Settings.StartBands = map[string]int{"medium": 3}
+	if plan := Select(in); plan.Band != model.DifficultyBand(model.DifficultyHard) {
+		t.Fatalf("another difficulty's band applied: %d", plan.Band)
+	}
+	in.Task.Difficulty = "" // unset counts as medium
+	if plan := Select(in); plan.Band != 3 {
+		t.Fatalf("unset difficulty band = %d", plan.Band)
 	}
 }

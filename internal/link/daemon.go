@@ -1111,14 +1111,6 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 	return Reply{}
 }
 
-// refPath reduces a file ref such as "a/b.go:10" or "a/b.go#Name" to its path.
-func refPath(ref string) string {
-	if i := strings.IndexAny(ref, ":# "); i > 0 {
-		ref = ref[:i]
-	}
-	return model.CleanPath(ref)
-}
-
 func (d *Daemon) checkLocked(s *session, f FileRef) (deny string, warn []string) {
 	ask := func(name string) string {
 		return fmt.Sprintf(`Work it out with them: ptm_team {action: "send", agent: %q, to: %q, needs_reply: true, message: "..."}.`, s.name, name)
@@ -1148,7 +1140,7 @@ func (d *Daemon) checkLocked(s *session, f FileRef) (deny string, warn []string)
 		}
 		for _, t := range a.Tasks {
 			for _, r := range t.FileRefs {
-				if p := refPath(r); p != "" && model.PathsOverlap(p, f.Path) {
+				if p := model.RefPath(r); p != "" && model.PathsOverlap(p, f.Path) {
 					overlap = true
 				}
 			}

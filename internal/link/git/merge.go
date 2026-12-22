@@ -14,22 +14,10 @@ import (
 
 const defaultMaxPushRetries = 3
 
-// MergeResult.Status values returned by Engine.Merge and Engine.ResumeMerge.
-const (
-	MergeStatusMerged       = "merged"
-	MergeStatusQueued       = "queued"
-	MergeStatusConflict     = "conflict"
-	MergeStatusVerifyFailed = "verify_failed"
-	MergeStatusAborted      = "aborted"
-	// MergeStatusPROpened: the pr strategy pushed the task branch and opened (or found) a
-	// pull request against the parent branch; the parent branch itself is untouched.
-	MergeStatusPROpened = "pr_opened"
-)
-
 // Merge strategies (model.MergeDirect, model.MergePR).
 const (
-	StrategyDirect = "direct"
-	StrategyPR     = "pr"
+	StrategyDirect = model.MergeDirect
+	StrategyPR     = model.MergePR
 )
 
 // MergeTurnResult mirrors the server's merge-start response.
@@ -54,17 +42,6 @@ type MergeDoneInfo struct {
 type MergeTurnClient interface {
 	MergeStart(ctx context.Context, agent, branch string) (MergeTurnResult, error)
 	MergeDone(ctx context.Context, info MergeDoneInfo) error
-}
-
-// VerifyOutcome summarizes a deterministic verify run inside the merge gate.
-type VerifyOutcome struct {
-	Status     string   `json:"status"` // passed, failed, no_checks
-	Passed     bool     `json:"passed"`
-	Summary    string   `json:"summary,omitempty"`
-	FailedCmd  string   `json:"failed_cmd,omitempty"`
-	Excerpt    string   `json:"excerpt,omitempty"`
-	OutOfScope []string `json:"out_of_scope,omitempty"`
-	DurationMs int64    `json:"duration_ms,omitempty"`
 }
 
 // VerifyFunc runs verification on the merged result in worktreeDir against baseSHA.
@@ -139,35 +116,8 @@ type ResumeMergeOptions struct {
 	PRBody   string
 }
 
-// MergeResult reports the outcome of Engine.Merge or Engine.ResumeMerge.
-type MergeResult struct {
-	Status         string          `json:"status"`
-	MainRoot       string          `json:"main_root"`
-	WorktreePath   string          `json:"worktree_path,omitempty"`
-	Branch         string          `json:"branch"`
-	ParentBranch   string          `json:"parent_branch"`
-	Remote         string          `json:"remote,omitempty"`
-	CommitSHA      string          `json:"commit_sha,omitempty"`
-	ShortSHA       string          `json:"short_sha,omitempty"`
-	Files          []string        `json:"files,omitempty"`
-	FilesTotal     int             `json:"files_total,omitempty"` // set when Files was shortened
-	Pushed         bool            `json:"pushed,omitempty"`
-	PushAttempts   int             `json:"push_attempts,omitempty"`
-	AheadOfYou     []string        `json:"ahead_of_you,omitempty"`
-	ExpiredTurn    string          `json:"expired_turn,omitempty"`
-	Conflict       *ConflictPacket `json:"conflict,omitempty"`
-	Verify         *VerifyOutcome  `json:"verify,omitempty"`
-	Teardown       *TeardownResult `json:"teardown,omitempty"`
-	CleanupWarning string          `json:"cleanup_warning,omitempty"`
-	// PR* describe the pull request of a pr_opened merge.
-	PRNumber int    `json:"pr_number,omitempty"`
-	PRURL    string `json:"pr_url,omitempty"`
-	PRRepo   string `json:"pr_repo,omitempty"`
-	// PRExisting is true when an open pull request for the branch already existed.
-	PRExisting bool `json:"pr_existing,omitempty"`
-}
-
-func (r *MergeResult) warn(msg string) {
+// addWarning appends msg to the result's cleanup warning.
+func addWarning(r *MergeResult, msg string) {
 	r.CleanupWarning = strings.TrimPrefix(r.CleanupWarning+"; "+msg, "; ")
 }
 
@@ -559,7 +509,7 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 		WorktreePath: mc.worktreePath,
 		Agent:        mc.agent,
 		TurnHeld:     turn.held,
-		Conflicted:   packet.paths(),
+		Conflicted:   conflictPaths(packet),
 	}); err != nil {
 		turn.release(ctx)
 		return nil, err
@@ -679,7 +629,7 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 			Files:  p.changedFiles,
 		}); err != nil {
 			// The work has landed all the same.
-			res.warn(fmt.Sprintf("ptm could not record the merge (%v), so the other agents were not told about it", err))
+			addWarning(res, fmt.Sprintf("ptm could not record the merge (%v), so the other agents were not told about it", err))
 			turn.release(ctx)
 		}
 		turn.held = false
@@ -695,7 +645,7 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 			RemoveUnmanaged: opts.RemoveUnmanaged,
 		})
 		if err != nil {
-			res.warn(err.Error())
+			addWarning(res, err.Error())
 		} else {
 			res.Teardown = td
 		}
@@ -974,7 +924,7 @@ func (e *Engine) syncConflictResult(ctx context.Context, mc *mergeContext, sc *s
 		WorktreePath: mc.worktreePath,
 		Agent:        mc.agent,
 		TurnHeld:     turnHeld,
-		Conflicted:   packet.paths(),
+		Conflicted:   conflictPaths(packet),
 		SyncBranch:   sc.Branch,
 		SyncParent:   sc.ParentBranch,
 		SyncWorktree: sc.WorktreePath,

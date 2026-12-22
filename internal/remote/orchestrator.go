@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"ptm/internal/landing"
+	"ptm/internal/orchstore"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,7 +125,7 @@ func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
 	lander := a.lander(user)
 	st.SetAfterWaitDone(a.landAfterWait(st, lander, user))
 	return &dispatch.Orchestrator{
-		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, lander: lander},
+		Store: orchestratorStore{Store: orchstore.Store{S: st}, lander: lander},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return a.RunLinkCommand(ctx, user, machine, cmd)
 		}),
@@ -357,10 +358,10 @@ func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, 
 	}, release)
 }
 
-// orchestratorStore wraps store.Orchestration so completing a run's task lands the parents
+// orchestratorStore wraps orchstore.Store so completing a run's task lands the parents
 // that closed with it.
 type orchestratorStore struct {
-	store.Orchestration
+	orchstore.Store
 	lander *landing.Lander
 }
 
@@ -371,7 +372,7 @@ func (s orchestratorStore) Complete(ctx context.Context, project, task, agent, r
 	if ag, err := s.S.GetAgent(ctx, agent); err == nil {
 		machine = ag.Machine
 	}
-	if err := s.Orchestration.Complete(ctx, project, task, agent, resolution); err != nil {
+	if err := s.Store.Complete(ctx, project, task, agent, resolution); err != nil {
 		return err
 	}
 	if s.lander != nil && machine != "" {
@@ -427,7 +428,7 @@ func (a *App) lander(user int64) *landing.Lander {
 }
 
 // workerFinished is mcp.Options.WorkerFinished: a dispatched worker called ptm_finish.
-func (a *App) workerFinished(user, runID int64, rep dispatch.Report) {
+func (a *App) workerFinished(user, runID int64, rep model.WorkerReport) {
 	rep.InTurn = true
 	a.runEvent(user, runID, "worker finished", func(ctx context.Context, o *dispatch.Orchestrator) error {
 		_, err := o.WorkerFinished(ctx, runID, rep)

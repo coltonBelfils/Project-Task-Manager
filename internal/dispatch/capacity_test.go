@@ -51,12 +51,12 @@ func TestFollowUpRunsFitOnAFullMachine(t *testing.T) {
 		e.oneSlot()
 		tk := e.task("Work", model.DifficultyMedium)
 		r := e.dispatch(tk.Key)
-		e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+		e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 		c := follow(t, e, tk.Key, r)
 		if c.Role != model.RoleConsult {
 			t.Fatalf("consult: %+v", c)
 		}
-		e.finished(c, dispatch.Report{Summary: "Use a mutex in a.go."})
+		e.finished(c, model.WorkerReport{Summary: "Use a mutex in a.go."})
 		if n := follow(t, e, tk.Key, c); n.Role != model.RoleWorker {
 			t.Fatalf("after the consult: %+v", n)
 		}
@@ -65,7 +65,7 @@ func TestFollowUpRunsFitOnAFullMachine(t *testing.T) {
 		e := newEnv(t)
 		e.oneSlot()
 		tk := e.unverifiedTask("Reword the README")
-		w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+		w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 		if w.ErrorCode != dispatch.ErrCodeReviewing || e.reviewerOf(w).State != model.RunRunning {
 			t.Fatalf("worker: %+v", w)
 		}

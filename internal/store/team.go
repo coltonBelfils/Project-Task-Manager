@@ -1402,7 +1402,7 @@ func (s *Store) ReleaseFiles(ctx context.Context, name string, files []string) e
 
 // cleanFile normalizes a file ref or path to a repository-relative path, or returns "".
 func cleanFile(f string) string {
-	if p := fileRefPath(f); p != "" {
+	if p := model.FileRefPath(f); p != "" {
 		f = p
 	}
 	return model.CleanPath(f)

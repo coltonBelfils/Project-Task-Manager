@@ -11,9 +11,9 @@ import (
 // Land statuses beyond the MergeStatus* values (hierarchical task branches, PTM-533).
 const (
 	// LandStatusNoBranch: the parent task has no integration branch; nothing to land.
-	LandStatusNoBranch = "no_branch"
+	LandStatusNoBranch = model.LandNoBranch
 	// LandStatusNothing: the integration branch has no commits its parent branch lacks.
-	LandStatusNothing = "nothing"
+	LandStatusNothing = model.LandNothing
 )
 
 // LandOptions configures Engine.Land.

@@ -6,21 +6,21 @@ import (
 	"fmt"
 	"testing"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
 // The dispatch tier boundaries reproduce every seeded tier from its list-price cost_weight.
 func TestTierForReproducesSeeds(t *testing.T) {
 	for _, p := range DefaultModelProfiles {
-		if got := dispatch.TierFor(p.CostWeight); p.ExpenseTier == nil || got != *p.ExpenseTier {
+		if got := calibrate.TierFor(p.CostWeight); p.ExpenseTier == nil || got != *p.ExpenseTier {
 			t.Errorf("%s/%s/%s weight %v: TierFor %d, seeded %v", p.Provider, p.ModelSlug, p.Effort, p.CostWeight, got, p.ExpenseTier)
 		}
 	}
 }
 
 func TestAttemptSlot(t *testing.T) {
-	for in, want := range map[[3]string]dispatch.SlotKey{
+	for in, want := range map[[3]string]model.SlotKey{
 		{"Claude", "claude-opus-5-5[1m]", "high"}:    {Provider: "claude", Model: "claude-opus-5-5", Effort: "high"},
 		{"claude", "claude-opus-5-5-20261101", ""}:   {Provider: "claude", Model: "claude-opus-5-5", Effort: ""},
 		{"antigravity", "gemini-4-neon-high", ""}:    {Provider: "antigravity", Model: "gemini-4-neon", Effort: "high"},
@@ -110,7 +110,7 @@ func TestExpenseTiersFollowObservedCost(t *testing.T) {
 		*c.FromTier != 3 || c.ToTier != 4 || c.DecidedAt == "" {
 		t.Fatalf("change %+v", c)
 	}
-	var ev dispatch.TierEvidence
+	var ev calibrate.TierEvidence
 	if err := json.Unmarshal(c.Evidence, &ev); err != nil {
 		t.Fatal(err)
 	}

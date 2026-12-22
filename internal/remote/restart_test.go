@@ -120,7 +120,7 @@ func TestServerRestartDuringARunsStep(t *testing.T) {
 			link := &linkPlayer{tok: tokA, inspect: map[string]string{}, hold: kind}
 			g := newRestartRig(t, link)
 			tk, r := g.dispatch()
-			g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+			g.app.workerFinished(g.me.ID, r.ID, model.WorkerReport{Outcome: "done", Summary: "Did it."})
 			held := func() []model.LinkCommandResult {
 				link.mu.Lock()
 				defer link.mu.Unlock()
@@ -157,7 +157,7 @@ func TestServerRestartDuringARunsStep(t *testing.T) {
 func TestFinishedTurnSurvivesARestart(t *testing.T) {
 	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}, verifyFail: true})
 	_, r := g.dispatch()
-	g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+	g.app.workerFinished(g.me.ID, r.ID, model.WorkerReport{Outcome: "done", Summary: "Did it."})
 	g.eventually("the failure to go back to the worker", func() bool {
 		got := g.run(r.ID)
 		return got.State == model.RunRunning && got.VerifyAttempts == 1
@@ -181,7 +181,7 @@ func TestTurnEndCountsWhenTheFinishWasLost(t *testing.T) {
 	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}})
 	_, r := g.dispatch()
 	g.app.disp().cancel() // the server is stopping: background work no longer runs
-	g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+	g.app.workerFinished(g.me.ID, r.ID, model.WorkerReport{Outcome: "done", Summary: "Did it."})
 	g.stop()
 	g.start(true)
 	defer func() { g.stop() }()

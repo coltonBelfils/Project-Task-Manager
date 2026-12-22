@@ -4,7 +4,6 @@ import (
 	"context"
 	"sort"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 )
 
@@ -90,7 +89,7 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 		if err := priceAttemptsTx(ctx, tx, atts); err != nil {
 			return err
 		}
-		groups := map[dispatch.SlotKey]*model.CostRow{}
+		groups := map[model.SlotKey]*model.CostRow{}
 		for _, a := range atts {
 			k := attemptSlot(a.Provider, a.Model, a.Effort)
 			row := groups[k]
@@ -112,8 +111,8 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 			return err
 		}
 		// A project's own profile for a slot wins over the global one.
-		tierOf := map[dispatch.SlotKey]int64{}
-		ownOf := map[dispatch.SlotKey]bool{}
+		tierOf := map[model.SlotKey]int64{}
+		ownOf := map[model.SlotKey]bool{}
 		for id, p := range profiles {
 			own := p.projectID != nil && *p.projectID == projectID && projectID != 0
 			if p.projectID != nil && !own {

@@ -12,12 +12,6 @@ import (
 	"unicode"
 )
 
-// Author represents a validated git commit author/committer identity.
-type Author struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
-
 // CommitOptions configures Engine.Commit.
 type CommitOptions struct {
 	WorktreeDir     string
@@ -28,21 +22,6 @@ type CommitOptions struct {
 	TaskTitle       string
 	Author          Author
 	SkipSecretCheck bool
-}
-
-// CommitResult reports the created checkpoint commit and any remaining dirty files.
-type CommitResult struct {
-	WorktreePath string   `json:"worktree_path"`
-	Branch       string   `json:"branch,omitempty"`
-	CommitSHA    string   `json:"commit_sha"`
-	ShortSHA     string   `json:"short_sha"`
-	Message      string   `json:"message"`
-	Author       Author   `json:"author"`
-	Files        []string `json:"files"`
-	Remaining    []string `json:"remaining,omitempty"`
-	// FilesTotal and RemainingTotal are set when the list beside them was shortened.
-	FilesTotal     int `json:"files_total,omitempty"`
-	RemainingTotal int `json:"remaining_total,omitempty"`
 }
 
 // DefaultCommitMessage builds the default "<KEY>: <title>" checkpoint commit message,

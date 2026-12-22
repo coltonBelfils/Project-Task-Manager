@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 // The orchestrator drives dispatch_runs through the lifecycle of spec §5.5–5.6
@@ -22,7 +23,7 @@ import (
 // or on the user (approvals, merge turns, cooldowns, orphans) and, in mode auto, starts ready
 // tasks.
 
-// Store is what the orchestrator reads and writes. store.Orchestration implements it.
+// Store is what the orchestrator reads and writes. orchstore.Store implements it.
 type Store interface {
 	Task(ctx context.Context, project, key string) (model.Task, error)
 	ProjectRoot(ctx context.Context, project string) (string, error)
@@ -164,30 +165,15 @@ type Request struct {
 	Target Target
 }
 
-// Report is what a worker run ended with: its ptm_finish (done or escalate) or its turn ending.
-type Report struct {
-	Outcome  string // "done" (default) or "escalate"
-	Summary  string // the worker's report
-	Reason   string // why it escalated
-	Evidence string // failing command output etc., for escalation
-	InTurn   bool   // reported with ptm_finish: the worker's turn has yet to end
-}
-
-// Report outcomes.
-const (
-	OutcomeDone     = "done"
-	OutcomeEscalate = "escalate"
-)
-
 // TurnEndReport is the report of a worker or consult whose turn ended without ptm_finish.
 // last is the session's final message as ptm-link sent it (redacted and cut), or "": a
 // consult's advice JSON is in it, so ParseAdvice still finds it.
-func TurnEndReport(last string) Report {
+func TurnEndReport(last string) model.WorkerReport {
 	const note = "The worker's turn ended without ptm_finish; ptm verified the worktree."
 	if strings.TrimSpace(last) == "" {
-		return Report{Outcome: OutcomeDone, Summary: note}
+		return model.WorkerReport{Outcome: model.OutcomeDone, Summary: note}
 	}
-	return Report{Outcome: OutcomeDone, Summary: note + "\n\nIts final message:\n" + last}
+	return model.WorkerReport{Outcome: model.OutcomeDone, Summary: note + "\n\nIts final message:\n" + last}
 }
 
 // Failure triggers (spec §5.6 capability escalation).
@@ -397,7 +383,7 @@ func (o *Orchestrator) exploredToday(ctx context.Context, project string) (int, 
 // fillCost sets the action's cost context for the daily budget (PTM-468): what the user's
 // models cost today and what this run is estimated to cost. Scripts and free models cost
 // nothing, and with no budget set nothing is looked up.
-func (o *Orchestrator) fillCost(ctx context.Context, act *Action, settings model.DispatchSettings, plan Plan, c Candidate) error {
+func (o *Orchestrator) fillCost(ctx context.Context, act *risk.Action, settings model.DispatchSettings, plan Plan, c Candidate) error {
 	if settings.DailyBudgetUSD <= 0 || plan.ExecutionMode == model.ExecScript {
 		return nil
 	}
@@ -438,20 +424,20 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	if err != nil {
 		return model.DispatchRun{}, err
 	}
-	policy, err := NewPolicy(settings)
+	policy, err := risk.NewPolicy(settings)
 	if err != nil {
 		return model.DispatchRun{}, err
 	}
-	act := Action{Class: ClassDispatchLeaf}
+	act := risk.Action{Class: risk.ClassDispatchLeaf}
 	switch {
 	case plan.ExecutionMode == model.ExecScript:
-		act = Action{Class: ClassScript, Command: so.script}
+		act = risk.Action{Class: risk.ClassScript, Command: so.script}
 	case model.IsEscalationMove(so.move):
-		act.Class = ClassEscalateStrong
+		act.Class = risk.ClassEscalateStrong
 	case so.move == model.MoveFailover:
-		act.Class = ClassFailover
+		act.Class = risk.ClassFailover
 	case len(t.VerifyCmds) == 0 && so.role != model.RoleConsult:
-		act.Class = ClassDispatchUnverified
+		act.Class = risk.ClassDispatchUnverified
 	}
 	active, err := o.Store.Runs(ctx, t.ProjectKey, "", true)
 	if err != nil {
@@ -467,10 +453,10 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		return model.DispatchRun{}, err
 	}
 	d := policy.Evaluate(act)
-	risk := d.Level
-	gated := c.NeedsApproval || d.Gate == GateUserApproval || (d.Gate == GateConfirm && settings.Mode == model.DispatchSupervised)
-	if c.NeedsApproval || d.Gate == GateUserApproval {
-		risk = model.RiskR3
+	level := d.Level
+	gated := c.NeedsApproval || d.Gate == risk.GateUserApproval || (d.Gate == risk.GateConfirm && settings.Mode == model.DispatchSupervised)
+	if c.NeedsApproval || d.Gate == risk.GateUserApproval {
+		level = model.RiskR3
 	}
 
 	if gated && so.unattended {
@@ -485,7 +471,7 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	in := model.NewDispatchRun{
 		ProjectKey: t.ProjectKey, TaskKey: t.Key, ExecutionMode: plan.ExecutionMode, Machine: c.Machine, Adapter: c.Adapter,
 		Provider: c.Profile.Provider, Model: c.Profile.ModelSlug, Effort: c.Profile.Effort, Band: ptr(plan.Band),
-		Options: c.Profile.Options, AgentName: agent, RiskLevel: risk, Role: so.role, Move: so.move,
+		Options: c.Profile.Options, AgentName: agent, RiskLevel: level, Role: so.role, Move: so.move,
 		ExploreFromBand: plan.ExploredFrom, Purpose: so.purpose,
 	}
 	if so.prev != nil {
@@ -590,13 +576,13 @@ func agentName(taskKey string, attempt int) string {
 	return name
 }
 
-func approvalQuestion(t model.Task, run model.DispatchRun, d Decision) Question {
+func approvalQuestion(t model.Task, run model.DispatchRun, d risk.Decision) Question {
 	what := fmt.Sprintf("%s/%s (%s effort, band %d) on %s", run.Provider, run.Model, orDefault(run.Effort, "default"), run.Band, run.Machine)
 	if run.ExecutionMode == model.ExecScript {
 		what = "a script on " + run.Machine
 	}
 	why := "it uses an expensive model (expense tier at or above the approval line, or unknown)"
-	if run.RiskLevel != model.RiskR3 || d.Gate == GateUserApproval {
+	if run.RiskLevel != model.RiskR3 || d.Gate == risk.GateUserApproval {
 		why = d.Reason
 	}
 	blocks := []string{t.Key}
@@ -736,7 +722,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		RepoPath: repo.RootPath, WorktreePath: worktree, ParentBranch: run.ParentBranch, TaskBranch: run.TaskBranch,
 		StartPoint: startPoint, Provider: run.Provider, Model: run.Model, Effort: run.Effort, Options: stringOptions(run.Options), Prompt: prompt,
 	}
-	if isReview(run) && run.Adapter == adapterOpenAICompat {
+	if isReview(run) && run.Adapter == model.AdapterOpenAICompat {
 		// The reviewer gives its verdict as finish arguments (PTM-519).
 		if payload.Options == nil {
 			payload.Options = map[string]string{}
@@ -804,7 +790,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 }
 
 // usesWorkerMCP reports whether adapter on machine connects its session to the worker MCP
-// profile (runner.Capabilities.WorkerMCP), so its launch needs a run-bound worker token.
+// profile (model.RunnerCapabilities.WorkerMCP), so its launch needs a run-bound worker token.
 func (o *Orchestrator) usesWorkerMCP(ctx context.Context, machine, adapter string) bool {
 	machines, err := o.Store.Machines(ctx)
 	if err != nil {
@@ -814,10 +800,7 @@ func (o *Orchestrator) usesWorkerMCP(ctx context.Context, machine, adapter strin
 		if m.Machine != machine {
 			continue
 		}
-		var caps []struct {
-			Adapter   string `json:"adapter"`
-			WorkerMCP bool   `json:"worker_mcp"`
-		}
+		var caps []model.RunnerCapabilities
 		_ = json.Unmarshal(m.Adapters, &caps)
 		for _, c := range caps {
 			if c.Adapter == adapter {
@@ -830,7 +813,7 @@ func (o *Orchestrator) usesWorkerMCP(ctx context.Context, machine, adapter strin
 
 // createsOwnWorktree reports whether the adapter makes the task worktree itself at launch
 // (T3), so ptm must not prepare one with git.branch.
-func createsOwnWorktree(adapter string) bool { return adapter == "t3" }
+func createsOwnWorktree(adapter string) bool { return adapter == model.AdapterT3 }
 
 // runnerMadeWorktree reports whether run's worktree was made by a T3 launch, this run's or an
 // earlier one's that a non-T3 successor (a free-API failover, say) went on in. ptm-link adopted
@@ -938,7 +921,7 @@ func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t mode
 func handle(run model.DispatchRun) model.RunnerHandle {
 	h := model.RunnerHandle{Adapter: run.Adapter, ExternalID: run.ThreadID, ThreadURL: run.ThreadURL,
 		WorktreePath: run.WorktreePath, Branch: run.TaskBranch}
-	if run.Adapter == "t3" && run.ThreadID != "" {
+	if run.Adapter == model.AdapterT3 && run.ThreadID != "" {
 		h.SessionKey = "t3:" + run.ThreadID
 	}
 	return h
@@ -990,16 +973,16 @@ func (o *Orchestrator) deliver(ctx context.Context, run model.DispatchRun, text 
 }
 
 // WorkerFinished advances a run whose worker ended its turn or called ptm_finish.
-func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Report) (model.DispatchRun, error) {
+func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep model.WorkerReport) (model.DispatchRun, error) {
 	ctx, run, leave, err := o.enter(ctx, runID)
 	defer leave()
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}
-	if run.Role == model.RoleConsult && rep.Outcome != OutcomeEscalate {
+	if run.Role == model.RoleConsult && rep.Outcome != model.OutcomeEscalate {
 		return o.consultFinished(ctx, run, rep)
 	}
-	if rep.Outcome == OutcomeEscalate {
+	if rep.Outcome == model.OutcomeEscalate {
 		return o.fail(ctx, run, Failure{Trigger: TriggerWorker, Reason: orDefault(rep.Reason, rep.Summary), Evidence: rep.Evidence})
 	}
 	switch run.State {
@@ -1041,9 +1024,9 @@ func (o *Orchestrator) check(ctx context.Context, run model.DispatchRun, t model
 }
 
 // verified takes the step after verification: back to the worker, to a reviewer, or the merge.
-func (o *Orchestrator) verified(ctx context.Context, run model.DispatchRun, t model.Task, v verifyResult) (model.DispatchRun, error) {
-	if !v.passed() {
-		return o.verifyFailed(ctx, run, v.text(), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
+func (o *Orchestrator) verified(ctx context.Context, run model.DispatchRun, t model.Task, v model.VerifyResult) (model.DispatchRun, error) {
+	if !verifyPassed(v) {
+		return o.verifyFailed(ctx, run, verifyFailures(v), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
 	}
 	if needsReview(t) {
 		return o.startReview(ctx, run, t)
@@ -1210,27 +1193,12 @@ func (o *Orchestrator) checkpoint(ctx context.Context, run model.DispatchRun, t 
 	return nil
 }
 
-// verifyResult mirrors internal/link/verify.Result.
-type verifyResult struct {
-	Status   string `json:"status"`
-	Passed   bool   `json:"passed"`
-	Commands []struct {
-		Cmd      string `json:"cmd"`
-		Status   string `json:"status"`
-		ExitCode int    `json:"exit_code"`
-		Excerpt  string `json:"excerpt"`
-	} `json:"commands"`
-	Scope struct {
-		Policy     string   `json:"policy"`
-		Status     string   `json:"status"`
-		Reason     string   `json:"reason"`
-		OutOfScope []string `json:"out_of_scope"`
-	} `json:"scope"`
+func verifyPassed(v model.VerifyResult) bool {
+	return v.Passed || v.Status == model.VerifyStatusNoChecks
 }
 
-func (v verifyResult) passed() bool { return v.Passed || v.Status == "no_checks" }
-
-func (v verifyResult) text() string {
+// verifyFailures is what a worker needs of a failed verification.
+func verifyFailures(v model.VerifyResult) string {
 	var b strings.Builder
 	for _, c := range v.Commands {
 		if c.Status == "passed" {
@@ -1244,8 +1212,8 @@ func (v verifyResult) text() string {
 	return strings.TrimSpace(b.String())
 }
 
-func (o *Orchestrator) verify(ctx context.Context, run model.DispatchRun, t model.Task) (verifyResult, error) {
-	var v verifyResult
+func (o *Orchestrator) verify(ctx context.Context, run model.DispatchRun, t model.Task) (model.VerifyResult, error) {
+	var v model.VerifyResult
 	res, err := o.cmd(ctx, run, model.LinkCmdVerifyRun, model.VerifyRunPayload{Agent: run.AgentName, TaskKey: t.Key, Dir: run.WorktreePath,
 		Commands: t.VerifyCmds, FileRefs: t.FileRefs, Policy: string(t.FileScopePolicy)}, &v)
 	if err != nil {
@@ -1284,40 +1252,6 @@ func (o *Orchestrator) verifyFailed(ctx context.Context, run model.DispatchRun, 
 		ExpectState: run.State})
 }
 
-// mergeResult mirrors internal/link/git.MergeResult.
-type mergeResult struct {
-	Status    string `json:"status"`
-	CommitSHA string `json:"commit_sha"`
-	ShortSHA  string `json:"short_sha"`
-	Pushed    bool   `json:"pushed"`
-	Conflict  *struct {
-		Summary string `json:"summary"`
-		Files   []struct {
-			Path string `json:"path"`
-		} `json:"files"`
-	} `json:"conflict"`
-	Verify *struct {
-		Status     string   `json:"status"`
-		Summary    string   `json:"summary"`
-		FailedCmd  string   `json:"failed_cmd"`
-		Excerpt    string   `json:"excerpt"`
-		OutOfScope []string `json:"out_of_scope"`
-	} `json:"verify"`
-	CleanupWarning string `json:"cleanup_warning"`
-	PRNumber       int    `json:"pr_number"`
-	PRURL          string `json:"pr_url"`
-	PRRepo         string `json:"pr_repo"`
-}
-
-// Merge statuses from internal/link/git.
-const (
-	mergePROpened     = "pr_opened"
-	mergeMerged       = "merged"
-	mergeQueued       = "queued"
-	mergeConflict     = "conflict"
-	mergeVerifyFailed = "verify_failed"
-)
-
 func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
 	run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ErrorCode: ptr(""),
 		ExpectState: run.State, ExpectErrorCode: &run.ErrorCode})
@@ -1329,7 +1263,7 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 }
 
 // gitMerge runs git.merge for run.
-func (o *Orchestrator) gitMerge(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m mergeResult, err error) {
+func (o *Orchestrator) gitMerge(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m model.MergeResult, err error) {
 	strategy, title, body := o.mergeStrategy(ctx, t)
 	chain := o.runChain(ctx, run)
 	res, err = o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
@@ -1341,7 +1275,7 @@ func (o *Orchestrator) gitMerge(ctx context.Context, run model.DispatchRun, t mo
 }
 
 // gitResume runs git.resume for run.
-func (o *Orchestrator) gitResume(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m mergeResult, err error) {
+func (o *Orchestrator) gitResume(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m model.MergeResult, err error) {
 	strategy, title, body := o.mergeStrategy(ctx, t)
 	chain := o.runChain(ctx, run)
 	res, err = o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
@@ -1384,7 +1318,7 @@ func (o *Orchestrator) mergeStrategy(ctx context.Context, t model.Task) (strateg
 	return strategy, title, body
 }
 
-func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, rep Report) (model.DispatchRun, error) {
+func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, rep model.WorkerReport) (model.DispatchRun, error) {
 	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {
 		return run, err
@@ -1398,8 +1332,8 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 }
 
 // afterResume is afterMerge for a resumed merge.
-func (o *Orchestrator) afterResume(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m mergeResult, err error) (model.DispatchRun, error) {
-	if err == nil && res.OK && m.Status == mergeConflict {
+func (o *Orchestrator) afterResume(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m model.MergeResult, err error) (model.DispatchRun, error) {
+	if err == nil && res.OK && m.Status == model.MergeStatusConflict {
 		// Still conflicted: the turn counts as a failed attempt, so a worker that cannot resolve
 		// it is not asked forever. The paused merge cannot be checkpointed for a successor, so
 		// the user gets it.
@@ -1420,7 +1354,7 @@ func (o *Orchestrator) afterResume(ctx context.Context, run model.DispatchRun, t
 }
 
 // conflictText tells a worker which conflicts the merge into its branch left.
-func conflictText(run model.DispatchRun, m mergeResult) string {
+func conflictText(run model.DispatchRun, m model.MergeResult) string {
 	var text strings.Builder
 	text.WriteString("Merging " + run.ParentBranch + " into your branch hit conflicts. Resolve them in the worktree, keeping both sides' intent, then finish again; ptm resumes the merge.\n\n")
 	if m.Conflict != nil {
@@ -1463,7 +1397,7 @@ func (o *Orchestrator) cleanupPredecessors(ctx context.Context, run model.Dispat
 	return strings.Join(warns, "; ")
 }
 
-func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m mergeResult, err error) (model.DispatchRun, error) {
+func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m model.MergeResult, err error) (model.DispatchRun, error) {
 	if err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: err.Error()})
 	}
@@ -1471,7 +1405,7 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: cmdError(res)})
 	}
 	switch m.Status {
-	case mergeMerged:
+	case model.MergeStatusMerged:
 		note := fmt.Sprintf("merged %s into %s", orDefault(m.ShortSHA, m.CommitSHA), run.ParentBranch)
 		if m.Pushed {
 			note += " and pushed"
@@ -1483,12 +1417,12 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 			note += " (earlier runs' worktrees: " + w + ")"
 		}
 		return o.succeed(ctx, run, t, note)
-	case mergePROpened:
+	case model.MergeStatusPROpened:
 		return o.awaitPR(ctx, run, t, m)
-	case mergeQueued:
+	case model.MergeStatusQueued:
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
 			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch), ExpectState: model.RunMerging})
-	case mergeConflict:
+	case model.MergeStatusConflict:
 		text := conflictText(run, m)
 		if run.Band <= 2 {
 			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge conflict on a small-model band", Evidence: text})
@@ -1500,7 +1434,7 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		}
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunResolvingConflict),
 			StatusNote: ptr("merge conflict sent to the worker"), ExpectState: model.RunMerging})
-	case mergeVerifyFailed:
+	case model.MergeStatusVerifyFailed:
 		ex := ""
 		scope := ""
 		if m.Verify != nil {
@@ -1527,7 +1461,7 @@ func runResolution(run model.DispatchRun, note string) string {
 // awaitPR ends a run whose merge opened a pull request (merge strategy pr, PTM-472): the run
 // succeeded, and the task waits blocked on the PR with the run's resolution; ptm completes it
 // when the PR merges, or surfaces it for review if the PR is closed unmerged.
-func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t model.Task, m mergeResult) (model.DispatchRun, error) {
+func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t model.Task, m model.MergeResult) (model.DispatchRun, error) {
 	if m.PRRepo == "" || m.PRNumber <= 0 {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "the merge opened a pull request but did not say which"})
 	}

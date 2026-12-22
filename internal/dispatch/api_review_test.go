@@ -89,12 +89,12 @@ func TestAPIReviewerVerdictAsFinishArgumentsMerges(t *testing.T) {
 		"verdict": "approve", "reasons": "reads well", "changes": ""})
 	tk := e.unverifiedTask("Reword the README")
 	w := e.dispatchAt(tk.Key, 1) // reviewed at band 3, the env's band-3 nvidia model
-	if w.Adapter != runner.AdapterOpenAICompat {
+	if w.Adapter != model.AdapterOpenAICompat {
 		t.Fatalf("worker: %+v", w)
 	}
 	w = e.tickUntil(w.ID, "merged", func(r model.DispatchRun) bool { return model.RunStateTerminal(r.State) })
 	rvs := e.reviewers(tk.Key)
-	if len(rvs) != 1 || rvs[0].Adapter != runner.AdapterOpenAICompat {
+	if len(rvs) != 1 || rvs[0].Adapter != model.AdapterOpenAICompat {
 		t.Fatalf("reviewers: %+v", rvs)
 	}
 	if w.State != model.RunSucceeded {

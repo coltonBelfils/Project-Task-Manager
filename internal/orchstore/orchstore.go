@@ -1,4 +1,6 @@
-package store
+// Package orchstore gives the dispatch orchestrator its view of a user's Store. It sits between
+// the two, so that neither store nor dispatch imports the other.
+package orchstore
 
 import (
 	"context"
@@ -8,71 +10,72 @@ import (
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
-// Orchestration adapts a user's Store to dispatch.Store, the narrow view the dispatch
+// Store adapts a user's store.Store to dispatch.Store, the narrow view the dispatch
 // orchestrator (PTM-297) needs. Agent-side writes act as the run's pre-claimed agent.
-type Orchestration struct{ S *Store }
+type Store struct{ S *store.Store }
 
-var _ dispatch.Store = Orchestration{}
+var _ dispatch.Store = Store{}
 
-func (o Orchestration) Task(ctx context.Context, project, key string) (model.Task, error) {
+func (o Store) Task(ctx context.Context, project, key string) (model.Task, error) {
 	d, err := o.S.GetTask(ctx, project, key)
 	return d.Task, err
 }
 
-func (o Orchestration) ProjectRoot(ctx context.Context, project string) (string, error) {
+func (o Store) ProjectRoot(ctx context.Context, project string) (string, error) {
 	p, err := o.S.GetProject(ctx, project)
 	return p.RootPath, err
 }
 
-func (o Orchestration) Settings(ctx context.Context, project string) (model.DispatchSettings, error) {
+func (o Store) Settings(ctx context.Context, project string) (model.DispatchSettings, error) {
 	return o.S.GetDispatchSettings(ctx, project)
 }
 
-func (o Orchestration) Profiles(ctx context.Context, project string) ([]model.ModelProfile, error) {
-	return o.S.ListModelProfiles(ctx, ModelProfileFilter{ProjectKey: project})
+func (o Store) Profiles(ctx context.Context, project string) ([]model.ModelProfile, error) {
+	return o.S.ListModelProfiles(ctx, store.ModelProfileFilter{ProjectKey: project})
 }
 
-func (o Orchestration) Health(ctx context.Context) ([]model.ProviderHealth, error) {
+func (o Store) Health(ctx context.Context) ([]model.ProviderHealth, error) {
 	return o.S.ListProviderHealth(ctx)
 }
 
-func (o Orchestration) Machines(ctx context.Context) ([]model.MachineCapabilities, error) {
+func (o Store) Machines(ctx context.Context) ([]model.MachineCapabilities, error) {
 	return o.S.ListMachineCapabilities(ctx)
 }
 
-func (o Orchestration) Agents(ctx context.Context, project string) ([]model.Agent, error) {
+func (o Store) Agents(ctx context.Context, project string) ([]model.Agent, error) {
 	return o.S.ListAgents(ctx, project)
 }
 
-func (o Orchestration) Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error) {
-	return o.S.ListDispatchRuns(ctx, DispatchRunFilter{ProjectKey: project, TaskKey: task, ActiveOnly: activeOnly, Limit: 1000})
+func (o Store) Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error) {
+	return o.S.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: project, TaskKey: task, ActiveOnly: activeOnly, Limit: 1000})
 }
 
-func (o Orchestration) Run(ctx context.Context, id int64) (model.DispatchRun, error) {
+func (o Store) Run(ctx context.Context, id int64) (model.DispatchRun, error) {
 	return o.S.GetDispatchRun(ctx, id)
 }
 
-func (o Orchestration) CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error) {
+func (o Store) CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error) {
 	return o.S.CreateDispatchRun(ctx, in)
 }
 
-func (o Orchestration) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
+func (o Store) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
 	return o.S.UpdateDispatchRun(ctx, id, p)
+}
+
+func (o Store) LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error) {
+	return o.S.LastLinkCommand(ctx, runID, kinds...)
 }
 
 // Claim joins agent to the project's team without a session (the launched session binds to it
 // later) and starts the task as that agent.
-func (o Orchestration) LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error) {
-	return o.S.LastLinkCommand(ctx, runID, kinds...)
-}
-
-func (o Orchestration) Claim(ctx context.Context, project, task, agent, machine string) error {
+func (o Store) Claim(ctx context.Context, project, task, agent, machine string) error {
 	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
 		return fmt.Errorf("join %s: %w", agent, err)
 	}
-	if _, err := o.S.StartTask(WithAgent(ctx, agent), project, task, true, model.OwnerAgent, agent); err != nil {
+	if _, err := o.S.StartTask(store.WithAgent(ctx, agent), project, task, true, model.OwnerAgent, agent); err != nil {
 		_ = o.S.LeaveTeam(ctx, agent)
 		return fmt.Errorf("start %s as %s: %w", task, agent, err)
 	}
@@ -80,7 +83,7 @@ func (o Orchestration) Claim(ctx context.Context, project, task, agent, machine 
 }
 
 // Join joins agent to the project's team without a session or a task (a consult's agent).
-func (o Orchestration) Join(ctx context.Context, project, agent, machine string) error {
+func (o Store) Join(ctx context.Context, project, agent, machine string) error {
 	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
 		return fmt.Errorf("join %s: %w", agent, err)
 	}
@@ -88,14 +91,14 @@ func (o Orchestration) Join(ctx context.Context, project, agent, machine string)
 }
 
 // Release hands the task back to todo (if agent still holds it) and removes agent from the team.
-func (o Orchestration) Release(ctx context.Context, project, task, agent, reason string) error {
+func (o Store) Release(ctx context.Context, project, task, agent, reason string) error {
 	if agent == "" {
 		return nil
 	}
 	if task != "" {
 		if d, err := o.S.GetTask(ctx, project, task); err == nil && d.Status == model.StatusInProgress &&
 			strings.EqualFold(d.ClaimedBy, agent) {
-			if _, err := o.S.ReleaseTask(WithAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
+			if _, err := o.S.ReleaseTask(store.WithAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
 				return err
 			}
 		}
@@ -108,15 +111,15 @@ func (o Orchestration) Release(ctx context.Context, project, task, agent, reason
 
 // Complete completes task as agent. A task that is done already is left as it is, so a run whose
 // server stopped right after completing it can go on.
-func (o Orchestration) Complete(ctx context.Context, project, task, agent, resolution string) error {
+func (o Store) Complete(ctx context.Context, project, task, agent, resolution string) error {
 	if t, err := o.Task(ctx, project, task); err == nil && t.Status == model.StatusDone {
 		return nil
 	}
-	_, err := o.S.CompleteTask(WithAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
+	_, err := o.S.CompleteTask(store.WithAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
 	return err
 }
 
-func (o Orchestration) Ancestors(ctx context.Context, project, task string) ([]string, error) {
+func (o Store) Ancestors(ctx context.Context, project, task string) ([]string, error) {
 	tasks, err := o.S.TaskAncestors(ctx, project, task)
 	if err != nil {
 		return nil, err
@@ -128,17 +131,17 @@ func (o Orchestration) Ancestors(ctx context.Context, project, task string) ([]s
 	return keys, nil
 }
 
-func (o Orchestration) MergeStrategy(ctx context.Context, project string) (string, error) {
+func (o Store) MergeStrategy(ctx context.Context, project string) (string, error) {
 	return o.S.MergeStrategy(ctx, project)
 }
 
-func (o Orchestration) AwaitPR(ctx context.Context, project, task, agent string, pr dispatch.PullRequest, resolution string) error {
-	_, err := o.S.AwaitPullRequest(WithAgent(ctx, agent), project, task, pr.Repo, pr.Number, pr.URL, resolution, model.OwnerAgent, agent)
+func (o Store) AwaitPR(ctx context.Context, project, task, agent string, pr dispatch.PullRequest, resolution string) error {
+	_, err := o.S.AwaitPullRequest(store.WithAgent(ctx, agent), project, task, pr.Repo, pr.Number, pr.URL, resolution, model.OwnerAgent, agent)
 	return err
 }
 
 // Ask creates a for:user decision that the given tasks wait on, as ptm_ask does.
-func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Question) (string, error) {
+func (o Store) Ask(ctx context.Context, project string, q dispatch.Question) (string, error) {
 	var desc strings.Builder
 	desc.WriteString(strings.TrimSpace(q.Context))
 	if len(q.Options) > 0 {
@@ -149,7 +152,7 @@ func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Quest
 	}
 	var key string
 	err := o.S.RunInTx(ctx, func(ctx context.Context) error {
-		t, err := o.S.CreateTask(ctx, CreateTaskInput{ProjectKey: project, Title: q.Title, Description: desc.String(),
+		t, err := o.S.CreateTask(ctx, store.CreateTaskInput{ProjectKey: project, Title: q.Title, Description: desc.String(),
 			Kind: model.KindDecision, OwnerRole: model.OwnerUser, ActorRole: model.OwnerAgent, ActorName: "ptm-dispatch"})
 		if err != nil {
 			return err
@@ -166,32 +169,32 @@ func (o Orchestration) Ask(ctx context.Context, project string, q dispatch.Quest
 }
 
 // MarkEscalated records that run failed for its model's capability (Store.MarkRunEscalated).
-func (o Orchestration) MarkEscalated(ctx context.Context, runID int64, reason string) error {
+func (o Store) MarkEscalated(ctx context.Context, runID int64, reason string) error {
 	return o.S.MarkRunEscalated(ctx, runID, reason)
 }
 
-func (o Orchestration) Comment(ctx context.Context, project, task, body string) error {
+func (o Store) Comment(ctx context.Context, project, task, body string) error {
 	_, err := o.S.AddComment(ctx, project, task, body, model.OwnerAgent, "ptm-dispatch")
 	return err
 }
 
-func (o Orchestration) CoolPool(ctx context.Context, pool, note, resumeAt string) error {
+func (o Store) CoolPool(ctx context.Context, pool, note, resumeAt string) error {
 	_, err := o.S.ReportProviderRateLimited(ctx, pool, model.ProviderScopeGlobal, note, resumeAt)
 	return err
 }
 
 // RecordRunUsage records a hookless run's token usage (its running total) from runner.inspect.
-func (o Orchestration) RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error {
+func (o Store) RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error {
 	return o.S.RecordDispatchRunUsage(ctx, runID, usage)
 }
 
-func (o Orchestration) AutoProjects(ctx context.Context) ([]string, error) {
+func (o Store) AutoProjects(ctx context.Context) ([]string, error) {
 	return o.S.ListAutoDispatchProjects(ctx)
 }
 
-func (o Orchestration) Ready(ctx context.Context, project string) ([]model.Task, error) {
+func (o Store) Ready(ctx context.Context, project string) ([]model.Task, error) {
 	role := model.OwnerAgent
-	return o.S.GetReady(ctx, ReadyOptions{ProjectKey: project, OwnerRole: &role})
+	return o.S.GetReady(ctx, store.ReadyOptions{ProjectKey: project, OwnerRole: &role})
 }
 
 func orchNotFound(err error) bool {
@@ -202,7 +205,7 @@ func orchNotFound(err error) bool {
 // Withdraw cancels an open decision the orchestrator raised, such as a run's approval, when the
 // user cancelled the run it was about. It acts for the user, so only the user's own controls
 // (dispatch requests) may reach it.
-func (o Orchestration) Withdraw(ctx context.Context, project, key, reason string) error {
+func (o Store) Withdraw(ctx context.Context, project, key, reason string) error {
 	d, err := o.S.GetTask(ctx, project, key)
 	if err != nil {
 		return err
@@ -216,7 +219,7 @@ func (o Orchestration) Withdraw(ctx context.Context, project, key, reason string
 
 // Answer resolves an open decision the orchestrator raised with the user's answer, when the user
 // acted on it through their own controls (dispatch requests), such as retrying a failed run.
-func (o Orchestration) Answer(ctx context.Context, project, key, answer string) error {
+func (o Store) Answer(ctx context.Context, project, key, answer string) error {
 	d, err := o.S.GetTask(ctx, project, key)
 	if err != nil {
 		return err
@@ -228,14 +231,14 @@ func (o Orchestration) Answer(ctx context.Context, project, key, answer string) 
 	return err
 }
 
-func (o Orchestration) SpentUSD(ctx context.Context, day string) (float64, error) {
+func (o Store) SpentUSD(ctx context.Context, day string) (float64, error) {
 	return o.S.SpentUSD(ctx, day)
 }
 
-func (o Orchestration) UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error) {
+func (o Store) UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error) {
 	return o.S.UsageOn(ctx, day)
 }
 
-func (o Orchestration) EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (float64, bool, error) {
+func (o Store) EstimateRunCostUSD(ctx context.Context, provider, model string, band int) (float64, bool, error) {
 	return o.S.EstimateRunCostUSD(ctx, provider, model, band)
 }

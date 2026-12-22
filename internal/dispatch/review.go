@@ -284,7 +284,7 @@ func reviewerName(rv model.DispatchRun) string {
 // marked done, and the reviewer is marked done before the change merges. If the worker cannot
 // be moved on (the database is busy, say), the reviewer stays active with its report saved as
 // its summary, and Tick acts on it again (checkReviewer).
-func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun, rep Report) (out model.DispatchRun, err error) {
+func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun, rep model.WorkerReport) (out model.DispatchRun, err error) {
 	v, parsed := ParseVerdict(rep.Summary)
 	summary := strings.TrimSpace(rep.Summary)
 	note := "no verdict"
@@ -501,7 +501,7 @@ func (o *Orchestrator) checkReviewer(ctx context.Context, w model.DispatchRun) e
 		}
 	}
 	if reported != nil {
-		_, err := o.reviewFinished(ctx, *reported, Report{Outcome: OutcomeDone, Summary: reported.Summary})
+		_, err := o.reviewFinished(ctx, *reported, model.WorkerReport{Outcome: model.OutcomeDone, Summary: reported.Summary})
 		return err
 	}
 	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
@@ -565,7 +565,7 @@ func reviewBrief(rv, w model.DispatchRun, earlier string) string {
 // tool has verdict, reasons and changes arguments (PTM-519): asking it for JSON inside the
 // report string as well made models split the object across the two and lose the verdict.
 func reviewStop(adapter string) string {
-	if adapter == adapterOpenAICompat {
+	if adapter == model.AdapterOpenAICompat {
 		return "Finish with finish: outcome done, what you checked and found in report, and your verdict in its verdict " +
 			"(approve, request_changes or defer), reasons (why, briefly) and changes (numbered changes the worker must make, " +
 			"request_changes only) arguments."

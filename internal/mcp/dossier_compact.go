@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"ptm/internal/model"
-	"ptm/internal/store"
 )
 
 // Limits for the compact dossier (PTM-246). Prerequisite resolutions and comments are the
@@ -153,7 +152,7 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 
 	var shown []model.Note
 	for _, n := range d.Notes {
-		overlaps := store.NoteOverlapsTask(n, t.Tags, t.FileRefs)
+		overlaps := model.NoteOverlapsTask(n, t.Tags, t.FileRefs)
 		if includeNotes && overlaps && !seer.seen(n) {
 			out.Notes = append(out.Notes, compactNote{ID: n.ID, Title: n.Title, Body: n.Body})
 			shown = append(shown, n)

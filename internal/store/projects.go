@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"ptm/internal/config"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // CreateProjectInput defines inputs for creating a new project.
@@ -57,7 +57,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 	var rootPath any
 	canonRoot := ""
 	if strings.TrimSpace(in.RootPath) != "" {
-		canonRoot, err = config.CanonicalPath(in.RootPath)
+		canonRoot, err = projpath.CanonicalPath(in.RootPath)
 		if err != nil {
 			return model.Project{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
 		}
@@ -272,7 +272,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 				p.RootPath = ""
 				rootVal = nil
 			} else {
-				canon, err := config.CanonicalPath(*in.RootPath)
+				canon, err := projpath.CanonicalPath(*in.RootPath)
 				if err != nil {
 					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
 				}
@@ -344,7 +344,7 @@ func (s *Store) DetectProject(ctx context.Context, cwd string) (*model.Project, 
 	if err != nil {
 		return nil, err
 	}
-	return config.DetectProjectFromCWD(cwd, projects), nil
+	return projpath.DetectProjectFromCWD(cwd, projects), nil
 }
 
 // ListProjectsRaw returns non-archived projects without summary counts (fast path for CWD detection).

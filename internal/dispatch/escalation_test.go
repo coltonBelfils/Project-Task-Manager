@@ -15,7 +15,7 @@ func (e *env) exhaust(r model.DispatchRun) model.DispatchRun {
 	e.t.Helper()
 	e.link.verify = append(e.link.verify, "fail", "fail", "fail")
 	for i := 0; i < 3; i++ {
-		r = e.finished(r, dispatch.Report{Summary: "attempt"})
+		r = e.finished(r, model.WorkerReport{Summary: "attempt"})
 	}
 	return e.latest(r.TaskKey)
 }
@@ -66,7 +66,7 @@ func TestEscalationConsultPlanRetryThenJump(t *testing.T) {
 		t.Fatalf("the task stays with the failed worker while the consult runs: %+v", got.ClaimedBy)
 	}
 	// The consult's plan goes to a retry on the original band and model.
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Diagnosis: "wrong API", Plan: "1. use the new API", Band: 6})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Diagnosis: "wrong API", Plan: "1. use the new API", Band: 6})})
 	if retry.Move != model.MovePlanRetry || retry.Band != 4 || retry.Model != first.Model || retry.Effort != first.Effort ||
 		*retry.ParentRunID != first.ID || !e.continues(retry, first) {
 		t.Fatalf("plan retry: %+v", retry)
@@ -107,7 +107,7 @@ func TestFlakyFailureRetriesSameBandOnceThenConsults(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Network", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
-	flaky := dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "go mod download: dial tcp: connection refused"}
+	flaky := model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "go mod download: dial tcp: connection refused"}
 	retry := e.finished(first, flaky)
 	if retry.Move != model.MoveTriageRetry || retry.Model != first.Model || retry.Band != first.Band || retry.ID == first.ID {
 		t.Fatalf("triage retry: %+v", retry)
@@ -125,7 +125,7 @@ func TestUnclearOrTooLargeGoesToTheUser(t *testing.T) {
 	} {
 		e := newEnv(t)
 		tk := e.task("Vague", model.DifficultyMedium)
-		r := e.finished(e.dispatch(tk.Key), dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: reason})
+		r := e.finished(e.dispatch(tk.Key), model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: reason})
 		if r.State != model.RunFailed || len(e.runs(tk.Key)) != 1 {
 			t.Fatalf("%s: %+v", want, r)
 		}
@@ -140,7 +140,7 @@ func TestModelSpecificRetryGoesToAnotherCompanyNotClaudeThroughAntigravity(t *te
 	tk := e.task("Loopy", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
 	consult := e.exhaust(first)
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "do it differently", Band: 4, ModelSpecific: true})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Plan: "do it differently", Band: 4, ModelSpecific: true})})
 	if retry.Move != model.MovePlanRetry || retry.Band != 4 || dispatch.ModelCompany(retry.Model) != dispatch.CompanyGoogle {
 		t.Fatalf("model-specific plan retry should leave Anthropic (incl. Claude via Antigravity): %+v", retry)
 	}
@@ -151,7 +151,7 @@ func TestLateralMoveLandsOnAnotherCompany(t *testing.T) {
 	tk := e.task("Stuck", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
 	consult := e.exhaust(first)
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "p", Band: 4, Lateral: true})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Plan: "p", Band: 4, Lateral: true})})
 	if retry.Move != model.MovePlanRetry || retry.Model != first.Model {
 		t.Fatalf("plan retry: %+v", retry)
 	}
@@ -176,7 +176,7 @@ func TestLateralFallsBackToSameCompanyWhenNoOtherIsAvailable(t *testing.T) {
 	if consult.Role != model.RoleConsult || dispatch.ModelCompany(consult.Model) != dispatch.CompanyAnthropic {
 		t.Fatalf("consult falls back to the same company: %+v", consult)
 	}
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "p", Band: 5, Lateral: true})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Plan: "p", Band: 5, Lateral: true})})
 	lateral := e.exhaust(retry)
 	if lateral.Move != model.MoveLateral || lateral.Band != 5 || lateral.Provider != "claude" ||
 		(lateral.Model == first.Model && lateral.Effort == first.Effort) {
@@ -190,7 +190,7 @@ func TestJumpAboveTheApprovalLineWaitsForTheUser(t *testing.T) {
 	tk := e.task("Big", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
 	consult := e.exhaust(first)
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "p", Band: 7})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Plan: "p", Band: 7})})
 	jump := e.exhaust(retry)
 	if jump.Move != model.MoveJump || jump.Band != 7 || jump.State != model.RunAwaitingApproval || jump.RiskLevel != model.RiskR3 || jump.ApprovalTaskKey == "" {
 		t.Fatalf("jump to band 7: %+v", jump)
@@ -229,7 +229,7 @@ func TestFailedConsultMovesWithoutAdvice(t *testing.T) {
 	tk := e.task("No advice", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
 	consult := e.exhaust(first)
-	jump := e.finished(consult, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot tell"})
+	jump := e.finished(consult, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "cannot tell"})
 	if jump.Move != model.MoveJump || jump.Band != 5 || *jump.ParentRunID != first.ID {
 		t.Fatalf("after a failed consult: %+v", jump)
 	}
@@ -259,7 +259,7 @@ func TestConsultSessionBindsToItsAgentAndLeaves(t *testing.T) {
 	if got := e.taskState(tk.Key); got.ClaimedBy != first.AgentName {
 		t.Fatalf("the consult must not claim the task: %q", got.ClaimedBy)
 	}
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Plan: "p", Band: 6})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Plan: "p", Band: 6})})
 	if retry.Move != model.MovePlanRetry {
 		t.Fatalf("after the consult: %+v", retry)
 	}
@@ -272,7 +272,7 @@ func TestFailedConsultAgentLeaves(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Consult gives up", model.DifficultyMedium)
 	consult := e.exhaust(e.dispatch(tk.Key))
-	e.finished(consult, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot tell"})
+	e.finished(consult, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "cannot tell"})
 	if _, err := e.st.GetAgent(e.ctx, consult.AgentName); err == nil {
 		t.Fatalf("the failed consult's agent %s is still on the team", consult.AgentName)
 	}

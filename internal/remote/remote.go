@@ -22,7 +22,6 @@ import (
 	"ptm/internal/accounts"
 	"ptm/internal/config"
 	"ptm/internal/db"
-	"ptm/internal/dispatch"
 	"ptm/internal/feedback"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
@@ -377,7 +376,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec+30) * time.Second))
 		return a.RunLinkCommand(callCtx, user.ID, machine, cmd)
 	}
-	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
+	opts.WorkerFinished = func(runID int64, rep model.WorkerReport) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
 	opts.PublicURL = a.publicURL(r)
 	if workerScope(r.Context()) == nil { // a worker token never mints one

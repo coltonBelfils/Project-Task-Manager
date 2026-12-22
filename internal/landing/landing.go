@@ -59,39 +59,8 @@ type Outcome struct {
 	Note   string `json:"note,omitempty"`
 }
 
-type landResult struct {
-	Status       string          `json:"status"`
-	Branch       string          `json:"branch"`
-	ParentBranch string          `json:"parent_branch"`
-	CommitSHA    string          `json:"commit_sha"`
-	ShortSHA     string          `json:"short_sha"`
-	Files        []string        `json:"files"`
-	FilesTotal   int             `json:"files_total"` // set when Files was shortened
-	PRNumber     int             `json:"pr_number"`
-	PRURL        string          `json:"pr_url"`
-	PRRepo       string          `json:"pr_repo"`
-	Verify       *verifyOutcome  `json:"verify"`
-	Conflict     *conflictPacket `json:"conflict"`
-	// CleanupWarning says what ptm-link could not undo, such as a failed land's merge
-	// commit it could not drop without discarding someone's uncommitted changes.
-	CleanupWarning string `json:"cleanup_warning"`
-}
-
 // landStatuses are the results of git.land this package handles.
 var landStatuses = []string{model.LandMerged, model.LandPROpened, model.LandConflict, model.LandVerifyFailed, model.LandNoBranch, model.LandNothing}
-
-type verifyOutcome struct {
-	Summary   string `json:"summary"`
-	FailedCmd string `json:"failed_cmd"`
-	Excerpt   string `json:"excerpt"`
-}
-
-type conflictPacket struct {
-	Summary string `json:"summary"`
-	Files   []struct {
-		Path string `json:"path"`
-	} `json:"files"`
-}
 
 // Go is AfterDone in the background: ptm_done answers at once, and verify may take minutes.
 func (l *Lander) Go(req Request) {
@@ -209,7 +178,7 @@ func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain
 	if err == nil && !res.OK {
 		err = fmt.Errorf("%s", strings.TrimSpace(strings.TrimSpace(res.ErrorCode+": ")+res.Error))
 	}
-	var lr landResult
+	var lr model.MergeResult
 	if err == nil {
 		if err = json.Unmarshal(res.Result, &lr); err != nil || !slices.Contains(landStatuses, lr.Status) {
 			err = fmt.Errorf("ptm-link on %s sent a git.land result ptm does not understand: %s", req.Machine, res.Result)
@@ -301,7 +270,7 @@ func (l *Lander) fileBug(ctx context.Context, project string, parent model.Task,
 
 // awaitPR blocks the parent on its landing pull request; ptm completes it when it merges. If
 // that fails the parent stays done.
-func (l *Lander) awaitPR(ctx context.Context, project string, parent model.Task, lr landResult) error {
+func (l *Lander) awaitPR(ctx context.Context, project string, parent model.Task, lr model.MergeResult) error {
 	return l.Store.RunInTx(ctx, func(ctx context.Context) error {
 		if _, err := l.Store.ReopenTask(ctx, project, parent.Key, model.OwnerAgent, "ptm"); err != nil {
 			return err

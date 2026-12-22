@@ -233,7 +233,7 @@ func TestFreeFailoverFromT3RemovesTheT3Worktree(t *testing.T) {
 	if !isFree(next) || next.WorktreePath != first.WorktreePath || next.TaskBranch != first.TaskBranch {
 		t.Fatalf("free failover in place: %+v", next)
 	}
-	if done := e.finished(next, dispatch.Report{Summary: "done"}); done.State != model.RunSucceeded {
+	if done := e.finished(next, model.WorkerReport{Summary: "done"}); done.State != model.RunSucceeded {
 		t.Fatalf("finish: %+v", done)
 	}
 	var mp model.GitMergePayload

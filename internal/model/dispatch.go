@@ -390,7 +390,7 @@ type MachineCapabilities struct {
 	Machine         string          `json:"machine"`
 	OS              string          `json:"os,omitempty"`
 	Arch            string          `json:"arch,omitempty"`
-	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []runner.Capabilities
+	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []RunnerCapabilities
 	Providers       json.RawMessage `json:"providers,omitempty"` // []runner.ProviderOffering
 	Repos           json.RawMessage `json:"repos,omitempty"`     // [{root_path, default_branch}]
 	MaxConcurrency  int             `json:"max_concurrency"`
@@ -571,17 +571,6 @@ func StartsDispatchedWork(kind string) bool {
 	return IsDispatchCommand(kind) && kind != LinkCmdRunnerInspect && kind != LinkCmdRunnerCancel
 }
 
-// RunnerHandle mirrors internal/link/runner.Handle for Pi <-> ptm-link JSON payloads.
-type RunnerHandle struct {
-	Adapter      string `json:"adapter"`
-	ExternalID   string `json:"external_id"`
-	ThreadURL    string `json:"thread_url,omitempty"`
-	WorktreePath string `json:"worktree_path,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	SessionKey   string `json:"session_key,omitempty"`
-	CancelMode   string `json:"cancel_mode"`
-}
-
 // ScriptRunPayload configures script.run on ptm-link.
 type ScriptRunPayload struct {
 	Dir        string            `json:"dir,omitempty"`
@@ -738,3 +727,18 @@ type NewDispatchRequest struct {
 	Payload     DispatchRequestPayload `json:"payload"`
 	RequestedBy string                 `json:"requested_by,omitempty"`
 }
+
+// WorkerReport is what a worker run ended with: its ptm_finish (done or escalate) or its turn ending.
+type WorkerReport struct {
+	Outcome  string // "done" (default) or "escalate"
+	Summary  string // the worker's report
+	Reason   string // why it escalated
+	Evidence string // failing command output etc., for escalation
+	InTurn   bool   // reported with ptm_finish: the worker's turn has yet to end
+}
+
+// Worker report outcomes.
+const (
+	OutcomeDone     = "done"
+	OutcomeEscalate = "escalate"
+)

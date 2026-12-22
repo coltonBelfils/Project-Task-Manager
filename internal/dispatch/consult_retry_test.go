@@ -56,7 +56,7 @@ func TestConsultTooLargeAtLaunchEndsInTheMove(t *testing.T) {
 			}
 		}
 	}
-	e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+	e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 	e.consultsTried(tk.Key)
 	if n := e.latest(tk.Key); n.Role != model.RoleWorker || n.State != model.RunRunning || n.Band <= r.Band {
 		t.Fatalf("after the consults: %+v", n)
@@ -71,7 +71,7 @@ func TestConsultFailingWhilePolledEndsInTheMove(t *testing.T) {
 			e.settings(model.DispatchSettingsPatch{ConsultBand: ptr(3)})
 			tk := e.smallTask("Free work", model.DifficultyMedium)
 			r := e.dispatchAt(tk.Key, 4)
-			e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+			e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 			if c := e.latest(tk.Key); c.Role != model.RoleConsult || c.Adapter != "openai_compat" {
 				t.Fatalf("consult: %+v", c)
 			}
@@ -103,7 +103,7 @@ func TestNoConsultForAWorkerThatMovedOn(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Hard", model.DifficultyMedium)
 	r := e.dispatch(tk.Key)
-	e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+	e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 	c := e.latest(tk.Key)
 	if c.Role != model.RoleConsult {
 		t.Fatalf("consult: %+v", c)

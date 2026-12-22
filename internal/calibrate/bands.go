@@ -1,4 +1,7 @@
-package dispatch
+// Package calibrate learns model placement from finished attempts: which band a profile belongs
+// in, which band a difficulty should start at, and which expense tier a model really costs. It
+// is pure logic, shared by the store that applies it and the dispatch code that reads it.
+package calibrate
 
 import (
 	"sort"
@@ -50,7 +53,7 @@ const (
 
 // OutcomeSample is one finished dispatched attempt.
 type OutcomeSample struct {
-	Slot       SlotKey
+	Slot       model.SlotKey
 	Band       int    // the band the attempt ran at, 1..9
 	Difficulty string // "" counts as medium
 	StartedAt  string // RFC 3339, to drop evidence older than a profile's last move
@@ -82,7 +85,7 @@ func AttemptOutcome(a model.TaskAttempt) (firstPass, failed, counted bool) {
 // PlacementSlot is one profile's current placement.
 type PlacementSlot struct {
 	ID    int64
-	Slot  SlotKey
+	Slot  model.SlotKey
 	Band  int
 	Free  bool   // expense tier 0: kept at or below FreeBandCeiling
 	Since string // the profile's last band move (RFC 3339); older attempts do not count
@@ -106,7 +109,7 @@ type BandEvidence struct {
 // BandMove is a profile whose outcomes put it on another band.
 type BandMove struct {
 	ID       int64
-	Slot     SlotKey
+	Slot     model.SlotKey
 	From     int
 	To       int
 	Reason   string
@@ -122,7 +125,7 @@ func PlacementEvidence(s PlacementSlot, samples []OutcomeSample) BandEvidence {
 			continue
 		}
 		ev.Samples++
-		ev.ByDifficulty[difficultyOrMedium(o.Difficulty)]++
+		ev.ByDifficulty[model.DifficultyOrMedium(o.Difficulty)]++
 		if o.FirstPass {
 			ev.FirstPass++
 		}
@@ -201,7 +204,7 @@ func LearnStartBands(samples []OutcomeSample, target float64) []StartBandEvidenc
 		if !o.First || !model.ValidBand(o.Band, false) {
 			continue
 		}
-		d := difficultyOrMedium(o.Difficulty)
+		d := model.DifficultyOrMedium(o.Difficulty)
 		if cells[d] == nil {
 			cells[d] = map[int]*acc{}
 		}
@@ -218,7 +221,7 @@ func LearnStartBands(samples []OutcomeSample, target float64) []StartBandEvidenc
 	out := make([]StartBandEvidence, 0, len(Difficulties))
 	for _, diff := range Difficulties {
 		d := string(diff)
-		ev := StartBandEvidence{Difficulty: d, Default: DifficultyBand(diff), Target: target,
+		ev := StartBandEvidence{Difficulty: d, Default: model.DifficultyBand(diff), Target: target,
 			MinSamples: StartBandMinSamples, Bands: []BandRate{}}
 		ev.Learned = ev.Default
 		for b := model.BandMin; b <= model.BandMax; b++ {
@@ -251,11 +254,4 @@ func startedBefore(started, since string) bool {
 	a, err1 := time.Parse(time.RFC3339Nano, started)
 	b, err2 := time.Parse(time.RFC3339Nano, since)
 	return err1 == nil && err2 == nil && a.Before(b)
-}
-
-func difficultyOrMedium(d string) string {
-	if d == "" {
-		return string(model.DifficultyMedium)
-	}
-	return d
 }

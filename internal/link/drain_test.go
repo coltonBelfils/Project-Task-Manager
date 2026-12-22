@@ -36,7 +36,7 @@ func (w *world) sendAsync(kind string, payload any) <-chan model.LinkCommandResu
 // offerUpdate offers d a new build and returns a channel that closes when it would restart.
 func offerUpdate(t *testing.T, d *Daemon) <-chan struct{} {
 	t.Helper()
-	program := []byte("new program")
+	program := []byte("#!/bin/sh\n# new program\n")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(program) }))
 	t.Cleanup(srv.Close)
 	exe := filepath.Join(t.TempDir(), "ptm-link")

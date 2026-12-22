@@ -265,9 +265,9 @@ func (s *Server) registerShowTool() {
 				return nil, err
 			}
 			if in.Deps == nil {
-				return task, nil
+				return shapeBriefTask(task), nil
 			}
-			out = map[string]any{"task": task}
+			out = map[string]any{"task": shapeBriefTask(task)}
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid detail %q", detail), "Use brief, full or compact.")
 		}

@@ -173,3 +173,65 @@ func TestResumeKeepsDanglingSymlink(t *testing.T) {
 		t.Errorf("shared.txt = %q", got)
 	}
 }
+
+// PTM-957: resolving a conflict can need edits in other files, and resume must not drop them
+// with the temporary worktree.
+func TestResumeKeepsOtherEditsInSyncWorktree(t *testing.T) {
+	ctx := context.Background()
+	eng := New()
+	mainDir, wt, syncDir := pausedSync(t, eng)
+	before := runGit(t, mainDir, "rev-parse", "ptm-10")
+	writeRepoFile(t, syncDir, "shared.txt", "both\n")
+	writeRepoFile(t, syncDir, "README.md", "follow-up\n")
+	writeRepoFile(t, syncDir, "new.txt", "new\n")
+	opts := ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}
+	refused := func() {
+		t.Helper()
+		_, err := eng.ResumeMerge(ctx, opts)
+		if CodeOf(err) != ErrWorktreeDirty || !strings.Contains(err.Error(), "README.md") || !strings.Contains(err.Error(), "new.txt") {
+			t.Fatalf("resume: %v", err)
+		}
+		if !pathExists(filepath.Join(syncDir, "new.txt")) || runGit(t, mainDir, "rev-parse", "origin/ptm-10") != before {
+			t.Fatal("the edits are gone, or ptm-10 was pushed without them")
+		}
+	}
+	refused()
+	runGit(t, syncDir, "commit", "--no-edit") // the agent may also finish the merge itself
+	refused()
+	runGit(t, syncDir, "add", "-A")
+	runGit(t, syncDir, "commit", "--amend", "--no-edit")
+	if r, err := eng.ResumeMerge(ctx, opts); err != nil || r.Status != MergeStatusMerged {
+		t.Fatalf("resume: %+v %v", r, err)
+	}
+	if got := runGit(t, mainDir, "show", "ptm-10:README.md") + runGit(t, mainDir, "show", "ptm-10:new.txt"); got != "follow-upnew" {
+		t.Fatalf("landed %q", got)
+	}
+	if pathExists(syncDir) {
+		t.Fatal("the sync worktree was left behind")
+	}
+}
+
+func TestResumeCommitsStagedExtraFilesWithTheSync(t *testing.T) {
+	eng := New()
+	mainDir, wt, syncDir := pausedSync(t, eng)
+	writeRepoFile(t, syncDir, "shared.txt", "both\n")
+	writeRepoFile(t, syncDir, "new.txt", "new\n")
+	runGit(t, syncDir, "add", "new.txt")
+	r, err := eng.ResumeMerge(context.Background(), ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")})
+	if err != nil || r.Status != MergeStatusMerged {
+		t.Fatalf("resume: %+v %v", r, err)
+	}
+	if got := runGit(t, mainDir, "show", "ptm-10:new.txt"); got != "new" {
+		t.Fatalf("new.txt = %q", got)
+	}
+}
+
+func TestLockedSyncWorktreeIsKept(t *testing.T) {
+	eng := New()
+	mainDir, _, syncDir := pausedSync(t, eng)
+	runGit(t, mainDir, "worktree", "lock", syncDir)
+	eng.removeSyncWorktree(context.Background(), mainDir, syncDir)
+	if !pathExists(filepath.Join(syncDir, "shared.txt")) {
+		t.Fatal("a locked worktree was deleted")
+	}
+}

@@ -132,7 +132,10 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 }
 
 func (e *Engine) removeSyncWorktree(ctx context.Context, mainRoot, dir string) {
-	if _, _, err := e.run(ctx, mainRoot, 0, nil, "worktree", "remove", "--force", "--", dir); err != nil {
+	if _, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "remove", "--force", "--", dir); err != nil {
+		if strings.Contains(stderr, "locked") {
+			return // somebody asked git to keep it
+		}
 		_ = os.RemoveAll(dir)
 		_, _, _ = e.run(ctx, mainRoot, 0, nil, "worktree", "prune")
 	}
@@ -183,17 +186,15 @@ func (e *Engine) finishSyncConflict(ctx context.Context, info *RepoInfo, ms *Mer
 		if err := e.stageResolved(ctx, dir, st.Conflicted); err != nil {
 			return nil, err
 		}
-		findings, secErr := CheckSecrets(dir, st.ChangedPaths())
-		if secErr != nil {
-			return nil, secErr
+		if st, err = e.Status(ctx, dir); err != nil {
+			return nil, err
 		}
-		if len(findings) > 0 {
-			return nil, &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge", Findings: findings}
+		if err := e.commitResolvedMerge(ctx, dir, st, author); err != nil {
+			return nil, err
 		}
-		env := []string{"GIT_AUTHOR_NAME=" + author.Name, "GIT_AUTHOR_EMAIL=" + author.Email, "GIT_COMMITTER_NAME=" + author.Name, "GIT_COMMITTER_EMAIL=" + author.Email}
-		if _, stderr, cErr := e.run(ctx, dir, 0, env, "commit", "--no-edit"); cErr != nil {
-			return nil, &Error{Code: ErrGitCommand, Message: "failed to commit resolved sync merge of " + ms.SyncBranch, Stderr: stderr, Err: cErr}
-		}
+	} else if st.Dirty { // the agent committed the merge itself, but not all of its edits
+		return nil, newError(ErrWorktreeDirty, fmt.Sprintf("worktree %s has uncommitted changes (%s)", dir, summarizePaths(st.ChangedPaths())),
+			"commit the ones the merge needs and drop the rest, then call git_resume")
 	}
 	hasRemote, err := e.checkRemoteConfigured(ctx, info.MainRoot, ms.Remote, false)
 	if err != nil {

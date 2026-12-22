@@ -85,6 +85,8 @@ type Daemon struct {
 	// UsageState keeps how far token usage has been counted, across restarts.
 	UsageState string
 	usage      usageTracker
+	// reportRetry is the first wait before a failed report is sent again (0: 2 seconds).
+	reportRetry time.Duration
 }
 
 // session is one agent on this machine.
@@ -116,6 +118,7 @@ type session struct {
 	pendingDur             int64
 	pendingUsage           []model.UsageDelta // counted before the server knew the agent
 	synced                 bool
+	out                    outbox // reports on their way to the server
 	waking                 bool
 	joining                chan struct{}        // closed when the running join ends
 	dispatch               *model.AgentDispatch // the dispatch run this session was launched for
@@ -451,11 +454,9 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 		if state == model.AgentRateLimited && !resumeAt.IsZero() && resumeAt.After(s.nextWake) {
 			s.nextWake = resumeAt
 		}
-		name := s.name
-		d.mu.Unlock()
-		if name != "" {
+		if s.name != "" {
 			d.report(ctx, s, model.TeamEvent{
-				Agent:      name,
+				Agent:      s.name,
 				State:      state,
 				Model:      modelChanged,
 				StatusNote: req.StatusNote,
@@ -463,6 +464,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 				Telemetry:  telDelta,
 			})
 		}
+		d.mu.Unlock()
 		return Reply{}, nil
 	}
 	if req.Event == evStop {
@@ -513,7 +515,7 @@ func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
 		d.mu.Lock()
 		name := s.name
 		if name == "" {
-			s.pendingUsage = append(s.pendingUsage, usage...)
+			s.pendingUsage = addUsage(s.pendingUsage, usage)
 		}
 		d.mu.Unlock()
 		if name != "" {
@@ -787,52 +789,6 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 	}
 }
 
-// report sends ev for session s. It carries the session's key, so an event the hook sent under
-// a stray name that a bind has since retired still reaches the agent bound to the session.
-func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
-	if ev.SessionKey == "" && s != nil {
-		ev.SessionKey = s.key
-	}
-	go func() {
-		for try := range 3 {
-			var a model.Agent
-			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &a)
-			if err == nil {
-				if ev.State != "" || a.Dormant {
-					d.mu.Lock()
-					for _, s := range d.sessions {
-						switch {
-						case s.name != ev.Agent && (a.Name == "" || s.name != a.Name):
-						case a.Dormant && s.state == ev.State:
-							s.dormantLocked() // its turn ended with no work left: it left the team
-						case s.state == ev.State:
-							s.synced = true
-						}
-					}
-					d.mu.Unlock()
-				}
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			var app *model.AppError
-			if errors.As(err, &app) {
-				return
-			}
-			if try == 2 {
-				d.Logf("report %s: %v", ev.Agent, err)
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}()
-}
-
 // setState records what the agent is doing, and tells the server when that changed or it has
 // not heard for a while.
 func (d *Daemon) setState(ctx context.Context, s *session, state string) {
@@ -847,11 +803,10 @@ func (d *Daemon) setState(ctx context.Context, s *session, state string) {
 		s.reported = time.Now()
 		s.synced = false
 	}
-	name := s.name
-	d.mu.Unlock()
 	if tell {
-		d.report(ctx, s, model.TeamEvent{Agent: name, State: state})
+		d.report(ctx, s, model.TeamEvent{Agent: s.name, State: state})
 	}
+	d.mu.Unlock()
 }
 
 // syncRead drops messages the agent has already read in a ptm reply. It asks the server only
@@ -915,11 +870,10 @@ func (d *Daemon) stop(ctx context.Context, s *session, req Request) (Reply, func
 	d.mu.Lock()
 	s.state, s.statusNote, s.resumeAt = model.AgentIdle, "", time.Time{}
 	s.reported, s.synced = time.Now(), false
-	name = s.name
-	d.mu.Unlock()
-	if name != "" {
-		d.report(ctx, s, model.TeamEvent{Agent: name, State: model.AgentIdle, LastMessage: last})
+	if s.name != "" {
+		d.report(ctx, s, model.TeamEvent{Agent: s.name, State: model.AgentIdle, LastMessage: last})
 	}
+	d.mu.Unlock()
 	return Reply{}, nil
 }
 

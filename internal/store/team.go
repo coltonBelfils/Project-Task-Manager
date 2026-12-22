@@ -504,6 +504,15 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		if err != nil {
 			return err
 		}
+		if ev.ID != "" && (ev.Telemetry != nil || len(ev.Usage) > 0) {
+			repeat, err := repeatedEventTx(ctx, tx, ev.ID, now)
+			if err != nil {
+				return err
+			}
+			if repeat {
+				ev.Telemetry, ev.Usage = nil, nil
+			}
+		}
 		delta, mod := ev.Telemetry, modelIn
 		if len(ev.Usage) > 0 {
 			sum, err := recordUsageTx(ctx, tx, out, ev.Usage, now)
@@ -543,6 +552,27 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 		return nil
 	})
 	return out, err
+}
+
+// eventIDsKept is how long the ids of recorded reports are remembered.
+const eventIDsKept = 7 * 24 * time.Hour
+
+// repeatedEventTx records the id of a report with token counts, and says whether those were
+// recorded before: ptm-link repeats a report whose reply it never got.
+func repeatedEventTx(ctx context.Context, tx *Tx, id, now string) (bool, error) {
+	if len(id) > 100 {
+		return false, model.NewAppError(model.ErrCodeValidation, "event id too long", "")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_event_ids WHERE created_at < ?`,
+		time.Now().Add(-eventIDsKept).UTC().Format(time.RFC3339Nano)); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO agent_event_ids(owner_id, id, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, tx.userID, id, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 0, err
 }
 
 // agentHoldsWorkTx reports whether an agent still has something to do or to wait for: a claimed

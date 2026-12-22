@@ -239,6 +239,9 @@ type BindSessionRequest struct {
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
 // a file it edited, the messages it has now read, or a runtime wake failure.
 type TeamEvent struct {
+	// ID marks a report that carries token counts (Telemetry, Usage), so that the server adds
+	// them once when ptm-link repeats a report whose reply was lost.
+	ID        string `json:"id,omitempty"`
 	Agent     string `json:"agent"`
 	State     string `json:"state,omitempty"`
 	Model     string `json:"model,omitempty"`

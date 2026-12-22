@@ -113,6 +113,11 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 		if wt.Bare || wt.Branch != branch {
 			continue
 		}
+		if cleared, err := e.clearMissing(ctx, info.MainRoot, wt); err != nil {
+			return "", false, err
+		} else if cleared {
+			continue
+		}
 		if err := e.ensureParentCheckoutClean(ctx, info.MainRoot, branch); err != nil {
 			return "", false, err
 		}
@@ -137,7 +142,9 @@ func (e *Engine) removeSyncWorktree(ctx context.Context, mainRoot, dir string) {
 			return // somebody asked git to keep it
 		}
 		_ = os.RemoveAll(dir)
-		_, _, _ = e.run(ctx, mainRoot, 0, nil, "worktree", "prune")
+		if common, err := e.commonDir(ctx, mainRoot); err == nil {
+			_ = forgetWorktree(common, canonicalPath(dir))
+		}
 	}
 }
 

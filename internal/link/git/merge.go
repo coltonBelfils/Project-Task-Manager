@@ -1164,6 +1164,11 @@ func (e *Engine) ensureParentCheckoutClean(ctx context.Context, mainRoot, parent
 		if wt.Bare || wt.Branch != parentBranch {
 			continue
 		}
+		if cleared, err := e.clearMissing(ctx, mainRoot, wt); err != nil {
+			return err
+		} else if cleared {
+			continue
+		}
 		st, err := e.Status(ctx, wt.Path)
 		if err != nil {
 			return err

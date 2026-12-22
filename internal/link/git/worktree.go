@@ -84,11 +84,6 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 		fetched = !fr.Skipped
 	}
 
-	info, err = e.pruneStaleWorktrees(ctx, opts.RepoDir, info)
-	if err != nil {
-		return nil, err
-	}
-
 	mainDirty, err := e.IsDirty(ctx, info.MainRoot)
 	if err != nil {
 		return nil, err
@@ -126,31 +121,6 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 	}
 	res.Ancestors = ancestors
 	return res, nil
-}
-
-func (e *Engine) pruneStaleWorktrees(ctx context.Context, repoDir string, info *RepoInfo) (*RepoInfo, error) {
-	needPrune := false
-	for _, wt := range info.Worktrees {
-		if wt.Bare {
-			continue
-		}
-		if wt.Prunable || !pathExists(wt.Path) {
-			needPrune = true
-			break
-		}
-	}
-	if !needPrune {
-		return info, nil
-	}
-	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "prune"); err != nil {
-		return nil, &Error{
-			Code:    ErrGitCommand,
-			Message: "failed to prune stale git worktrees",
-			Stderr:  stderr,
-			Err:     err,
-		}
-	}
-	return e.InspectRepo(ctx, repoDir)
 }
 
 func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts PrepareWorktreeOptions, remote string, fetched, mainDirty bool) (*WorktreeResult, error) {
@@ -196,6 +166,9 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 		}
 		if wtStatus.Dirty {
 			return nil, newError(ErrDirtyTree, fmt.Sprintf("cannot switch branch in dirty worktree %s", targetDir), "commit or clean changes before switching branch")
+		}
+		if info, err = e.clearMissingFor(ctx, info, reqBranch, ""); err != nil {
+			return nil, err
 		}
 		for _, other := range info.Worktrees {
 			if other.Path != targetDir && other.Branch == reqBranch {
@@ -301,6 +274,10 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		reqWt = canonicalPath(opts.WorktreeDir)
 	}
 
+	info, err := e.clearMissingFor(ctx, info, branch, reqWt)
+	if err != nil {
+		return nil, err
+	}
 	// Check if the branch is already checked out in any worktree.
 	for _, wt := range info.Worktrees {
 		if wt.Branch != branch {

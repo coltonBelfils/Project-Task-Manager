@@ -213,6 +213,10 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 // landCheckout is the worktree to land branch from: the one that has it checked out, or
 // a new temporary one.
 func (e *Engine) landCheckout(ctx context.Context, info *RepoInfo, branch string) (string, bool, error) {
+	info, err := e.clearMissingFor(ctx, info, branch, "")
+	if err != nil {
+		return "", false, err
+	}
 	for _, wt := range info.Worktrees {
 		if !wt.Bare && wt.Branch == branch {
 			if wt.Path == info.MainRoot {

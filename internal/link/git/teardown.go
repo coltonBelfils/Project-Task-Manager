@@ -189,7 +189,7 @@ func (e *Engine) checkTeardownSafe(ctx context.Context, t *teardownTarget, wtReg
 	return nil
 }
 
-// removeTeardownWorktree removes the target's worktree and prunes git's worktree metadata.
+// removeTeardownWorktree removes the target's worktree, and git's entry for it.
 func (e *Engine) removeTeardownWorktree(ctx context.Context, t *teardownTarget, wtRegistered, force bool) (bool, error) {
 	if t.wtPath == "" {
 		return false, nil
@@ -212,14 +212,13 @@ func (e *Engine) removeTeardownWorktree(ctx context.Context, t *teardownTarget, 
 		}
 		removed = true
 	}
-	if wtRegistered || removed {
-		if _, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "prune"); err != nil {
-			return removed, &Error{
-				Code:    ErrGitCommand,
-				Message: "failed to prune worktrees",
-				Stderr:  stderr,
-				Err:     err,
-			}
+	if wtRegistered && !removed { // its folder is gone already
+		common, err := e.commonDir(ctx, mainRoot)
+		if err != nil {
+			return false, err
+		}
+		if err := forgetWorktree(common, t.wtPath); err != nil {
+			return false, err
 		}
 	}
 	return removed, nil
@@ -255,7 +254,7 @@ func (e *Engine) deleteTeardownBranch(ctx context.Context, mainRoot, branch stri
 	return true, nil
 }
 
-// Teardown cleanly removes a task worktree, prunes stale metadata, deletes the
+// Teardown cleanly removes a task worktree and git's entry for it, deletes the
 // merged branch (unless KeepBranch is set), and removes its BranchRecord.
 // Worktrees ptm did not make (such as T3's) are left intact, with their branch and its
 // record, unless RemoveUnmanaged is true.

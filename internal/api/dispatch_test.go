@@ -246,6 +246,40 @@ func TestTaskWritesRefusedUnderActiveRun(t *testing.T) {
 	dispatchCall(t, ts, "", "DELETE", "/api/v1/tasks/"+parent.Key+"?cascade=1", nil, 200)
 }
 
+// PTM-499: removing a run's agent from the team page would free its task under the live run.
+func TestTeamRemoveRefusedForARunsAgent(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := context.Background()
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.JoinTeam(ctx, model.JoinRequest{Project: "DSP", Name: "d-run"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartTask(store.WithAgent(ctx, "d-run"), "DSP", tk.Key, true, model.OwnerAgent, "d-run"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: tk.Key, AgentName: "d-run", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove := func(want int) map[string]any {
+		return dispatchCall(t, ts, "", "POST", "/api/v1/projects/DSP/team/remove", map[string]any{"agent": "d-run"}, want)
+	}
+	if out := fmt.Sprint(remove(409)); !strings.Contains(out, fmt.Sprintf("dispatch run %d", run.ID)) {
+		t.Fatalf("refusal does not name the run: %s", out)
+	}
+	if d, err := st.GetTask(ctx, "DSP", tk.Key); err != nil || d.Status != model.StatusInProgress || d.ClaimedBy != "d-run" {
+		t.Fatalf("task after the refusal: %+v %v", d.Task, err)
+	}
+	ended := model.RunFailed
+	if _, err := st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &ended}); err != nil {
+		t.Fatal(err)
+	}
+	remove(200)
+}
+
 // A missing approve is an error, not a rejection in the user's name (PTM-928).
 func TestExpenseTierDecisionNeedsAnAnswer(t *testing.T) {
 	conn, err := db.Open(filepath.Join(t.TempDir(), "tiers.db"))

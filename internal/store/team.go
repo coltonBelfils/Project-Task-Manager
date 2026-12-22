@@ -380,6 +380,9 @@ func (s *Store) LeaveTeam(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
+		if err := guardRunAgentTx(ctx, tx, a.Name); err != nil {
+			return err
+		}
 		pid, err := projectIDTx(ctx, tx, a.ProjectKey)
 		if err != nil {
 			return err
@@ -1033,6 +1036,9 @@ func (s *Store) ReleaseClaim(ctx context.Context, project, ref string) error {
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
+			return err
+		}
 		var holderID sql.NullInt64
 		var holder, claimedAt string
 		err = tx.QueryRowContext(ctx, `SELECT agent_id, holder, claimed_at FROM task_claims WHERE task_id = ?`, t.ID).Scan(&holderID, &holder, &claimedAt)
@@ -1176,8 +1182,9 @@ func claimRefusal(ctx context.Context, key string, c claimHolder, verb, more str
 }
 
 type (
-	systemCtxKey struct{}
-	byUserCtxKey struct{}
+	systemCtxKey       struct{}
+	byUserCtxKey       struct{}
+	orchestratorCtxKey struct{}
 )
 
 // asSystem marks a change ptm makes by itself, which no agent's claim stops.
@@ -1233,6 +1240,9 @@ func (s *Store) ReleaseTask(ctx context.Context, project, ref, reason string, ac
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, project, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
 			return err
 		}
 		claim, err := releasableClaimTx(ctx, tx, t, actorRole)

@@ -1891,6 +1891,9 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, completeChildren); err != nil {
+			return err
+		}
 		tasks := []model.Task{t}
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 			return err
@@ -2069,6 +2072,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
+			return err
+		}
 		if err := guardUserOwned(t, actorRole, "blocked"); err != nil {
 			return err
 		}
@@ -2245,6 +2251,9 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
+			return err
+		}
 		if err := guardUserOwned(t, actorRole, "unblocked"); err != nil {
 			return err
 		}
@@ -2287,6 +2296,9 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, true); err != nil {
 			return err
 		}
 		if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {
@@ -2442,6 +2454,9 @@ func (s *Store) ReopenTaskWithOptions(ctx context.Context, projectKey, ref strin
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
+			return err
+		}
 		if err := guardUserOwned(t, actorRole, "reopened"); err != nil {
 			return err
 		}
@@ -2593,6 +2608,9 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, true); err != nil {
 			return err
 		}
 		if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {

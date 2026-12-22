@@ -716,10 +716,10 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 	}
 
 	// An approved run claims after it is created: the new attempt is stamped when it opens.
-	if _, err := s.ReleaseTask(WithAgent(ctx, "d-dsp-1-1"), "DSP", task.Key, "next", model.OwnerAgent, "d-dsp-1-1"); err != nil {
+	if _, err := s.ReleaseTask(WithAgent(AsOrchestrator(ctx), "d-dsp-1-1"), "DSP", task.Key, "next", model.OwnerAgent, "d-dsp-1-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.LeaveTeam(ctx, "d-dsp-1-1"); err != nil {
+	if err := s.LeaveTeam(AsOrchestrator(ctx), "d-dsp-1-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {

@@ -656,6 +656,20 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		Result: json.RawMessage(`{"status":"pr_opened","branch":"fb-1","parent_branch":"release/v1","commit_sha":"5566","short_sha":"556",
 			"pushed":true,"files":["a.go"],"pr_number":12,"pr_url":"https://github.com/acme/w/pull/12","pr_repo":"acme/w"}`),
 	}
+	// Not while a dispatch run works the task: ptm opens the pull request itself then (PTM-848).
+	run, err := srv.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: tk.Key,
+		Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := len(seenCmds)
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, model.ErrCodeConflict)
+	if len(seenCmds) != sent {
+		t.Fatalf("a refused merge was sent: %+v", seenCmds[sent:])
+	}
+	if _, err := srv.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunFailed)}); err != nil {
+		t.Fatal(err)
+	}
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, &mergeResp)
 	if mergeResp["status"] != "pr_opened" || mergeResp["task_status"] != "blocked" || !strings.Contains(mergeResp["note"].(string), "Do not call ptm_done") {
 		t.Fatalf("pr_opened resp = %+v", mergeResp)

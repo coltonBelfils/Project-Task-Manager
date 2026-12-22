@@ -203,10 +203,6 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, true); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).DeleteTask(r.Context(), "", key, cascade, force, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -251,10 +247,6 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 	if role == model.OwnerUser {
 		body.ByUser = true
 	}
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, body.CompleteChildren); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -285,10 +277,6 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 	if body.ByUser != nil {
 		byUser = *body.ByUser
 	}
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -309,10 +297,6 @@ func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -325,10 +309,6 @@ func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUnblockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, err := s.st(r).UnblockTask(r.Context(), "", key, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -349,10 +329,6 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, true); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, impacted, err := s.st(r).CancelTask(r.Context(), "", key, body.Reason, body.FlagDependents, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -378,10 +354,6 @@ func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, dependents, err := s.st(r).ReopenTaskWithOptions(r.Context(), "", key, store.ReopenOptions{FlagDependents: body.FlagDependents}, role, name)
 	if err != nil {
 		writeAppError(w, err)

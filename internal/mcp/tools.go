@@ -909,9 +909,6 @@ func (s *Server) registerLegacyResolveTool() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatched(ctx, projKey, in.Task, false); err != nil {
-				return writeOutcome{}, err
-			}
 			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: res.Task}, err
 		})
@@ -947,9 +944,6 @@ func (s *Server) registerLegacyBlockTool() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatched(ctx, projKey, in.Task, false); err != nil {
-				return writeOutcome{}, err
-			}
 			t, err := s.store.BlockTaskWithOptions(ctx, projKey, in.Task, store.BlockOptions{Reason: in.Reason, ReviewAfter: in.ReviewAfter}, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: t}, err
 		})
@@ -981,9 +975,6 @@ func (s *Server) registerLegacyUnblockTool() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatched(ctx, projKey, in.Task, false); err != nil {
-				return writeOutcome{}, err
-			}
 			t, err := s.store.UnblockTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: t}, err
 		})
@@ -1019,9 +1010,6 @@ func (s *Server) registerLegacyCancelTool() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatched(ctx, projKey, in.Task, true); err != nil {
-				return writeOutcome{}, err
-			}
 			t, impacted, err := s.store.CancelTask(ctx, projKey, in.Task, in.Reason, in.FlagDependents, s.opts.ActorRole, s.opts.ActorName)
 			if err != nil {
 				return writeOutcome{}, err
@@ -1064,9 +1052,6 @@ func (s *Server) registerLegacyReopenTool() {
 		}
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-			if err := s.refuseDispatched(ctx, projKey, in.Task, false); err != nil {
-				return writeOutcome{}, err
-			}
 			t, dependents, err := s.store.ReopenTaskWithOptions(ctx, projKey, in.Task, store.ReopenOptions{}, s.opts.ActorRole, s.opts.ActorName)
 			var warnings []string
 			if w := store.ReopenWarning(t.Key, dependents); w != "" {
@@ -1104,9 +1089,6 @@ func (s *Server) registerLegacyDeleteTool() {
 		}
 		ctx, rec := store.WithEffects(ctx)
 		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
-		if err := s.refuseDispatched(ctx, projKey, in.Task, true); err != nil {
-			return nil, err
-		}
 		res, err := s.store.DeleteTask(ctx, projKey, in.Task, in.Cascade, in.Force, s.opts.ActorRole, s.opts.ActorName)
 		if err != nil {
 			return nil, err

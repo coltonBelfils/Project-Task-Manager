@@ -29,7 +29,7 @@ func (e *env) team() []string {
 func (e *env) sageTakes(key, from string) {
 	e.t.Helper()
 	if from != "" {
-		if _, err := e.st.ReleaseTask(store.WithAgent(e.ctx, from), "DSP", key, "handed over", model.OwnerAgent, from); err != nil {
+		if _, err := e.st.ReleaseTask(store.WithAgent(store.AsOrchestrator(e.ctx), from), "DSP", key, "handed over", model.OwnerAgent, from); err != nil {
 			e.t.Fatal(err)
 		}
 	}

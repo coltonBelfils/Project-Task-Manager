@@ -81,10 +81,16 @@ func (o Store) Claim(ctx context.Context, project, task, agent, machine string) 
 		return fmt.Errorf("join %s: %w", agent, err)
 	}
 	if _, err := o.S.StartTask(store.WithAgent(ctx, agent), project, task, true, model.OwnerAgent, agent); err != nil {
-		_ = o.S.LeaveTeam(ctx, agent)
+		_ = o.S.LeaveTeam(store.AsOrchestrator(ctx), agent)
 		return fmt.Errorf("start %s as %s: %w", task, agent, err)
 	}
 	return nil
+}
+
+// asRunAgent acts on a run's task as its agent, which only the orchestrator may do while the run
+// is open.
+func asRunAgent(ctx context.Context, agent string) context.Context {
+	return store.WithAgent(store.AsOrchestrator(ctx), agent)
 }
 
 // Join joins agent to the project's team without a session or a task (a consult's agent).
@@ -103,12 +109,12 @@ func (o Store) Release(ctx context.Context, project, task, agent, reason string)
 	if task != "" {
 		if d, err := o.S.GetTask(ctx, project, task); err == nil && d.Status == model.StatusInProgress &&
 			strings.EqualFold(d.ClaimedBy, agent) {
-			if _, err := o.S.ReleaseTask(store.WithAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
+			if _, err := o.S.ReleaseTask(asRunAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
 				return err
 			}
 		}
 	}
-	if err := o.S.LeaveTeam(ctx, agent); err != nil && !orchNotFound(err) {
+	if err := o.S.LeaveTeam(store.AsOrchestrator(ctx), agent); err != nil && !orchNotFound(err) {
 		return err
 	}
 	return nil
@@ -120,7 +126,7 @@ func (o Store) Complete(ctx context.Context, project, task, agent, resolution st
 	if t, err := o.Task(ctx, project, task); err == nil && t.Status == model.StatusDone {
 		return nil
 	}
-	_, err := o.S.CompleteTask(store.WithAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
+	_, err := o.S.CompleteTask(asRunAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
 	return err
 }
 
@@ -134,7 +140,7 @@ func (o Store) MergeStrategy(ctx context.Context, project string) (string, error
 }
 
 func (o Store) AwaitPR(ctx context.Context, project, task, agent string, pr dispatch.PullRequest, resolution string) error {
-	_, err := o.S.AwaitPullRequest(store.WithAgent(ctx, agent), project, task, pr.Repo, pr.Number, pr.URL, resolution, model.OwnerAgent, agent)
+	_, err := o.S.AwaitPullRequest(asRunAgent(ctx, agent), project, task, pr.Repo, pr.Number, pr.URL, resolution, model.OwnerAgent, agent)
 	return err
 }
 

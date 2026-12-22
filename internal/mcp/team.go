@@ -809,6 +809,12 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 				return nil, model.NewAppError(model.ErrCodeValidation, "this project merges through pull requests, so "+in.Action+" needs the task",
 					`Pass task: ptm_team {action: "`+in.Action+`", agent, task}.`)
 			}
+			if taskKey != "" {
+				// The pull request would block the task under its run, so refuse before opening it.
+				if err := s.store.RefuseActiveDispatch(ctx, ag.ProjectKey, taskKey); err != nil {
+					return nil, err
+				}
+			}
 			prTitle, prBody = model.PullRequestText(taskKey, taskTitle, taskDesc)
 		}
 	}

@@ -1109,53 +1109,104 @@ func (s *Store) GetDispatchRun(ctx context.Context, id int64) (model.DispatchRun
 	return out, err
 }
 
-// ActiveDispatchRun returns the newest open dispatch run on the task ref names, or, with
-// subtree, on it or any of its descendants, with the key of the task that run works (nil when
-// none). Callers refuse status changes and deletes under a live run (PTM-452).
-func (s *Store) ActiveDispatchRun(ctx context.Context, projectKey, ref string, subtree bool) (*model.DispatchRun, string, error) {
+// ActiveDispatchRun returns the newest open dispatch run on the task ref names, nil when none.
+func (s *Store) ActiveDispatchRun(ctx context.Context, projectKey, ref string) (*model.DispatchRun, error) {
 	var out *model.DispatchRun
-	var key string
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
 			return err
 		}
-		key = t.Key
-		ids := `SELECT ?`
-		if subtree {
-			ids = `WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT c.id FROM tasks c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub`
-		}
-		var id int64
-		err = tx.QueryRowContext(ctx, `SELECT r.id FROM dispatch_runs r WHERE r.owner_id = ? AND r.task_id IN (`+ids+`)
-			AND r.state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY r.id DESC LIMIT 1`, tx.userID, t.ID).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		r, err := getDispatchRunTx(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		out, key = &r, r.TaskKey
-		return nil
+		out, err = activeDispatchRunTx(ctx, tx, t.ID, false)
+		return err
 	})
-	return out, key, err
+	return out, err
 }
 
-// RefuseActiveDispatch is ActiveDispatchRun as a CONFLICT error for any caller: a dispatched
-// task belongs to its run until the run ends, and the user ends it through the dispatch
-// controls (cancel run), not by changing the task.
-func (s *Store) RefuseActiveDispatch(ctx context.Context, projectKey, ref string, subtree bool) error {
-	run, key, err := s.ActiveDispatchRun(ctx, projectKey, ref, subtree)
+// activeDispatchRunTx is the newest open run on the task or, with subtree, on it or any of its
+// descendants; nil when none.
+func activeDispatchRunTx(ctx context.Context, tx *Tx, taskID int64, subtree bool) (*model.DispatchRun, error) {
+	ids := `SELECT ?`
+	if subtree {
+		ids = `WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT c.id FROM tasks c JOIN sub ON c.parent_id = sub.id) SELECT id FROM sub`
+	}
+	var id int64
+	err := tx.QueryRowContext(ctx, `SELECT r.id FROM dispatch_runs r WHERE r.owner_id = ? AND r.task_id IN (`+ids+`)
+		AND r.state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY r.id DESC LIMIT 1`, tx.userID, taskID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	r, err := getDispatchRunTx(ctx, tx, id)
+	return &r, err
+}
+
+const stopRunHint = "To stop it, the user cancels the run (web UI Dispatch tab), which hands the task back."
+
+// guardDispatchedTx refuses a change to a task a dispatch run is working (with subtree, also to
+// a parent of one), whoever makes it: the task belongs to its run until the run ends, and the
+// user ends it through the dispatch controls, not by changing the task (PTM-452, PTM-848). The
+// caller's name is no proof of who calls, so only the orchestrator itself (AsOrchestrator) and
+// ptm's own completions (asSystem) get past it.
+func guardDispatchedTx(ctx context.Context, tx *Tx, taskID int64, subtree bool) error {
+	if mayChangeRunTasks(ctx) {
+		return nil
+	}
+	run, err := activeDispatchRunTx(ctx, tx, taskID, subtree)
 	if err != nil || run == nil {
 		return err
 	}
 	return model.NewAppError(model.ErrCodeConflict,
-		fmt.Sprintf("%s is being worked by dispatch run %d (%s): ptm verifies, merges and completes it", key, run.ID, run.State),
-		"If you are its worker, end your turn with a short report; to give up, ptm_update {action: \"escalate\", reason}. "+
-			"To stop it, the user cancels the run (web UI Dispatch tab), which hands the task back.")
+		fmt.Sprintf("%s is being worked by dispatch run %d (%s): ptm verifies, merges and completes it", run.TaskKey, run.ID, run.State),
+		"If you are its worker, end your turn with a short report; to give up, ptm_update {action: \"escalate\", reason}. "+stopRunHint)
+}
+
+// guardRunAgentTx refuses to take a run's agent off the team while the run is open: that would
+// hand its task back under the run (PTM-499).
+func guardRunAgentTx(ctx context.Context, tx *Tx, agent string) error {
+	if mayChangeRunTasks(ctx) {
+		return nil
+	}
+	var id int64
+	err := tx.QueryRowContext(ctx, `SELECT id FROM dispatch_runs WHERE owner_id = ? AND LOWER(agent_name) = LOWER(?)
+		AND state NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY id DESC LIMIT 1`, tx.userID, agent).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	run, err := getDispatchRunTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	return model.NewAppError(model.ErrCodeConflict,
+		fmt.Sprintf("agent %s works %s for dispatch run %d (%s) and stays until the run ends", agent, run.TaskKey, run.ID, run.State), stopRunHint)
+}
+
+func mayChangeRunTasks(ctx context.Context) bool {
+	orchestrator, _ := ctx.Value(orchestratorCtxKey{}).(bool)
+	system, _ := ctx.Value(systemCtxKey{}).(bool)
+	return orchestrator || system
+}
+
+// RefuseActiveDispatch returns guardDispatchedTx's refusal ahead of work that would only end
+// in it.
+func (s *Store) RefuseActiveDispatch(ctx context.Context, projectKey, ref string) error {
+	return s.withReadTx(ctx, func(tx *Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		return guardDispatchedTx(ctx, tx, t.ID, false)
+	})
+}
+
+// AsOrchestrator marks the writes of the dispatch orchestrator, which owns the tasks of its runs.
+func AsOrchestrator(ctx context.Context) context.Context {
+	return context.WithValue(ctx, orchestratorCtxKey{}, true)
 }
 
 // DispatchRunFilter narrows ListDispatchRuns.

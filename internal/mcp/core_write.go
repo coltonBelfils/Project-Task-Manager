@@ -814,7 +814,7 @@ func (s *Server) registerUpdateTool() {
 				var run *model.DispatchRun
 				err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 					var err error
-					if run, err = s.dispatchedUpdate(ctx, projKey, in.coreUpdateItem); err != nil {
+					if run, err = s.escalatedRun(ctx, projKey, in.coreUpdateItem); err != nil {
 						return err
 					}
 					key, warnings, err = s.applyUpdateItem(ctx, projKey, in.coreUpdateItem)
@@ -836,7 +836,7 @@ func (s *Server) registerUpdateTool() {
 		runs := make([]*model.DispatchRun, len(in.Items))
 		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 			for i, it := range in.Items {
-				run, err := s.dispatchedUpdate(ctx, projKey, it)
+				run, err := s.escalatedRun(ctx, projKey, it)
 				if err != nil {
 					return itemError(i, it.Task, err)
 				}

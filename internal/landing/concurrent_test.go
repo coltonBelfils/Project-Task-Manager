@@ -211,7 +211,7 @@ func TestLandingTimeoutIsReported(t *testing.T) {
 	epic := mk(t, st, "Epic", "")
 	a := mk(t, st, "A", epic.Key)
 	g := newGatedRun(t)
-	l := &Lander{Store: st, Run: g.run, Timeout: 50 * time.Millisecond}
+	l := &Lander{Store: st, Run: g.run, Timeout: time.Nanosecond} // gone before the first landing starts
 	done(t, st, a.Key)
 	out, err := l.AfterDone(t.Context(), request(a.Key))
 	if err != nil || len(out) != 1 || out[0].Status != "error" || out[0].Bug == "" {

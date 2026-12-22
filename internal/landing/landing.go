@@ -146,7 +146,9 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// Only the landings are timed: one that no longer has time fails, and is reported, rather
+	// than being dropped by a database read that ran out of it.
+	landCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req := c.req
@@ -172,7 +174,7 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 		for _, a := range ancestors[i+1:] {
 			keys = append(keys, a.Key)
 		}
-		o := l.landOne(ctx, req, anc, model.ResolveBranchChain(keys, "").Ancestors, strategy)
+		o := l.landOne(landCtx, req, anc, model.ResolveBranchChain(keys, "").Ancestors, strategy)
 		out = append(out, o)
 		if o.Status != model.LandMerged && o.Status != model.LandNoBranch && o.Status != model.LandNothing {
 			return out, nil

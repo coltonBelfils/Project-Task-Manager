@@ -165,6 +165,10 @@ func (a *App) open() error {
 		return err
 	}
 	a.conn, a.accounts = conn, accounts
+	if err := a.loadGone(context.Background()); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("read when machines disconnected: %w", err)
+	}
 	return nil
 }
 

@@ -170,6 +170,7 @@ type Report struct {
 	Summary  string // the worker's report
 	Reason   string // why it escalated
 	Evidence string // failing command output etc., for escalation
+	InTurn   bool   // reported with ptm_finish: the worker's turn has yet to end
 }
 
 // Report outcomes.
@@ -1020,7 +1021,7 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 	if run.ExecutionMode == model.ExecScript {
 		return o.succeed(ctx, run, t, "script run "+fmt.Sprint(run.ID)+" passed: "+rep.Summary)
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), ExpectState: run.State})
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), TurnFinished: rep.InTurn, ExpectState: run.State})
 	if err != nil {
 		return run, err
 	}
@@ -1388,7 +1389,7 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 	if err != nil {
 		return run, err
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectState: model.RunResolvingConflict})
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), TurnFinished: rep.InTurn, ExpectState: model.RunResolvingConflict})
 	if err != nil {
 		return run, err
 	}

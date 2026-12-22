@@ -106,7 +106,8 @@ func TestCallsAfterClose(t *testing.T) {
 	_, errs["mintRunWorkerToken"] = app.mintRunWorkerToken(ctx, me.ID, model.DispatchRun{ID: 1})
 	_, errs["dispatchUsers"] = app.dispatchUsers(ctx)
 	_, errs["requestUsers"] = app.requestUsers(ctx)
-	_, errs["activeRunIDs"] = app.activeRunIDs(ctx, []int64{1})
+	errs["saveGone"] = app.saveGone(ctx, linkMachine{me.ID, "pi"})
+	errs["loadGone"] = app.loadGone(ctx)
 	_, errs["ActiveTokenCount"] = app.ActiveTokenCount(ctx)
 	s := &teamStream{app: app, req: httptest.NewRequest("GET", "/", nil), user: me.ID, machine: "pi", sent: map[int64]int64{}}
 	_, errs["team stream"] = s.collect(ctx)

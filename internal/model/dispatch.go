@@ -482,6 +482,9 @@ type DispatchRunPatch struct {
 	StatusNote      *string `json:"status_note,omitempty"`
 	Summary         *string `json:"summary,omitempty"`
 	ErrorCode       *string `json:"error_code,omitempty"`
+	// TurnFinished records that the worker reported with ptm_finish, so the end of its current
+	// turn is still to come and is not another report (Store.TakeFinishedTurn).
+	TurnFinished bool `json:"-"`
 	// ExpectState, when set, makes the update fail with CONFLICT unless the run is in that state.
 	ExpectState string `json:"expect_state,omitempty"`
 	// ExpectErrorCode, when set, makes the update fail with CONFLICT unless the run's error code

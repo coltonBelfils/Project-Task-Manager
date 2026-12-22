@@ -802,6 +802,16 @@ func (s *Store) UpsertMachineCapabilities(ctx context.Context, m model.MachineCa
 	return m, err
 }
 
+// SetMachineDisconnected stores when machine's last ptm-link stream closed ("" = it is
+// connected). A machine that never reported its capabilities is not known, and stays so.
+func (s *Store) SetMachineDisconnected(ctx context.Context, machine, at string) error {
+	return s.withTx(ctx, func(tx *Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE machine_capabilities SET disconnected_at = ? WHERE owner_id = ? AND machine = ?`,
+			at, tx.userID, cleanName(machine, 128))
+		return err
+	})
+}
+
 // ListMachineCapabilities returns the user's machines, most recently reported first.
 func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCapabilities, error) {
 	var out []model.MachineCapabilities
@@ -1274,6 +1284,11 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 			}
 			set("verify_attempts", *patch.VerifyAttempts)
 		}
+		if patch.State != nil && model.RunStateTerminal(*patch.State) {
+			set("turn_finished_at", "")
+		} else if patch.TurnFinished {
+			set("turn_finished_at", now)
+		}
 		if len(sets) > 0 {
 			set("updated_at", now)
 			args = append(args, id, tx.userID)
@@ -1290,6 +1305,22 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 		return err
 	})
 	return out, err
+}
+
+// TakeFinishedTurn reports whether the worker of run id called ptm_finish in the turn that has
+// just ended, and forgets it, so the end of its next turn counts.
+func (s *Store) TakeFinishedTurn(ctx context.Context, id int64) (bool, error) {
+	taken := false
+	err := s.withTx(ctx, func(tx *Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE dispatch_runs SET turn_finished_at = '' WHERE id = ? AND owner_id = ? AND turn_finished_at != ''`, id, tx.userID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		taken = n > 0
+		return err
+	})
+	return taken, err
 }
 
 // cancelRunStepsTx cancels an ended run's unanswered steps, so ptm-link is not sent them again:

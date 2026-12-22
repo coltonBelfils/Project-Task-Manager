@@ -14,79 +14,123 @@ import (
 	"ptm/internal/store"
 )
 
+// restartRig is a server with one connected machine that can stop and start again on the same
+// database.
+type restartRig struct {
+	t    *testing.T
+	path string
+	link *linkPlayer
+	me   model.User
+	app  *App
+	st   *store.Store
+	stop func()
+}
+
+func newRestartRig(t *testing.T, link *linkPlayer) *restartRig {
+	t.Helper()
+	r := &restartRig{t: t, path: filepath.Join(t.TempDir(), "ptm.db"), link: link}
+	r.start(true)
+	if _, err := r.st.CreateProject(t.Context(), store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.st.UpsertMachineCapabilities(t.Context(), model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
+		Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop","providers":[{"provider":"claude"}]}]`),
+		Repos:    json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// start starts the server, with the machine connected if connect.
+func (r *restartRig) start(connect bool) {
+	r.t.Helper()
+	app := newApp(r.t, r.path, func(c *Config) { c.DispatchTick = 50 * time.Millisecond })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(r.t.Context())
+	go func() { _ = Serve(ctx, ln, app.Handler()) }()
+	go app.RunDispatch(ctx)
+	api(r.t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &r.me)
+	r.app, r.st = app, store.ForUser(app.conn, r.me.ID)
+	closeStream := func() {}
+	if connect {
+		var lines <-chan model.StreamLine
+		lines, closeStream = openStream(r.t, "http://"+ln.Addr().String(), tokA, "mac")
+		r.link.mu.Lock()
+		r.link.app = app
+		r.link.mu.Unlock()
+		go r.link.serve(lines)
+		r.eventually("ptm-link to connect", func() bool { return app.machineLinked(r.me.ID, "mac") })
+	}
+	r.stop = func() {
+		closeStream()
+		cancel()
+		_ = app.Close()
+	}
+}
+
+func (r *restartRig) eventually(what string, cond func() bool) {
+	r.t.Helper()
+	for deadline := time.Now().Add(waitLimit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	r.t.Fatalf("timed out waiting for %s", what)
+}
+
+// dispatch starts a run of a new task.
+func (r *restartRig) dispatch() (model.Task, model.DispatchRun) {
+	r.t.Helper()
+	tk, err := r.st.CreateTask(r.t.Context(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Survives a restart", Difficulty: model.DifficultyMedium,
+		AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	run, err := r.app.Dispatch(r.t.Context(), r.me.ID, dispatch.Request{Project: "DSP", Task: tk.Key})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return tk, run
+}
+
+func (r *restartRig) run(id int64) model.DispatchRun {
+	r.t.Helper()
+	got, err := r.st.GetDispatchRun(r.t.Context(), id)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return got
+}
+
+// turnEnds reports the end of the worker's turn.
+func (r *restartRig) turnEnds(run model.DispatchRun) {
+	r.t.Helper()
+	api(r.t, r.app.Handler(), tokA, "POST", "/v1/team/event", `{"agent":"`+run.AgentName+`","state":"idle","last_message":"Done."}`, 200, nil)
+}
+
 // The server restarts (a deploy) while ptm-link runs a dispatched run's verify or merge. The
 // result still counts, the step is not done twice, and the task completes (PTM-911).
 func TestServerRestartDuringARunsStep(t *testing.T) {
 	for _, kind := range []string{model.LinkCmdVerifyRun, model.LinkCmdGitMerge} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			ctx := t.Context()
-			path := filepath.Join(t.TempDir(), "ptm.db")
 			link := &linkPlayer{tok: tokA, inspect: map[string]string{}, hold: kind}
-			eventually := func(what string, cond func() bool) {
-				t.Helper()
-				for deadline := time.Now().Add(waitLimit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-					if cond() {
-						return
-					}
-				}
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			var me model.User
-			start := func() (*App, func()) {
-				app := newApp(t, path, func(c *Config) { c.DispatchTick = 50 * time.Millisecond })
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				sctx, cancel := context.WithCancel(ctx)
-				go func() { _ = Serve(sctx, ln, app.Handler()) }()
-				go app.RunDispatch(sctx)
-				api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
-				lines, closeStream := openStream(t, "http://"+ln.Addr().String(), tokA, "mac")
-				link.mu.Lock()
-				link.app = app
-				link.mu.Unlock()
-				go link.serve(lines)
-				eventually("ptm-link to connect", func() bool { return app.machineLinked(me.ID, "mac") })
-				return app, func() {
-					closeStream()
-					cancel()
-					_ = app.Close()
-				}
-			}
-
-			app, stop := start()
-			st := store.ForUser(app.conn, me.ID)
-			if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := st.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mac", MaxConcurrency: 4, DispatchEnabled: true,
-				Adapters: json.RawMessage(`[{"adapter":"t3","available":true,"supports_launch":true,"cancel_mode":"soft_hook_stop","providers":[{"provider":"claude"}]}]`),
-				Repos:    json.RawMessage(`[{"root_path":"/repo","project_key":"DSP","default_branch":"main"}]`)}); err != nil {
-				t.Fatal(err)
-			}
-			tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Survives a restart", Difficulty: model.DifficultyMedium,
-				AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk.Key})
-			if err != nil {
-				t.Fatal(err)
-			}
-			app.workerFinished(me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+			g := newRestartRig(t, link)
+			tk, r := g.dispatch()
+			g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
 			held := func() []model.LinkCommandResult {
 				link.mu.Lock()
 				defer link.mu.Unlock()
 				return link.held
 			}
-			eventually(kind+" to run", func() bool { return len(held()) == 1 })
-			stop()
+			g.eventually(kind+" to run", func() bool { return len(held()) == 1 })
+			g.stop()
 
-			app, stop = start()
-			defer stop()
-			st = store.ForUser(app.conn, me.ID)
+			g.start(true)
+			defer func() { g.stop() }()
 			time.Sleep(200 * time.Millisecond) // a few ticks: the step is still running over there
 			if n := strings.Count(link.seen(), kind); n != 1 {
 				t.Fatalf("%s was sent %d times while the first was still running", kind, n)
@@ -94,19 +138,93 @@ func TestServerRestartDuringARunsStep(t *testing.T) {
 			link.mu.Lock()
 			link.hold = ""
 			link.mu.Unlock()
-			if code := link.post(app.Handler(), held()[0]); code != 200 {
+			if code := link.post(g.app.Handler(), held()[0]); code != 200 {
 				t.Fatalf("late result: %d", code)
 			}
-			eventually("the run to succeed", func() bool {
-				got, err := st.GetDispatchRun(ctx, r.ID)
-				return err == nil && got.State == model.RunSucceeded
-			})
+			g.eventually("the run to succeed", func() bool { return g.run(r.ID).State == model.RunSucceeded })
 			if n := strings.Count(link.seen(), kind); n != 1 {
 				t.Fatalf("%s ran %d times: %s", kind, n, link.seen())
 			}
-			if got, err := st.GetTask(ctx, "DSP", tk.Key); err != nil || got.Status != model.StatusDone || !strings.Contains(got.Resolution, "merged f00d") {
+			if got, err := g.st.GetTask(t.Context(), "DSP", tk.Key); err != nil || got.Status != model.StatusDone || !strings.Contains(got.Resolution, "merged f00d") {
 				t.Fatalf("task: %s %q %v", got.Status, got.Resolution, err)
 			}
 		})
 	}
+}
+
+// The worker called ptm_finish, its checks failed and it was told so; then the server
+// restarted before that turn ended. The turn's end must not count as another finish (PTM-883).
+func TestFinishedTurnSurvivesARestart(t *testing.T) {
+	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}, verifyFail: true})
+	_, r := g.dispatch()
+	g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+	g.eventually("the failure to go back to the worker", func() bool {
+		got := g.run(r.ID)
+		return got.State == model.RunRunning && got.VerifyAttempts == 1
+	})
+	g.stop()
+	g.start(true)
+	defer func() { g.stop() }()
+
+	g.turnEnds(r) // the turn that called ptm_finish
+	g.turnEnds(r) // the turn that worked on the failure, without ptm_finish
+	g.eventually("the second turn to be verified", func() bool { return g.run(r.ID).VerifyAttempts >= 2 })
+	time.Sleep(300 * time.Millisecond) // time for the finished turn to be verified too, wrongly
+	if got := g.run(r.ID); got.VerifyAttempts != 2 || got.State != model.RunRunning {
+		t.Fatalf("the finished turn was verified again: %s, %d attempts", got.State, got.VerifyAttempts)
+	}
+}
+
+// ptm_finish reached a server that stopped before it could act on it. The report is lost, so
+// the turn's end must still count, or nothing would ever verify the work.
+func TestTurnEndCountsWhenTheFinishWasLost(t *testing.T) {
+	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}})
+	_, r := g.dispatch()
+	g.app.disp().cancel() // the server is stopping: background work no longer runs
+	g.app.workerFinished(g.me.ID, r.ID, dispatch.Report{Outcome: "done", Summary: "Did it."})
+	g.stop()
+	g.start(true)
+	defer func() { g.stop() }()
+	g.turnEnds(r)
+	g.eventually("the run to succeed", func() bool { return g.run(r.ID).State == model.RunSucceeded })
+}
+
+// A machine that went away before a restart has been gone since then, not since the restart,
+// so its runs are orphaned on time.
+func TestMachineGoneSinceSurvivesARestart(t *testing.T) {
+	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}})
+	stored := func() (at string) {
+		if err := g.app.conn.QueryRow(`SELECT disconnected_at FROM machine_capabilities WHERE machine = 'mac'`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	closed := time.Now().UTC()
+	g.app.linkChanged(g.me.ID, "mac", false)
+	g.eventually("the disconnect to be stored", func() bool { return stored() != "" })
+	_, want := goneSince(g.app, g.me.ID)
+	if want.Before(closed) {
+		t.Fatalf("gone since %s, but it left at %s", want, closed)
+	}
+	g.stop()
+	time.Sleep(5 * time.Millisecond)
+
+	g.start(false)
+	if online, since := g.app.machineOnline(g.me.ID, "mac"); online || since.After(want.Add(time.Second)) || !since.Before(g.app.disp().started) {
+		t.Fatalf("after the restart: online %v since %s, want %s (server started %s)", online, since, want, g.app.disp().started)
+	}
+	g.stop()
+
+	g.start(true) // it is back: the stored time goes
+	defer func() { g.stop() }()
+	g.eventually("the disconnect to be cleared", func() bool { return stored() == "" })
+}
+
+// goneSince is when app last saw mac's stream close.
+func goneSince(app *App, user int64) (bool, time.Time) {
+	d := app.disp()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.gone[linkMachine{user, "mac"}]
+	return ok, t
 }

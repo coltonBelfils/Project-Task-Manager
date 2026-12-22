@@ -82,7 +82,8 @@ type Config struct {
 type App struct {
 	cfg Config
 
-	mu       sync.RWMutex
+	// conn and accounts are set by New and never change, so they need no lock: *sql.DB is safe
+	// for concurrent use, and once Close has closed it every query returns an error.
 	conn     *sql.DB
 	accounts *store.Accounts
 
@@ -152,7 +153,7 @@ func New(cfg Config) (*App, error) {
 	return a, nil
 }
 
-// open opens the database at DBPath and applies the bootstrap. The caller holds mu (or is New).
+// open opens the database at DBPath and applies the bootstrap, for New.
 func (a *App) open() error {
 	conn, err := db.Open(a.cfg.DBPath)
 	if err != nil {
@@ -177,7 +178,8 @@ func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap)
 	return nil
 }
 
-// Close closes the database connections.
+// Close stops the background work and closes the database connections. Requests still running
+// get errors from the database. Closing again does nothing.
 func (a *App) Close() error {
 	a.stopDispatch()
 	a.feedbackMu.Lock()
@@ -186,14 +188,7 @@ func (a *App) Close() error {
 		a.feedback = nil
 	}
 	a.feedbackMu.Unlock()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.conn == nil {
-		return nil
-	}
-	err := a.conn.Close()
-	a.conn = nil
-	return err
+	return a.conn.Close()
 }
 
 // Handler returns the HTTP routes:
@@ -226,34 +221,34 @@ func (a *App) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
 	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
-	mux.Handle("/mcp", a.guardScoped(false, true, a.serveMCP))
-	mux.Handle("GET /v1/me", a.guard(false, a.serveMe))
-	mux.Handle("GET /v1/users", a.guard(false, a.serveListUsers))
-	mux.Handle("POST /v1/users", a.guard(false, a.serveCreateUser))
-	mux.Handle("GET /v1/users/{user}", a.guard(false, a.serveGetUser))
-	mux.Handle("PATCH /v1/users/{user}", a.guard(false, a.serveUpdateUser))
-	mux.Handle("GET /v1/users/{user}/tokens", a.guard(false, a.serveListTokens))
-	mux.Handle("POST /v1/users/{user}/tokens", a.guard(false, a.serveCreateToken))
-	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(false, a.serveRevokeToken))
-	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
-	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
-	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
-	mux.Handle("GET /v1/team/stream", a.guard(true, a.serveTeamStream))
-	mux.Handle("POST /v1/team/join", a.guard(false, teamCall(a, teamJoin)))
-	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, a.teamEvent)))
-	mux.Handle("POST /v1/team/wake", a.guard(false, teamCall(a, teamWake)))
-	mux.Handle("POST /v1/team/verify-spec", a.guard(false, teamCall(a, teamVerifySpec)))
-	mux.Handle("POST /v1/team/verify-report", a.guard(false, teamCall(a, teamVerifyReport)))
-	mux.Handle("POST /v1/team/merge-start", a.guard(false, teamCall(a, teamMergeStart)))
-	mux.Handle("POST /v1/team/merge-done", a.guard(false, teamCall(a, teamMergeDone)))
-	mux.Handle("POST /v1/team/task-resolutions", a.guard(false, teamCall(a, teamTaskResolutions)))
-	mux.Handle("POST /v1/link/command-result", a.guard(false, a.serveLinkCommandResult))
-	mux.Handle("POST /v1/link/capabilities", a.guard(false, a.serveLinkCapabilities))
-	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
-	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
-	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))
-	mux.Handle("GET /v1/admin/feedback-db", a.guard(false, a.serveFeedbackBackup))
-	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
+	mux.Handle("/mcp", a.guardScoped(true, a.serveMCP))
+	mux.Handle("GET /v1/me", a.guard(a.serveMe))
+	mux.Handle("GET /v1/users", a.guard(a.serveListUsers))
+	mux.Handle("POST /v1/users", a.guard(a.serveCreateUser))
+	mux.Handle("GET /v1/users/{user}", a.guard(a.serveGetUser))
+	mux.Handle("PATCH /v1/users/{user}", a.guard(a.serveUpdateUser))
+	mux.Handle("GET /v1/users/{user}/tokens", a.guard(a.serveListTokens))
+	mux.Handle("POST /v1/users/{user}/tokens", a.guard(a.serveCreateToken))
+	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(a.serveRevokeToken))
+	mux.Handle("GET /v1/projects/{project}/export", a.guard(a.serveExportProject))
+	mux.Handle("POST /v1/projects/import", a.guard(a.serveImportProject))
+	mux.Handle("POST /v1/projects/import/preview", a.guard(a.serveImportProject))
+	mux.Handle("GET /v1/team/stream", a.guard(a.serveTeamStream))
+	mux.Handle("POST /v1/team/join", a.guard(teamCall(a, teamJoin)))
+	mux.Handle("POST /v1/team/event", a.guard(teamCall(a, a.teamEvent)))
+	mux.Handle("POST /v1/team/wake", a.guard(teamCall(a, teamWake)))
+	mux.Handle("POST /v1/team/verify-spec", a.guard(teamCall(a, teamVerifySpec)))
+	mux.Handle("POST /v1/team/verify-report", a.guard(teamCall(a, teamVerifyReport)))
+	mux.Handle("POST /v1/team/merge-start", a.guard(teamCall(a, teamMergeStart)))
+	mux.Handle("POST /v1/team/merge-done", a.guard(teamCall(a, teamMergeDone)))
+	mux.Handle("POST /v1/team/task-resolutions", a.guard(teamCall(a, teamTaskResolutions)))
+	mux.Handle("POST /v1/link/command-result", a.guard(a.serveLinkCommandResult))
+	mux.Handle("POST /v1/link/capabilities", a.guard(a.serveLinkCapabilities))
+	mux.Handle("GET /v1/feedback", a.guard(a.serveListFeedback))
+	mux.Handle("GET /v1/feedback/{id}", a.guard(a.serveGetFeedback))
+	mux.Handle("PATCH /v1/feedback/{id}", a.guard(a.serveTriageFeedback))
+	mux.Handle("GET /v1/admin/feedback-db", a.guard(a.serveFeedbackBackup))
+	mux.Handle("GET /v1/admin/db", a.guard(a.serveBackup))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, model.NewAppError(model.ErrCodeNotFound,
 			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
@@ -283,29 +278,20 @@ func principal(ctx context.Context) model.User {
 	return u
 }
 
-// guard enforces the Origin allowlist and authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
-// request uses the same database it authenticated against; an exclusive handler (the
-// team stream) takes the locks it needs itself.
+// guard enforces the Origin allowlist and authenticates the caller.
 //
 // A worker token (PTM-335) is refused on every route; guardScoped lets one through where
 // the handler enforces its scope itself (only /mcp).
-func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
-	return a.guardScoped(exclusive, false, next)
+func (a *App) guard(next http.HandlerFunc) http.Handler {
+	return a.guardScoped(false, next)
 }
 
-func (a *App) guardScoped(exclusive, allowWorker bool, next http.HandlerFunc) http.Handler {
+func (a *App) guardScoped(allowWorker bool, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
 			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
 			return
 		}
-		a.mu.RLock()
-		locked := true
-		defer func() {
-			if locked {
-				a.mu.RUnlock()
-			}
-		}()
 		user, scope, err := a.authenticate(r)
 		if err != nil {
 			if isCode(err, model.ErrCodeUnauthorized) {
@@ -325,12 +311,7 @@ func (a *App) guardScoped(exclusive, allowWorker bool, next http.HandlerFunc) ht
 		if scope != nil {
 			ctx = context.WithValue(ctx, workerScopeKey{}, scope)
 		}
-		r = r.WithContext(ctx)
-		if exclusive {
-			a.mu.RUnlock()
-			locked = false
-		}
-		next(w, r)
+		next(w, r.WithContext(ctx))
 	})
 }
 
@@ -529,8 +510,6 @@ func (a *App) writeErr(w http.ResponseWriter, err error) {
 // ActiveTokenCount returns how many unrevoked, unexpired tokens of enabled users exist, so
 // callers can warn when nobody could authenticate.
 func (a *App) ActiveTokenCount(ctx context.Context) (int, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
 	var n int
 	err := a.conn.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.user_id

@@ -116,14 +116,8 @@ func (a *App) stopDispatch() {
 }
 
 // orchestrator builds the orchestrator for one user. It holds no state of its own.
-func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
-	a.mu.RLock()
-	conn := a.conn
-	a.mu.RUnlock()
-	if conn == nil {
-		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
-	}
-	st := store.ForUser(conn, user)
+func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
+	st := store.ForUser(a.conn, user)
 	st.SetWaitChecker(a.waitChecker(user))
 	lander := a.lander(st, user)
 	st.SetAfterWaitDone(a.landAfterWait(st, lander, user))
@@ -147,7 +141,7 @@ func (a *App) orchestrator(user int64) (*dispatch.Orchestrator, error) {
 		WorkerToken: func(ctx context.Context, run model.DispatchRun) (model.WorkerMCP, error) {
 			return a.mintRunWorkerToken(ctx, user, run)
 		},
-	}, nil
+	}
 }
 
 // mintRunWorkerToken issues a worker token for run, acting as the run's agent and bound to the
@@ -169,11 +163,7 @@ func (a *App) mintRunWorkerToken(ctx context.Context, user int64, run model.Disp
 
 // Dispatch routes and starts one task for user: the entry point for the dispatch API (PTM-298).
 func (a *App) Dispatch(ctx context.Context, user int64, req dispatch.Request) (model.DispatchRun, error) {
-	o, err := a.orchestrator(user)
-	if err != nil {
-		return model.DispatchRun{}, err
-	}
-	return o.Dispatch(ctx, req)
+	return a.orchestrator(user).Dispatch(ctx, req)
 }
 
 // machineOnline reports whether a ptm-link stream of user's is open from machine, and if not,
@@ -227,11 +217,7 @@ func (a *App) background(user int64, what string, f func(context.Context, *dispa
 		if d.ctx.Err() != nil {
 			return
 		}
-		o, err := a.orchestrator(user)
-		if err == nil {
-			err = f(d.ctx, o)
-		}
-		if err != nil && d.ctx.Err() == nil {
+		if err := f(d.ctx, a.orchestrator(user)); err != nil && d.ctx.Err() == nil {
 			a.logf("dispatch %s: %v", what, err)
 		}
 	}()
@@ -518,11 +504,6 @@ func (a *App) pruneFinishedTurns(ctx context.Context) {
 
 // activeRunIDs returns the subset of ids that exist in dispatch_runs in a non-terminal state.
 func (a *App) activeRunIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.conn == nil {
-		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
-	}
 	active := make(map[int64]bool, len(ids))
 	const chunkSize = 500
 	for start := 0; start < len(ids); start += chunkSize {
@@ -560,11 +541,6 @@ func (a *App) activeRunIDs(ctx context.Context, ids []int64) (map[int64]bool, er
 // dispatchUsers lists the users that have a dispatch run that is not finished, or a live
 // project in dispatch mode auto, whose ready tasks Tick starts (PTM-422).
 func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.conn == nil {
-		return nil, nil
-	}
 	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
 		UNION SELECT d.owner_id FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
 		WHERE d.mode = ? AND d.dispatch_paused = 0 AND p.archived = 0`,

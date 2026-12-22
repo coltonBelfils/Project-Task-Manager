@@ -164,19 +164,6 @@ func TestTeamStream(t *testing.T) {
 		t.Fatal("wake refused")
 	}
 
-	// Open streams do not hold the database lock.
-	locked := make(chan struct{})
-	go func() {
-		app.mu.Lock()
-		app.mu.Unlock() //lint:ignore SA2001 probes that nothing holds the lock
-		close(locked)
-	}()
-	select {
-	case <-locked:
-	case <-time.After(3 * time.Second):
-		t.Fatal("a stream holds the database lock")
-	}
-
 	// Shutdown ends the streams promptly.
 	start := time.Now()
 	stop()

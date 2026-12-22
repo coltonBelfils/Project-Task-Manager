@@ -2,7 +2,6 @@ package remote
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -207,8 +206,7 @@ func teamWake(ctx context.Context, st *store.Store, in model.WakeRequest) (any, 
 type stoppingKey struct{}
 
 // serveTeamStream pushes the user's agents, and the messages for those on one machine, as
-// newline-delimited JSON (model.StreamLine). It registers with guard(true), so it does not
-// hold the database lock while it waits.
+// newline-delimited JSON (model.StreamLine).
 func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	machine := r.URL.Query().Get("machine")
 	if machine == "" {
@@ -218,10 +216,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// Agents calling from these addresses need no word about installing ptm-link.
 	addrs := append([]string{a.clientAddr(r)}, r.URL.Query()["addr"]...)
-	a.mu.RLock()
-	err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs)
-	a.mu.RUnlock()
-	if err != nil {
+	if err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs); err != nil {
 		a.writeErr(w, err)
 		return
 	}
@@ -276,7 +271,6 @@ type teamStream struct {
 	send    func(model.StreamLine) error
 	wakeCh  chan struct{}
 
-	conn                  *sql.DB
 	head                  int64
 	last                  []model.Agent
 	started               bool
@@ -285,7 +279,7 @@ type teamStream struct {
 	agentsAt, pingAt, swp time.Time
 }
 
-// step reads what changed under the lock, then sends it without the lock.
+// step reads what changed, then sends it.
 func (s *teamStream) step(ctx context.Context) error {
 	lines, err := s.collect(ctx)
 	if err != nil {
@@ -301,14 +295,6 @@ func (s *teamStream) step(ctx context.Context) error {
 
 func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	a := s.app
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if s.conn == nil {
-		s.conn = a.conn
-	}
-	if a.conn == nil || a.conn != s.conn {
-		return nil, fmt.Errorf("the database was replaced")
-	}
 	now := time.Now()
 	var lines []model.StreamLine
 	if now.Sub(s.pingAt) >= teamPing {

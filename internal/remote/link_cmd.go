@@ -141,19 +141,11 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		cmd.Payload = json.RawMessage("{}")
 	}
 
-	a.mu.RLock()
-	conn := a.conn
-	if conn == nil {
-		a.mu.RUnlock()
-		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
+	st := store.ForUser(a.conn, userID)
+	if err := checkDispatchAllowed(ctx, st, machine, cmd.Kind); err != nil {
+		return model.LinkCommandResult{}, err
 	}
-	st := store.ForUser(conn, userID)
-	err := checkDispatchAllowed(ctx, st, machine, cmd.Kind)
-	var enqueued model.LinkCommand
-	if err == nil {
-		enqueued, err = st.EnqueueLinkCommand(ctx, cmd)
-	}
-	a.mu.RUnlock()
+	enqueued, err := st.EnqueueLinkCommand(ctx, cmd)
 	if err != nil {
 		return model.LinkCommandResult{}, err
 	}
@@ -173,15 +165,8 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		case res := <-waiter.ch:
 			return res, nil
 		case <-poll.C:
-			a.mu.RLock()
-			curConn := a.conn
-			var stored model.LinkCommand
-			var getErr error
-			if curConn != nil {
-				stored, getErr = store.ForUser(curConn, userID).GetLinkCommand(ctx, enqueued.ID)
-			}
-			a.mu.RUnlock()
-			if curConn != nil && getErr == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
+			stored, err := st.GetLinkCommand(ctx, enqueued.ID)
+			if err == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
 				return resultFromStoredCommand(stored), nil
 			}
 		case <-timer.C:
@@ -203,12 +188,7 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 func (a *App) completeCommandBestEffort(userID int64, cmdID, status string, result json.RawMessage, errText string, durationMs int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a.mu.RLock()
-	conn := a.conn
-	if conn != nil {
-		_, _ = store.ForUser(conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
-	}
-	a.mu.RUnlock()
+	_, _ = store.ForUser(a.conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
 }
 
 func resultFromStoredCommand(c model.LinkCommand) model.LinkCommandResult {

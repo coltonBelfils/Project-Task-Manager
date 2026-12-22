@@ -282,8 +282,9 @@ func TestHooksHaveTheirOwnLimit(t *testing.T) {
 func TestMergeHookTimeoutIsNotAConflict(t *testing.T) {
 	defer func(d time.Duration) { stopGrace = d }(stopGrace)
 	stopGrace = 300 * time.Millisecond
-	for _, inSync := range []bool{false, true} {
-		t.Run("sync="+strconv.FormatBool(inSync), func(t *testing.T) {
+	for _, name := range []string{"merge", "sync", "sync in a checkout"} {
+		t.Run(name, func(t *testing.T) {
+			inSync := name != "merge"
 			mainDir, _ := newTestRepo(t, false)
 			eng := New()
 			opts := PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-11"}
@@ -303,6 +304,12 @@ func TestMergeHookTimeoutIsNotAConflict(t *testing.T) {
 			writeRepoFile(t, mainDir, "m.txt", "m\n")
 			runGit(t, mainDir, "add", "m.txt")
 			runGit(t, mainDir, "commit", "-m", "main moves")
+			checkouts := []string{wt.WorktreePath}
+			if name == "sync in a checkout" { // ptm-10 is then merged where the user has it open
+				dir := filepath.Join(t.TempDir(), "ptm-10")
+				runGit(t, mainDir, "worktree", "add", dir, "ptm-10")
+				checkouts = append(checkouts, dir)
+			}
 			writeHook(t, mainDir, "pre-merge-commit", "sleep 20")
 			eng.HookTimeout = time.Second
 
@@ -319,9 +326,11 @@ func TestMergeHookTimeoutIsNotAConflict(t *testing.T) {
 			if len(turn.dones) != 1 || !turn.dones[0].GaveUp {
 				t.Errorf("the merge turn was not given up: %+v", turn.dones)
 			}
-			st, err := eng.Status(t.Context(), wt.WorktreePath)
-			if err != nil || st.MergeInProgress || st.Dirty {
-				t.Errorf("the worktree was not left clean: %+v %v", st, err)
+			for _, dir := range checkouts {
+				st, err := eng.Status(t.Context(), dir)
+				if err != nil || st.MergeInProgress || st.Dirty {
+					t.Errorf("%s was not left clean: %+v %v", dir, st, err)
+				}
 			}
 			if dir := eng.syncWorktreePath(&RepoInfo{MainRoot: mainDir}, "ptm-10"); pathExists(dir) {
 				t.Errorf("the sync worktree %s was left behind", dir)

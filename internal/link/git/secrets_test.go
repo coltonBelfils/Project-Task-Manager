@@ -280,11 +280,12 @@ func TestCheckSecretsScansLargeFilesFully(t *testing.T) {
 	line := strings.Count(filler, "\n") + 1
 	writeRepoFile(t, dir, "large.txt", filler+"key="+awsKey("A")+"\nend\n")
 	// One very long line, with the key at every offset around the places where a reader may cut it.
-	oneLine := strings.Repeat("x ", secretScanChunk/2)
+	oneLine := strings.Repeat("x ", secretScanChunk)
+	cut := secretScanChunk + secretScanOverlap
 	var names []string
 	for back := range 24 {
 		name := fmt.Sprintf("line-%02d.txt", back)
-		writeRepoFile(t, dir, name, "first\n"+oneLine[:secretScanChunk-6-back]+" "+awsKey("B")+" "+oneLine+"\n"+awsKey("C")+"\n")
+		writeRepoFile(t, dir, name, "first\n"+oneLine[:cut-6-back]+" "+awsKey("B")+" "+oneLine+"\n"+awsKey("C")+"\n")
 		names = append(names, name)
 	}
 	findings, unscanned, err := CheckSecrets(dir, append(names, "large.txt"))
@@ -349,6 +350,7 @@ func TestResumeChecksOnlyNewLinesForSecrets(t *testing.T) {
 		{name: "a parent's env file", readme: "both\n", extra: map[string]string{".env": "A=1\n"}},
 		{name: "a new line in a parent's env file", readme: "both\n", extra: map[string]string{".env": "A=1\nB=2\n"}, want: ".env"},
 		{name: "a new env file", readme: "both\n", extra: map[string]string{"sub/.env": "A=1\n"}, want: "sub/.env"},
+		{name: "a new empty env file", readme: "both\n", extra: map[string]string{"sub/.env": ""}, want: "sub/.env"},
 	} {
 		for _, inSync := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/sync=%v", tc.name, inSync), func(t *testing.T) {

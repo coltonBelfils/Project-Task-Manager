@@ -12,6 +12,7 @@ import (
 
 	"ptm/internal/db"
 	"ptm/internal/feedback"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 )
 
@@ -70,7 +71,7 @@ func (a *App) serveListFeedback(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, list)
+	httpcore.WriteData(w, http.StatusOK, list)
 }
 
 func feedbackPathID(r *http.Request) (int64, error) {
@@ -97,7 +98,7 @@ func (a *App) serveGetFeedback(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, e)
+	httpcore.WriteData(w, http.StatusOK, e)
 }
 
 func (a *App) serveTriageFeedback(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +128,7 @@ func (a *App) serveTriageFeedback(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, e)
+	httpcore.WriteData(w, http.StatusOK, e)
 }
 
 // serveFeedbackBackup streams a consistent gzip snapshot of the feedback database. Admin only.

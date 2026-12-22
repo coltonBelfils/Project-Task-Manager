@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -39,7 +40,7 @@ func teamCall[In any](a *App, f func(ctx context.Context, st *store.Store, in In
 			a.writeErr(w, err)
 			return
 		}
-		writeData(w, http.StatusOK, out)
+		httpcore.WriteData(w, http.StatusOK, out)
 	}
 }
 
@@ -225,20 +226,17 @@ func teamWake(ctx context.Context, st *store.Store, in model.WakeRequest) (any, 
 	return model.WakeReply{Allowed: ok}, err
 }
 
-// stoppingKey carries a channel that is closed when the server starts to shut down.
-type stoppingKey struct{}
-
 // serveTeamStream pushes the user's agents, and the messages for those on one machine, as
 // newline-delimited JSON (model.StreamLine).
 func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	machine := r.URL.Query().Get("machine")
 	if machine == "" {
-		writeError(w, model.NewAppError(model.ErrCodeValidation, "machine is required", ""))
+		a.writeErr(w, model.NewAppError(model.ErrCodeValidation, "machine is required", ""))
 		return
 	}
 	ctx := r.Context()
 	// Agents calling from these addresses need no word about installing ptm-link.
-	addrs := append([]string{a.clientAddr(r)}, r.URL.Query()["addr"]...)
+	addrs := append([]string{a.proxy().ClientAddr(r)}, r.URL.Query()["addr"]...)
 	if err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs); err != nil {
 		a.writeErr(w, err)
 		return
@@ -248,7 +246,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	defer a.linkOpen(principal(ctx).ID, machine, addrs, goos == "")()
 	wakeCh, unregisterWake := a.registerLinkWake(principal(ctx).ID, machine)
 	defer unregisterWake()
-	stopping, _ := ctx.Value(stoppingKey{}).(<-chan struct{})
+	stopping := httpcore.Stopping(ctx)
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
 	send := func(line model.StreamLine) error {
@@ -321,9 +319,9 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	now := time.Now()
 	var lines []model.StreamLine
 	if now.Sub(s.pingAt) >= teamPing {
-		if u, scope, err := a.authenticate(s.req); err != nil {
+		if p, err := a.auth().Authenticate(s.req); err != nil {
 			return nil, err
-		} else if u.ID != s.user || scope != nil {
+		} else if p.User.ID != s.user || p.Worker != nil {
 			return nil, fmt.Errorf("the token changed hands")
 		}
 		s.pingAt = now

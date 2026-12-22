@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -42,7 +43,7 @@ func (a *App) serveLinkCapabilities(w http.ResponseWriter, r *http.Request) {
 			out.Projects = append(out.Projects, model.LinkProject{Key: p.Key, RootPath: p.RootPath})
 		}
 	}
-	writeData(w, http.StatusOK, out)
+	httpcore.WriteData(w, http.StatusOK, out)
 }
 
 // checkDispatchAllowed refuses a command that starts dispatched work on a machine whose last

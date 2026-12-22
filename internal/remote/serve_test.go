@@ -10,24 +10,6 @@ import (
 	"time"
 )
 
-func TestIsLoopbackAddr(t *testing.T) {
-	cases := map[string]bool{
-		"127.0.0.1:8787": true,
-		"localhost:80":   true,
-		"[::1]:9000":     true,
-		":8787":          false,
-		"0.0.0.0:8787":   false,
-		"10.0.0.5:80":    false,
-		"example.com:80": false,
-		"nonsense":       false,
-	}
-	for addr, want := range cases {
-		if got := IsLoopbackAddr(addr); got != want {
-			t.Errorf("IsLoopbackAddr(%q) = %v, want %v", addr, got, want)
-		}
-	}
-}
-
 func TestServeOverRealListener(t *testing.T) {
 	a := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

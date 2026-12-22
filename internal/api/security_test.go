@@ -89,14 +89,6 @@ func TestLocalGuardBlocksCrossSiteAndRebinding(t *testing.T) {
 	}
 }
 
-func TestIsLoopbackHost(t *testing.T) {
-	for h, want := range map[string]bool{"127.0.0.1": true, "localhost": true, "::1": true, "[::1]": true, "app.localhost": true, "10.0.0.5": false, "evil.example": false, "localhost.evil.example": false} {
-		if got := isLoopbackHost(h); got != want {
-			t.Errorf("isLoopbackHost(%q)=%v want %v", h, got, want)
-		}
-	}
-}
-
 // PTM-76: under DNS rebinding the browser sends Host and Origin as the attacker's name with
 // Sec-Fetch-Site: same-origin, so the Origin check alone passes. The Host guard must refuse
 // mutating requests and SSE too, and leave the task untouched.

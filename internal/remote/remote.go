@@ -9,20 +9,18 @@ package remote
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"ptm/internal/accounts"
 	"ptm/internal/config"
 	"ptm/internal/db"
 	"ptm/internal/feedback"
+	"ptm/internal/httpcore"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -127,7 +125,7 @@ func New(cfg Config) (*App, error) {
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return nil, errors.New("remote: DBPath is required")
 	}
-	pubURL, err := NormalizePublicURL(cfg.PublicURL)
+	pubURL, err := httpcore.NormalizePublicURL(cfg.PublicURL)
 	if err != nil {
 		return nil, fmt.Errorf("remote: public URL: %w", err)
 	}
@@ -225,7 +223,7 @@ func (a *App) Close() error {
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		httpcore.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
 	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
@@ -258,32 +256,21 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /v1/admin/feedback-db", a.guard(a.serveFeedbackBackup))
 	mux.Handle("GET /v1/admin/db", a.guard(a.serveBackup))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, model.NewAppError(model.ErrCodeNotFound,
+		a.writeErr(w, model.NewAppError(model.ErrCodeNotFound,
 			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
 	})
 	return a.logRequests(mux)
 }
 
-type principalKey struct{}
-
-type workerScopeKey struct{}
-
 // workerScope returns the scope of the worker token a guarded request authenticated with,
 // or nil for a user token.
-func workerScope(ctx context.Context) *store.WorkerScope {
-	s, _ := ctx.Value(workerScopeKey{}).(*store.WorkerScope)
-	return s
-}
-
-func errWorkerTokenScope(msg string) error {
-	return model.NewAppError(model.ErrCodeAccessDenied, msg,
-		"A worker token opens only /mcp?worker=<its task>, as its own agent; use your own token for anything else.")
-}
+func workerScope(ctx context.Context) *store.WorkerScope { return httpcore.PrincipalOf(ctx).Worker }
 
 // principal returns the user a guarded request runs as.
-func principal(ctx context.Context) model.User {
-	u, _ := ctx.Value(principalKey{}).(model.User)
-	return u
+func principal(ctx context.Context) model.User { return httpcore.PrincipalOf(ctx).User }
+
+func (a *App) auth() httpcore.Auth {
+	return httpcore.Auth{Accounts: a.accounts, AllowNoAuth: a.cfg.AllowNoAuth, Logf: a.logf}
 }
 
 // guard enforces the Origin allowlist and authenticates the caller.
@@ -295,46 +282,20 @@ func (a *App) guard(next http.HandlerFunc) http.Handler {
 }
 
 func (a *App) guardScoped(allowWorker bool, next http.HandlerFunc) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
-			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
-			return
+	origins := httpcore.Guard{AllowedOrigins: a.cfg.AllowedOrigins}
+	authed := a.auth().Require(allowWorker, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
+			*who = principal(r.Context()).Handle
 		}
-		user, scope, err := a.authenticate(r)
-		if err != nil {
-			if isCode(err, model.ErrCodeUnauthorized) {
-				w.Header().Set("WWW-Authenticate", `Bearer realm="ptm"`)
-			}
+		next(w, r)
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := origins.Check(r); err != nil {
 			a.writeErr(w, err)
 			return
 		}
-		if scope != nil && !allowWorker {
-			a.writeErr(w, errWorkerTokenScope("worker tokens can only open their task's worker profile"))
-			return
-		}
-		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
-			*who = user.Handle
-		}
-		ctx := context.WithValue(r.Context(), principalKey{}, user)
-		if scope != nil {
-			ctx = context.WithValue(ctx, workerScopeKey{}, scope)
-		}
-		next(w, r.WithContext(ctx))
+		authed.ServeHTTP(w, r)
 	})
-}
-
-// authenticate returns the caller and, for a worker token, its scope.
-func (a *App) authenticate(r *http.Request) (model.User, *store.WorkerScope, error) {
-	if a.cfg.AllowNoAuth {
-		u, err := a.accounts.UserByID(r.Context(), store.LocalUserID)
-		return u, nil, err
-	}
-	tok := accounts.BearerToken(r)
-	if tok == "" {
-		return model.User{}, nil, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
-			`send "Authorization: Bearer ptm_..."`)
-	}
-	return a.accounts.AuthenticateScoped(r.Context(), tok)
 }
 
 // serveMCP runs the MCP request as the authenticated user, with a server scoped to them.
@@ -353,11 +314,11 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.WorkerAgent = strings.TrimSpace(r.URL.Query().Get("agent"))
 	if scope := workerScope(r.Context()); scope != nil {
 		if !strings.EqualFold(opts.WorkerTask, scope.TaskKey) {
-			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token opens only /mcp?worker=%s", scope.TaskKey)))
+			a.writeErr(w, httpcore.ErrWorkerScope(fmt.Sprintf("this worker token opens only /mcp?worker=%s", scope.TaskKey)))
 			return
 		}
 		if opts.WorkerAgent != "" && !strings.EqualFold(opts.WorkerAgent, scope.Agent) {
-			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token acts only as agent %q", scope.Agent)))
+			a.writeErr(w, httpcore.ErrWorkerScope(fmt.Sprintf("this worker token acts only as agent %q", scope.Agent)))
 			return
 		}
 		opts.WorkerTask, opts.WorkerAgent = scope.TaskKey, scope.Agent
@@ -365,7 +326,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
 	opts.Feedback = a.feedbackStore
-	opts.ClientAddr = a.clientAddr(r)
+	opts.ClientAddr = a.proxy().ClientAddr(r)
 	addr := opts.ClientAddr
 	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }
 	opts.MachineLinked = func(machine string) bool { return a.machineLinked(user.ID, machine) }
@@ -383,7 +344,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.WorkerFinished = func(runID int64, rep model.WorkerReport) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
-	opts.PublicURL = a.publicURL(r)
+	opts.PublicURL = a.proxy().BaseURL(r)
 	if workerScope(r.Context()) == nil { // a worker token never mints one
 		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
 			return a.accounts.CreateWorkerToken(ctx, user, in)
@@ -411,7 +372,7 @@ func (a *App) serveExportProject(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, exp)
+	httpcore.WriteData(w, http.StatusOK, exp)
 }
 
 func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
@@ -421,9 +382,8 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		Force    bool                `json:"force"`
 		RootPath *string             `json:"root_path,omitempty"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid JSON body: %v", err), ""))
+	if err := httpcore.DecodeJSON(w, r, &body, 16<<20, false); err != nil {
+		a.writeErr(w, err)
 		return
 	}
 	st := store.ForUser(a.conn, user.ID)
@@ -436,7 +396,7 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func isCode(err error, code string) bool {
@@ -479,41 +439,8 @@ func (a *App) logRequests(next http.Handler) http.Handler {
 	})
 }
 
-// writeJSON writes v as the response body.
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// writeData writes the CLI-style success envelope {"ok": true, "data": ...}.
-func writeData(w http.ResponseWriter, status int, data any) {
-	writeJSON(w, status, map[string]any{"ok": true, "data": data})
-}
-
-func errorBody(appErr *model.AppError) map[string]any {
-	return map[string]any{"ok": false, "error": appErr}
-}
-
-// writeError writes the CLI-style error envelope with the HTTP status for err's code.
-// Errors that are not AppErrors are reported as a generic internal error.
-func writeError(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if !errors.As(err, &appErr) {
-		appErr = model.NewAppError(model.ErrCodeGeneral, "internal error", "")
-	}
-	writeJSON(w, model.HTTPStatusFor(appErr), errorBody(appErr))
-}
-
-// writeErr is writeError that also logs internal errors, whose details are not returned.
-func (a *App) writeErr(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if !errors.As(err, &appErr) {
-		a.logf("internal error: %v", err)
-	}
-	writeError(w, err)
-}
+// writeErr answers with err. The details of an internal one go only to the log.
+func (a *App) writeErr(w http.ResponseWriter, err error) { httpcore.WriteError(w, err, a.logf) }
 
 // ActiveTokenCount returns how many unrevoked, unexpired tokens of enabled users exist, so
 // callers can warn when nobody could authenticate.

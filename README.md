@@ -263,7 +263,7 @@ ptm export --quiet && git add .ptm/
 
 ### Web UI security
 
-Every `ptm serve` API request needs an API token, on every address including loopback. Create one with `ptm token create --name web` and paste it into the sign-in dialog. Scripts send `Authorization: Bearer ptm_...` instead.
+Every `ptm serve` API request needs an API token, on every address including loopback. Create one with `ptm token create --name web` and paste it into the sign-in dialog. The login cookie is marked `Secure` when the page came over HTTPS; behind an HTTPS proxy on another computer, set `$PTM_TRUST_PROXY=1` so that `ptm serve` believes its `X-Forwarded-Proto` header (a proxy on the same computer needs nothing). Scripts send `Authorization: Bearer ptm_...` instead.
 
 - Each request runs as the token's user and sees only that user's projects.
 - The browser keeps the token in an `HttpOnly`, `SameSite=Strict` cookie for 90 days (`Secure` behind HTTPS). **Sign out** clears it, and `ptm token revoke` ends the session everywhere.

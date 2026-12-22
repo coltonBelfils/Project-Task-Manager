@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"ptm/internal/landing"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"ptm/docs"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -360,7 +360,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		started := time.Now()
 		hold := new(bool)
 		ctx = context.WithValue(ctx, holdMessagesKey{}, hold)
-		if s.opts.ClientAddr != "" && !isLoopbackAddr(s.opts.ClientAddr) {
+		if s.opts.ClientAddr != "" && !httpcore.ReachesLoopback(s.opts.ClientAddr) {
 			ctx = store.WithSkipFileRefCheck(ctx)
 		}
 		ctx, args, err := s.takeAgent(ctx, params.Arguments)
@@ -516,11 +516,6 @@ func toolErrorResult(err error) CallToolResult {
 // HTTP, whose clients cannot be assumed to have a ptm command.
 func (s *Server) setupGuide(project string) string {
 	return docs.SetupGuide(project, s.opts.NoWorkingDirFallback)
-}
-
-func isLoopbackAddr(addr string) bool {
-	ip := net.ParseIP(strings.TrimSpace(addr))
-	return ip != nil && ip.IsLoopback()
 }
 
 func toAppError(err error) *model.AppError {

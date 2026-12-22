@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -41,12 +42,12 @@ func (s *Server) handleListNotes(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, notes)
+	httpcore.WriteData(w, http.StatusOK, notes)
 }
 
 func (s *Server) handleAddNote(w http.ResponseWriter, r *http.Request) {
 	var body noteBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -62,7 +63,7 @@ func (s *Server) handleUpdateNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body noteBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -79,7 +80,7 @@ func (s *Server) handleArchiveNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body noteBody
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -95,5 +96,5 @@ func (s *Server) writeNote(w http.ResponseWriter, r *http.Request, status int, a
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: action, Key: n.ProjectKey})
-	writeJSON(w, status, n)
+	httpcore.WriteData(w, status, n)
 }

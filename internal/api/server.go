@@ -2,15 +2,12 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"mime"
+	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,9 +15,10 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-	"time"
 
+	"ptm/internal/config"
 	"ptm/internal/feedback"
+	"ptm/internal/httpcore"
 	"ptm/internal/listen"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -33,6 +31,8 @@ type Server struct {
 	webFS       fs.FS
 	mux         *http.ServeMux
 	anyHost     bool
+	auth        httpcore.Auth
+	proxy       httpcore.Proxy
 	noAuth      bool // tests only: run every request as store's user
 	feedback    feedback.Opener
 }
@@ -49,6 +49,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 		broadcaster: NewBroadcaster(),
 		webFS:       webFS,
 		mux:         http.NewServeMux(),
+		auth:        httpcore.Auth{Accounts: store.NewAccounts(st.DB()), Cookie: sessionCookie, Logf: log.Printf},
 	}
 	s.registerRoutes()
 	return s
@@ -56,7 +57,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
+	return s.originGuard(s.authGuard(actorGuard(s.mux)))
 }
 
 // actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a
@@ -64,7 +65,7 @@ func (s *Server) Handler() http.Handler {
 func actorGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-PTM-Actor"))); v != "" && v != string(model.OwnerAgent) && v != string(model.OwnerUser) {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid X-PTM-Actor %q", r.Header.Get("X-PTM-Actor")), "Valid values: agent, user.")
+			badRequest(w, fmt.Sprintf("invalid X-PTM-Actor %q", r.Header.Get("X-PTM-Actor")), "Valid values: agent, user.")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -77,25 +78,27 @@ func (s *Server) AllowAnyHost() {
 	s.anyHost = true
 }
 
-// hostGuard rejects requests whose Host header is not a loopback name. Without it a web page
-// can use DNS rebinding to point its own hostname at 127.0.0.1 and read or write the API
-// as a same-origin page, which the Origin/Sec-Fetch-Site checks cannot catch.
-func (s *Server) hostGuard(next http.Handler) http.Handler {
+// originGuard refuses requests that pages of other sites send, and API writes that are not JSON.
+func (s *Server) originGuard(next http.Handler) http.Handler {
+	origins := httpcore.Guard{SameOrigin: true, LoopbackOnly: !s.anyHost}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.anyHost && !isLoopbackHost(hostOnly(r.Host)) {
-			writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "request Host is not a loopback address", "Open the UI via http://127.0.0.1:<port> or http://localhost:<port>.")
+		if err := origins.Check(r); err != nil {
+			writeAppError(w, err)
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if err := httpcore.CheckJSONBody(r); err != nil {
+				httpcore.WriteErrorStatus(w, http.StatusUnsupportedMediaType, err)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func hostOnly(hostport string) string {
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		return h
-	}
-	return hostport
-}
+// TrustProxy believes the X-Forwarded-* headers of any peer, not only of proxies on this
+// computer.
+func (s *Server) TrustProxy(trust bool) { s.proxy.Trust = trust }
 
 // Broadcaster returns the SSE broadcaster.
 func (s *Server) Broadcaster() *Broadcaster {
@@ -111,9 +114,14 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 
 	srv := NewServer(st, assets)
 	srv.SetFeedback(fb)
-	if !isLoopbackHost(host) {
+	if !httpcore.IsLoopbackHost(strings.Trim(host, "[]")) {
 		srv.AllowAnyHost()
 	}
+	trust, err := config.ParseBoolEnv(config.EnvTrustProxy)
+	if err != nil {
+		return err
+	}
+	srv.TrustProxy(trust)
 	fmt.Fprintln(os.Stderr, "Sign in with an API token; create one with `ptm token create --name web`.")
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
@@ -128,36 +136,16 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 	displayURL := formatServeURL(ln.Addr().String())
 	fmt.Printf("Starting ptm web server at %s\n", displayURL)
 
-	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	httpSrv.RegisterOnShutdown(srv.broadcaster.Close) // open event streams would hold up the shutdown
 
 	if openBrowser {
 		openURL(displayURL)
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-sigCtx.Done():
-		cancelPoll()
-		srv.broadcaster.Close()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
-	}
+	return httpcore.Serve(sigCtx, ln, httpSrv)
 }
 
 func formatServeURL(boundAddr string) string {
@@ -292,75 +280,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", s.handleStatic)
 }
 
-func csrfMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") &&
-			r.Method != http.MethodGet &&
-			r.Method != http.MethodHead &&
-			r.Method != http.MethodOptions {
-			if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-				if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
-					return
-				}
-			}
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-				if !isSameOrigin(origin, r.Host) {
-					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
-					return
-				}
-			}
-			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-			if r.ContentLength > 0 || len(r.TransferEncoding) > 0 || ct != "" {
-				mediaType, _, err := mime.ParseMediaType(ct)
-				if err != nil || mediaType != "application/json" {
-					writeError(w, http.StatusUnsupportedMediaType, model.ErrCodeValidation, "Content-Type must be application/json", "")
-					return
-				}
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func isSameOrigin(origin, reqHost string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	if strings.EqualFold(u.Host, reqHost) {
-		return true
-	}
-	oHost, oPort := splitHostPortDefault(u.Host, u.Scheme)
-	rHost, rPort := splitHostPortDefault(reqHost, u.Scheme)
-	if oPort != rPort {
-		return false
-	}
-	return isLoopbackHost(oHost) && isLoopbackHost(rHost)
-}
-
-func splitHostPortDefault(hostport, scheme string) (string, string) {
-	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		return h, p
-	}
-	if strings.EqualFold(scheme, "https") {
-		return hostport, "443"
-	}
-	return hostport, "80"
-}
-
-func isLoopbackHost(h string) bool {
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(h, "[]"))
-	return ip != nil && ip.IsLoopback()
-}
-
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeError(w, http.StatusNotFound, model.ErrCodeNotFound, "API endpoint not found", "")
+		writeAppError(w, model.NewAppError(model.ErrCodeNotFound, "API endpoint not found", ""))
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -420,45 +342,13 @@ func actorFromRequest(r *http.Request) (model.OwnerRole, string) {
 	return role, name
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		return model.NewAppError(model.ErrCodeValidation, "invalid JSON request body: "+err.Error(), "")
-	}
-	return nil
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	return httpcore.DecodeJSON(w, r, dst, httpcore.MaxBodyBytes, false)
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":   true,
-		"data": data,
-	})
-}
+// writeAppError answers with err. The details of an internal one go only to the log.
+func writeAppError(w http.ResponseWriter, err error) { httpcore.WriteError(w, err, log.Printf) }
 
-func writeError(w http.ResponseWriter, status int, code, msg, hint string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok": false,
-		"error": map[string]any{
-			"code":    code,
-			"message": msg,
-			"hint":    hint,
-		},
-	})
-}
-
-func writeAppError(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if errors.As(err, &appErr) {
-		writeError(w, model.HTTPStatusFor(err), appErr.Code, appErr.Message, appErr.Hint)
-		return
-	}
-	writeError(w, http.StatusInternalServerError, model.ErrCodeGeneral, err.Error(), "")
+func badRequest(w http.ResponseWriter, msg, hint string) {
+	writeAppError(w, model.NewAppError(model.ErrCodeValidation, msg, hint))
 }

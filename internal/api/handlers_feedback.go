@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"ptm/internal/feedback"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -80,7 +81,7 @@ func (s *Server) handleListFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	httpcore.WriteData(w, http.StatusOK, list)
 }
 
 func (s *Server) handleGetFeedback(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +104,7 @@ func (s *Server) handleGetFeedback(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, e)
+	httpcore.WriteData(w, http.StatusOK, e)
 }
 
 func (s *Server) handleTriageFeedback(w http.ResponseWriter, r *http.Request) {
@@ -118,7 +119,7 @@ func (s *Server) handleTriageFeedback(w http.ResponseWriter, r *http.Request) {
 		TaskRef     *string `json:"task_ref"`
 		DuplicateOf *int64  `json:"duplicate_of"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -133,7 +134,7 @@ func (s *Server) handleTriageFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "feedback_updated"})
-	writeJSON(w, http.StatusOK, e)
+	httpcore.WriteData(w, http.StatusOK, e)
 }
 
 func (s *Server) handleAddFeedback(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +148,7 @@ func (s *Server) handleAddFeedback(w http.ResponseWriter, r *http.Request) {
 		Example    string `json:"example"`
 		Project    string `json:"project"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -171,7 +172,7 @@ func (s *Server) handleAddFeedback(w http.ResponseWriter, r *http.Request) {
 	if dup {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, e)
+	httpcore.WriteData(w, status, e)
 }
 
 func (s *Server) handlePromoteFeedback(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +182,7 @@ func (s *Server) handlePromoteFeedback(w http.ResponseWriter, r *http.Request) {
 		Title   string  `json:"title"`
 		Parent  string  `json:"parent"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -202,5 +203,5 @@ func (s *Server) handlePromoteFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "feedback_updated"})
-	writeJSON(w, http.StatusCreated, res)
+	httpcore.WriteData(w, http.StatusCreated, res)
 }

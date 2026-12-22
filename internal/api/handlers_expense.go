@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 )
 
@@ -15,7 +16,7 @@ func (s *Server) handleExpenseTierChanges(w http.ResponseWriter, r *http.Request
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, changes)
+	httpcore.WriteData(w, http.StatusOK, changes)
 }
 
 // handleRecalibrateExpenseTiers moves tiers to follow observed cost now.
@@ -25,7 +26,7 @@ func (s *Server) handleRecalibrateExpenseTiers(w http.ResponseWriter, r *http.Re
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	httpcore.WriteData(w, http.StatusOK, rep)
 }
 
 // handleDecideExpenseTierChange approves or rejects a pending move. Only the user may: a
@@ -43,7 +44,7 @@ func (s *Server) handleDecideExpenseTierChange(w http.ResponseWriter, r *http.Re
 	var in struct {
 		Approve *bool `json:"approve"`
 	}
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -56,5 +57,5 @@ func (s *Server) handleDecideExpenseTierChange(w http.ResponseWriter, r *http.Re
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, c)
+	httpcore.WriteData(w, http.StatusOK, c)
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/store"
 )
 
@@ -13,12 +14,12 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, projects)
+	httpcore.WriteData(w, http.StatusOK, projects)
 }
 
 func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	var in store.CreateProjectInput
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -29,7 +30,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "project_created", Key: proj.Key})
-	writeJSON(w, http.StatusCreated, proj)
+	httpcore.WriteData(w, http.StatusCreated, proj)
 }
 
 func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
@@ -39,13 +40,13 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, proj)
+	httpcore.WriteData(w, http.StatusOK, proj)
 }
 
 func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var in store.UpdateProjectInput
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -56,5 +57,5 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "project_updated", Key: proj.Key})
-	writeJSON(w, http.StatusOK, proj)
+	httpcore.WriteData(w, http.StatusOK, proj)
 }

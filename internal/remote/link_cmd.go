@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -261,5 +262,5 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 		a.logf("%v", err)
 	}
 	a.notifyCmdWaiter(user.ID, in)
-	writeData(w, http.StatusOK, map[string]any{"ok": true})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"ok": true})
 }

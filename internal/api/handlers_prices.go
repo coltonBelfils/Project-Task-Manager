@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 )
 
@@ -13,7 +14,7 @@ func (s *Server) handleModelPrices(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, prices)
+	httpcore.WriteData(w, http.StatusOK, prices)
 }
 
 // userOnly refuses agents: prices decide what their own runs are reported to cost.
@@ -28,7 +29,7 @@ func (s *Server) handleSaveModelPrice(w http.ResponseWriter, r *http.Request) {
 	var in model.ModelPrice
 	err := userOnly(r)
 	if err == nil {
-		err = decodeJSON(r, &in)
+		err = decodeJSON(w, r, &in)
 	}
 	if err == nil {
 		in, err = s.st(r).SaveModelPrice(r.Context(), in)
@@ -37,7 +38,7 @@ func (s *Server) handleSaveModelPrice(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, in)
+	httpcore.WriteData(w, http.StatusOK, in)
 }
 
 // handleDeleteModelPrice drops the user's own price for ?provider=&model=.
@@ -50,5 +51,5 @@ func (s *Server) handleDeleteModelPrice(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, nil)
+	httpcore.WriteData(w, http.StatusOK, nil)
 }

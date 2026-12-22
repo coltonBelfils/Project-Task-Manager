@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"ptm/internal/dispatch"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/orchstore"
 	"ptm/internal/store"
@@ -85,7 +86,7 @@ func (s *Server) handleDispatchPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		out["task"].(map[string]any)["blocked_by"] = open
 	}
-	writeJSON(w, http.StatusOK, out)
+	httpcore.WriteData(w, http.StatusOK, out)
 }
 
 // GET /api/v1/projects/{key}/dispatch/runs[?active=1&task=&limit=] and GET /api/v1/dispatch/runs
@@ -101,7 +102,7 @@ func (s *Server) handleListDispatchRuns(w http.ResponseWriter, r *http.Request) 
 	if runs == nil {
 		runs = []model.DispatchRun{}
 	}
-	writeJSON(w, http.StatusOK, runs)
+	httpcore.WriteData(w, http.StatusOK, runs)
 }
 
 // dispatchBody is POST .../dispatch/runs: one task or several, and how to run them.
@@ -118,7 +119,7 @@ func (s *Server) handleCreateDispatchRuns(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var in dispatchBody
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -156,7 +157,7 @@ func (s *Server) handleCreateDispatchRuns(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "dispatch_request", Key: strings.ToUpper(project)})
-	writeJSON(w, http.StatusAccepted, map[string]any{"requests": reqs, "errors": errs})
+	httpcore.WriteData(w, http.StatusAccepted, map[string]any{"requests": reqs, "errors": errs})
 }
 
 // GET /api/v1/projects/{key}/dispatch/requests[?open=1&limit=]
@@ -172,7 +173,7 @@ func (s *Server) handleListDispatchRequests(w http.ResponseWriter, r *http.Reque
 	if reqs == nil {
 		reqs = []model.DispatchRequest{}
 	}
-	writeJSON(w, http.StatusOK, reqs)
+	httpcore.WriteData(w, http.StatusOK, reqs)
 }
 
 // GET /api/v1/projects/{key}/dispatch/settings
@@ -182,7 +183,7 @@ func (s *Server) handleGetDispatchSettings(w http.ResponseWriter, r *http.Reques
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	httpcore.WriteData(w, http.StatusOK, ds)
 }
 
 // PATCH /api/v1/projects/{key}/dispatch/settings
@@ -192,7 +193,7 @@ func (s *Server) handlePatchDispatchSettings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var patch model.DispatchSettingsPatch
-	if err := decodeJSON(r, &patch); err != nil {
+	if err := decodeJSON(w, r, &patch); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -202,7 +203,7 @@ func (s *Server) handlePatchDispatchSettings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "dispatch_settings", Key: ds.ProjectKey})
-	writeJSON(w, http.StatusOK, ds)
+	httpcore.WriteData(w, http.StatusOK, ds)
 }
 
 func runID(r *http.Request) (int64, error) {
@@ -225,7 +226,7 @@ func (s *Server) handleGetDispatchRun(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, run)
+	httpcore.WriteData(w, http.StatusOK, run)
 }
 
 // POST /api/v1/dispatch/runs/{id}/{action}: cancel, retry or redirect (202 with the request).
@@ -251,7 +252,7 @@ func (s *Server) handleDispatchRunAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var payload model.DispatchRequestPayload
-	if err := decodeJSON(r, &payload); err != nil {
+	if err := decodeJSON(w, r, &payload); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -261,7 +262,7 @@ func (s *Server) handleDispatchRunAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "dispatch_request", Key: q.ProjectKey})
-	writeJSON(w, http.StatusAccepted, q)
+	httpcore.WriteData(w, http.StatusAccepted, q)
 }
 
 // GET /api/v1/dispatch/machines: what each ptm-link machine last reported it can run.
@@ -274,7 +275,7 @@ func (s *Server) handleDispatchMachines(w http.ResponseWriter, r *http.Request) 
 	if ms == nil {
 		ms = []model.MachineCapabilities{}
 	}
-	writeJSON(w, http.StatusOK, ms)
+	httpcore.WriteData(w, http.StatusOK, ms)
 }
 
 // GET /api/v1/dispatch/models[?project=KEY&band=N]: the ladder and provider cooldowns.
@@ -297,7 +298,7 @@ func (s *Server) handleDispatchModels(w http.ResponseWriter, r *http.Request) {
 	if health == nil {
 		health = []model.ProviderHealth{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles, "health": health})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"profiles": profiles, "health": health})
 }
 
 // PUT /api/v1/dispatch/models: create (id 0) or update a model profile.
@@ -307,7 +308,7 @@ func (s *Server) handleSaveDispatchModel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var m model.ModelProfile
-	if err := decodeJSON(r, &m); err != nil {
+	if err := decodeJSON(w, r, &m); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -317,7 +318,7 @@ func (s *Server) handleSaveDispatchModel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "model_profile"})
-	writeJSON(w, http.StatusOK, saved)
+	httpcore.WriteData(w, http.StatusOK, saved)
 }
 
 // DELETE /api/v1/dispatch/models/{id}
@@ -336,5 +337,5 @@ func (s *Server) handleDeleteDispatchModel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "model_profile"})
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"deleted": id})
 }

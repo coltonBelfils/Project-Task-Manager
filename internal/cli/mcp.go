@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
+	"ptm/internal/httpcore"
 	"ptm/internal/listen"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
@@ -103,7 +104,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				if bootstrap != nil {
 					return model.NewAppError(model.ErrCodeValidation, "--no-auth conflicts with $PTM_BOOTSTRAP_TOKEN_SHA256", "")
 				}
-				if !remote.IsLoopbackAddr(httpAddr) {
+				if !httpcore.IsLoopbackAddr(httpAddr) {
 					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("--no-auth is only allowed on a loopback address, not %q", httpAddr), "Bind 127.0.0.1:<port>, or use API tokens.")
 				}
 			}

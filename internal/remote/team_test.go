@@ -176,11 +176,11 @@ func TestTeamStreamEndsWithTheToken(t *testing.T) {
 	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
 	req, _ := http.NewRequest("GET", "/v1/team/stream?machine=pi", nil)
 	req.Header.Set("Authorization", "Bearer "+tokA)
-	u, _, err := app.authenticate(req)
+	who, err := app.auth().Authenticate(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &teamStream{app: app, req: req, user: u.ID, machine: "pi", send: func(model.StreamLine) error { return nil }, sent: map[int64]int64{}}
+	s := &teamStream{app: app, req: req, user: who.User.ID, machine: "pi", send: func(model.StreamLine) error { return nil }, sent: map[int64]int64{}}
 	if err := s.step(context.Background()); err != nil {
 		t.Fatal(err)
 	}

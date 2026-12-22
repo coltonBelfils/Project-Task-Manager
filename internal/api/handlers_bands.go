@@ -3,6 +3,8 @@ package api
 import (
 	"net/http"
 	"strconv"
+
+	"ptm/internal/httpcore"
 )
 
 // handleBandChanges lists the audit trail of band placement and starting-band changes (PTM-320).
@@ -14,7 +16,7 @@ func (s *Server) handleBandChanges(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, changes)
+	httpcore.WriteData(w, http.StatusOK, changes)
 }
 
 // handleRecalibrateBands moves band placements and learned starting bands to follow dispatch
@@ -25,5 +27,5 @@ func (s *Server) handleRecalibrateBands(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	httpcore.WriteData(w, http.StatusOK, rep)
 }

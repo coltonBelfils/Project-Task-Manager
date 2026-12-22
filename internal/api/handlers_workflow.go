@@ -3,6 +3,8 @@ package api
 import (
 	"net/http"
 	"strconv"
+
+	"ptm/internal/httpcore"
 )
 
 func (s *Server) handleGetProjectGraph(w http.ResponseWriter, r *http.Request) {
@@ -12,7 +14,7 @@ func (s *Server) handleGetProjectGraph(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, graph)
+	httpcore.WriteData(w, http.StatusOK, graph)
 }
 
 func (s *Server) handleGetProjectNext(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +30,7 @@ func (s *Server) handleGetProjectNext(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	httpcore.WriteData(w, http.StatusOK, report)
 }
 
 func (s *Server) handleGetProjectStale(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +41,7 @@ func (s *Server) handleGetProjectStale(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, groups)
+	httpcore.WriteData(w, http.StatusOK, groups)
 }
 
 func (s *Server) handleGetProjectLint(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +51,7 @@ func (s *Server) handleGetProjectLint(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, issues)
+	httpcore.WriteData(w, http.StatusOK, issues)
 }
 
 func (s *Server) handleUserQueue(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +62,7 @@ func (s *Server) handleUserQueue(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	httpcore.WriteData(w, http.StatusOK, items)
 }
 
 func (s *Server) handleGlobalStale(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +74,7 @@ func (s *Server) handleGlobalStale(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, groups)
+	httpcore.WriteData(w, http.StatusOK, groups)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +86,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tasks)
+	httpcore.WriteData(w, http.StatusOK, tasks)
 }
 
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +103,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, events)
+	httpcore.WriteData(w, http.StatusOK, events)
 }
 
 // handleEfficiency returns the execution telemetry report for ?project=KEY, or for all projects.
@@ -112,7 +114,7 @@ func (s *Server) handleEfficiency(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	httpcore.WriteData(w, http.StatusOK, rep)
 }
 
 // handleCostReport returns tokens and cost per provider/model/effort, with expense tiers and
@@ -124,5 +126,5 @@ func (s *Server) handleCostReport(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	httpcore.WriteData(w, http.StatusOK, rep)
 }

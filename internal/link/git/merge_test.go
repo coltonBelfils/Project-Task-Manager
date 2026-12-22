@@ -863,3 +863,30 @@ func TestConflictPacketTruncationAndDeleteConflict(t *testing.T) {
 		t.Fatalf("expected del.txt deleted in mainDir, stat err=%v", err)
 	}
 }
+
+// Resuming works in a repository without a remote, but a remote named by the caller must exist.
+func TestResumeWithoutARemote(t *testing.T) {
+	ctx := context.Background()
+	eng := New()
+	mainDir, _ := newTestRepo(t, false)
+	wt, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-11"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, eng, wt.WorktreePath, "PTM-11", "README.md", "task\n")
+	writeRepoFile(t, mainDir, "README.md", "main\n")
+	runGit(t, mainDir, "commit", "-am", "main")
+	mo := MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber"}
+	if res, err := eng.Merge(ctx, mo); err != nil || res.Status != MergeStatusConflict {
+		t.Fatalf("want a conflict: %+v %v", res, err)
+	}
+	writeRepoFile(t, wt.WorktreePath, "README.md", "both\n")
+	named := mo
+	named.Remote = "upstream"
+	if res, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: named}); CodeOf(err) != ErrRemoteFailed {
+		t.Fatalf("a missing remote was accepted: %+v %v", res, err)
+	}
+	if res, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: mo}); err != nil || res.Status != MergeStatusMerged {
+		t.Fatalf("want it merged: %+v %v", res, err)
+	}
+}

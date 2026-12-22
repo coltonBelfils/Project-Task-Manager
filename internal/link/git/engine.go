@@ -16,6 +16,9 @@ import (
 const (
 	defaultCmdTimeout   = 30 * time.Second
 	defaultFetchTimeout = 60 * time.Second
+	// defaultHookTimeout is below the five minutes ptm waits for a commit or merge, so that
+	// this limit, which says what happened, is reached first.
+	defaultHookTimeout = 4 * time.Minute
 )
 
 // stopGrace is how long a git command that ran out of time gets to clean up (its index.lock,
@@ -29,7 +32,10 @@ type Engine struct {
 	WorktreeBaseDir string
 	CmdTimeout      time.Duration
 	FetchTimeout    time.Duration
-	Getenv          func(string) string
+	// HookTimeout is the limit for commands that run the user's git hooks, which may well run
+	// tests or linters: commit, merge, worktree add, and push if there is a pre-push hook.
+	HookTimeout time.Duration
+	Getenv      func(string) string
 	// RunGH runs the GitHub CLI in dir for the pull-request merge strategy (PTM-472); nil runs
 	// the gh on PATH. Tests set a fake.
 	RunGH func(ctx context.Context, dir string, args ...string) ([]byte, error)
@@ -66,6 +72,55 @@ func (e *Engine) fetchTimeout() time.Duration {
 	return defaultFetchTimeout
 }
 
+func (e *Engine) hookTimeout() time.Duration {
+	if e != nil && e.HookTimeout > 0 {
+		return e.HookTimeout
+	}
+	return defaultHookTimeout
+}
+
+// limitFor is how long a git command may take, given the limit its caller asked for (0: the
+// usual one), and whether a hook may be what takes long.
+func (e *Engine) limitFor(ctx context.Context, dir string, asked time.Duration, args []string) (limit time.Duration, hooks bool) {
+	if asked <= 0 {
+		asked = e.cmdTimeout()
+	}
+	if len(args) == 0 {
+		return asked, false
+	}
+	switch args[0] {
+	case "commit", "merge":
+		return e.hookTimeout(), true
+	case "worktree":
+		if len(args) > 1 && args[1] == "add" {
+			return e.hookTimeout(), true
+		}
+	case "push": // without a hook, a server that does not answer is not waited for that long
+		out, _, err := e.run(ctx, dir, 0, nil, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
+		if err != nil {
+			break
+		}
+		if st, err := os.Stat(strings.TrimRight(out, "\r\n")); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			return max(asked, e.hookTimeout()), true
+		}
+	}
+	return asked, false
+}
+
+// timeoutError is the error of a git command that was stopped because time ran out.
+type timeoutError struct {
+	msg string
+	err error
+}
+
+func (e *timeoutError) Error() string { return e.msg }
+func (e *timeoutError) Unwrap() error { return e.err }
+
+func ranOutOfTime(err error) bool {
+	var te *timeoutError
+	return errors.As(err, &te)
+}
+
 func (e *Engine) getenv(key string) string {
 	if e != nil && e.Getenv != nil {
 		return e.Getenv(key)
@@ -86,10 +141,9 @@ var strippedGitEnv = map[string]bool{
 	"LC_ALL":                           true,
 }
 
+// run runs git in dir. When the command is stopped because time ran out, stderr says so first.
 func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, extraEnv []string, args ...string) (stdout, stderr string, err error) {
-	if timeout <= 0 {
-		timeout = e.cmdTimeout()
-	}
+	timeout, hooks := e.limitFor(ctx, dir, timeout, args)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -139,7 +193,20 @@ func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, ext
 	if errors.Is(err, exec.ErrWaitDelay) && runCtx.Err() == nil {
 		err = nil // git itself succeeded
 	}
-	return outBuf.String(), strings.TrimSpace(errBuf.String()), err
+	stderr = strings.TrimSpace(errBuf.String())
+	if err != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		name := "git " + strings.Join(args[:min(len(args), 1)], "")
+		msg := fmt.Sprintf("%s did not finish within %s and was stopped", name, timeout)
+		if ctx.Err() != nil {
+			msg = name + " was stopped because the time for the whole operation ran out"
+		}
+		if hooks {
+			msg += "; a git hook that takes long may be the cause"
+		}
+		err = &timeoutError{msg: msg, err: err}
+		stderr = strings.TrimSpace(msg + "\n" + stderr)
+	}
+	return outBuf.String(), stderr, err
 }
 
 // literalPaths marks repository-relative paths so git takes them as names, not patterns: a

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/model"
@@ -107,5 +108,15 @@ func TestResultsNameAFewFiles(t *testing.T) {
 	}
 	if trimMerge(nil) != nil || trimCommit(nil) != nil {
 		t.Fatal("no result must stay no result")
+	}
+}
+
+// A commit or merge whose hook reaches the limit for hooks (4 minutes) gets to say so, since the
+// limit for the whole command is above it.
+func TestGitCommandsOutlastTheHookLimit(t *testing.T) {
+	for _, kind := range []string{model.LinkCmdGitBranch, model.LinkCmdGitCommit, model.LinkCmdGitMerge, model.LinkCmdGitResume} {
+		if got := commandTimeout(model.LinkCommand{Kind: kind}); got < 5*time.Minute {
+			t.Errorf("%s may take only %s", kind, got)
+		}
 	}
 }

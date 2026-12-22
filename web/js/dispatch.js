@@ -97,8 +97,11 @@ function target() {
 
 // ---- Top: summary strip and the one card of things that wait on you ----
 
+// available machines are connected and take dispatched work.
+const available = (m) => m.dispatch_enabled && !m.disconnected_at;
+
 function summaryStrip(ds, live, needsCount, machines, cooling) {
-  const usable = machines.filter((m) => m.dispatch_enabled);
+  const usable = machines.filter(available);
   const pill = (label, value, cls = '', title = '') => el('div', { class: `dispatch-pill ${cls}`, title }, [
     el('span', { class: 'dispatch-pill-label', text: label }), el('strong', { text: value }),
   ]);
@@ -108,7 +111,7 @@ function summaryStrip(ds, live, needsCount, machines, cooling) {
     pill('Active runs', String(live.length)),
     pill('Waiting on you', String(needsCount), needsCount ? 'user' : ''),
     pill('Machines', usable.length ? `${usable.length} available` : 'none', usable.length ? '' : 'warn',
-      usable.length ? usable.map((m) => `${m.machine} (reported ${relTime(m.updated_at)})`).join('\n') : 'No ptm-link machine accepts dispatched runs. Runs cannot start until one does.'),
+      usable.length ? usable.map((m) => `${m.machine} (reported ${relTime(m.updated_at)})`).join('\n') : 'No connected ptm-link machine accepts dispatched runs. Runs cannot start until one does.'),
     pill('Rate limited', cooling.length ? cooling.map((h) => h.provider).join(', ') : 'none', cooling.length ? 'warn' : '',
       cooling.length ? 'These providers are cooling down; the router skips them until then.' : 'No provider is cooling down.'),
   ]);
@@ -134,7 +137,8 @@ function needsYouCard(approvals, reviews, failedReqs, cb) {
 
 function deferHint(plan) {
   switch (plan.defer_code) {
-    case 'NO_MACHINE': return 'No online machine can run it. Start ptm-link on a computer with your agents (see Machines and models below), or check that it has not opted out of dispatch.';
+    case 'NO_MACHINE': return 'No machine can run it. Start ptm-link on a computer with your agents (see Machines and models below), or check that it has not opted out of dispatch.';
+    case 'MACHINE_OFFLINE': return 'Start ptm-link on one of these computers (or wake it up), then try again.';
     case 'ALL_COOLING': return `Every model that fits is rate limited${plan.resume_at ? ` until ${new Date(plan.resume_at).toLocaleString()}` : ''}. Wait, or pick another band under Advanced.`;
     case 'NO_BAND_CANDIDATES': return `No enabled model is in band ${plan.band}. Pick another band under Advanced, or enable a model in the ladder below.`;
     case 'FILE_OVERLAP': return 'Another run or agent is working in the same files. Start this once that work lands, so the two do not collide.';
@@ -442,16 +446,16 @@ function settingsSection(project, ds, act) {
 }
 
 function capacitySection(machines, models, act) {
-  const usable = machines.filter((m) => m.dispatch_enabled).length;
+  const usable = machines.filter(available).length;
   const enabled = models.profiles.filter((p) => p.enabled).length;
   const machineRows = machines.map((m) => {
     let adapters = [];
     try { adapters = (Array.isArray(m.adapters) ? m.adapters : []).filter((a) => a.available).map((a) => a.adapter); } catch { adapters = []; }
     return el('div', { class: 'team-head' }, [
-      el('span', { class: `team-dot ${m.dispatch_enabled ? 'busy' : 'stale'}` }),
+      el('span', { class: `team-dot ${available(m) ? 'busy' : 'stale'}` }),
       el('strong', { text: m.machine }),
       el('span', { class: 'muted', text: [`${m.os || '?'}/${m.arch || '?'}`, `up to ${m.max_concurrency} runs`, adapters.length ? `runs ${adapters.join(', ')}` : '',
-        m.dispatch_enabled ? '' : 'opted out of dispatch', `reported ${relTime(m.updated_at)}`].filter(Boolean).join(' · ') }),
+        m.dispatch_enabled ? '' : 'opted out of dispatch', m.disconnected_at ? `offline since ${relTime(m.disconnected_at)}` : '', `reported ${relTime(m.updated_at)}`].filter(Boolean).join(' · ') }),
     ]);
   });
   const cooling = (models.health || []).filter((h) => h.state !== 'healthy');

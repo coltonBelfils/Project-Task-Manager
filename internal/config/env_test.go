@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // cleanEnv gives the test a home of its own and none of ptm's variables.
@@ -57,6 +58,26 @@ func TestBooleanVariables(t *testing.T) {
 			}
 		}
 		t.Setenv(name, "")
+	}
+}
+
+// The limit for git hooks is a duration in the environment or in a file.
+func TestGitHookTimeout(t *testing.T) {
+	dir := cleanEnv(t)
+	check := func(want time.Duration, warned bool) {
+		t.Helper()
+		if c := LoadLinkConfig(); c.GitHookTimeout != want || (c.Warning != "") != warned {
+			t.Errorf("got %s and warning %q, want %s and a warning: %v", c.GitHookTimeout, c.Warning, want, warned)
+		}
+	}
+	check(0, false)
+	write(t, filepath.Join(dir, fileHookLimit), "90s\n")
+	check(90*time.Second, false)
+	t.Setenv(EnvGitHookTimeout, "2m")
+	check(2*time.Minute, false)
+	for _, bad := range []string{"soon", "120", "0s", "-1m"} {
+		t.Setenv(EnvGitHookTimeout, bad)
+		check(0, true)
 	}
 }
 

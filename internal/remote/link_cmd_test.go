@@ -117,3 +117,12 @@ func TestCallsAfterClose(t *testing.T) {
 		}
 	}
 }
+
+// The server waits longer for a commit or merge than ptm-link lets a git hook take (4 minutes).
+func TestServerOutwaitsGitHooks(t *testing.T) {
+	for _, kind := range []string{model.LinkCmdGitBranch, model.LinkCmdGitCommit, model.LinkCmdGitMerge, model.LinkCmdGitResume} {
+		if got := defaultLinkCommandTimeoutSec(kind); got < 300 {
+			t.Errorf("%s may take only %d s", kind, got)
+		}
+	}
+}

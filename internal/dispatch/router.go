@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,7 +24,8 @@ import (
 const (
 	DeferNoProfiles  = "NO_BAND_CANDIDATES" // the band has no enabled, non-excluded profile
 	DeferAllCooling  = "ALL_COOLING"        // every candidate's quota pool is in cooldown
-	DeferNoMachine   = "NO_MACHINE"         // no online machine can run any candidate
+	DeferNoMachine   = "NO_MACHINE"         // no machine can run any candidate
+	DeferOffline     = "MACHINE_OFFLINE"    // a machine that could is not connected
 	DeferFileOverlap = "FILE_OVERLAP"       // another run or agent works in the task's files
 )
 
@@ -131,13 +133,18 @@ func Select(in RouteInput) Plan {
 	if in.Script {
 		plan.ExecutionMode, plan.Band = model.ExecScript, model.BandScript
 		plan.Reasons = append(plan.Reasons, "script requested: band 0, no model")
-		for _, m := range in.eligibleMachines(&plan) {
-			if adapterOffers(m.adapters, model.AdapterScript, "", "") {
+		scripts := func(m machineView) bool { return adapterOffers(m.adapters, model.AdapterScript, "", "") }
+		machines, offline := in.eligibleMachines(&plan)
+		for _, m := range machines {
+			if scripts(m) {
 				plan.Candidates = append(plan.Candidates, Candidate{Machine: m.name, Adapter: model.AdapterScript})
 			}
 		}
 		if len(plan.Candidates) == 0 {
-			return plan.deferWith(DeferNoMachine, "no online machine with this project's checkout and free capacity can run scripts")
+			if offline = slices.DeleteFunc(offline, func(m machineView) bool { return !scripts(m) }); len(offline) > 0 {
+				return plan.deferOffline(offline, func(string) bool { return true })
+			}
+			return plan.deferWith(DeferNoMachine, "no machine with this project's checkout and free capacity can run scripts")
 		}
 		return in.finish(&plan)
 	}
@@ -240,58 +247,63 @@ func (in RouteInput) candidates(plan *Plan) Plan {
 	if len(all) == 0 {
 		return plan.deferWith(DeferNoProfiles, fmt.Sprintf("band %d has no enabled model profile that is not excluded (profiles that train on data need allow_training_free_tiers; a packet larger than a profile's tpm skips it)", plan.Band))
 	}
-	machines := in.eligibleMachines(plan)
+	machines, offline := in.eligibleMachines(plan)
 	preferred := in.Settings.PreferredAdapter
 	if preferred == "" {
 		preferred = model.AdapterT3
 	}
-	// Only profiles some eligible machine can launch count: a free provider with no key on any
-	// machine must not keep a band from pausing when everything runnable is cooling.
-	reachable := all[:0:0]
-	for _, p := range all {
-		for _, m := range machines {
-			if (p.MachineFilter == "" || machineMatches(p.MachineFilter, m.name)) && pickAdapter(m.adapters, preferred, p.Provider, p.ModelSlug) != "" {
-				reachable = append(reachable, p)
-				break
+	// options are the ways to run the band on ms. Only what a machine can launch counts: a free
+	// provider with no key on any machine must not keep a band from pausing when everything
+	// runnable is cooling.
+	options := func(ms []machineView) (out []Candidate) {
+		for _, p := range all {
+			for _, m := range ms {
+				if p.MachineFilter != "" && !machineMatches(p.MachineFilter, m.name) {
+					continue
+				}
+				if a := pickAdapter(m.adapters, preferred, p.Provider, p.ModelSlug); a != "" {
+					out = append(out, Candidate{Machine: m.name, Adapter: a, Profile: p})
+				}
 			}
 		}
+		return out
 	}
+	reachable := options(machines)
 	if len(reachable) == 0 {
-		return plan.deferWith(DeferNoMachine, fmt.Sprintf("no online machine with this project's checkout and free capacity offers a band %d model", plan.Band))
+		if away := options(offline); len(away) > 0 {
+			return plan.deferOffline(offline, func(m string) bool {
+				return slices.ContainsFunc(away, func(c Candidate) bool { return c.Machine == m })
+			})
+		}
+		return plan.deferWith(DeferNoMachine, fmt.Sprintf("no machine with this project's checkout and free capacity offers a band %d model", plan.Band))
 	}
-	var profiles []model.ModelProfile
-	resume := ""
-	for _, p := range reachable {
-		ok, until := in.poolAvailable(model.QuotaPool(p.Provider, p.ModelSlug), "")
-		if ok {
-			profiles = append(profiles, p)
-		} else if until != "" && (resume == "" || until < resume) {
+	var resume time.Time
+	for _, c := range reachable {
+		until, cooling := in.coolingUntil(model.QuotaPool(c.Profile.Provider, c.Profile.ModelSlug), c.Machine)
+		if !cooling {
+			plan.Candidates = append(plan.Candidates, c)
+		} else if !until.IsZero() && (resume.IsZero() || until.Before(resume)) {
 			resume = until
 		}
 	}
-	if len(profiles) == 0 {
-		plan.ResumeAt = resume
+	if len(plan.Candidates) == 0 {
+		if !resume.IsZero() {
+			plan.ResumeAt = resume.UTC().Format(time.RFC3339Nano)
+		}
 		return plan.deferWith(DeferAllCooling, fmt.Sprintf("every band %d candidate's quota pool is cooling down", plan.Band))
 	}
+	return in.finish(plan)
+}
 
-	for _, p := range profiles {
-		pool := model.QuotaPool(p.Provider, p.ModelSlug)
-		for _, m := range machines {
-			if p.MachineFilter != "" && !machineMatches(p.MachineFilter, m.name) {
-				continue
-			}
-			if ok, _ := in.poolAvailable(pool, m.name); !ok {
-				continue
-			}
-			if a := pickAdapter(m.adapters, preferred, p.Provider, p.ModelSlug); a != "" {
-				plan.Candidates = append(plan.Candidates, Candidate{Machine: m.name, Adapter: a, Profile: p})
-			}
+// deferOffline defers to the machines that can run the task but are not connected.
+func (p *Plan) deferOffline(offline []machineView, can func(machine string) bool) Plan {
+	var names []string
+	for _, m := range offline {
+		if can(m.name) {
+			names = append(names, m.name+" ("+m.offline+")")
 		}
 	}
-	if len(plan.Candidates) == 0 {
-		return plan.deferWith(DeferNoMachine, fmt.Sprintf("no online machine with this project's checkout and free capacity offers a band %d model", plan.Band))
-	}
-	return in.finish(plan)
+	return p.deferWith(DeferOffline, "no machine that can run this is online: "+strings.Join(names, ", "))
 }
 
 // finish applies the overlap deferral and the approval check.
@@ -389,36 +401,33 @@ func (in RouteInput) noteTPMSkips(plan *Plan) {
 	}
 }
 
-// poolAvailable mirrors store.ProviderAvailable: a pool is unavailable while its global row,
-// or (when machine is set) its row for that machine, is in an unexpired cooldown. It returns
-// the latest cooldown end when unavailable.
-func (in RouteInput) poolAvailable(pool, machine string) (bool, string) {
-	ok, until := true, ""
+// coolingUntil reports whether a pool is in an unexpired cooldown on machine, globally or for
+// that machine alone, as store.ProviderAvailable does, and when the last one ends (zero: unknown).
+func (in RouteInput) coolingUntil(pool, machine string) (until time.Time, cooling bool) {
 	for _, h := range in.Health {
-		if !strings.EqualFold(h.Provider, pool) {
-			continue
-		}
-		if h.Scope != model.ProviderScopeGlobal && (machine == "" || !strings.EqualFold(h.Scope, machine)) {
+		if !strings.EqualFold(h.Provider, pool) || h.Scope != model.ProviderScopeGlobal && !strings.EqualFold(h.Scope, machine) {
 			continue
 		}
 		if h.State == model.ProviderHealthy || h.CooldownUntil == "" {
 			continue
 		}
-		if t, err := time.Parse(time.RFC3339Nano, h.CooldownUntil); err == nil && !in.Now.Before(t) {
+		t, err := time.Parse(time.RFC3339Nano, h.CooldownUntil)
+		if err == nil && !in.Now.Before(t) {
 			continue
 		}
-		ok = false
-		if h.CooldownUntil > until {
-			until = h.CooldownUntil
+		cooling = true
+		if t.After(until) {
+			until = t
 		}
 	}
-	return ok, until
+	return until, cooling
 }
 
 type machineView struct {
 	name     string
 	active   int
 	adapters []model.RunnerCapabilities
+	offline  string // since when its ptm-link is away, "" if it is not
 }
 
 // occupiesMachine reports whether a non-terminal run uses an execution slot of its machine: its
@@ -437,9 +446,10 @@ func occupiesMachine(r model.DispatchRun) bool {
 	return true
 }
 
-// eligibleMachines lists machines that take dispatched work, hold this project's checkout and
-// have a free slot, least loaded first. It records why machines were skipped in plan.Reasons.
-func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
+// eligibleMachines lists machines that are connected, take dispatched work, hold this project's
+// checkout and have a free slot, least loaded first, and those that only lack the connection. It
+// records why machines were skipped in plan.Reasons.
+func (in RouteInput) eligibleMachines(plan *Plan) (out, offline []machineView) {
 	load := map[string]int{}
 	for _, r := range in.ActiveRuns {
 		// The task's own run is the one a follow-up replaces or reviews, so its slot is free.
@@ -448,9 +458,8 @@ func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
 		}
 		load[strings.ToLower(r.Machine)]++
 	}
-	var out []machineView
 	for _, m := range in.Machines {
-		skip := ""
+		skip, gone := "", offlineSince(m)
 		active := load[strings.ToLower(m.Machine)]
 		switch {
 		case !m.DispatchEnabled:
@@ -460,13 +469,17 @@ func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
 		case m.MaxConcurrency > 0 && active >= m.MaxConcurrency:
 			skip = fmt.Sprintf("full (%d/%d runs)", active, m.MaxConcurrency)
 		}
+		var caps []model.RunnerCapabilities
+		_ = json.Unmarshal(m.Adapters, &caps)
+		v := machineView{name: m.Machine, active: active, adapters: caps, offline: gone}
+		if skip == "" && gone != "" {
+			skip, offline = gone, append(offline, v)
+		}
 		if skip != "" {
 			plan.Reasons = append(plan.Reasons, "machine "+m.Machine+": "+skip)
 			continue
 		}
-		var caps []model.RunnerCapabilities
-		_ = json.Unmarshal(m.Adapters, &caps)
-		out = append(out, machineView{name: m.Machine, active: active, adapters: caps})
+		out = append(out, v)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].active != out[j].active {
@@ -474,7 +487,19 @@ func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
 		}
 		return out[i].name < out[j].name
 	})
-	return out
+	return out, offline
+}
+
+// offlineSince says since when m's ptm-link is away, "" if it is connected.
+func offlineSince(m model.MachineCapabilities) string {
+	if m.DisconnectedAt == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339Nano, m.DisconnectedAt)
+	if err != nil {
+		return "offline"
+	}
+	return "offline since " + t.UTC().Format("2006-01-02 15:04 UTC")
 }
 
 func (in RouteInput) hasCheckout(m model.MachineCapabilities) bool {

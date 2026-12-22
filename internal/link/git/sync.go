@@ -1,7 +1,10 @@
 package git
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,9 +28,11 @@ type syncConflict struct {
 	TargetCommit string
 }
 
-// syncWorktreePath is where a temporary sync worktree for branch lives.
+// syncWorktreePath is where a temporary sync worktree for branch lives. The hash keeps apart
+// branches whose names look the same as a folder name.
 func (e *Engine) syncWorktreePath(info *RepoInfo, branch string) string {
-	return filepath.Join(e.worktreeBaseDir(info.MainRoot, ""), "sync-"+sanitizePrefix(branch))
+	sum := sha256.Sum256([]byte(branch))
+	return filepath.Join(e.worktreeBaseDir(info.MainRoot, ""), "sync-"+sanitizePrefix(branch)+"-"+hex.EncodeToString(sum[:6]))
 }
 
 // syncAncestorChain brings each ancestor branch (outermost first) up to date with its
@@ -88,6 +93,10 @@ func (e *Engine) syncBranch(ctx context.Context, info *RepoInfo, branch, parent,
 	}
 	msg := fmt.Sprintf("Merge branch '%s' into %s", parent, branch)
 	if _, stderr, mErr := e.run(ctx, dir, 0, env, mergeArgs(msg, parentSHA)...); mErr != nil {
+		if ranOutOfTime(mErr) {
+			e.abortMerge(ctx, dir)
+			ctx = context.WithoutCancel(ctx) // to clean up below
+		}
 		if st, stErr := e.Status(ctx, dir); stErr == nil && (st.MergeInProgress || len(st.Conflicted) > 0) {
 			return &syncConflict{Branch: branch, ParentBranch: parent, WorktreePath: dir, Temp: temp, BaseCommit: baseSHA, TargetCommit: parentSHA}, nil
 		}
@@ -125,6 +134,9 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 	}
 	dir = e.syncWorktreePath(info, branch)
 	if pathExists(dir) {
+		if err := e.checkSyncPathFree(ctx, worktrees, dir); err != nil {
+			return "", false, err
+		}
 		e.removeSyncWorktree(ctx, info.MainRoot, dir)
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -134,6 +146,23 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 		return "", false, &Error{Code: ErrGitCommand, Message: fmt.Sprintf("failed to create a sync worktree for %q", branch), Stderr: stderr, Err: err}
 	}
 	return canonicalPath(dir), true, nil
+}
+
+// checkSyncPathFree refuses to replace what is at dir if somebody may be using it: a worktree
+// of this repository (one of the branch to sync would have been used instead), or another
+// checkout with a merge in progress.
+func (e *Engine) checkSyncPathFree(ctx context.Context, worktrees []WorktreeInfo, dir string) error {
+	hint := "finish the work there, then remove it with git worktree remove"
+	canon := canonicalPath(dir)
+	for _, wt := range worktrees {
+		if wt.Path == canon {
+			return newError(ErrWorktreeMismatch, fmt.Sprintf("%s, where the branch would be synced, is a worktree of %s", dir, cmp.Or(wt.Branch, "a detached commit")), hint)
+		}
+	}
+	if st, err := e.Status(ctx, dir); err == nil && st.Root == canon && st.MergeInProgress {
+		return newError(ErrMergeInProgress, fmt.Sprintf("a merge is in progress in %s, where the branch would be synced", dir), hint)
+	}
+	return nil
 }
 
 func (e *Engine) removeSyncWorktree(ctx context.Context, mainRoot, dir string) {
@@ -211,12 +240,12 @@ func (e *Engine) stageResolved(ctx context.Context, dir string, conflicted []str
 		}
 	}
 	if len(toAdd) > 0 {
-		findings, err := CheckSecrets(dir, toAdd)
+		findings, err := e.checkMergedSecrets(ctx, dir, toAdd)
 		if err != nil {
 			return err
 		}
 		if len(findings) > 0 {
-			return &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge", Findings: findings}
+			return &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge; if the line only holds a made-up test value, say so in a comment on it: " + allowSecretMarker, Findings: findings}
 		}
 		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"add", "--"}, literalPaths(toAdd...)...)...); err != nil {
 			return &Error{Code: ErrGitCommand, Message: "failed to stage resolved conflict files", Stderr: stderr, Err: err}

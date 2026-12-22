@@ -347,3 +347,79 @@ func TestSelectSkipsTrainingProfilesUnlessOptedIn(t *testing.T) {
 		t.Fatalf("only training profile: %+v", p)
 	}
 }
+
+// Cooldowns that hold on each machine alone still leave nothing to run now, only later (PTM-842).
+func TestSelectMachineCooldownsPauseTheBand(t *testing.T) {
+	in := baseInput(readyTask(model.DifficultyMedium))
+	in.Machines = append(in.Machines, machine("pi", 4, t3All()...))
+	// "...00.5Z" sorts before "...00Z" as text, but is later.
+	early, late := routeNow.Add(time.Hour).Format(time.RFC3339), routeNow.Add(time.Hour+500*time.Millisecond).Format(time.RFC3339Nano)
+	for _, m := range []string{"mac", "pi"} {
+		for _, pool := range []string{"claude", "antigravity:partner", "antigravity:gemini"} {
+			until := late
+			if m == "pi" && pool == "claude" {
+				until = early
+			}
+			in.Health = append(in.Health, model.ProviderHealth{Provider: pool, Scope: m, State: model.ProviderRateLimited, CooldownUntil: until})
+		}
+	}
+	sameTime := func(got, want string) bool {
+		a, err := time.Parse(time.RFC3339Nano, got)
+		b, _ := time.Parse(time.RFC3339Nano, want)
+		return err == nil && a.Equal(b)
+	}
+	if p := Select(in); p.DeferCode != DeferAllCooling || !sameTime(p.ResumeAt, early) {
+		t.Fatalf("want a pause until %s: %+v", early, p)
+	}
+	// A pool is back when the last of its cooldowns ends.
+	in.Machines = in.Machines[:1]
+	in.Health = append(in.Health, model.ProviderHealth{Provider: "claude", Scope: model.ProviderScopeGlobal, State: model.ProviderRateLimited, CooldownUntil: early})
+	if p := Select(in); p.DeferCode != DeferAllCooling || !sameTime(p.ResumeAt, late) {
+		t.Fatalf("want a pause until %s: %+v", late, p)
+	}
+}
+
+// A machine whose ptm-link is not connected runs nothing now; the plan says when it left (PTM-912).
+func TestSelectSkipsOfflineMachines(t *testing.T) {
+	in := baseInput(readyTask(model.DifficultyMedium))
+	away := machine("pi", 4, t3All()...)
+	away.DisconnectedAt = "2026-12-08T09:30:00.123Z"
+	in.Machines = append(in.Machines, away)
+	p := Select(in)
+	if p.Deferred || slices.ContainsFunc(p.Candidates, func(c Candidate) bool { return c.Machine == "pi" }) {
+		t.Fatalf("one machine is online: %+v", p)
+	}
+	in.Machines[0].DisconnectedAt = "2026-12-09T10:00:00Z"
+	for _, script := range []bool{false, true} {
+		in.Script = script
+		p = Select(in)
+		if p.DeferCode != DeferOffline || !strings.Contains(p.DeferReason, "mac (offline since 2026-12-09 10:00 UTC)") || !strings.Contains(p.DeferReason, "pi (offline since 2026-12-08 09:30 UTC)") {
+			t.Fatalf("script %v: %+v", script, p)
+		}
+	}
+	// One that could not run it anyway is not what it waits for.
+	in.Script = false
+	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("groq"))), machine("pi", 4, adapter(model.AdapterT3, offer("groq")))}
+	in.Machines[1].DisconnectedAt = away.DisconnectedAt
+	if p = Select(in); p.DeferCode != DeferNoMachine {
+		t.Fatalf("no machine has the model: %+v", p)
+	}
+	// Nor is it named beside one that could, whether the model, the script runner or the
+	// checkout is what it lacks.
+	noCheckout := machine("old", 4, t3All()...)
+	noCheckout.Repos = nil
+	for _, script := range []bool{false, true} {
+		in.Script = script
+		in.Machines = []model.MachineCapabilities{machine("mac", 4, t3All()...), machine("pi", 4, adapter(model.AdapterT3, offer("groq"))), noCheckout}
+		for i := range in.Machines {
+			in.Machines[i].DisconnectedAt = away.DisconnectedAt
+		}
+		if p = Select(in); p.DeferCode != DeferOffline || !strings.Contains(p.DeferReason, "mac (") || strings.Contains(p.DeferReason, "pi (") || strings.Contains(p.DeferReason, "old (") {
+			t.Errorf("script %v: %+v", script, p)
+		}
+		in.Machines = in.Machines[1:]
+		if p = Select(in); p.DeferCode != DeferNoMachine {
+			t.Errorf("script %v, nothing could run it: %+v", script, p)
+		}
+	}
+}

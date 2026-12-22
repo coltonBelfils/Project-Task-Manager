@@ -182,8 +182,14 @@ func (a *App) saveGone(ctx context.Context, mk linkMachine) error {
 	return store.ForUser(a.conn, mk.user).SetMachineDisconnected(ctx, mk.machine, at)
 }
 
-// loadGone reads when each machine that is away left, as an earlier server stored it.
+// loadGone reads when each machine that is away left, as an earlier server stored it. No machine
+// is connected yet: one stored as connected was lost when that server was killed, so it counts as
+// away from now on.
 func (a *App) loadGone(ctx context.Context) error {
+	if _, err := a.conn.ExecContext(ctx, `UPDATE machine_capabilities SET disconnected_at = ? WHERE disconnected_at = ''`,
+		a.disp().started.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
 	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id, machine, disconnected_at FROM machine_capabilities WHERE disconnected_at != ''`)
 	if err != nil {
 		return err

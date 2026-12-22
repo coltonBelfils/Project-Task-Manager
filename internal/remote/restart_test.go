@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/db"
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -306,4 +307,38 @@ func goneSince(app *App, user int64) (bool, time.Time) {
 	defer d.mu.Unlock()
 	t, ok := d.gone[linkMachine{user, "mac"}]
 	return ok, t
+}
+
+// A server that was killed could not note which machines it lost. The next one does, so ptm serve,
+// which only reads the database, does not take them for connected (PTM-912).
+func TestMachinesLostInACrashCountAsDisconnected(t *testing.T) {
+	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}})
+	at := func() string {
+		ms, err := g.st.ListMachineCapabilities(context.Background())
+		if err != nil || len(ms) != 1 {
+			t.Fatalf("%+v %v", ms, err)
+		}
+		return ms[0].DisconnectedAt
+	}
+	g.stop()
+	conn, err := db.Open(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(`UPDATE machine_capabilities SET disconnected_at = ''`); err != nil { // as a crash leaves it
+		t.Fatal(err)
+	}
+	conn.Close()
+	g.start(false)
+	first := at()
+	if gone, err := time.Parse(time.RFC3339Nano, first); err != nil || time.Since(gone) > time.Minute {
+		t.Fatalf("disconnected at %q", first)
+	}
+	g.stop()
+	time.Sleep(5 * time.Millisecond)
+	g.start(false)
+	defer func() { g.stop() }()
+	if again := at(); again != first {
+		t.Fatalf("another restart moved it from %s to %s", first, again)
+	}
 }

@@ -58,6 +58,7 @@ type landResult struct {
 	CommitSHA    string          `json:"commit_sha"`
 	ShortSHA     string          `json:"short_sha"`
 	Files        []string        `json:"files"`
+	FilesTotal   int             `json:"files_total"` // set when Files was shortened
 	PRNumber     int             `json:"pr_number"`
 	PRURL        string          `json:"pr_url"`
 	PRRepo       string          `json:"pr_repo"`
@@ -192,8 +193,8 @@ func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain
 		_, _ = l.Store.AddComment(ctx, req.Project, anc.Key, "ptm "+o.Note+" (all of its children are done).", model.OwnerAgent, "ptm")
 		body := fmt.Sprintf("ptm landed %s (%s) in %s (%s). If you work from %s, merge it into your branch before your own merge.",
 			branch, anc.Key, into, orDefault(lr.ShortSHA, lr.CommitSHA), into)
-		if n := len(lr.Files); n > 0 {
-			body += " Files: " + strings.Join(lr.Files[:min(n, 20)], ", ")
+		if n := max(len(lr.Files), lr.FilesTotal); n > 0 {
+			body += " Files: " + strings.Join(lr.Files[:min(len(lr.Files), 20)], ", ")
 			if n > 20 {
 				body += fmt.Sprintf(" and %d more", n-20)
 			}

@@ -551,6 +551,13 @@ type LinkCapabilitiesReply struct {
 // running work before restarting into an update. It is retryable: send the command again.
 const ErrCodeLinkUpdating = "LINK_UPDATING"
 
+// ErrCodeResultRejected ends a command that ran, but whose result the server refused to store.
+const ErrCodeResultRejected = "RESULT_REJECTED"
+
+// MaxLinkResultBytes caps a command's result as stored. ptm-link shortens file lists itself, so
+// only a very large working tree's git.status comes near it.
+const MaxLinkResultBytes = 4 << 20
+
 // IsDispatchCommand reports whether kind is a dispatch command (script.run, runner.*), which a
 // machine that opted out of dispatch refuses.
 func IsDispatchCommand(kind string) bool {

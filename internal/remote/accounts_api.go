@@ -15,9 +15,22 @@ import (
 // maxAPIBodyBytes caps /v1 JSON request bodies.
 const maxAPIBodyBytes = 64 << 10
 
+// maxLinkBodyBytes caps what ptm-link sends: command results, capabilities and team calls,
+// which may name every file of a large merge.
+const maxLinkBodyBytes = model.MaxLinkResultBytes + 1<<20
+
 // decodeBody reads a JSON object from the request into v, rejecting unknown fields.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIBodyBytes))
+	return decodeBodyMax(w, r, v, maxAPIBodyBytes)
+}
+
+// decodeLinkBody is decodeBody for the endpoints ptm-link calls.
+func decodeLinkBody(w http.ResponseWriter, r *http.Request, v any) error {
+	return decodeBodyMax(w, r, v, maxLinkBodyBytes)
+}
+
+func decodeBodyMax(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
 		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid JSON body: %v", err), "")

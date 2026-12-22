@@ -221,7 +221,7 @@ func resultFromStoredCommand(c model.LinkCommand) model.LinkCommandResult {
 // serveLinkCommandResult records a finished LinkCommand result from ptm-link (POST /v1/link/command-result).
 func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 	var in model.LinkCommandResult
-	if err := decodeBody(w, r, &in); err != nil {
+	if err := decodeLinkBody(w, r, &in); err != nil {
 		a.writeErr(w, err)
 		return
 	}

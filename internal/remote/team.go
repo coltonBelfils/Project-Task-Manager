@@ -30,7 +30,7 @@ const (
 func teamCall[In any](a *App, f func(ctx context.Context, st *store.Store, in In) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in In
-		err := decodeBody(w, r, &in)
+		err := decodeLinkBody(w, r, &in)
 		var out any
 		if err == nil {
 			out, err = f(r.Context(), store.ForUser(a.conn, principal(r.Context()).ID), in)

@@ -151,6 +151,7 @@ type MergeResult struct {
 	CommitSHA      string          `json:"commit_sha,omitempty"`
 	ShortSHA       string          `json:"short_sha,omitempty"`
 	Files          []string        `json:"files,omitempty"`
+	FilesTotal     int             `json:"files_total,omitempty"` // set when Files was shortened
 	Pushed         bool            `json:"pushed,omitempty"`
 	PushAttempts   int             `json:"push_attempts,omitempty"`
 	AheadOfYou     []string        `json:"ahead_of_you,omitempty"`

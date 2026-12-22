@@ -155,6 +155,9 @@ func (d *Daemon) executeAndReportCommand(ctx, runCtx context.Context, sem chan s
 	d.postCommandResult(ctx, res)
 }
 
+// postCommandResult reports a command's result, trying again when the server cannot be reached
+// or fails. A result the server refuses is replaced by a small failure that says so: without
+// it the caller would wait for its timeout, and the command would be sent again and again.
 func (d *Daemon) postCommandResult(ctx context.Context, res model.LinkCommandResult) {
 	if strings.TrimSpace(d.Client.Server) == "" {
 		return
@@ -173,7 +176,14 @@ func (d *Daemon) postCommandResult(ctx context.Context, res model.LinkCommandRes
 			return
 		}
 		var app *model.AppError
-		if errors.As(err, &app) {
+		if errors.As(err, &app) && app.Code != model.ErrCodeGeneral {
+			d.Logf("command result %s (%s, %d bytes) refused: %v", res.CommandID, res.Status, len(res.Result), err)
+			if app.Code == model.ErrCodeValidation && res.ErrorCode != model.ErrCodeResultRejected {
+				d.postCommandResult(ctx, model.LinkCommandResult{CommandID: res.CommandID, Status: model.CommandFailed,
+					ErrorCode: model.ErrCodeResultRejected, DurationMs: res.DurationMs,
+					Error: fmt.Sprintf("the command ended on %s (%s), but the server refused its result: %s", d.Machine, res.Status, app.Message),
+					Hint:  "What the command did stands: look at the repository there before you run it again."})
+			}
 			return
 		}
 		if try == 2 {
@@ -334,7 +344,8 @@ func (d *Daemon) runGitLandCmd(ctx context.Context, cmd model.LinkCommand) (any,
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
-	return d.GitLand(ctx, p)
+	res, err := d.GitLand(ctx, p)
+	return trimMerge(res), err
 }
 
 // runGitCommitCmd runs a git.commit command.
@@ -346,13 +357,14 @@ func (d *Daemon) runGitCommitCmd(ctx context.Context, cmd model.LinkCommand) (an
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
-	return d.GitCommit(ctx, p.Agent, linkgit.CommitOptions{
+	res, err := d.GitCommit(ctx, p.Agent, linkgit.CommitOptions{
 		WorktreeDir: p.WorktreeDir,
 		Files:       p.Files,
 		Message:     p.Message,
 		TaskKey:     p.TaskKey,
 		TaskTitle:   p.TaskTitle,
 	})
+	return trimCommit(res), err
 }
 
 // runGitMergeCmd runs a git.merge command.
@@ -364,7 +376,7 @@ func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
-	return d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
+	res, err := d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
 		WorktreeDir:     p.WorktreeDir,
 		Branch:          p.Branch,
 		ParentBranch:    p.ParentBranch,
@@ -384,6 +396,7 @@ func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any
 		RepoDir:         p.RepoDir,
 		Head:            p.Head,
 	})
+	return trimMerge(res), err
 }
 
 // runGitResumeCmd runs a git.resume command.
@@ -395,7 +408,7 @@ func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (an
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
-	return d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
+	res, err := d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
 		WorktreeDir:     p.WorktreeDir,
 		Branch:          p.Branch,
 		ParentBranch:    p.ParentBranch,
@@ -416,6 +429,7 @@ func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (an
 		RepoDir:         p.RepoDir,
 		Head:            p.Head,
 	})
+	return trimMerge(res), err
 }
 
 // runGitStatusCmd runs a git.status command.
@@ -556,4 +570,36 @@ func buildCommandErrorResult(cmdID string, err error, ctxErr error, durMs int64)
 		res.ErrorCode = "CANCELLED"
 	}
 	return res
+}
+
+// maxResultFiles is how many paths a merge or commit result names.
+const maxResultFiles = 200
+
+// trimFiles shortens files for a result; total is how many there were, or 0 if all are named.
+func trimFiles(files []string) (short []string, total int) {
+	if len(files) <= maxResultFiles {
+		return files, 0
+	}
+	return files[:maxResultFiles:maxResultFiles], len(files)
+}
+
+// trimMerge is res with its file list shortened: what reads it wants a few names and a count.
+func trimMerge(res *linkgit.MergeResult) *linkgit.MergeResult {
+	if res == nil {
+		return nil
+	}
+	out := *res
+	out.Files, out.FilesTotal = trimFiles(res.Files)
+	return &out
+}
+
+// trimCommit is trimMerge for a commit.
+func trimCommit(res *linkgit.CommitResult) *linkgit.CommitResult {
+	if res == nil {
+		return nil
+	}
+	out := *res
+	out.Files, out.FilesTotal = trimFiles(res.Files)
+	out.Remaining, out.RemainingTotal = trimFiles(res.Remaining)
+	return &out
 }

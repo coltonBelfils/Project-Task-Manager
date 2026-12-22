@@ -21,7 +21,7 @@ import (
 // ptm-link can report which of them it has checked out.
 func (a *App) serveLinkCapabilities(w http.ResponseWriter, r *http.Request) {
 	var in model.MachineCapabilities
-	if err := decodeBody(w, r, &in); err != nil {
+	if err := decodeLinkBody(w, r, &in); err != nil {
 		a.writeErr(w, err)
 		return
 	}

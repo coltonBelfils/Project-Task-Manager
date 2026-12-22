@@ -996,6 +996,9 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 			Message   string   `json:"message"`
 			Files     []string `json:"files"`
 			Remaining []string `json:"remaining"`
+			// Set when the list was shortened.
+			FilesTotal     int `json:"files_total"`
+			RemainingTotal int `json:"remaining_total"`
 		}
 		if err := json.Unmarshal(raw, &cr); err != nil {
 			return nil, err
@@ -1011,6 +1014,12 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		if len(cr.Remaining) > 0 {
 			out["remaining"] = cr.Remaining
 		}
+		if cr.FilesTotal > 0 {
+			out["files_total"] = cr.FilesTotal
+		}
+		if cr.RemainingTotal > 0 {
+			out["remaining_total"] = cr.RemainingTotal
+		}
 		return out, nil
 
 	default: // git_merge, git_resume
@@ -1022,6 +1031,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 			CommitSHA    string          `json:"commit_sha"`
 			ShortSHA     string          `json:"short_sha"`
 			Files        []string        `json:"files"`
+			FilesTotal   int             `json:"files_total"` // set when Files was shortened
 			Pushed       bool            `json:"pushed"`
 			AheadOfYou   []string        `json:"ahead_of_you"`
 			Conflict     json.RawMessage `json:"conflict"`
@@ -1057,6 +1067,9 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				"files":            mr.Files,
 				"worktree_removed": mr.Teardown != nil && mr.Teardown.WorktreeRemoved,
 				"branch_deleted":   mr.Teardown != nil && mr.Teardown.BranchDeleted,
+			}
+			if mr.FilesTotal > 0 {
+				out["files_total"] = mr.FilesTotal
 			}
 			if mr.Verify != nil && mr.Verify.Summary != "" {
 				out["verify_summary"] = mr.Verify.Summary
@@ -1115,6 +1128,9 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 			}
 			if mr.PRExisting {
 				out["pr_existing"] = true
+			}
+			if mr.FilesTotal > 0 {
+				out["files_total"] = mr.FilesTotal
 			}
 			if mr.Verify != nil && mr.Verify.Summary != "" {
 				out["verify_summary"] = mr.Verify.Summary

@@ -1499,8 +1499,8 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 				return validationErr("result must be JSON")
 			}
 			res = Redact(string(result))
-			if len(res) > 64<<10 {
-				return validationErr("result is larger than 64 KiB")
+			if len(res) > model.MaxLinkResultBytes {
+				return validationErr(fmt.Sprintf("result is larger than %d MiB", model.MaxLinkResultBytes>>20))
 			}
 		}
 		now := nowUTC()

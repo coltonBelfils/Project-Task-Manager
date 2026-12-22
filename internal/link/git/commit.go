@@ -40,6 +40,9 @@ type CommitResult struct {
 	Author       Author   `json:"author"`
 	Files        []string `json:"files"`
 	Remaining    []string `json:"remaining,omitempty"`
+	// FilesTotal and RemainingTotal are set when the list beside them was shortened.
+	FilesTotal     int `json:"files_total,omitempty"`
+	RemainingTotal int `json:"remaining_total,omitempty"`
 }
 
 // DefaultCommitMessage builds the default "<KEY>: <title>" checkpoint commit message,

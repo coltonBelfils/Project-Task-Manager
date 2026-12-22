@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"ptm/internal/calibrate"
 	"ptm/internal/model"
@@ -17,7 +18,7 @@ import (
 // and are logged in band_changes with their evidence. A user-made profile is never moved: its
 // move is logged as 'suggested'.
 
-// BandRecalibrateEvery is how many newly finished dispatched attempts make finishing a task
+// BandRecalibrateEvery is how many newly finished dispatched attempts make RecalibrateIfDue
 // re-run the band recalibration.
 const BandRecalibrateEvery = 5
 
@@ -291,28 +292,42 @@ func recalibrateBandsTx(ctx context.Context, tx *Tx) (model.BandRecalibration, e
 	return rep, nil
 }
 
-// maybeRecalibrateBandsTx re-runs the band recalibration once BandRecalibrateEvery new
-// dispatched attempts have finished since the last run. Best effort: a failure rolls back only
-// its own writes, never the caller's.
-func maybeRecalibrateBandsTx(ctx context.Context, tx *Tx) {
+// bandRecalibrationDueTx reports whether BandRecalibrateEvery new dispatched attempts have
+// finished since the last band recalibration.
+func bandRecalibrationDueTx(ctx context.Context, tx *Tx) (bool, error) {
 	var finished, seen int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+finishedDispatchedAttemptsWhere, tx.userID).Scan(&finished); err != nil {
-		return
+	err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) `+finishedDispatchedAttemptsWhere+`),
+		COALESCE((SELECT attempts_seen FROM band_recalibrations WHERE owner_id = ?), 0)`, tx.userID, tx.userID).Scan(&finished, &seen)
+	return finished-seen >= BandRecalibrateEvery, err
+}
+
+// RecalibrateIfDue re-runs the expense tier and band recalibrations that have enough new
+// evidence (ExpenseRecalibrateEvery, BandRecalibrateEvery). The server calls it periodically;
+// finishing a task only records the evidence, so it never waits for a scan of the user's whole
+// history (PTM-862).
+func (s *Store) RecalibrateIfDue(ctx context.Context) error {
+	var tiers, bands bool
+	if err := s.withReadTx(ctx, func(tx *Tx) (err error) {
+		if tiers, err = expenseRecalibrationDueTx(ctx, tx); err != nil {
+			return err
+		}
+		bands, err = bandRecalibrationDueTx(ctx, tx)
+		return err
+	}); err != nil {
+		return err
 	}
-	err := tx.QueryRowContext(ctx, `SELECT attempts_seen FROM band_recalibrations WHERE owner_id = ?`, tx.userID).Scan(&seen)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return
+	var errs []error
+	if tiers {
+		if _, err := s.RecalibrateExpenseTiers(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("recalibrate expense tiers: %w", err))
+		}
 	}
-	if finished-seen < BandRecalibrateEvery {
-		return
+	if bands {
+		if _, err := s.RecalibrateBands(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("recalibrate bands: %w", err))
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT band_recalibration`); err != nil {
-		return
-	}
-	if _, err := recalibrateBandsTx(ctx, tx); err != nil {
-		_, _ = tx.ExecContext(ctx, `ROLLBACK TO band_recalibration`)
-	}
-	_, _ = tx.ExecContext(ctx, `RELEASE band_recalibration`)
+	return errors.Join(errs...)
 }
 
 // RecalibrateBands moves band placements and learned starting bands to follow dispatch

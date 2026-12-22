@@ -75,6 +75,9 @@ type Config struct {
 	// DispatchRequestPoll is how often RunDispatch picks up what the user asked for from the
 	// web UI or CLI (dispatch_requests; default DefaultDispatchRequestPoll).
 	DispatchRequestPoll time.Duration
+	// RecalibrateEvery is how often RunDispatch checks whether enough attempts have finished to
+	// recalibrate expense tiers and bands (default DefaultRecalibrateEvery).
+	RecalibrateEvery time.Duration
 }
 
 // App is the HTTP application. It owns the database connection.

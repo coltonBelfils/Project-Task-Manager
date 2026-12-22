@@ -1955,10 +1955,6 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		if err := closeCompletionAttemptsTx(ctx, tx, t, completedDescIDs, now); err != nil {
 			return err
 		}
-		// Expense tiers follow observed cost once there is new evidence (PTM-332).
-		maybeRecalibrateExpenseTiersTx(ctx, tx)
-		// Band placements and starting bands follow dispatch outcomes (PTM-320).
-		maybeRecalibrateBandsTx(ctx, tx)
 
 		if err := propagateCompletionTx(ctx, tx, t, completedDescIDs, roleStr, nameStr, &res); err != nil {
 			return err
@@ -3382,7 +3378,7 @@ func findNewlyUnblockedTx(ctx context.Context, tx *Tx, completedIDs []int64) ([]
 		return nil, nil
 	}
 
-	_, childrenOf, _, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -3390,7 +3386,7 @@ func findNewlyUnblockedTx(ctx context.Context, tx *Tx, completedIDs []int64) ([]
 	candidateSet := make(map[int64]bool)
 	var candIDs []int64
 	for _, root := range candidateRootIDs {
-		for _, id := range collectSubtreeIDs(root, childrenOf) {
+		for _, id := range collectSubtreeIDs(root, g.childrenOf) {
 			if !candidateSet[id] {
 				candidateSet[id] = true
 				candIDs = append(candIDs, id)

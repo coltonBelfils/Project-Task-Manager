@@ -140,10 +140,11 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 		if err != nil {
 			return err
 		}
-		byID, _, depsOf, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+		g, err := loadGraphTx(ctx, tx)
 		if err != nil {
 			return err
 		}
+		byID, depsOf, dependentsOf := g.byID, g.depsOf, g.dependentsOf
 
 		var build func(id int64, stack map[int64]bool) *model.DepTreeNode
 		build = func(id int64, stack map[int64]bool) *model.DepTreeNode {

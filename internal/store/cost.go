@@ -106,30 +106,13 @@ func priceAttemptsTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) 
 	if err != nil {
 		return err
 	}
+	usage, err := attemptUsageTx(ctx, tx, attempts)
+	if err != nil {
+		return err
+	}
 	for i := range attempts {
 		a := &attempts[i]
-		rows, err := tx.QueryContext(ctx, `SELECT provider, model, SUM(input_tokens), SUM(output_tokens),
-			SUM(cached_tokens), SUM(cache_write_tokens), SUM(charge_usd)
-			FROM model_usage WHERE attempt_id = ? GROUP BY provider, model, charge_usd IS NULL`, a.ID)
-		if err != nil {
-			return err
-		}
-		var parts []model.UsageDelta
-		for rows.Next() {
-			var u model.UsageDelta
-			if err := rows.Scan(&u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
-				&u.CachedTokens, &u.CacheWriteTokens, &u.CostUSD); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			parts = append(parts, u)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
+		parts := usage[a.ID]
 		if len(parts) == 0 && a.InputTokens+a.OutputTokens+a.CachedTokens+a.CacheWriteTokens > 0 {
 			parts = []model.UsageDelta{{Provider: a.Provider, Model: a.Model, InputTokens: a.InputTokens,
 				OutputTokens: a.OutputTokens, CachedTokens: a.CachedTokens, CacheWriteTokens: a.CacheWriteTokens}}
@@ -154,6 +137,34 @@ func priceAttemptsTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) 
 		}
 	}
 	return nil
+}
+
+// attemptUsageTx reads the usage counted towards each attempt, by provider, model and whether
+// the provider charged for it, in one query.
+func attemptUsageTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) (map[int64][]model.UsageDelta, error) {
+	ids := make([]int64, len(attempts))
+	for i, a := range attempts {
+		ids[i] = a.ID
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT attempt_id, provider, model, SUM(input_tokens), SUM(output_tokens),
+		SUM(cached_tokens), SUM(cache_write_tokens), SUM(charge_usd)
+		FROM model_usage WHERE attempt_id IN (SELECT value FROM json_each(?))
+		GROUP BY attempt_id, provider, model, charge_usd IS NULL`, idList(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]model.UsageDelta{}
+	for rows.Next() {
+		var id int64
+		var u model.UsageDelta
+		if err := rows.Scan(&id, &u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
+			&u.CachedTokens, &u.CacheWriteTokens, &u.CostUSD); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], u)
+	}
+	return out, rows.Err()
 }
 
 // ListModelPrices returns the price table the user's costs are estimated from.

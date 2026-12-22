@@ -26,10 +26,11 @@ func (s *Store) WhyBlocked(ctx context.Context, projectKey, ref string) (model.B
 			return err
 		}
 		t = tasks[0]
-		byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+		g, err := loadGraphTx(ctx, tx)
 		if err != nil {
 			return err
 		}
+		byID, childrenOf, depsOf := g.byID, g.childrenOf, g.depsOf
 		blockedReason := func(id int64) string {
 			var r string
 			_ = tx.QueryRowContext(ctx, `SELECT blocked_reason FROM tasks WHERE id = ?`, id).Scan(&r)

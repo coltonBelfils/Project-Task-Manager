@@ -182,10 +182,11 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 			return err
 		}
 
-		byID, childrenOf, _, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+		g, err := loadGraphTx(ctx, tx)
 		if err != nil {
 			return err
 		}
+		byID, childrenOf, dependentsOf := g.byID, g.childrenOf, g.dependentsOf
 
 		var eligible []model.Task
 		for _, t := range tasks {

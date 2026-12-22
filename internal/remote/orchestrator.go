@@ -43,6 +43,9 @@ import (
 // DefaultDispatchTick is how often the server advances runs that wait on time or the user.
 const DefaultDispatchTick = 15 * time.Second
 
+// DefaultRecalibrateEvery is how often the server looks for new evidence to recalibrate from.
+const DefaultRecalibrateEvery = 5 * time.Minute
+
 // dispatcher is the App's orchestration state.
 type dispatcher struct {
 	once    sync.Once
@@ -459,7 +462,8 @@ func (a *App) agentEvent(ctx context.Context, user int64, st *store.Store, ev mo
 }
 
 // RunDispatch advances every user's waiting runs each Config.DispatchTick, and carries out
-// their dispatch requests each Config.DispatchRequestPoll, until ctx ends.
+// their dispatch requests each Config.DispatchRequestPoll, until ctx ends. Each
+// Config.RecalibrateEvery it moves expense tiers and bands to follow newly finished attempts.
 func (a *App) RunDispatch(ctx context.Context) {
 	every := a.cfg.DispatchTick
 	if every <= 0 {
@@ -473,6 +477,12 @@ func (a *App) RunDispatch(ctx context.Context) {
 	defer t.Stop()
 	rq := time.NewTicker(poll)
 	defer rq.Stop()
+	recal := a.cfg.RecalibrateEvery
+	if recal <= 0 {
+		recal = DefaultRecalibrateEvery
+	}
+	rc := time.NewTicker(recal)
+	defer rc.Stop()
 	stop := a.disp().ctx.Done()
 	for {
 		select {
@@ -484,7 +494,26 @@ func (a *App) RunDispatch(ctx context.Context) {
 			a.tickOnce(ctx)
 		case <-rq.C:
 			a.drainRequests(ctx)
+		case <-rc.C:
+			a.recalibrate(ctx)
 		}
+	}
+}
+
+// recalibrate starts the recalibrations that are due, for each user with a finished attempt.
+func (a *App) recalibrate(ctx context.Context) {
+	users, err := a.userIDs(ctx, `SELECT DISTINCT p.owner_id FROM projects p
+		WHERE EXISTS (SELECT 1 FROM task_attempts ta WHERE ta.project_id = p.id AND ta.ended_at IS NOT NULL)`)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			a.logf("recalibrate: %v", err)
+		}
+		return
+	}
+	for _, u := range users {
+		a.background(u, "recalibration", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+			return store.ForUser(a.conn, u).RecalibrateIfDue(ctx)
+		}, nil, nil)
 	}
 }
 
@@ -505,10 +534,15 @@ func (a *App) tickOnce(ctx context.Context) {
 // dispatchUsers lists the users that have a dispatch run that is not finished, or a live
 // project in dispatch mode auto, whose ready tasks Tick starts (PTM-422).
 func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
-	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
+	return a.userIDs(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
 		UNION SELECT d.owner_id FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
 		WHERE d.mode = ? AND d.dispatch_paused = 0 AND p.archived = 0`,
 		model.RunSucceeded, model.RunFailed, model.RunCancelled, model.DispatchAuto)
+}
+
+// userIDs runs a query that selects user ids.
+func (a *App) userIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
+	rows, err := a.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

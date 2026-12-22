@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 
 	"ptm/internal/model"
 )
@@ -24,13 +28,15 @@ type Store struct {
 	db          *sql.DB
 	userID      int64
 	waitChecker WaitChecker
+	// writes counts the committed write transactions of every Store on db (WriteVersion).
+	writes *atomic.Int64
 	// afterWaitDone, when set, is told of each task a cleared wait completed (PTM-534).
 	afterWaitDone func(project, task string)
 }
 
 // NewLocal returns a Store acting as the built-in local user.
 func NewLocal(db *sql.DB) *Store {
-	return &Store{db: db, userID: LocalUserID, waitChecker: LocalWaitChecker{}}
+	return ForUser(db, LocalUserID)
 }
 
 // ForUser returns a Store acting as (and scoped to) the given user.
@@ -38,7 +44,32 @@ func ForUser(db *sql.DB, userID int64) *Store {
 	if userID <= 0 {
 		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
 	}
-	return &Store{db: db, userID: userID, waitChecker: LocalWaitChecker{}}
+	return &Store{db: db, userID: userID, writes: writesOf(db), waitChecker: LocalWaitChecker{}}
+}
+
+// dbWrites holds the write counter of each open database handle. Stores are made per request,
+// so the counter belongs to the handle they share. An entry goes when its handle does.
+var dbWrites sync.Map // weak.Pointer[sql.DB] -> *atomic.Int64
+
+func writesOf(db *sql.DB) *atomic.Int64 {
+	key := weak.Make(db)
+	if n, ok := dbWrites.Load(key); ok {
+		return n.(*atomic.Int64)
+	}
+	n, loaded := dbWrites.LoadOrStore(key, new(atomic.Int64))
+	if !loaded && db != nil {
+		runtime.AddCleanup(db, func(key weak.Pointer[sql.DB]) { dbWrites.Delete(key) }, key)
+	}
+	return n.(*atomic.Int64)
+}
+
+// WriteVersion moves each time a store transaction that could write is committed through this
+// process's database handle, whichever user's Store made it. DataVersion is its counterpart
+// for other connections: SQLite's data_version never moves for a connection's own commits. A
+// cache of what the store returned is current while neither has moved. Writes made straight on
+// the handle (Accounts, database administration) are not counted.
+func (s *Store) WriteVersion() int64 {
+	return s.writes.Load()
 }
 
 // UserID returns the principal this Store acts as.
@@ -54,8 +85,8 @@ type Tx struct {
 	userID int64
 	// ruleFlagged collects the tasks flagged by completion rules in this transaction.
 	ruleFlagged []string
-	// graph caches loadAllTasksLightTx until the next write.
-	graph *lightGraph
+	// graph caches loadGraphTx until the next write.
+	graph *graphSnapshot
 }
 
 // ExecContext runs a write, which makes the cached task graph out of date.
@@ -159,6 +190,9 @@ func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*Tx) err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if opts == nil {
+		s.writes.Add(1)
 	}
 	if rec != nil && opts == nil {
 		rec.add(diffEffects(before, after))

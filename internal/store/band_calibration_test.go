@@ -170,13 +170,35 @@ func TestUserProfileBandMoveIsOnlySuggested(t *testing.T) {
 	}
 }
 
-// Finishing a task re-runs the band recalibration once enough dispatched attempts are new.
-func TestCompleteTaskRecalibratesBands(t *testing.T) {
+// RecalibrateIfDue re-runs the band recalibration once enough dispatched attempts are new, and
+// finishing a task does not run it (PTM-862).
+func TestRecalibrateIfDueLearnsBands(t *testing.T) {
 	s, ctx := setupProject(t)
 	if err := s.EnsureDefaultModelProfiles(ctx); err != nil {
 		t.Fatal(err)
 	}
-	seedDispatchedAttempts(t, s, ctx, "antigravity", "gemini-4-hydrogen", "low", "hard", 3, 10, 9, 0)
+	hard := func() int {
+		t.Helper()
+		ds, err := s.GetDispatchSettings(ctx, "RV")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ds.StartBands["hard"]
+	}
+	run := func() {
+		t.Helper()
+		if err := s.RecalibrateIfDue(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlearned := hard()
+	seedDispatchedAttempts(t, s, ctx, "antigravity", "gemini-4-hydrogen", "low", "hard", 3, 4, 4, 0)
+	run()
+	var runs int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM band_recalibrations`).Scan(&runs); err != nil || runs != 0 {
+		t.Fatalf("ran after 4 new attempts: %d runs, %v", runs, err)
+	}
+	seedDispatchedAttempts(t, s, ctx, "antigravity", "gemini-4-hydrogen", "low", "hard", 3, 6, 5, 0)
 	tk := add(t, s, ctx, CreateTaskInput{Title: "trigger"})
 	if _, err := s.StartTask(ctx, "RV", tk.Key, false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
@@ -184,8 +206,11 @@ func TestCompleteTaskRecalibratesBands(t *testing.T) {
 	if _, err := s.CompleteTask(ctx, "RV", tk.Key, "done", false, false, false, model.OwnerAgent, ""); err != nil {
 		t.Fatal(err)
 	}
-	ds, err := s.GetDispatchSettings(ctx, "RV")
-	if err != nil || ds.StartBands["hard"] != 3 {
-		t.Fatalf("hard start band after done = %v, %v", ds.StartBands, err)
+	if got := hard(); got != unlearned {
+		t.Fatalf("finishing a task recalibrated: hard start band %d", got)
+	}
+	run()
+	if got := hard(); got != 3 {
+		t.Fatalf("hard start band = %d, want 3", got)
 	}
 }

@@ -16,7 +16,7 @@ import (
 // is logged in expense_tier_changes with its evidence. A move that would stop a model needing
 // approval under any approval line waits for the user (DecideExpenseTierChange).
 
-// ExpenseRecalibrateEvery is how many newly finished attempts make finishing a task re-run the
+// ExpenseRecalibrateEvery is how many newly finished attempts make RecalibrateIfDue re-run the
 // recalibration.
 const ExpenseRecalibrateEvery = 5
 
@@ -253,28 +253,13 @@ func recalibrateExpenseTiersTx(ctx context.Context, tx *Tx) (model.ExpenseRecali
 	return rep, err
 }
 
-// maybeRecalibrateExpenseTiersTx re-runs the recalibration once ExpenseRecalibrateEvery new
-// attempts have finished since the last run. It is best effort: a failure rolls back only its
-// own writes, never the caller's.
-func maybeRecalibrateExpenseTiersTx(ctx context.Context, tx *Tx) {
+// expenseRecalibrationDueTx reports whether ExpenseRecalibrateEvery new attempts have finished
+// since the last expense tier recalibration.
+func expenseRecalibrationDueTx(ctx context.Context, tx *Tx) (bool, error) {
 	var finished, seen int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+finishedAttemptsWhere, tx.userID).Scan(&finished); err != nil {
-		return
-	}
-	err := tx.QueryRowContext(ctx, `SELECT attempts_seen FROM expense_recalibrations WHERE owner_id = ?`, tx.userID).Scan(&seen)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return
-	}
-	if finished-seen < ExpenseRecalibrateEvery {
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT expense_recalibration`); err != nil {
-		return
-	}
-	if _, err := recalibrateExpenseTiersTx(ctx, tx); err != nil {
-		_, _ = tx.ExecContext(ctx, `ROLLBACK TO expense_recalibration`)
-	}
-	_, _ = tx.ExecContext(ctx, `RELEASE expense_recalibration`)
+	err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) `+finishedAttemptsWhere+`),
+		COALESCE((SELECT attempts_seen FROM expense_recalibrations WHERE owner_id = ?), 0)`, tx.userID, tx.userID).Scan(&finished, &seen)
+	return finished-seen >= ExpenseRecalibrateEvery, err
 }
 
 // RecalibrateExpenseTiers moves expense tiers to follow observed cost now, whatever the

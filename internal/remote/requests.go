@@ -48,21 +48,8 @@ func (a *App) drainRequests(ctx context.Context) {
 // requestUsers lists the users with a dispatch request to pick up.
 func (a *App) requestUsers(ctx context.Context) ([]int64, error) {
 	stale := time.Now().UTC().Add(-requestStaleAfter).Format(time.RFC3339Nano)
-	rows, err := a.conn.QueryContext(ctx, `SELECT DISTINCT owner_id FROM dispatch_requests
+	return a.userIDs(ctx, `SELECT DISTINCT owner_id FROM dispatch_requests
 		WHERE state = ? OR (state = ? AND updated_at < ?)`, model.RequestPending, model.RequestWorking, stale)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
 }
 
 // carryOut runs one claimed request and records its outcome on it.

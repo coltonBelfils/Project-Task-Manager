@@ -407,14 +407,17 @@ func (s *Store) EnsureDefaultModelProfiles(ctx context.Context) error {
 
 // seedMissingModelProfilesTx seeds only when the user has fewer default rows than the ladder.
 func seedMissingModelProfilesTx(ctx context.Context, tx *Tx) error {
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles WHERE owner_id = ? AND source = 'default'`, tx.userID).Scan(&n); err != nil {
+	if missing, err := missingModelProfilesTx(ctx, tx); err != nil || !missing {
 		return err
 	}
-	if n >= len(seedProfiles()) {
-		return nil
-	}
 	return seedModelProfilesTx(ctx, tx)
+}
+
+// missingModelProfilesTx reports whether the user has fewer default rows than the ladder.
+func missingModelProfilesTx(ctx context.Context, tx *Tx) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles WHERE owner_id = ? AND source = 'default'`, tx.userID).Scan(&n)
+	return n < len(seedProfiles()), err
 }
 
 func seedModelProfilesTx(ctx context.Context, tx *Tx) error {
@@ -461,13 +464,23 @@ type ModelProfileFilter struct {
 
 // ListModelProfiles returns profiles in ladder order (band, then project overrides, priority
 // and cost). It seeds the defaults the user does not have yet, so a new default ladder rung
-// appears without bringing back a default the user deleted (that row stays, disabled).
+// appears without bringing back a default the user deleted (that row stays, disabled). Only
+// that seeding writes: with nothing to add, this is a read.
 func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]model.ModelProfile, error) {
-	var out []model.ModelProfile
-	err := s.withTx(ctx, func(tx *Tx) error {
-		if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
-			return err
+	missing := false
+	if err := s.withReadTx(ctx, func(tx *Tx) (err error) {
+		missing, err = missingModelProfilesTx(ctx, tx)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if missing {
+		if err := s.withTx(ctx, func(tx *Tx) error { return seedMissingModelProfilesTx(ctx, tx) }); err != nil {
+			return nil, err
 		}
+	}
+	var out []model.ModelProfile
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		q := `SELECT ` + modelProfileCols + ` FROM model_profiles mp LEFT JOIN projects p ON p.id = mp.project_id
 			WHERE mp.owner_id = ?`
 		args := []any{tx.userID}

@@ -58,10 +58,11 @@ func keepUserGatesTx(ctx context.Context, tx *Tx, actorRole model.OwnerRole, cha
 	if err != nil {
 		return err
 	}
-	byID, _, _, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return err
 	}
+	byID := g.byID
 	var dropped *[2]int64 // the lowest ids, so the message does not vary
 	for w := range before.waits {
 		if after.waits[w] || byID[w[0]].status.IsTerminal() {
@@ -92,10 +93,11 @@ func keepUserGatesTx(ctx context.Context, tx *Tx, actorRole model.OwnerRole, cha
 
 func userGatesTx(ctx context.Context, tx *Tx) (userGates, error) {
 	g := userGates{waits: map[[2]int64]bool{}, hidden: map[int64]bool{}, asked: map[int64]bool{}}
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	graph, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return g, err
 	}
+	byID, childrenOf, depsOf := graph.byID, graph.childrenOf, graph.depsOf
 	open := func(id int64) bool { t, ok := byID[id]; return ok && !t.status.IsTerminal() }
 
 	// Open for:user tasks at or below a prerequisite: it is not done before they are.

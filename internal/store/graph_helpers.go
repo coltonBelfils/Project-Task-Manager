@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 
@@ -22,39 +24,81 @@ type lightTask struct {
 	difficulty  model.Difficulty
 	parentID    *int64
 	needsUpdate bool
-	resolution  string
 }
 
-// loadAllTasksLightTx loads the principal's whole task graph (every project they own). Parents,
+// graphSnapshot is a user's task graph as one transaction read it. It is shared by everything
+// that asks for it (loadGraphTx) and never changes; setParent and addDependency work on a
+// clone.
+type graphSnapshot struct {
+	byID         map[int64]lightTask
+	childrenOf   map[int64][]int64 // parent id -> child ids
+	depsOf       map[int64][]int64 // task id -> the ids it depends on
+	dependentsOf map[int64][]int64 // task id -> the ids that depend on it
+}
+
+// clone returns a copy that can be changed through setParent and addDependency.
+func (g *graphSnapshot) clone() *graphSnapshot {
+	return &graphSnapshot{byID: maps.Clone(g.byID), childrenOf: maps.Clone(g.childrenOf),
+		depsOf: maps.Clone(g.depsOf), dependentsOf: maps.Clone(g.dependentsOf)}
+}
+
+// withLink adds id to m[key]. The lists are shared with the snapshot m was cloned from, so
+// they are replaced, not appended to in place.
+func withLink(m map[int64][]int64, key, id int64) {
+	m[key] = append(slices.Clip(m[key]), id)
+}
+
+// setParent moves a task under another (0: to the top level). Only on a clone.
+func (g *graphSnapshot) setParent(id, parentID int64) {
+	lt := g.byID[id]
+	if lt.parentID != nil {
+		old := *lt.parentID
+		g.childrenOf[old] = slices.DeleteFunc(slices.Clone(g.childrenOf[old]), func(c int64) bool { return c == id })
+	}
+	lt.parentID = nil
+	if parentID > 0 {
+		lt.parentID = &parentID
+		withLink(g.childrenOf, parentID, id)
+	}
+	g.byID[id] = lt
+}
+
+// addDependency makes a task depend on another. Only on a clone.
+func (g *graphSnapshot) addDependency(id, dependsOn int64) {
+	withLink(g.depsOf, id, dependsOn)
+	withLink(g.dependentsOf, dependsOn, id)
+}
+
+// loadGraphTx loads the principal's whole task graph (every project they own). Parents,
 // dependencies and references never cross owners (enforced by triggers), so this graph is
 // closed: graph walks over it cannot reach or reveal another user's tasks.
 //
-// The result is shared by every call in the transaction until it writes. Do not modify it.
-func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[int64][]int64, map[int64][]int64, map[int64][]int64, error) {
-	if g := tx.graph; g != nil {
-		return g.byID, g.childrenOf, g.depsOf, g.dependentsOf, nil
+// The result is shared by every call in the transaction until it writes.
+func loadGraphTx(ctx context.Context, tx *Tx) (*graphSnapshot, error) {
+	if tx.graph != nil {
+		return tx.graph, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT t.id, t.key, t.title, t.status, t.owner_role, t.kind, t.priority, t.difficulty, t.parent_id, t.needs_update, t.resolution
+		SELECT t.id, t.key, t.title, t.status, t.owner_role, t.kind, t.priority, t.difficulty, t.parent_id, t.needs_update
 		FROM tasks t
 		JOIN projects p ON p.id = t.project_id
 		WHERE p.owner_id = ?
 	`, tx.userID)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 
-	byID := make(map[int64]lightTask)
-	childrenOf := make(map[int64][]int64)
+	g := &graphSnapshot{byID: map[int64]lightTask{}, childrenOf: map[int64][]int64{},
+		depsOf: map[int64][]int64{}, dependentsOf: map[int64][]int64{}}
 	for rows.Next() {
 		var lt lightTask
 		var parentID sql.NullInt64
 		var nu int
 		var st, own, knd, diff string
 		var prio int
-		if err := rows.Scan(&lt.id, &lt.key, &lt.title, &st, &own, &knd, &prio, &diff, &parentID, &nu, &lt.resolution); err != nil {
-			return nil, nil, nil, nil, err
+		if err := rows.Scan(&lt.id, &lt.key, &lt.title, &st, &own, &knd, &prio, &diff, &parentID, &nu); err != nil {
+			return nil, err
 		}
 		lt.status = model.Status(st)
 		lt.ownerRole = model.OwnerRole(own)
@@ -65,16 +109,14 @@ func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[
 		if parentID.Valid {
 			v := parentID.Int64
 			lt.parentID = &v
-			childrenOf[v] = append(childrenOf[v], lt.id)
+			g.childrenOf[v] = append(g.childrenOf[v], lt.id)
 		}
-		byID[lt.id] = lt
+		g.byID[lt.id] = lt
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
 
-	depsOf := make(map[int64][]int64)       // task_id -> []depends_on_id
-	dependentsOf := make(map[int64][]int64) // depends_on_id -> []task_id
 	depRows, err := tx.QueryContext(ctx, `
 		SELECT td.task_id, td.depends_on_id
 		FROM task_dependencies td
@@ -83,28 +125,23 @@ func loadAllTasksLightTx(ctx context.Context, tx *Tx) (map[int64]lightTask, map[
 		WHERE p.owner_id = ?
 	`, tx.userID)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
 	defer depRows.Close()
 	for depRows.Next() {
 		var tid, did int64
 		if err := depRows.Scan(&tid, &did); err != nil {
-			return nil, nil, nil, nil, err
+			return nil, err
 		}
-		depsOf[tid] = append(depsOf[tid], did)
-		dependentsOf[did] = append(dependentsOf[did], tid)
+		g.depsOf[tid] = append(g.depsOf[tid], did)
+		g.dependentsOf[did] = append(g.dependentsOf[did], tid)
 	}
 	if err := depRows.Err(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, err
 	}
 
-	tx.graph = &lightGraph{byID, childrenOf, depsOf, dependentsOf}
-	return byID, childrenOf, depsOf, dependentsOf, nil
-}
-
-type lightGraph struct {
-	byID                             map[int64]lightTask
-	childrenOf, depsOf, dependentsOf map[int64][]int64
+	tx.graph = g
+	return g, nil
 }
 
 // computeEffectiveStatesTx populates IsLeaf, ChildrenTotal/Done/Open, BlockingDeps,
@@ -113,10 +150,11 @@ func computeEffectiveStatesTx(ctx context.Context, tx *Tx, tasks []model.Task) e
 	if len(tasks) == 0 {
 		return nil
 	}
-	byID, childrenOf, depsOf, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return err
 	}
+	byID, childrenOf, depsOf, dependentsOf := g.byID, g.childrenOf, g.depsOf, g.dependentsOf
 
 	uc := newUnblockCounter(byID, childrenOf, dependentsOf)
 	// Precompute non-cancelled subtree counts per task.
@@ -403,38 +441,19 @@ func transitiveWaiters(startID int64, byID map[int64]lightTask, childrenOf, depe
 //   - For every parent/child (p, c): p waits on c (p -> c)
 //   - For every dependency (u depends_on v) and every x in {u} U descendants(u): x waits on v (x -> v)
 func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64, proposedReparent *[2]int64) error {
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return err
 	}
-	tx.graph = nil // the proposed change is applied to these maps below
+	g = g.clone() // the proposed change is applied to the copy
+	byID := g.byID
 
-	// Apply proposed reparenting in memory if testing MoveTask.
 	if proposedReparent != nil {
-		childID := proposedReparent[0]
-		newParentID := proposedReparent[1]
+		childID, newParentID := proposedReparent[0], proposedReparent[1]
 		if childID == newParentID {
 			return model.NewAppError(model.ErrCodeCycle, "a task cannot be its own parent", "")
 		}
-		// Rebuild parent/children maps cleanly.
-		lt := byID[childID]
-		if lt.parentID != nil {
-			oldPID := *lt.parentID
-			filtered := childrenOf[oldPID][:0]
-			for _, c := range childrenOf[oldPID] {
-				if c != childID {
-					filtered = append(filtered, c)
-				}
-			}
-			childrenOf[oldPID] = filtered
-		}
-		if newParentID > 0 {
-			lt.parentID = &newParentID
-			childrenOf[newParentID] = append(childrenOf[newParentID], childID)
-		} else {
-			lt.parentID = nil
-		}
-		byID[childID] = lt
+		g.setParent(childID, newParentID)
 	}
 
 	// Check parent-child tree cycle first (in case of reparent).
@@ -476,7 +495,7 @@ func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64,
 				"Subtasks already gate parent completion; no explicit dependency is needed.",
 			)
 		}
-		depsOf[taskID] = append(depsOf[taskID], depID)
+		g.addDependency(taskID, depID)
 	}
 
 	// Only cycles that pass through a node touched by the proposal are reported, so a
@@ -486,9 +505,9 @@ func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64,
 		touched = append(touched, proposedDep[1])
 	}
 	if proposedReparent != nil {
-		touched = append(touched, collectSubtreeIDs(proposedReparent[0], childrenOf)...)
+		touched = append(touched, collectSubtreeIDs(proposedReparent[0], g.childrenOf)...)
 	}
-	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	adj := buildWaitsForGraph(g)
 	if cycle := findCycleThrough(adj, touched, byID); cycle != nil {
 		return cycleError(cycle)
 	}
@@ -498,11 +517,12 @@ func validateCombinedGraphTx(ctx context.Context, tx *Tx, proposedDep *[2]int64,
 // validateReopenTx checks that reopening a cancelled/done task does not bring back a
 // cycle that was ignored while the task was cancelled. Call it after the status update.
 func validateReopenTx(ctx context.Context, tx *Tx, taskID int64) error {
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return err
 	}
-	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	byID := g.byID
+	adj := buildWaitsForGraph(g)
 	if cycle := findCycleThrough(adj, []int64{taskID}, byID); cycle != nil {
 		return cycleError(cycle)
 	}
@@ -514,10 +534,11 @@ func validateBatchGraphTx(ctx context.Context, tx *Tx, touchedIDs []int64, newDe
 	if len(touchedIDs) == 0 && len(newDeps) == 0 {
 		return nil
 	}
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return err
 	}
+	byID := g.byID
 
 	// Check parent-child cycles starting from touched nodes.
 	for _, id := range touchedIDs {
@@ -558,7 +579,7 @@ func validateBatchGraphTx(ctx context.Context, tx *Tx, touchedIDs []int64, newDe
 		}
 	}
 
-	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	adj := buildWaitsForGraph(g)
 	if cycle := findCycleThrough(adj, touchedIDs, byID); cycle != nil {
 		return cycleError(cycle)
 	}
@@ -575,7 +596,8 @@ func cycleError(cycle []string) error {
 
 // buildWaitsForGraph builds the waits-for adjacency among non-cancelled tasks:
 // parent -> child, and for u depends_on v, every x in {u} U descendants(u) -> v.
-func buildWaitsForGraph(byID map[int64]lightTask, childrenOf, depsOf map[int64][]int64) map[int64][]int64 {
+func buildWaitsForGraph(g *graphSnapshot) map[int64][]int64 {
+	byID, childrenOf := g.byID, g.childrenOf
 	adj := make(map[int64][]int64, len(byID))
 	for pid, cids := range childrenOf {
 		if byID[pid].status == model.StatusCancelled {
@@ -587,7 +609,7 @@ func buildWaitsForGraph(byID map[int64]lightTask, childrenOf, depsOf map[int64][
 			}
 		}
 	}
-	for u, vs := range depsOf {
+	for u, vs := range g.depsOf {
 		if byID[u].status == model.StatusCancelled {
 			continue
 		}
@@ -653,11 +675,12 @@ func findCycleThrough(adj map[int64][]int64, starts []int64, byID map[int64]ligh
 // scope it only reports a cycle that passes through one of those task ids, so linting one
 // project never reports another (or an archived) project's cycle (PTM-66).
 func findAnyCycleTx(ctx context.Context, tx *Tx, scope []int64) ([]string, error) {
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	adj := buildWaitsForGraph(byID, childrenOf, depsOf)
+	byID := g.byID
+	adj := buildWaitsForGraph(g)
 	color := make(map[int64]uint8, len(byID))
 	var hit int64
 	var dfs func(int64) bool

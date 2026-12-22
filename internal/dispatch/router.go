@@ -29,8 +29,8 @@ const (
 
 // RouteInput is everything Select needs. Profiles must be in ListModelProfiles order (project
 // overrides before global defaults). Health is provider_health, keyed by quota pool
-// (model.QuotaPool). ActiveRuns are the project's non-terminal dispatch runs, with the files
-// each is working in; Agents is the project's live roster.
+// (model.QuotaPool). ActiveRuns are the non-terminal dispatch runs of every project, which
+// share the machines, with the files each of the project's own is working in; Agents is the project's live roster.
 type RouteInput struct {
 	Task        model.Task
 	ProjectRoot string // the project's registered root path, to match machine checkouts
@@ -75,6 +75,7 @@ type ActiveRun struct {
 	TaskKey string
 	Machine string
 	Files   []string
+	Idle    bool // it waits without using its machine (occupiesMachine)
 }
 
 // Exclusion removes a provider/model from consideration; an empty Effort removes every effort.
@@ -435,11 +436,31 @@ type machineView struct {
 	adapters []runner.Capabilities
 }
 
+// occupiesMachine reports whether a non-terminal run uses an execution slot of its machine: its
+// worker or a check of its work is running there, or may be. A run that waits for the user, a
+// reviewer, a quota or the merge turn does not, nor does one whose worker has stopped and
+// whose successor is not started yet.
+func occupiesMachine(r model.DispatchRun) bool {
+	switch r.State {
+	case model.RunAwaitingApproval, model.RunPausedRateLimit, model.RunEscalating, model.RunFailingOver:
+		return false
+	case model.RunVerifying:
+		return r.ErrorCode != ErrCodeReviewing && r.ErrorCode != ErrCodeAwaitingReview
+	case model.RunMerging:
+		return r.ErrorCode != ErrCodeMergeQueued
+	}
+	return true
+}
+
 // eligibleMachines lists machines that take dispatched work, hold this project's checkout and
 // have a free slot, least loaded first. It records why machines were skipped in plan.Reasons.
 func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
 	load := map[string]int{}
 	for _, r := range in.ActiveRuns {
+		// The task's own run is the one a follow-up replaces or reviews, so its slot is free.
+		if r.Idle || strings.EqualFold(r.TaskKey, in.Task.Key) {
+			continue
+		}
 		load[strings.ToLower(r.Machine)]++
 	}
 	var out []machineView

@@ -333,18 +333,18 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	if in.Agents, err = o.Store.Agents(ctx, t.ProjectKey); err != nil {
 		return Plan{}, err
 	}
-	runs, err := o.Store.Runs(ctx, t.ProjectKey, "", true)
+	runs, err := o.Store.Runs(ctx, "", "", true)
 	if err != nil {
 		return Plan{}, err
 	}
 	for _, r := range runs {
 		files := []string(nil)
-		if r.TaskKey != t.Key {
+		if r.ProjectKey == t.ProjectKey && r.TaskKey != t.Key { // other projects have other files
 			if rt, err := o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 				files = rt.FileRefs
 			}
 		}
-		in.ActiveRuns = append(in.ActiveRuns, ActiveRun{RunID: r.ID, TaskKey: r.TaskKey, Machine: r.Machine, Files: files})
+		in.ActiveRuns = append(in.ActiveRuns, ActiveRun{RunID: r.ID, TaskKey: r.TaskKey, Machine: r.Machine, Files: files, Idle: !occupiesMachine(r)})
 	}
 	return Select(in), nil
 }

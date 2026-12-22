@@ -421,7 +421,7 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	}
 	d.mu.Lock()
 	for _, s := range d.sessions {
-		add(firstNonEmpty(s.repo, s.root), s.project)
+		add(mainCheckout(firstNonEmpty(s.repo, s.root)), s.project)
 	}
 	d.mu.Unlock()
 	d.cmdMu.Lock()
@@ -432,6 +432,18 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RootPath < out[j].RootPath })
 	return out
+}
+
+// mainCheckout is the main checkout of the repository that the checkout at root belongs to: a
+// linked worktree is some agent's own. It is root itself when there is no other.
+func mainCheckout(root string) string {
+	if root == "" {
+		return ""
+	}
+	if _, git := checkout(root); filepath.Base(git) == ".git" {
+		return filepath.Dir(git)
+	}
+	return root
 }
 
 // defaultBranch is the branch origin/HEAD names, or "" when the clone does not say.

@@ -156,6 +156,9 @@ func (a *App) renderTaskDetail(d model.TaskDetail) {
 	if t.BlockedReason != "" {
 		fmt.Fprintf(a.Out, "External Blocker: %s\n", t.BlockedReason)
 	}
+	if w := t.WaitCheck; w != nil && w.LastError != "" {
+		fmt.Fprintf(a.Out, "Wait not checked (%d times, last %s): %s\n", w.Failures, w.LastCheckedAt, w.LastError)
+	}
 	if t.ReviewAfter != "" {
 		fmt.Fprintf(a.Out, "Review After: %s\n", t.ReviewAfter)
 	}

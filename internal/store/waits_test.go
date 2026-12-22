@@ -101,7 +101,8 @@ func TestSelfClearingWaitsDateAndGH(t *testing.T) {
 		t.Fatalf("expected cleared wait state + comment on %s, got %+v (comments=%+v)", pastTask.Key, dPast.Task, dPast.Comments)
 	}
 
-	// Now merge PR and pass CI run -> next GetNext clears both.
+	// Now merge PR and pass CI run -> GetNext clears both when the checks are due again.
+	aMinuteLater(t, s)
 	prMerged = true
 	runPassed = true
 	next2, err := s.GetNext(ctx, "WT", false, 10)

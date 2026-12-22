@@ -28,6 +28,8 @@ type Store struct {
 	db          *sql.DB
 	userID      int64
 	waitChecker WaitChecker
+	// waitDeadline bounds one EvaluateWaits; waitRecheck is how long a check is not repeated.
+	waitDeadline, waitRecheck time.Duration
 	// writes counts the committed write transactions of every Store on db (WriteVersion).
 	writes *atomic.Int64
 	// afterWaitDone, when set, is told of each task a cleared wait completed (PTM-534).
@@ -44,7 +46,8 @@ func ForUser(db *sql.DB, userID int64) *Store {
 	if userID <= 0 {
 		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
 	}
-	return &Store{db: db, userID: userID, writes: writesOf(db), waitChecker: LocalWaitChecker{}}
+	return &Store{db: db, userID: userID, writes: writesOf(db), waitChecker: LocalWaitChecker{},
+		waitDeadline: 8 * time.Second, waitRecheck: time.Minute}
 }
 
 // dbWrites holds the write counter of each open database handle. Stores are made per request,

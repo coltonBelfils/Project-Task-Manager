@@ -3,7 +3,6 @@ package remote
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -60,7 +59,7 @@ func (a *App) linkedMachines(user int64) []string {
 
 // waitChecker returns the wait checker for user's stores on this hosted server: date waits
 // here, gh_pr/gh_run waits through a connected ptm-link with gh (PTM-455). With no ptm-link
-// connected a gh wait is simply not due yet.
+// connected nobody can check it, which the task then says (PTM-903).
 func (a *App) waitChecker(user int64) store.WaitChecker {
 	return linkWaitChecker{app: a, user: user}
 }
@@ -75,7 +74,7 @@ func (c linkWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, tar
 		return store.DateOnlyWaitChecker{}.CheckWait(ctx, kind, target)
 	}
 	if len(c.app.linkedMachines(c.user)) == 0 {
-		return store.WaitPending, "", nil
+		return store.WaitPending, "", fmt.Errorf("no ptm-link is connected to check it%w", store.ErrWaitNobodyToAsk)
 	}
 	// LocalWaitChecker interprets gh's answer; only running gh moves to ptm-link, which
 	// rebuilds the same read-only command from kind and target itself.
@@ -117,7 +116,7 @@ func (a *App) linkGH(ctx context.Context, user int64, kind model.WaitKind, targe
 // whether the answer is worth reusing (not when no machine had gh, so a new one is tried at once).
 func (a *App) askLinksForGH(ctx context.Context, user int64, kind model.WaitKind, target string) (out []byte, err error, cache bool) {
 	payload, _ := json.Marshal(model.WaitGHPayload{Kind: kind, Target: target})
-	errNoGH := errors.New("no connected ptm-link has gh")
+	errNoGH := fmt.Errorf("no connected ptm-link has gh%w", store.ErrWaitNobodyToAsk)
 	for _, machine := range a.linkedMachines(user) {
 		if a.machineLacksGH(user, machine) {
 			continue

@@ -33,6 +33,9 @@ func (DateOnlyWaitChecker) CheckWait(_ context.Context, kind model.WaitKind, tar
 	if kind == model.WaitDate && target != "" && target <= Today() {
 		return WaitCleared, fmt.Sprintf("Wait date %s reached", target), nil
 	}
+	if kind != model.WaitDate {
+		return WaitPending, "", ErrWaitNotMine
+	}
 	return WaitPending, "", nil
 }
 
@@ -103,10 +106,19 @@ func (c LocalWaitChecker) CheckWait(ctx context.Context, kind model.WaitKind, ta
 func (c LocalWaitChecker) execGH(ctx context.Context, args ...string) ([]byte, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if c.RunGH != nil {
-		return c.RunGH(runCtx, args...)
+	run := c.RunGH
+	if run == nil {
+		run = func(ctx context.Context, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, "gh", args...).Output()
+		}
 	}
-	return exec.CommandContext(runCtx, "gh", args...).Output()
+	out, err := run(runCtx, args...)
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+		if said := strings.TrimSpace(string(exit.Stderr)); said != "" {
+			err = fmt.Errorf("gh: %s", said)
+		}
+	}
+	return out, err
 }
 
 // ParseGHTarget splits and strictly validates a GitHub PR/run wait target; see model.ParseGHTarget.
@@ -195,6 +207,8 @@ type waitCandidate struct {
 	waitThen      string
 	projectKey    string
 	resolution    string
+	checkedAt     string // the last check of a GitHub wait, "" for none
+	asked         bool   // that check reached somebody
 }
 
 // waitResolution is a candidate whose wait cleared or failed, with the note to record.
@@ -204,8 +218,8 @@ type waitResolution struct {
 	note    string
 }
 
-// loadWaitCandidatesTx lists the blocked tasks with an active wait in scope. Archived
-// projects are skipped.
+// loadWaitCandidatesTx lists the blocked tasks with an active wait in scope, the ones checked
+// longest ago first. Archived projects are skipped.
 func loadWaitCandidatesTx(ctx context.Context, tx *Tx, projectKey string, allProjects bool) ([]waitCandidate, error) {
 	var candidates []waitCandidate
 	where := []string{ownedBy, "t.status = 'blocked'", "t.wait_kind != ''"}
@@ -228,11 +242,12 @@ func loadWaitCandidatesTx(ctx context.Context, tx *Tx, projectKey string, allPro
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT t.id, t.project_id, t.key, t.title, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
-		       t.wait_then, p.key, t.resolution
+		       t.wait_then, p.key, t.resolution, COALESCE(w.checked_at, ''), COALESCE(w.asked, 0)
 		FROM tasks t
+		LEFT JOIN wait_checks w ON w.task_id = t.id
 		JOIN projects p ON p.id = t.project_id
 		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY t.id ASC
+		ORDER BY COALESCE(w.checked_at, ''), t.id
 	`, args...)
 	if err != nil {
 		return nil, err
@@ -242,40 +257,13 @@ func loadWaitCandidatesTx(ctx context.Context, tx *Tx, projectKey string, allPro
 		var c waitCandidate
 		var wk string
 		if err := rows.Scan(&c.id, &c.projectID, &c.key, &c.title, &c.blockedReason, &c.reviewAfter, &wk, &c.waitTarget,
-			&c.waitThen, &c.projectKey, &c.resolution); err != nil {
+			&c.waitThen, &c.projectKey, &c.resolution, &c.checkedAt, &c.asked); err != nil {
 			return nil, err
 		}
 		c.waitKind = model.WaitKind(wk)
 		candidates = append(candidates, c)
 	}
 	return candidates, rows.Err()
-}
-
-// checkWaits asks checker about each candidate and keeps those that cleared or failed.
-// Checker errors (offline, missing `gh`, rate limits) leave the wait as it is.
-func checkWaits(ctx context.Context, checker WaitChecker, candidates []waitCandidate) []waitResolution {
-	var toApply []waitResolution
-	for _, c := range candidates {
-		outcome, note, err := checker.CheckWait(ctx, c.waitKind, c.waitTarget)
-		if err != nil {
-			continue
-		}
-		note = strings.TrimSpace(note)
-		switch outcome {
-		case WaitCleared:
-			if note == "" {
-				note = fmt.Sprintf("Wait cleared (%s: %s)", c.waitKind, c.waitTarget)
-			}
-		case WaitFailed:
-			if note == "" {
-				note = fmt.Sprintf("Wait ended without clearing (%s: %s)", c.waitKind, c.waitTarget)
-			}
-		default:
-			continue
-		}
-		toApply = append(toApply, waitResolution{waitCandidate: c, outcome: outcome, note: note})
-	}
-	return toApply
 }
 
 // applyClearedWaitTx unblocks a task whose wait cleared. It reports false when the task
@@ -427,7 +415,8 @@ func (s *Store) applyWait(ctx context.Context, c waitResolution) (cleared, done 
 
 // EvaluateWaits checks active self-clearing waits in scope, unblocking any whose condition cleared
 // and surfacing any whose wait reached a terminal non-success state (e.g., closed PR, failed CI run).
-// Checker errors (e.g. offline, missing `gh`, rate limits) are skipped without failing the caller.
+// Checker errors (e.g. offline, missing `gh`, rate limits) do not fail the caller: they are kept
+// with the task (model.WaitCheck) until a check works again.
 // A wait that could not be recorded stays for the next evaluation and does not hold up the others.
 func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProjects bool) ([]model.ClearedWait, error) {
 	checker := s.waitChecker
@@ -446,7 +435,11 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 	}
 	var clearedOut []model.ClearedWait
 	var errs []error
-	for _, c := range checkWaits(ctx, checker, candidates) {
+	resolved, err := s.checkWaits(ctx, checker, candidates)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, c := range resolved {
 		cleared, done, err := s.applyWait(ctx, c)
 		if err != nil {
 			errs = append(errs, err)

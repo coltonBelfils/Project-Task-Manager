@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -67,6 +69,14 @@ type ConflictPacket struct {
 	Summary       string         `json:"summary"`
 }
 
+func (p *ConflictPacket) paths() []string {
+	out := make([]string, len(p.Files))
+	for i, f := range p.Files {
+		out[i] = f.Path
+	}
+	return out
+}
+
 // TaskResolutionInfo carries a task's title and resolution for conflict context.
 type TaskResolutionInfo struct {
 	Key        string `json:"key"`
@@ -80,6 +90,8 @@ type TaskContextClient interface {
 	TaskResolutions(ctx context.Context, keys []string) (map[string]TaskResolutionInfo, error)
 }
 
+// buildConflictPacket describes the merge in progress in worktreePath. staged are files to
+// include that git does not list as conflicted (any more).
 func (e *Engine) buildConflictPacket(
 	ctx context.Context,
 	worktreePath string,
@@ -88,6 +100,7 @@ func (e *Engine) buildConflictPacket(
 	baseSHA string,
 	targetSHA string,
 	lookup TaskContextClient,
+	staged ...string,
 ) (*ConflictPacket, error) {
 	out, stderr, err := e.run(ctx, worktreePath, 0, nil, "status", "--porcelain=v1", "-z", "-uall")
 	if err != nil {
@@ -99,6 +112,11 @@ func (e *Engine) buildConflictPacket(
 		}
 	}
 	_, _, _, conflicted, conflictCodes := parseStatusPorcelainZDetails(out)
+	for _, rel := range staged {
+		if !slices.Contains(conflicted, rel) {
+			conflicted = append(conflicted, rel)
+		}
+	}
 	sort.Strings(conflicted)
 
 	if strings.TrimSpace(baseSHA) == "" {
@@ -366,29 +384,61 @@ func isConflictStart(line string) bool {
 	return line == "<<<<<<<" || strings.HasPrefix(line, "<<<<<<< ")
 }
 
-func isConflictMiddle(line string) bool {
-	return line == "======="
-}
-
 func isConflictEnd(line string) bool {
 	return line == ">>>>>>>" || strings.HasPrefix(line, ">>>>>>> ")
 }
 
+// hasConflictMarkers reports whether a file holds the first or last line of a conflict. The
+// ======= between them proves nothing: it also underlines headings.
 func hasConflictMarkers(worktreePath, relPath string) (bool, error) {
-	data, err := readLimitedFile(filepath.Join(worktreePath, filepath.FromSlash(relPath)), maxConflictReadBytes)
+	path := filepath.Join(worktreePath, filepath.FromSlash(relPath))
+	if st, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	} else if !st.Mode().IsRegular() {
+		return false, nil // a submodule or a symbolic link
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
 		return false, err
 	}
-	for _, rawLine := range strings.Split(string(data), "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if isConflictStart(line) || isConflictMiddle(line) || isConflictEnd(line) {
-			return true, nil
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for start := true; ; {
+		chunk, err := r.ReadSlice('\n') // of a line longer than the buffer, a part
+		if start {
+			line := strings.TrimRight(string(chunk), "\r\n")
+			if isConflictStart(line) || isConflictEnd(line) {
+				return true, nil
+			}
+		}
+		start = err == nil
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return false, err
 		}
 	}
-	return false, nil
+}
+
+// markedFiles lists the files among those given that still hold conflict markers.
+func markedFiles(worktreePath string, lists ...[]string) ([]string, error) {
+	var marked []string
+	for _, rel := range slices.Concat(lists...) {
+		if slices.Contains(marked, rel) {
+			continue
+		}
+		has, err := hasConflictMarkers(worktreePath, rel)
+		if err != nil {
+			return nil, err
+		}
+		if has {
+			marked = append(marked, rel)
+		}
+	}
+	return marked, nil
 }
 
 func redactConflictText(s string) string {

@@ -166,26 +166,18 @@ func (e *Engine) finishSyncConflict(ctx context.Context, info *RepoInfo, ms *Mer
 	if err != nil {
 		return nil, err
 	}
-	if len(st.Conflicted) > 0 {
-		var marked []string
-		for _, rel := range st.Conflicted {
-			has, mErr := hasConflictMarkers(dir, rel)
-			if mErr != nil {
-				return nil, mErr
-			}
-			if has {
-				marked = append(marked, rel)
-			}
+	marked, err := markedFiles(dir, st.Conflicted, ms.Conflicted)
+	if err != nil {
+		return nil, err
+	}
+	if len(marked) > 0 {
+		packet, err := e.buildConflictPacket(ctx, dir, ms.SyncBranch, ms.SyncParent, ms.BaseCommit, ms.TargetCommit, lookup, marked...)
+		if err != nil {
+			return nil, err
 		}
-		if len(marked) > 0 {
-			packet, pErr := e.buildConflictPacket(ctx, dir, ms.SyncBranch, ms.SyncParent, ms.BaseCommit, ms.TargetCommit, lookup)
-			if pErr != nil {
-				return nil, pErr
-			}
-			packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s (sync of %s with %s in %s); resolve all markers before calling resume",
-				strings.Join(marked, ", "), ms.SyncBranch, ms.SyncParent, dir)
-			return packet, nil
-		}
+		packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s (sync of %s with %s in %s); resolve all markers before calling resume",
+			strings.Join(marked, ", "), ms.SyncBranch, ms.SyncParent, dir)
+		return packet, nil
 	}
 	if st.MergeInProgress {
 		if err := e.stageResolved(ctx, dir, st.Conflicted); err != nil {
@@ -234,7 +226,7 @@ func (e *Engine) stageResolved(ctx context.Context, dir string, conflicted []str
 	var toAdd, toRemove []string
 	for _, rel := range conflicted {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if _, err := os.Stat(full); err == nil {
+		if _, err := os.Lstat(full); err == nil { // a link may point nowhere
 			toAdd = append(toAdd, rel)
 		} else if os.IsNotExist(err) {
 			toRemove = append(toRemove, rel)

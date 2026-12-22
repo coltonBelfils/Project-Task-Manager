@@ -252,6 +252,8 @@ type MergeState struct {
 	WorktreePath string `json:"worktree_path,omitempty"`
 	Agent        string `json:"agent,omitempty"`
 	TurnHeld     bool   `json:"turn_held,omitempty"`
+	// Conflicted are the files that had conflicts. Git forgets them once they are staged.
+	Conflicted []string `json:"conflicted,omitempty"`
 	// Sync* are set when the conflict is in an ancestor integration branch's sync with
 	// its own parent (PTM-532), not in the task branch: the merge is in SyncWorktree.
 	SyncBranch   string `json:"sync_branch,omitempty"`
@@ -259,6 +261,14 @@ type MergeState struct {
 	SyncWorktree string `json:"sync_worktree,omitempty"`
 	SyncTemp     bool   `json:"sync_temp,omitempty"`
 	UpdatedAt    string `json:"updated_at"`
+}
+
+// conflicted is ms.Conflicted, for an ms that may be nil.
+func (ms *MergeState) conflicted() []string {
+	if ms == nil {
+		return nil
+	}
+	return ms.Conflicted
 }
 
 func mergeStatesDir(gitCommonDir string) string {

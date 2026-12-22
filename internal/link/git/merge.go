@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -263,6 +262,9 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 	if err := e.checkReadyToMerge(ctx, mc.worktreePath); err != nil {
 		return nil, err
 	}
+	if err := checkPausedMerge(mc); err != nil {
+		return nil, err
+	}
 	author, err := e.ResolveAuthor(ctx, mc.worktreePath, opts.Author)
 	if err != nil {
 		return nil, err
@@ -377,6 +379,22 @@ func (e *Engine) checkReadyToMerge(ctx context.Context, worktreePath string) err
 		)
 	}
 	return nil
+}
+
+// checkPausedMerge refuses to land the conflict markers of an earlier merge that stopped, which
+// the agent committed instead of resolving them.
+func checkPausedMerge(mc *mergeContext) error {
+	ms, err := loadMergeState(mc.info.GitCommonDir, mc.branch)
+	if err != nil || ms == nil {
+		return err
+	}
+	dir := cmp.Or(ms.SyncWorktree, mc.worktreePath)
+	marked, err := markedFiles(dir, ms.Conflicted)
+	if err != nil || len(marked) == 0 {
+		return err
+	}
+	return newError(ErrConflict, fmt.Sprintf("conflict markers remain in %s in %s", strings.Join(marked, ", "), dir),
+		"resolve them, then call git_resume")
 }
 
 // mergeAttempt is one pass of the merge pipeline: fetch, sync the ancestor chain, merge the
@@ -495,6 +513,7 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 		WorktreePath: mc.worktreePath,
 		Agent:        mc.agent,
 		TurnHeld:     turn.held,
+		Conflicted:   packet.paths(),
 	}); err != nil {
 		turn.release(ctx)
 		return nil, err
@@ -680,16 +699,15 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 	if opts.Abort {
 		return e.abortPausedMerge(ctx, t, st, opts)
 	}
+	if conflict, err := e.unresolvedConflicts(ctx, t, st, opts.TaskLookup); err != nil || conflict != nil {
+		return conflict, err
+	}
 	if len(st.Conflicted) > 0 {
-		conflict, err := e.stageResolvedConflicts(ctx, t, st, opts)
-		if err != nil || conflict != nil {
-			return conflict, err
+		if err := e.stageResolved(ctx, t.worktreePath, st.Conflicted); err != nil {
+			return nil, err
 		}
 		if st, err = e.Status(ctx, t.worktreePath); err != nil {
 			return nil, err
-		}
-		if len(st.Conflicted) > 0 {
-			return nil, newError(ErrConflict, fmt.Sprintf("unresolved conflicts remain in %s", strings.Join(st.Conflicted, ", ")), "")
 		}
 	}
 	if st.MergeInProgress {
@@ -807,71 +825,25 @@ func (e *Engine) abortPausedMerge(ctx context.Context, t *resumeTarget, st *Tree
 	return t.result(MergeStatusAborted), nil
 }
 
-// stageResolvedConflicts stages the conflicted files the agent resolved (git add, or git rm
-// for deleted ones) after a secret check. Files that still hold conflict markers return a
-// conflict result instead.
-func (e *Engine) stageResolvedConflicts(ctx context.Context, t *resumeTarget, st *TreeStatus, opts ResumeMergeOptions) (*MergeResult, error) {
-	var markerFiles []string
-	for _, rel := range st.Conflicted {
-		hasMarkers, err := hasConflictMarkers(t.worktreePath, rel)
-		if err != nil {
-			return nil, err
-		}
-		if hasMarkers {
-			markerFiles = append(markerFiles, rel)
-		}
+// unresolvedConflicts is the conflict result for files that still hold conflict markers, also
+// when the agent staged or committed them, or nil.
+func (e *Engine) unresolvedConflicts(ctx context.Context, t *resumeTarget, st *TreeStatus, lookup TaskContextClient) (*MergeResult, error) {
+	marked, err := markedFiles(t.worktreePath, st.Conflicted, t.ms.conflicted())
+	if err != nil || len(marked) == 0 {
+		return nil, err
 	}
-	if len(markerFiles) > 0 {
-		baseSHA, targetSHA := "", ""
-		if t.ms != nil {
-			baseSHA, targetSHA = t.ms.BaseCommit, t.ms.TargetCommit
-		}
-		packet, err := e.buildConflictPacket(ctx, t.worktreePath, t.branch, t.parentBranch, baseSHA, targetSHA, opts.TaskLookup)
-		if err != nil {
-			return nil, err
-		}
-		packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s; resolve all markers before calling resume", strings.Join(markerFiles, ", "))
-		res := t.result(MergeStatusConflict)
-		res.Conflict = packet
-		return res, nil
+	baseSHA, targetSHA := "", ""
+	if t.ms != nil {
+		baseSHA, targetSHA = t.ms.BaseCommit, t.ms.TargetCommit
 	}
-
-	var toAdd, toRemove []string
-	for _, rel := range st.Conflicted {
-		full := filepath.Join(t.worktreePath, filepath.FromSlash(rel))
-		if _, statErr := os.Stat(full); statErr == nil {
-			toAdd = append(toAdd, rel)
-		} else if os.IsNotExist(statErr) {
-			toRemove = append(toRemove, rel)
-		} else {
-			return nil, statErr
-		}
+	packet, err := e.buildConflictPacket(ctx, t.worktreePath, t.branch, t.parentBranch, baseSHA, targetSHA, lookup, marked...)
+	if err != nil {
+		return nil, err
 	}
-	if len(toAdd) > 0 {
-		findings, err := CheckSecrets(t.worktreePath, toAdd)
-		if err != nil {
-			return nil, err
-		}
-		if len(findings) > 0 {
-			return nil, &Error{
-				Code:     ErrSecretDetected,
-				Message:  formatSecretMessage(findings),
-				Hint:     "remove the secret before resuming merge",
-				Findings: findings,
-			}
-		}
-		args := append([]string{"add", "--"}, toAdd...)
-		if _, stderr, err := e.run(ctx, t.worktreePath, 0, nil, args...); err != nil {
-			return nil, &Error{Code: ErrGitCommand, Message: "failed to stage resolved conflict files", Stderr: stderr, Err: err}
-		}
-	}
-	if len(toRemove) > 0 {
-		args := append([]string{"rm", "--"}, toRemove...)
-		if _, stderr, err := e.run(ctx, t.worktreePath, 0, nil, args...); err != nil {
-			return nil, &Error{Code: ErrGitCommand, Message: "failed to stage deleted conflict files", Stderr: stderr, Err: err}
-		}
-	}
-	return nil, nil
+	packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s; resolve all markers before calling resume", strings.Join(marked, ", "))
+	res := t.result(MergeStatusConflict)
+	res.Conflict = packet
+	return res, nil
 }
 
 // commitResolvedMerge commits the staged merge resolution, refusing unrelated unstaged or
@@ -947,6 +919,7 @@ func (e *Engine) syncConflictResult(ctx context.Context, mc *mergeContext, sc *s
 		WorktreePath: mc.worktreePath,
 		Agent:        mc.agent,
 		TurnHeld:     turnHeld,
+		Conflicted:   packet.paths(),
 		SyncBranch:   sc.Branch,
 		SyncParent:   sc.ParentBranch,
 		SyncWorktree: sc.WorktreePath,

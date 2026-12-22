@@ -110,6 +110,10 @@ func (r *OpenAICompatRunner) Probes(ctx context.Context, force bool) []ProviderP
 			(out[i].Status == ProbeRateLimited || out[i].Status == ProbeUnreachable) {
 			out[i].Models, out[i].ModelsTotal = prev.probe.Models, prev.probe.ModelsTotal
 		}
+		// The caller gave up: a failure then says nothing about the provider, so forget it.
+		if ctx.Err() != nil && (out[i].Status == ProbeUnreachable || out[i].Status == ProbeError) {
+			continue
+		}
 		r.probes[name] = probeEntry{probe: out[i], keyHash: hashes[i]}
 	}
 	return out

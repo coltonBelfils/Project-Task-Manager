@@ -520,3 +520,19 @@ func TestInspectReturnsTheFinalMessageOfAQuotaStoppedThread(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 }
+
+// PTM-846: command workers share one Runner, so using the default cancel registry must not
+// change it (the race detector caught the lazy assignment).
+func TestDefaultCancelRegistryLeavesRunnerUnchanged(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	r := &Runner{}
+	if err := r.cancels().Mark("t3:th-9", runner.StopUser); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := r.cancels().Cancelled("t3:th-9"); !ok {
+		t.Fatal("a mark in the default registry was lost")
+	}
+	if r.Cancels != nil {
+		t.Fatal("cancels() wrote the shared Runner")
+	}
+}

@@ -130,7 +130,8 @@ type openaiRun struct {
 	saveMu    sync.Mutex // serializes saves of this run (openai_state.go)
 	mu        sync.Mutex
 	cancel    context.CancelFunc
-	done      chan struct{}
+	done      chan struct{} // closed once the leg has ended and its state is saved
+	going     bool          // the leg still reads inbox; false from the moment it ends
 	status    RunStatus
 	usage     model.UsageDelta
 	inbox     []string
@@ -360,9 +361,7 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 		r.runs = map[string]*openaiRun{}
 	}
 	r.pruneLocked()
-	r.runs[id] = run
-	r.mu.Unlock()
-
+	// Published with its leg going: every run in r.runs has a done channel and a cancel func.
 	run.mu.Lock()
 	if chat {
 		r.startLegLocked(run, cfg, timeout, nil, func(ctx context.Context) RunStatus { return r.chatOnce(ctx, run, cfg, spec.Prompt) })
@@ -370,39 +369,53 @@ func (r *OpenAICompatRunner) Launch(_ context.Context, spec LaunchSpec) (Handle,
 		r.startLegLocked(run, cfg, timeout, w, func(ctx context.Context) RunStatus { return r.workerLoop(ctx, run, w) })
 	}
 	run.mu.Unlock()
+	r.runs[id] = run
+	r.mu.Unlock()
 	r.save(run)
 	return Handle{Adapter: r.adapter(), ExternalID: id, WorktreePath: spec.WorktreePath, Branch: spec.TaskBranch, CancelMode: CancelHardKill}, nil
 }
 
 // startLegLocked runs body in the background as the run's current leg, with its own timeout.
-// When the leg ends with StateSucceeded and w is set, the run keeps w so Deliver can resume it.
-// The caller holds run.mu.
+// When the leg ends with StateSucceeded and w is set, the run keeps w so Deliver can resume
+// it; if messages arrived too late for the leg to read them, it goes on with them at once,
+// with a new timeout. The caller holds run.mu.
 func (r *OpenAICompatRunner) startLegLocked(run *openaiRun, cfg callConfig, timeout time.Duration, w *workerConversation, body func(ctx context.Context) RunStatus) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	done := make(chan struct{})
-	run.cancel, run.done = cancel, done
+	run.cancel, run.done, run.going = cancel, done, true
 	run.status = RunStatus{State: StateRunning}
 	run.cancelled, run.reported, run.finished, run.worker = false, false, time.Time{}, nil
 	go func() {
 		start := r.clock()
-		st := body(ctx)
-		cancel()
-		run.mu.Lock()
-		switch {
-		case run.cancelled:
-			st = RunStatus{State: StateCancelled, Error: "cancelled", Excerpt: st.Excerpt}
-		case errors.Is(ctx.Err(), context.DeadlineExceeded) && st.State != StateSucceeded:
-			st = RunStatus{State: StateTimedOut, Error: fmt.Sprintf("timed out after %s", timeout), Excerpt: st.Excerpt}
+		for {
+			st := body(ctx)
+			cancel()
+			run.mu.Lock()
+			switch {
+			case run.cancelled:
+				st = RunStatus{State: StateCancelled, Error: "cancelled", Excerpt: st.Excerpt}
+			case errors.Is(ctx.Err(), context.DeadlineExceeded) && st.State != StateSucceeded:
+				st = RunStatus{State: StateTimedOut, Error: fmt.Sprintf("timed out after %s", timeout), Excerpt: st.Excerpt}
+			}
+			resumable := st.State == StateSucceeded && w != nil
+			if resumable && len(run.inbox) > 0 && !run.closing {
+				ctx, cancel = context.WithTimeout(context.Background(), timeout)
+				run.cancel = cancel
+				run.mu.Unlock()
+				continue
+			}
+			st.Error = cfg.scrub(st.Error)
+			st.Excerpt = TailExcerpt(cfg.scrub(st.Excerpt), DefaultExcerptBytes)
+			st.DurationMS = r.clock().Sub(start).Milliseconds()
+			run.status = st
+			run.finished = r.clock()
+			if resumable {
+				run.worker = w
+			}
+			run.going = false
+			run.mu.Unlock()
+			break
 		}
-		st.Error = cfg.scrub(st.Error)
-		st.Excerpt = TailExcerpt(cfg.scrub(st.Excerpt), DefaultExcerptBytes)
-		st.DurationMS = r.clock().Sub(start).Milliseconds()
-		run.status = st
-		run.finished = r.clock()
-		if st.State == StateSucceeded && w != nil {
-			run.worker = w
-		}
-		run.mu.Unlock()
 		r.save(run) // keeps a resumable worker's file, removes any other's
 		close(done)
 	}()
@@ -436,18 +449,23 @@ func (r *OpenAICompatRunner) Inspect(_ context.Context, h Handle) (RunStatus, er
 	return st, nil
 }
 
-// Wait blocks until the run finishes or ctx ends, then returns its status.
+// Wait blocks until the run finishes or ctx ends, then returns its status. A run that a
+// message resumed meanwhile has not finished.
 func (r *OpenAICompatRunner) Wait(ctx context.Context, h Handle) (RunStatus, error) {
 	run := r.lookup(h)
 	if run == nil {
 		return RunStatus{State: StateMissing}, ErrUnknownHandle
 	}
-	done, _ := run.current()
-	select {
-	case <-done:
-		return r.Inspect(ctx, h)
-	case <-ctx.Done():
-		return RunStatus{State: StateRunning, ActiveRunID: h.ExternalID}, ctx.Err()
+	for {
+		done, _ := run.current()
+		select {
+		case <-done:
+			if cur, _ := run.current(); cur == done {
+				return r.Inspect(ctx, h)
+			}
+		case <-ctx.Done():
+			return RunStatus{State: StateRunning, ActiveRunID: h.ExternalID}, ctx.Err()
+		}
 	}
 }
 
@@ -467,7 +485,7 @@ func (r *OpenAICompatRunner) Deliver(_ context.Context, h Handle, msg string) er
 	}
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if !closed(run.done) {
+	if run.going {
 		run.inbox = append(run.inbox, msg)
 		return nil
 	}
@@ -507,7 +525,7 @@ func (r *OpenAICompatRunner) Cancel(ctx context.Context, h Handle, _ string) err
 		run.mu.Unlock()
 		return nil
 	}
-	run.cancelled = true
+	run.cancelled = run.going // a leg that has ended keeps its result
 	run.mu.Unlock()
 	cancel()
 	select {

@@ -157,6 +157,25 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	}
 }
 
+// The later of two cooldowns counts, also when only one of them has a fraction of a second.
+func TestProviderCooldownsCompareAsTimes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	at := now.Add(time.Hour).Truncate(time.Second)
+	early, late := at.Format(time.RFC3339Nano), at.Add(time.Second/2).Format(time.RFC3339Nano)
+	for provider, resume := range map[string][2]string{"claude": {early, late}, "codex": {late, early}} {
+		for i, machine := range []string{"", "mac"} {
+			if _, err := s.ReportProviderRateLimited(ctx, provider, machine, "429", resume[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ok, until, err := s.ProviderAvailable(ctx, provider, "mac", now); err != nil || ok || until != late {
+			t.Errorf("%s: %v %q %v", provider, ok, until, err)
+		}
+	}
+}
+
 func TestProviderHealthCooldowns(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

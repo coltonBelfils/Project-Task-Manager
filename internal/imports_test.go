@@ -11,13 +11,16 @@ import (
 // on the dispatch engine, and neither side of the wire depends on the other's code.
 func TestPackageBoundaries(t *testing.T) {
 	leaf := []string{"dispatch", "store", "link", "mcp", "api", "remote", "cli", "landing", "orchstore"}
+	noMCP := []string{"mcp"}
 	for pkg, banned := range map[string][]string{
 		"model":     {""}, // nothing of ptm
 		"risk":      leaf,
 		"calibrate": leaf,
 		"projpath":  leaf,
 		"store":     {"dispatch", "link", "config", "mcp", "orchstore"},
-		"dispatch":  {"link", "store", "orchstore"},
+		"dossier":   append([]string{"config", "risk", "calibrate", "projpath"}, leaf...),
+		"api":       noMCP,
+		"dispatch":  {"link", "store", "orchstore", "mcp"},
 		"link":      {"dispatch", "store"},
 		"mcp":       {"dispatch", "link", "orchstore"},
 	} {

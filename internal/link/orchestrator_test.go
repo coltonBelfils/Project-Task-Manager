@@ -124,7 +124,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return w.app.RunLinkCommand(ctx, w.userID, machine, cmd)
 		}),
-		Packet: func(_ context.Context, _, task string) (string, error) { return "work on " + task, nil },
+		Dossier: w.st.GetContext,
 	}
 
 	for _, parent := range []string{"main", "release"} {

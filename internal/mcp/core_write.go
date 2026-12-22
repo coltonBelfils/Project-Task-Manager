@@ -644,7 +644,7 @@ func (s *Server) registerStartTool() {
 		includeNotes := in.IncludeNotes == nil || *in.IncludeNotes
 		switch {
 		case in.Compact:
-			out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
+			out["context"] = compactContext(d, includeNotes, s.noteSeer(ctx))
 		default:
 			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
 		}

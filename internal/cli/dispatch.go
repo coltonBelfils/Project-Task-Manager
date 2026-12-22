@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,7 +10,6 @@ import (
 
 	"ptm/internal/calibrate"
 	"ptm/internal/dispatch"
-	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/orchstore"
 	"ptm/internal/store"
@@ -102,13 +100,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			o := &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Packet: func(ctx context.Context, p, t string) (string, error) {
-				d, err := st.GetContext(ctx, p, t)
-				if err != nil {
-					return "", err
-				}
-				return mcp.WorkerBrief(d), nil
-			}}
+			o := &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Dossier: st.GetContext}
 			plan, err := o.Preview(cmd.Context(), project, args[0], tf.target(), script)
 			if err != nil {
 				return err

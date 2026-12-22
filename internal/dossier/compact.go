@@ -1,4 +1,7 @@
-package mcp
+// Package dossier turns a task's context dossier into what an agent reads: the compact dossier
+// the MCP tools return and the brief a dispatched worker starts with (PTM-859). It knows
+// nothing of MCP, the store or the dispatch engine.
+package dossier
 
 import (
 	"fmt"
@@ -13,31 +16,31 @@ import (
 const (
 	compactResolutionRunes = 400
 	compactCommentRunes    = 300
-	compactMaxComments     = 3
+	MaxComments            = 3
 )
 
-// compactDossier is the token-budgeted context ptm_start {compact: true} and
+// Compact is the token-budgeted context ptm_start {compact: true} and
 // ptm_show {detail: "compact"} return: what a fresh session needs to do the task and no
 // more. Pointers are "KEY title" strings; full text stays one ptm_show away.
-type compactDossier struct {
-	Project       string             `json:"project"`
-	Task          compactDossierTask `json:"task"`
-	Ancestors     []string           `json:"ancestors,omitempty"`
-	Children      []string           `json:"children,omitempty"`
-	Prerequisites []compactPrereq    `json:"prerequisites,omitempty"`
-	Unblocks      []string           `json:"unblocks,omitempty"`
-	References    []string           `json:"references,omitempty"`
-	Comments      []compactComment   `json:"comments,omitempty"`
-	OlderComments int                `json:"older_comments,omitempty"`
-	StaleWhen     []string           `json:"stale_when,omitempty"`
-	MakesStale    []string           `json:"makes_stale,omitempty"`
-	Notes         []compactNote      `json:"notes,omitempty"`
-	NoteTitles    []string           `json:"note_titles,omitempty"`
-	Attempts      int                `json:"attempts,omitempty"`
-	Truncated     string             `json:"truncated,omitempty"`
+type Compact struct {
+	Project       string           `json:"project"`
+	Task          CompactTask      `json:"task"`
+	Ancestors     []string         `json:"ancestors,omitempty"`
+	Children      []string         `json:"children,omitempty"`
+	Prerequisites []CompactPrereq  `json:"prerequisites,omitempty"`
+	Unblocks      []string         `json:"unblocks,omitempty"`
+	References    []string         `json:"references,omitempty"`
+	Comments      []CompactComment `json:"comments,omitempty"`
+	OlderComments int              `json:"older_comments,omitempty"`
+	StaleWhen     []string         `json:"stale_when,omitempty"`
+	MakesStale    []string         `json:"makes_stale,omitempty"`
+	Notes         []CompactNote    `json:"notes,omitempty"`
+	NoteTitles    []string         `json:"note_titles,omitempty"`
+	Attempts      int              `json:"attempts,omitempty"`
+	Truncated     string           `json:"truncated,omitempty"`
 }
 
-type compactDossierTask struct {
+type CompactTask struct {
 	Key                string                `json:"key"`
 	Title              string                `json:"title"`
 	Kind               model.Kind            `json:"kind"`
@@ -58,7 +61,7 @@ type compactDossierTask struct {
 	Resolution         string                `json:"resolution,omitempty"`
 }
 
-type compactPrereq struct {
+type CompactPrereq struct {
 	Key        string       `json:"key"`
 	Title      string       `json:"title"`
 	Status     model.Status `json:"status"`
@@ -66,26 +69,27 @@ type compactPrereq struct {
 	Resolution string       `json:"resolution,omitempty"`
 }
 
-type compactComment struct {
+type CompactComment struct {
 	Author string `json:"author"`
 	At     string `json:"at"`
 	Body   string `json:"body"`
 }
 
-type compactNote struct {
+type CompactNote struct {
 	ID    int64  `json:"id"`
 	Title string `json:"title"`
 	Body  string `json:"body"`
 }
 
-// shapeCompactContext builds the compact dossier. Notes: only those that share a file or tag
-// with the task come in full (pinned-only notes are ptm_next's job), and not when the
-// calling agent was already shown them this session; the rest are note_titles.
-func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSeer) compactDossier {
+// Shape builds the compact dossier. Notes: only those that share a file or tag with the task
+// come in full (pinned-only notes are ptm_next's job), and not those seen reports as already
+// shown to the reader (nil: none were); the rest are note_titles. It also returns the notes it
+// gave in full, for the caller to remember.
+func Shape(d model.ContextDossier, includeNotes bool, seen func(model.Note) bool) (Compact, []model.Note) {
 	t := d.Task
-	out := compactDossier{
+	out := Compact{
 		Project: d.Project.Key,
-		Task: compactDossierTask{
+		Task: CompactTask{
 			Key: t.Key, Title: t.Title, Kind: t.Kind, Status: t.Status, EffectiveState: t.EffectiveState,
 			Priority: t.Priority, Difficulty: t.Difficulty, ParentKey: t.ParentKey, ClaimedBy: t.ClaimedBy,
 			Description: t.Description, AcceptanceCriteria: t.AcceptanceCriteria, FileRefs: t.FileRefs,
@@ -95,7 +99,7 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 	}
 	truncated := false
 	clip := func(s string, n int) string {
-		c, cut := clipRunes(s, n)
+		c, cut := ClipRunes(s, n)
 		truncated = truncated || cut
 		return c
 	}
@@ -107,7 +111,7 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 		out.Children = append(out.Children, fmt.Sprintf("%s [%s] %s", c.Key, c.EffectiveState, c.Title))
 	}
 	addPrereq := func(r model.TaskRef) {
-		p := compactPrereq{Key: r.Key, Title: r.Title, Status: r.Status, Resolution: clip(r.Resolution, compactResolutionRunes)}
+		p := CompactPrereq{Key: r.Key, Title: r.Title, Status: r.Status, Resolution: clip(r.Resolution, compactResolutionRunes)}
 		if r.Inherited {
 			p.Via = r.ViaKey
 		}
@@ -130,9 +134,9 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 	}
 
 	comments := d.Comments
-	if len(comments) > compactMaxComments {
-		out.OlderComments = len(comments) - compactMaxComments
-		comments = comments[len(comments)-compactMaxComments:]
+	if len(comments) > MaxComments {
+		out.OlderComments = len(comments) - MaxComments
+		comments = comments[len(comments)-MaxComments:]
 		truncated = true
 	}
 	for _, c := range comments {
@@ -140,7 +144,7 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 		if author == "" {
 			author = string(c.AuthorRole)
 		}
-		out.Comments = append(out.Comments, compactComment{Author: author, At: dateOnly(c.CreatedAt), Body: clip(c.Body, compactCommentRunes)})
+		out.Comments = append(out.Comments, CompactComment{Author: author, At: dateOnly(c.CreatedAt), Body: clip(c.Body, compactCommentRunes)})
 	}
 
 	for _, r := range d.StaleWhen {
@@ -153,8 +157,8 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 	var shown []model.Note
 	for _, n := range d.Notes {
 		overlaps := model.NoteOverlapsTask(n, t.Tags, t.FileRefs)
-		if includeNotes && overlaps && !seer.seen(n) {
-			out.Notes = append(out.Notes, compactNote{ID: n.ID, Title: n.Title, Body: n.Body})
+		if includeNotes && overlaps && (seen == nil || !seen(n)) {
+			out.Notes = append(out.Notes, CompactNote{ID: n.ID, Title: n.Title, Body: n.Body})
 			shown = append(shown, n)
 			continue
 		}
@@ -164,7 +168,6 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 		}
 		out.NoteTitles = append(out.NoteTitles, label)
 	}
-	seer.markShown(shown)
 
 	if d.Telemetry != nil && d.Telemetry.AttemptCount > 1 {
 		out.Attempts = d.Telemetry.AttemptCount
@@ -172,11 +175,11 @@ func shapeCompactContext(d model.ContextDossier, includeNotes bool, seer noteSee
 	if truncated {
 		out.Truncated = `Long resolutions or comments were cut or left out. Read a task in full with ptm_show {task, detail: "full"}.`
 	}
-	return out
+	return out, shown
 }
 
-// clipRunes cuts s to about n runes at a word boundary, marking the cut with "…".
-func clipRunes(s string, n int) (string, bool) {
+// ClipRunes cuts s to about n runes at a word boundary, marking the cut with "…".
+func ClipRunes(s string, n int) (string, bool) {
 	r := []rune(s)
 	if len(r) <= n {
 		return s, false

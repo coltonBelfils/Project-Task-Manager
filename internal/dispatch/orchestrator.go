@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"ptm/internal/dossier"
 	"ptm/internal/model"
 	"ptm/internal/risk"
 )
@@ -125,9 +126,9 @@ const (
 type Orchestrator struct {
 	Store Store
 	Link  Link
-	// Packet builds the body of the worker's launch prompt (mcp.WorkerBrief of the task's dossier);
-	// prompt adds the adapter's "When finished" section (WorkerStop).
-	Packet func(ctx context.Context, project, task string) (string, error)
+	// Dossier reads a task's context (store.GetContext), whose dossier.WorkerBrief is the body of
+	// the worker's launch prompt; prompt adds the adapter's "When finished" section (WorkerStop).
+	Dossier func(ctx context.Context, project, task string) (model.ContextDossier, error)
 	// Now defaults to time.Now.
 	Now func() time.Time
 	// Online reports whether a machine's ptm-link is connected and, if not, since when it has
@@ -282,9 +283,9 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude,
 		Explore: ro.explore && !ro.script && ro.band == 0, FreeOnly: ro.freeOnly}
 	var err error
-	if o.Packet != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
-		if pkt, err := o.Packet(ctx, t.ProjectKey, t.Key); err == nil {
-			in.PacketTokens = EstimateTokens(pkt)
+	if o.Dossier != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
+		if d, err := o.Dossier(ctx, t.ProjectKey, t.Key); err == nil {
+			in.PacketTokens = EstimateTokens(dossier.WorkerBrief(d))
 		}
 	}
 	if in.ProjectRoot, err = o.Store.ProjectRoot(ctx, t.ProjectKey); err != nil {
@@ -897,12 +898,12 @@ func stringOptions(raw json.RawMessage) map[string]string {
 // prompt is the worker packet plus whatever this run must know about the runs before it.
 func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t model.Task) (string, error) {
 	base := ""
-	if o.Packet != nil {
-		p, err := o.Packet(ctx, t.ProjectKey, t.Key)
+	if o.Dossier != nil {
+		d, err := o.Dossier(ctx, t.ProjectKey, t.Key)
 		if err != nil {
 			return "", err
 		}
-		base = p
+		base = dossier.WorkerBrief(d)
 	}
 	brief, err := o.brief(ctx, run, t)
 	if err != nil {

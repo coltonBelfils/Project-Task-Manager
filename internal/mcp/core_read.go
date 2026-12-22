@@ -210,7 +210,7 @@ func (s *Server) registerShowTool() {
 				return nil, err
 			}
 			if detail == "compact" {
-				out = map[string]any{"context": shapeCompactContext(d, includeNotes, s.noteSeer(ctx))}
+				out = map[string]any{"context": compactContext(d, includeNotes, s.noteSeer(ctx))}
 			} else {
 				out = map[string]any{"context": shapeContext(d, includeNotes, s.noteSeer(ctx))}
 			}

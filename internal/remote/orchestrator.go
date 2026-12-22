@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
-	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -129,13 +128,7 @@ func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return a.RunLinkCommand(ctx, user, machine, cmd)
 		}),
-		Packet: func(ctx context.Context, project, task string) (string, error) {
-			d, err := st.GetContext(ctx, project, task)
-			if err != nil {
-				return "", err
-			}
-			return mcp.WorkerBrief(d), nil
-		},
+		Dossier:        st.GetContext,
 		Online:         func(machine string) (bool, time.Time) { return a.machineOnline(user, machine) },
 		LockTask:       func(project, task string) func() { return a.lockTask(user, project, task) },
 		LockRun:        a.lockRun,

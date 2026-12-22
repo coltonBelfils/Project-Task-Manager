@@ -262,9 +262,20 @@ func newEnv(t *testing.T, machines ...string) *env {
 	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, inspectUsage: map[string]*model.UsageDelta{}, inspectResume: map[string]string{}, interrupted: map[string]bool{}, deliverErr: map[string]string{}, offline: map[string]bool{}},
 		now: time.Now().UTC()}
 	e.o = &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Link: e.link, Now: func() time.Time { return e.now },
-		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}
+		Dossier: func(_ context.Context, _, task string) (model.ContextDossier, error) {
+			return packetFor(task, ""), nil
+		}}
 	return e
 }
+
+// packetFor is a dossier whose worker brief starts with packetHead(task).
+func packetFor(task, description string) model.ContextDossier {
+	var d model.ContextDossier
+	d.Task.Key, d.Task.Title, d.Task.Description = task, "PACKET", description
+	return d
+}
+
+func packetHead(task string) string { return "# " + task + " PACKET\n" }
 
 func (e *env) task(title string, difficulty model.Difficulty) model.Task {
 	e.t.Helper()
@@ -346,7 +357,7 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 	}
 	// T3 makes the worktree itself (PTM-413): no existing worktree in the payload, a new task
 	// branch started from the parent branch.
-	if p := e.link.launched[0]; !strings.HasPrefix(p.Prompt, "PACKET "+tk.Key+"\n\n## When finished\n") || p.WorktreePath != "" ||
+	if p := e.link.launched[0]; !strings.HasPrefix(p.Prompt, packetHead(tk.Key)+"\n\n## When finished\n") || p.WorktreePath != "" ||
 		p.StartPoint != "main" || p.TaskBranch != r.TaskBranch || p.ParentBranch != "main" || p.Agent != r.AgentName || p.Effort != "medium" {
 		t.Fatalf("launch payload: %+v", p)
 	}

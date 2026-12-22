@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"ptm/internal/dossier"
 	"ptm/internal/model"
 )
 
@@ -60,7 +61,7 @@ func shapeBriefTask(d model.TaskDetail) any {
 		out.Comments = out.Comments[n:]
 	}
 	for i := range out.Comments {
-		body, cut := clipRunes(out.Comments[i].Body, briefCommentRunes)
+		body, cut := dossier.ClipRunes(out.Comments[i].Body, briefCommentRunes)
 		out.Comments[i].Body = body
 		out.Truncated = out.Truncated || cut
 	}

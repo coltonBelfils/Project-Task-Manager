@@ -72,7 +72,7 @@ func TestEscalationConsultPlanRetryThenJump(t *testing.T) {
 		t.Fatalf("plan retry: %+v", retry)
 	}
 	prompt = e.link.launched[len(e.link.launched)-1].Prompt
-	if !strings.Contains(prompt, "use the new API") || !strings.Contains(prompt, "wrong API") || !strings.HasPrefix(prompt, "PACKET ") {
+	if !strings.Contains(prompt, "use the new API") || !strings.Contains(prompt, "wrong API") || !strings.HasPrefix(prompt, packetHead(tk.Key)) {
 		t.Fatalf("plan retry prompt: %s", prompt)
 	}
 	if got := e.taskState(tk.Key); got.ClaimedBy != retry.AgentName {

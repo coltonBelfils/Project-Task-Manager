@@ -1,13 +1,11 @@
 package api
 
 import (
-	"context"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"ptm/internal/dispatch"
-	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/orchstore"
 	"ptm/internal/store"
@@ -52,14 +50,8 @@ func targetFrom(r *http.Request) (dispatch.Target, error) {
 // planner is an orchestrator for read-only routing: it never runs link commands.
 func (s *Server) planner(st *store.Store) *dispatch.Orchestrator {
 	return &dispatch.Orchestrator{
-		Store: orchstore.Store{S: st},
-		Packet: func(ctx context.Context, project, task string) (string, error) {
-			d, err := st.GetContext(ctx, project, task)
-			if err != nil {
-				return "", err
-			}
-			return mcp.WorkerBrief(d), nil
-		},
+		Store:   orchstore.Store{S: st},
+		Dossier: st.GetContext,
 	}
 }
 

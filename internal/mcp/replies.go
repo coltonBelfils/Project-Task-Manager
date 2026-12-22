@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"ptm/internal/dossier"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -396,6 +397,14 @@ type shapedContext struct {
 	Notes           []model.Note                `json:"notes,omitempty"`
 	NoteTitles      []string                    `json:"note_titles,omitempty"`
 	Telemetry       *model.TaskTelemetrySummary `json:"telemetry,omitempty"`
+}
+
+// compactContext is the compact dossier for the calling agent: a note it was already shown this
+// session is only named.
+func compactContext(d model.ContextDossier, includeNotes bool, seer noteSeer) dossier.Compact {
+	out, shown := dossier.Shape(d, includeNotes, seer.seen)
+	seer.markShown(shown)
+	return out
 }
 
 // shapeContext trims a dossier for the reply. Notes come in full when includeNotes, except

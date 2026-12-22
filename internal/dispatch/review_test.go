@@ -123,7 +123,7 @@ func TestUnverifiedRunIsReviewedTwoBandsUp(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"read-only reviewer", "git diff main..." + w.TaskBranch, "Reworded the intro.", `"verdict"`, "PACKET " + tk.Key} {
+	for _, want := range []string{"read-only reviewer", "git diff main..." + w.TaskBranch, "Reworded the intro.", `"verdict"`, packetHead(tk.Key)} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("reviewer prompt lacks %q:\n%s", want, prompt)
 		}

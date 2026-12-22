@@ -562,7 +562,7 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		OK: true,
 		Result: json.RawMessage(`{
 			"branch":"fb-1","commit_sha":"deadbeefcafebabe","short_sha":"deadbee",
-			"message":"FB-1: Implement feature X","files":["a.go"],"remaining":["b.txt"]
+			"message":"FB-1: Implement feature X","files":["a.go"],"remaining":["b.txt"],"unscanned":["logo.png"]
 		}`),
 	}
 	var commitResp map[string]any
@@ -571,6 +571,9 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	}, &commitResp)
 	if commitResp["commit"] != "deadbee" || commitResp["commit_sha"] != "deadbeefcafebabe" {
 		t.Fatalf("git_commit resp = %+v", commitResp)
+	}
+	if !reflect.DeepEqual(commitResp["not_scanned_for_secrets"], []any{"logo.png"}) {
+		t.Errorf("git_commit does not name the file it did not scan: %+v", commitResp)
 	}
 	var sentCommit model.GitCommitPayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentCommit)

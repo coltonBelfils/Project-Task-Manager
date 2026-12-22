@@ -2,6 +2,9 @@ package git
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -180,5 +183,132 @@ func TestMergeSyncConflictAbort(t *testing.T) {
 	}
 	if pathExists(res.Conflict.WorktreePath) {
 		t.Fatalf("sync worktree left after abort")
+	}
+}
+
+func TestSyncWorktreePathsDiffer(t *testing.T) {
+	eng, info := New(), &RepoInfo{MainRoot: filepath.Join(t.TempDir(), "repo")}
+	long := strings.Repeat("long-prefix-", 5)
+	seen := map[string]string{}
+	for _, b := range []string{"feature/auth", "feature-auth", long + "a", long + "b", "ptm-10"} {
+		p := eng.syncWorktreePath(info, b)
+		if other, ok := seen[p]; ok {
+			t.Errorf("%s and %s share the sync worktree %s", b, other, p)
+		}
+		seen[p] = b
+	}
+}
+
+// Whatever checkout already sits where a sync worktree is to go, one with work in it stays.
+func TestSyncCheckoutKeepsACheckoutInUse(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, mainDir, dir string)
+	}{
+		{"of another branch", func(t *testing.T, mainDir, dir string) {
+			runGit(t, mainDir, "worktree", "add", "-b", "other", dir)
+		}},
+		{"detached, with a merge in progress", func(t *testing.T, mainDir, dir string) {
+			runGit(t, mainDir, "worktree", "add", "--detach", dir)
+			runGit(t, mainDir, "commit", "--allow-empty", "-m", "ahead")
+			runGit(t, dir, "commit", "--allow-empty", "-m", "side")
+			runGit(t, dir, "merge", "--no-commit", "--no-ff", "main")
+		}},
+		{"of another repository, with a merge in progress", func(t *testing.T, mainDir, dir string) {
+			runGit(t, mainDir, "clone", "-q", mainDir, dir)
+			runGit(t, dir, "checkout", "-q", "-b", "side")
+			runGit(t, dir, "commit", "--allow-empty", "-m", "side")
+			runGit(t, mainDir, "commit", "--allow-empty", "-m", "ahead")
+			runGit(t, dir, "fetch", "-q")
+			runGit(t, dir, "merge", "--no-commit", "--no-ff", "origin/main")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := New()
+			mainDir, _ := newTestRepo(t, false)
+			info, err := eng.InspectRepo(ctx, mainDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := eng.syncWorktreePath(info, "ptm-10")
+			tc.setup(t, mainDir, dir)
+			writeRepoFile(t, dir, "work.txt", "work\n")
+			runGit(t, mainDir, "branch", "ptm-10")
+			if _, _, err := eng.syncCheckout(ctx, info, "ptm-10"); err == nil || !strings.Contains(err.Error(), dir) {
+				t.Errorf("want a refusal that names %s, got %v", dir, err)
+			}
+			if !pathExists(filepath.Join(dir, "work.txt")) {
+				t.Error("the work in the checkout is gone")
+			}
+		})
+	}
+	t.Run("a leftover folder is replaced", func(t *testing.T) {
+		eng := New()
+		mainDir, _ := newTestRepo(t, false)
+		info, err := eng.InspectRepo(ctx, mainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, mainDir, "branch", "ptm-10")
+		writeRepoFile(t, eng.syncWorktreePath(info, "ptm-10"), "left.txt", "left\n")
+		dir, temp, err := eng.syncCheckout(ctx, info, "ptm-10")
+		if err != nil || !temp || pathExists(filepath.Join(dir, "left.txt")) {
+			t.Errorf("dir=%s temp=%v err=%v", dir, temp, err)
+		}
+	})
+}
+
+// blockMergeState is a task lookup that makes the merge state of branch impossible to save.
+type blockMergeState struct{ path string }
+
+func (b blockMergeState) TaskResolutions(context.Context, []string) (map[string]TaskResolutionInfo, error) {
+	return nil, os.MkdirAll(b.path, 0o755)
+}
+
+// When a sync conflict cannot be handed to the agent, nothing of it stays: not the merge turn,
+// the half-done merge, or the temporary worktree.
+func TestSyncConflictThatCannotBeReportedIsCleanedUp(t *testing.T) {
+	ctx := context.Background()
+	for _, temp := range []bool{true, false} {
+		t.Run(fmt.Sprintf("temp=%v", temp), func(t *testing.T) {
+			eng := New()
+			mainDir, _ := newTestRepo(t, true)
+			chain := anc("PTM-10")
+			wt, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-11", Fetch: true, Ancestors: chain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitFile(t, eng, wt.WorktreePath, "PTM-11", "README.md", "epic\n")
+			if r, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: chain, KeepWorktree: true}); err != nil || r.Status != MergeStatusMerged {
+				t.Fatalf("%+v %v", r, err)
+			}
+			commitFile(t, eng, wt.WorktreePath, "PTM-11", "x.txt", "x\n")
+			writeRepoFile(t, mainDir, "README.md", "main\n")
+			runGit(t, mainDir, "commit", "-am", "PTM-99: main") // the key makes ptm look the task up
+			runGit(t, mainDir, "push", "origin", "main")
+			dir := eng.syncWorktreePath(&RepoInfo{MainRoot: mainDir}, "ptm-10")
+			if !temp {
+				dir = filepath.Join(t.TempDir(), "epic")
+				runGit(t, mainDir, "worktree", "add", dir, "ptm-10")
+			}
+			turn := &fakeTurnClient{yourTurn: true}
+			block := blockMergeState{mergeStates.path(filepath.Join(mainDir, ".git"), "ptm-11")}
+			res, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", TurnClient: turn, TaskLookup: block, Ancestors: chain})
+			if err == nil {
+				t.Fatalf("saving the merge state should have failed: %+v", res)
+			}
+			if len(turn.dones) != 1 || !turn.dones[0].GaveUp {
+				t.Errorf("the merge turn was not given up: %+v", turn.dones)
+			}
+			if temp && pathExists(dir) {
+				t.Errorf("the sync worktree %s was left behind", dir)
+			}
+			if !temp {
+				if st, err := eng.Status(ctx, dir); err != nil || st.MergeInProgress || st.Dirty {
+					t.Errorf("the checkout of ptm-10 was not left clean: %+v %v", st, err)
+				}
+			}
+		})
 	}
 }

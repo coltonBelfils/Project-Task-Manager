@@ -240,7 +240,11 @@ func readText(path string, limit int64) (data []byte, binary bool, err error) {
 	}
 	defer f.Close()
 	data, err = io.ReadAll(io.LimitReader(f, limit))
-	return data, bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0, err
+	return data, isBinary(data), err
+}
+
+func isBinary(data []byte) bool {
+	return bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0
 }
 
 type lineRange struct {

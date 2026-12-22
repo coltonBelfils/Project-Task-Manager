@@ -1001,6 +1001,12 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		if cr.RemainingTotal > 0 {
 			out["remaining_total"] = cr.RemainingTotal
 		}
+		if len(cr.Unscanned) > 0 {
+			out["not_scanned_for_secrets"] = cr.Unscanned
+		}
+		if cr.UnscannedTotal > 0 {
+			out["not_scanned_total"] = cr.UnscannedTotal
+		}
 		return out, nil
 
 	default: // git_merge, git_resume

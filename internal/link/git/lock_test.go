@@ -209,10 +209,16 @@ func TestTimeoutEndsTheWholeProcessGroup(t *testing.T) {
 	}
 	writeRepoFile(t, mainDir, "a.txt", "a")
 	eng := New()
-	eng.CmdTimeout = time.Second
+	eng.HookTimeout = time.Second
 	start := time.Now()
-	if _, err := eng.Commit(t.Context(), CommitOptions{WorktreeDir: mainDir, Files: []string{"a.txt"}, Message: "a"}); err == nil {
+	_, err := eng.Commit(t.Context(), CommitOptions{WorktreeDir: mainDir, Files: []string{"a.txt"}, Message: "a"})
+	if err == nil {
 		t.Fatal("the commit should have timed out")
+	}
+	for _, want := range []string{"git commit", "1s", "hook"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %q: %v", want, err)
+		}
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("it took %s to give up", took)
@@ -249,4 +255,127 @@ func TestBackgroundProcessOfAHookDoesNotBlock(t *testing.T) {
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("the commit waited %s for the background process", took)
 	}
+}
+
+// writeHook installs an executable git hook in the repository at mainDir.
+func writeHook(t *testing.T, mainDir, name, script string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(mainDir, ".git", "hooks", name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The limit for ordinary git commands does not cut short a commit whose hook runs a while.
+func TestHooksHaveTheirOwnLimit(t *testing.T) {
+	mainDir, _ := newTestRepo(t, false)
+	writeHook(t, mainDir, "pre-commit", "sleep 2")
+	writeRepoFile(t, mainDir, "a.txt", "a")
+	eng := New()
+	eng.CmdTimeout = time.Second
+	if _, err := eng.Commit(t.Context(), CommitOptions{WorktreeDir: mainDir, Files: []string{"a.txt"}, Message: "a"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A merge stopped because its hook took too long is reported as that, not as a conflict without
+// any conflicted file, and leaves no merge behind.
+func TestMergeHookTimeoutIsNotAConflict(t *testing.T) {
+	defer func(d time.Duration) { stopGrace = d }(stopGrace)
+	stopGrace = 300 * time.Millisecond
+	for _, name := range []string{"merge", "sync", "sync in a checkout"} {
+		t.Run(name, func(t *testing.T) {
+			inSync := name != "merge"
+			mainDir, _ := newTestRepo(t, false)
+			eng := New()
+			opts := PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-11"}
+			if inSync {
+				opts.Ancestors = anc("PTM-10")
+			}
+			wt, err := eng.PrepareWorktree(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitFile(t, eng, wt.WorktreePath, "PTM-11", "a.txt", "a\n")
+			if inSync {
+				if _, err := eng.Merge(t.Context(), MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: opts.Ancestors, KeepWorktree: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeRepoFile(t, mainDir, "m.txt", "m\n")
+			runGit(t, mainDir, "add", "m.txt")
+			runGit(t, mainDir, "commit", "-m", "main moves")
+			checkouts := []string{wt.WorktreePath}
+			if name == "sync in a checkout" { // ptm-10 is then merged where the user has it open
+				dir := filepath.Join(t.TempDir(), "ptm-10")
+				runGit(t, mainDir, "worktree", "add", dir, "ptm-10")
+				checkouts = append(checkouts, dir)
+			}
+			writeHook(t, mainDir, "pre-merge-commit", "sleep 20")
+			eng.HookTimeout = time.Second
+
+			turn := &fakeTurnClient{yourTurn: true}
+			res, err := eng.Merge(t.Context(), MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", TurnClient: turn, Ancestors: opts.Ancestors})
+			if err == nil {
+				t.Fatalf("the merge should have failed: %+v", res)
+			}
+			for _, want := range []string{"git merge", "1s", "hook"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error does not say %q: %v", want, err)
+				}
+			}
+			if len(turn.dones) != 1 || !turn.dones[0].GaveUp {
+				t.Errorf("the merge turn was not given up: %+v", turn.dones)
+			}
+			for _, dir := range checkouts {
+				st, err := eng.Status(t.Context(), dir)
+				if err != nil || st.MergeInProgress || st.Dirty {
+					t.Errorf("%s was not left clean: %+v %v", dir, st, err)
+				}
+			}
+			if dir := eng.syncWorktreePath(&RepoInfo{MainRoot: mainDir}, "ptm-10"); pathExists(dir) {
+				t.Errorf("the sync worktree %s was left behind", dir)
+			}
+			if err := os.Remove(filepath.Join(mainDir, ".git", "hooks", "pre-merge-commit")); err != nil {
+				t.Fatal(err)
+			}
+			if res, err := eng.Merge(t.Context(), MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: opts.Ancestors}); err != nil || res.Status != MergeStatusMerged {
+				t.Errorf("the next merge: %+v %v", res, err)
+			}
+		})
+	}
+}
+
+// The request's own deadline is named too, since raising the hook limit would not help.
+func TestRequestDeadlineIsNamed(t *testing.T) {
+	defer func(d time.Duration) { stopGrace = d }(stopGrace)
+	stopGrace = 300 * time.Millisecond
+	mainDir, _ := newTestRepo(t, false)
+	writeHook(t, mainDir, "pre-commit", "sleep 20")
+	writeRepoFile(t, mainDir, "a.txt", "a")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err := New().Commit(ctx, CommitOptions{WorktreeDir: mainDir, Files: []string{"a.txt"}, Message: "a"})
+	if err == nil || !strings.Contains(err.Error(), "git commit") || !strings.Contains(err.Error(), "time") {
+		t.Fatalf("the error does not say that time ran out: %v", err)
+	}
+}
+
+// Only a push that runs a hook gets the longer limit: a server that does not answer does not.
+func TestPushLimit(t *testing.T) {
+	mainDir, _ := newTestRepo(t, false)
+	eng := New()
+	push := []string{"push", "origin", "main"}
+	check := func(want time.Duration) {
+		t.Helper()
+		if got, _ := eng.limitFor(t.Context(), mainDir, eng.fetchTimeout(), push); got != want {
+			t.Errorf("a push may take %s, want %s", got, want)
+		}
+	}
+	check(defaultFetchTimeout)
+	writeHook(t, mainDir, "pre-push", "true")
+	check(defaultHookTimeout)
+	if err := os.Chmod(filepath.Join(mainDir, ".git", "hooks", "pre-push"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(defaultFetchTimeout) // git ignores a hook that is not executable
 }

@@ -1,13 +1,23 @@
 package link
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func TestStopHookCarriesLastAssistantMessage(t *testing.T) {
@@ -122,5 +132,74 @@ func TestAntigravityLastMessageWaitsForTheReply(t *testing.T) {
 	}
 	if got != `{"band":5}` {
 		t.Fatalf("message: %q", got)
+	}
+}
+
+// A turn may end while ptm-link is still registering its session. A dispatched run's report
+// then still holds the final message; any other session's message stays on the machine (PTM-947).
+func TestLastMessageOfATurnThatEndsDuringTheJoin(t *testing.T) {
+	for name, dispatched := range map[string]bool{"dispatched": true, "not dispatched": false} {
+		t.Run(name, func(t *testing.T) {
+			joining, release := make(chan struct{}, 8), make(chan struct{})
+			var mu sync.Mutex
+			var ends []model.TeamEvent
+			w := newWorld(t, func(d *Daemon) {
+				target, err := url.Parse(strings.TrimSuffix(d.Client.Server, "/mcp"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxy := httputil.NewSingleHostReverseProxy(target)
+				proxy.FlushInterval = -1
+				srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/team/join":
+						joining <- struct{}{}
+						<-release
+					case "/v1/team/event":
+						body, _ := io.ReadAll(r.Body)
+						r.Body = io.NopCloser(bytes.NewReader(body))
+						var ev model.TeamEvent
+						if json.Unmarshal(body, &ev) == nil && ev.State == model.AgentIdle {
+							mu.Lock()
+							ends = append(ends, ev)
+							mu.Unlock()
+						}
+					}
+					proxy.ServeHTTP(rw, r)
+				}))
+				t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+				d.Client.Server = srv.URL + "/mcp"
+			})
+			ctx := context.Background()
+			w.claude("one", "Stop", `,"last_assistant_message":"verdict: approve"`)
+			<-joining
+			if dispatched {
+				tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Dispatched"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.st.JoinTeam(ctx, model.JoinRequest{Project: "TM", Name: "cedar"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "TM", TaskKey: tk.Key, Machine: "pi", Adapter: "t3",
+					Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", AgentName: "cedar"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.st.BindAgentSession(ctx, model.BindSessionRequest{Agent: "cedar", SessionKey: "t3:one"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(release)
+			w.until("the turn's end is reported", func() bool { mu.Lock(); defer mu.Unlock(); return len(ends) > 0 })
+			mu.Lock()
+			defer mu.Unlock()
+			want := ""
+			if dispatched {
+				want = "verdict: approve"
+			}
+			if ends[0].LastMessage != want {
+				t.Fatalf("reported %+v, want the message %q", ends[0], want)
+			}
+		})
 	}
 }

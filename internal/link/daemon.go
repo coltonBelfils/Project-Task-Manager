@@ -131,6 +131,7 @@ type session struct {
 	out                    outbox // reports on their way to the server
 	waking                 bool
 	joining                chan struct{}        // closed when the running join ends
+	ended                  *Request             // the stop of a turn that ended before the session had joined
 	dispatch               *model.AgentDispatch // the dispatch run this session was launched for
 	edited                 map[string]map[string]struct{}
 }
@@ -669,9 +670,22 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 			d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
 		}
 	}
+	ended := s.ended
+	if err == nil {
+		s.ended = nil
+	}
 	d.mu.Unlock()
 	if flushEv != nil {
+		last := ""
+		if ended != nil && flushEv.State == model.AgentIdle {
+			last = d.lastMessage(s, *ended) // may wait for the transcript
+		}
+		d.mu.Lock()
+		if last != "" && s.state == model.AgentIdle { // no new turn began meanwhile
+			flushEv.LastMessage = last
+		}
 		d.report(ctx, s, *flushEv)
+		d.mu.Unlock()
 	}
 	close(done)
 	if needURL && ctx.Err() == nil {
@@ -875,6 +889,15 @@ func (d *Daemon) stop(ctx context.Context, s *session, req Request) (Reply, func
 			return Reply{Text: text, Continue: true}, undo
 		}
 	}
+	d.mu.Lock()
+	if s.name == "" {
+		// Only the join will tell whether a dispatch run launched this session; it reports the end.
+		s.state, s.statusNote, s.resumeAt = model.AgentIdle, "", time.Time{}
+		s.ended = &req
+		d.mu.Unlock()
+		return Reply{}, nil
+	}
+	d.mu.Unlock()
 	last := d.lastMessage(s, req)
 	if last == "" {
 		d.setState(ctx, s, model.AgentIdle)

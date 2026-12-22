@@ -3,9 +3,13 @@ package link
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
@@ -378,5 +382,42 @@ func TestVerdictOfASessionKnownBeforeItsFirstHook(t *testing.T) {
 				t.Fatalf("the verdict was lost: %q", ended.Summary)
 			}
 		})
+	}
+}
+
+// Long verifications on a machine never hold up stopping, messaging or looking at a run (PTM-919).
+func TestControlCommandsDoNotWaitForVerifications(t *testing.T) {
+	fake := &fakeRunner{}
+	w := newWorld(t, func(d *Daemon) { d.Runners = map[string]runner.Runner{runner.AdapterT3: fake} })
+	dir := t.TempDir()
+	release := filepath.Join(dir, "release")
+	var wg sync.WaitGroup
+	for i := range maxLinkCommandWorkers {
+		raw, _ := json.Marshal(model.VerifyRunPayload{Dir: dir, NoReport: true,
+			Commands: []string{fmt.Sprintf("touch started-%d; until [ -e release ]; do sleep 0.05; done", i)}})
+		wg.Go(func() {
+			_, _ = w.app.RunLinkCommand(context.Background(), w.userID, "pi", model.LinkCommand{Kind: model.LinkCmdVerifyRun, ProjectKey: "TM", Payload: raw})
+		})
+	}
+	defer wg.Wait()
+	defer func() { _ = os.WriteFile(release, nil, 0o600) }()
+	w.until("every verification runs", func() bool {
+		m, _ := filepath.Glob(filepath.Join(dir, "started-*"))
+		return len(m) == maxLinkCommandWorkers
+	})
+
+	h := model.RunnerHandle{Adapter: runner.AdapterT3, ExternalID: "th"}
+	for kind, payload := range map[string]any{
+		model.LinkCmdRunnerCancel:  model.RunnerCancelPayload{Handle: h},
+		model.LinkCmdRunnerDeliver: model.RunnerDeliverPayload{Handle: h, Text: "hi"},
+		model.LinkCmdRunnerInspect: model.RunnerInspectPayload{Handle: h},
+	} {
+		raw, _ := json.Marshal(payload)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res, err := w.app.RunLinkCommand(ctx, w.userID, "pi", model.LinkCommand{Kind: kind, ProjectKey: "TM", Payload: raw})
+		cancel()
+		if err != nil || !res.OK {
+			t.Errorf("%s while verifications run: %+v %v", kind, res, err)
+		}
 	}
 }

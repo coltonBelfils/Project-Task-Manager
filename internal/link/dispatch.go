@@ -55,6 +55,16 @@ func longDispatchCommand(kind string) bool {
 	return kind == model.LinkCmdScriptRun || kind == model.LinkCmdRunnerLaunch
 }
 
+// controlCommand reports whether kind only stops, messages or looks at a run. Such a command is
+// short and must not wait behind verifications and merges, so it takes no slot (PTM-919).
+func controlCommand(kind string) bool {
+	switch kind {
+	case model.LinkCmdRunnerCancel, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerInspect:
+		return true
+	}
+	return false
+}
+
 // runnerFor returns the adapter's runner. The script runner is always there.
 func (d *Daemon) runnerFor(adapter string) (runner.Runner, error) {
 	if adapter == "" {

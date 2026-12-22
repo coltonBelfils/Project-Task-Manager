@@ -85,8 +85,11 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 	d.cmdOrder = append(d.cmdOrder, id)
 	d.pruneCommandCacheLocked()
 	sem := d.cmdSem
-	if longDispatchCommand(cmd.Kind) {
+	switch {
+	case longDispatchCommand(cmd.Kind):
 		sem = d.dispatchSem
+	case controlCommand(cmd.Kind):
+		sem = make(chan struct{}, 1) // its own: it never waits
 	}
 	d.cmdMu.Unlock()
 

@@ -510,6 +510,9 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 			return model.DispatchRun{}, err
 		}
 	}
+	if so.prev != nil && so.role != model.RoleConsult && so.prev.AgentName != so.releaseAgent && so.prev.AgentName != agent {
+		_ = o.Store.Release(ctx, t.ProjectKey, "", so.prev.AgentName, "") // it ended without holding the task
+	}
 	if gated {
 		in.State = model.RunAwaitingApproval
 		run, err := o.Store.CreateRun(ctx, in)
@@ -1523,8 +1526,10 @@ func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Fail
 		return run, err
 	}
 	if t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey); err == nil {
-		if holder := o.holder(ctx, t, run); holder != "" {
-			_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch stopped: "+f.Trigger)
+		holder := o.holder(ctx, t, run)
+		_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch stopped: "+f.Trigger)
+		if run.AgentName != holder {
+			_ = o.Store.Release(ctx, run.ProjectKey, "", run.AgentName, "")
 		}
 	}
 	ctxText := fmt.Sprintf("Automated work on %s stopped. Run %d (%s/%s %s, band %d on %s) ended with %s.\n\nReason: %s",

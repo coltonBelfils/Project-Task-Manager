@@ -230,10 +230,18 @@ func (o *Orchestrator) successor(ctx context.Context, failed model.DispatchRun, 
 	return next, nil
 }
 
-// holder is the dispatch agent holding the task: the failed run's, or the current claimant.
+// holder is the dispatch agent holding the task: the current claimant when it is the agent of
+// one of the task's worker runs, else run's. An agent that took the task over outside dispatch
+// is never named: it keeps the task, and the next run's claim fails.
 func (o *Orchestrator) holder(ctx context.Context, t model.Task, run model.DispatchRun) string {
 	if cur, err := o.Store.Task(ctx, t.ProjectKey, t.Key); err == nil && cur.Status == model.StatusInProgress && cur.ClaimedBy != "" {
-		return cur.ClaimedBy
+		if runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false); err == nil {
+			for _, r := range runs {
+				if r.Role == model.RoleWorker && strings.EqualFold(r.AgentName, cur.ClaimedBy) {
+					return cur.ClaimedBy
+				}
+			}
+		}
 	}
 	return run.AgentName
 }

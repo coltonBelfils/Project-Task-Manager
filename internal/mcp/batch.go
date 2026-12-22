@@ -135,7 +135,7 @@ func doneItemSchema() map[string]any {
 		"by_user":           boolProp("Completion was provided by the human user (for for:user tasks)."),
 		"complete_children": boolProp("Also mark all open descendant subtasks done."),
 		"ack_stale":         boolProp("Allow completing even if marked needs_update."),
-		"file_refs":         strArrayProp("Replace the task's file references before completing (e.g. where the code actually landed)."),
+		"file_refs":         strArrayProp("Replaces the task's file references: where the code landed."),
 		"telemetry":         telemetryProp(),
 	}, "task")
 }

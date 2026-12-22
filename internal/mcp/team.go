@@ -20,6 +20,12 @@ const (
 	waitPoll    = 400 * time.Millisecond
 )
 
+// The parts of ptm_team's description about tokens, left out where there are none.
+const (
+	teamWorkerTokenText = "worker_token (token for one task's worker mode); "
+	teamTokensText      = "tokens/revoke_token (your API tokens); "
+)
+
 // addAgentParam lets every listed tool say which agent is calling.
 func (s *Server) addAgentParam() {
 	for i, t := range s.toolList {
@@ -330,7 +336,7 @@ func mergeSteps(agent, branch string) []string {
 func (s *Server) registerTeamTool() {
 	def := Tool{
 		Name:        "ptm_team",
-		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); worker_token (token for one task's worker mode); tokens/revoke_token (your API tokens); git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
+		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); " + teamWorkerTokenText + teamTokensText + "git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
 		InputSchema: objSchema(map[string]any{
 			"action": strProp("What to do (default status).", "status", "join", "leave", "send", "read", "wait", "claim_files", "release_files",
 				"merge_start", "merge_done", "git_branch", "git_commit", "git_merge", "git_resume", "settings", "ping", "worker_token", "tokens", "revoke_token"),
@@ -348,7 +354,7 @@ func (s *Server) registerTeamTool() {
 			"worktree":        strProp("git_*: worktree path (optional)."),
 			"commit":          strProp("merge_done: the commit the branch is now at."),
 			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),
-			"git_flow":        boolProp("settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out)."),
+			"git_flow":        boolProp("settings: the worktree and merge workflow (default on; false only when the user opts out)."),
 			"merge_strategy":  strProp("settings: direct (default) or pr (git_merge opens a pull request; protected branches).", "direct", "pr"),
 			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
 			"project":         projectProp(),

@@ -1,14 +1,15 @@
 package store
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -265,19 +266,9 @@ func exportNotesTx(ctx context.Context, tx *Tx, projectID int64, exp *model.Proj
 
 // ImportProject recreates an exported project for the Store's principal, keeping task keys
 // and refusing to overwrite an existing project unless opts.Force is true. The result counts
-// what was imported and what any replaced project held.
+// the rows written and what any replaced project held, and lists the links that were left out.
 func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts ImportOptions) (model.ImportResult, error) {
-	res := model.ImportResult{
-		DryRun: opts.DryRun,
-		Imported: model.ImportCounts{
-			Tasks:        len(exp.Tasks),
-			Dependencies: len(exp.Dependencies),
-			References:   len(exp.References),
-			Comments:     len(exp.Comments),
-			Notes:        len(exp.Notes),
-			StaleRules:   len(exp.StaleRules),
-		},
-	}
+	res := model.ImportResult{DryRun: opts.DryRun}
 	target, err := importTargetFor(exp, opts)
 	if err != nil {
 		return model.ImportResult{}, err
@@ -291,7 +282,7 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 			return err
 		}
 		for _, step := range []func(context.Context, *Tx) error{
-			im.insertTasks, im.wireTaskLinks, im.backfillClaims, im.insertDependencies,
+			im.insertTasks, im.wireTaskLinks, im.backfillClaims, im.insertDependencies, im.checkCycles,
 			im.insertReferences, im.insertStaleRules, im.insertComments, im.insertNotes,
 		} {
 			if err := step(ctx, tx); err != nil {
@@ -308,7 +299,7 @@ func (s *Store) ImportProject(ctx context.Context, exp model.ProjectExport, opts
 		if err != nil {
 			return err
 		}
-		res.Project = p
+		res.Project, res.Imported, res.Skipped = p, im.counts, im.skipped
 		if opts.DryRun {
 			return errImportDryRun
 		}
@@ -423,17 +414,50 @@ type projectImporter struct {
 	keyToID   map[string]int64 // upper-cased task key -> new task id
 	now       string
 	createdAt string
+	counts    model.ImportCounts
+	skipped   []model.ImportSkip
+}
+
+func (im *projectImporter) skip(kind, from, to, reason string) {
+	im.skipped = append(im.skipped, model.ImportSkip{Kind: kind, From: from, To: to, Reason: reason})
+}
+
+// Reasons an import gives for leaving a row out.
+const (
+	skipNotInExport = "%s is not in the export"
+	skipNoSuchTask  = "%s is not in the export, and you have no such task"
+	skipTwice       = "listed twice"
+	skipToItself    = "a task cannot reference itself"
+)
+
+// insertLink runs an INSERT OR IGNORE of one link and counts it in n, or notes that the export
+// lists it twice.
+func (im *projectImporter) insertLink(ctx context.Context, tx *Tx, n *int, kind, from, to, query string, args ...any) error {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if rows, err := res.RowsAffected(); err != nil {
+		return err
+	} else if rows == 0 {
+		im.skip(kind, from, to, skipTwice)
+		return nil
+	}
+	*n++
+	return nil
 }
 
 // resolveTaskID maps a task key to its new id, or else to an existing task elsewhere.
-func (im *projectImporter) resolveTaskID(ctx context.Context, tx *Tx, key string) (int64, bool) {
+func (im *projectImporter) resolveTaskID(ctx context.Context, tx *Tx, key string) (int64, bool, error) {
 	if id, ok := im.keyToID[strings.ToUpper(key)]; ok {
-		return id, true
+		return id, true, nil
 	}
-	if t, err := resolveTaskTx(ctx, tx, "", key); err == nil {
-		return t.ID, true
+	t, err := resolveTaskTx(ctx, tx, "", key)
+	var app *model.AppError
+	if errors.As(err, &app) {
+		return 0, false, nil
 	}
-	return 0, false
+	return t.ID, err == nil, err
 }
 
 // insertProject creates the project row, numbering new tasks after the highest imported one.
@@ -549,6 +573,7 @@ func (im *projectImporter) insertTasks(ctx context.Context, tx *Tx) error {
 		}
 		tid, _ := insRes.LastInsertId()
 		im.keyToID[strings.ToUpper(t.Key)] = tid
+		im.counts.Tasks++
 
 		if len(t.Tags) > 0 {
 			if err := setTaskTagsTx(ctx, tx, im.projID, tid, t.Tags); err != nil {
@@ -574,11 +599,15 @@ func (im *projectImporter) wireTaskLinks(ctx context.Context, tx *Tx) error {
 		if t.NeedsUpdateOriginKey != "" {
 			if oid, ok := im.keyToID[strings.ToUpper(t.NeedsUpdateOriginKey)]; ok {
 				originID = oid
+			} else {
+				im.skip("needs_update_origin", t.Key, t.NeedsUpdateOriginKey, fmt.Sprintf(skipNotInExport, t.NeedsUpdateOriginKey))
 			}
 		}
 		if t.RolledUpIntoKey != "" {
 			if rid, ok := im.keyToID[strings.ToUpper(t.RolledUpIntoKey)]; ok {
 				rollupID = rid
+			} else {
+				im.skip("rolled_up_into", t.Key, t.RolledUpIntoKey, fmt.Sprintf(skipNotInExport, t.RolledUpIntoKey))
 			}
 		}
 		if parentID != nil || originID != nil || rollupID != nil {
@@ -611,13 +640,21 @@ func (im *projectImporter) insertDependencies(ctx context.Context, tx *Tx) error
 	for _, d := range im.exp.Dependencies {
 		tid, ok := im.keyToID[strings.ToUpper(d.Task)]
 		if !ok {
+			im.skip("dependency", d.Task, d.DependsOn, fmt.Sprintf(skipNotInExport, d.Task))
 			continue
 		}
-		did, ok := im.resolveTaskID(ctx, tx, d.DependsOn)
+		did, ok, err := im.resolveTaskID(ctx, tx, d.DependsOn)
+		if err != nil {
+			return err
+		}
 		if !ok {
+			im.skip("dependency", d.Task, d.DependsOn, fmt.Sprintf(skipNoSuchTask, d.DependsOn))
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if tid == did {
+			return cycleError([]string{d.Task, d.DependsOn})
+		}
+		if err := im.insertLink(ctx, tx, &im.counts.Dependencies, "dependency", d.Task, d.DependsOn, `
 			INSERT OR IGNORE INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
 		`, tid, did, nonEmptyOr(d.CreatedAt, im.now)); err != nil {
 			return err
@@ -626,15 +663,36 @@ func (im *projectImporter) insertDependencies(ctx context.Context, tx *Tx) error
 	return nil
 }
 
+// checkCycles refuses an export whose tasks wait for each other in a circle.
+func (im *projectImporter) checkCycles(ctx context.Context, tx *Tx) error {
+	if im.counts.Dependencies == 0 {
+		return nil
+	}
+	cycle, err := findAnyCycleTx(ctx, tx, slices.Collect(maps.Values(im.keyToID)))
+	if err != nil || cycle == nil {
+		return err
+	}
+	return cycleError(cycle)
+}
+
 // insertReferences adds references; one to a task outside the export must already exist.
 func (im *projectImporter) insertReferences(ctx context.Context, tx *Tx) error {
 	for _, r := range im.exp.References {
 		fid, ok := im.keyToID[strings.ToUpper(r.From)]
 		if !ok {
+			im.skip("reference", r.From, r.To, fmt.Sprintf(skipNotInExport, r.From))
 			continue
 		}
-		tid, ok := im.resolveTaskID(ctx, tx, r.To)
+		tid, ok, err := im.resolveTaskID(ctx, tx, r.To)
+		if err != nil {
+			return err
+		}
 		if !ok {
+			im.skip("reference", r.From, r.To, fmt.Sprintf(skipNoSuchTask, r.To))
+			continue
+		}
+		if fid == tid {
+			im.skip("reference", r.From, r.To, skipToItself)
 			continue
 		}
 		rt := r.RelationType
@@ -644,7 +702,7 @@ func (im *projectImporter) insertReferences(ctx context.Context, tx *Tx) error {
 		if !rt.Valid() {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation_type %q on %s -> %s", r.RelationType, r.From, r.To), "")
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if err := im.insertLink(ctx, tx, &im.counts.References, "reference", r.From, r.To, `
 			INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at) VALUES (?, ?, ?, ?, ?)
 		`, fid, tid, string(rt), r.Note, nonEmptyOr(r.CreatedAt, im.now)); err != nil {
 			return err
@@ -658,13 +716,22 @@ func (im *projectImporter) insertStaleRules(ctx context.Context, tx *Tx) error {
 	for _, r := range im.exp.StaleRules {
 		target, ok := im.keyToID[strings.ToUpper(r.Target)]
 		if !ok {
+			im.skip("stale_rule", r.Target, r.When, fmt.Sprintf(skipNotInExport, r.Target))
 			continue
 		}
-		when, ok := im.resolveTaskID(ctx, tx, r.When)
+		when, ok, err := im.resolveTaskID(ctx, tx, r.When)
+		if err != nil {
+			return err
+		}
 		if !ok {
+			im.skip("stale_rule", r.Target, r.When, fmt.Sprintf(skipNoSuchTask, r.When))
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if when == target {
+			im.skip("stale_rule", r.Target, r.When, skipToItself)
+			continue
+		}
+		if err := im.insertLink(ctx, tx, &im.counts.StaleRules, "stale_rule", r.Target, r.When, `
 			INSERT OR IGNORE INTO task_invalidation_rules(when_task_id, target_task_id, reason, include_done, cascade_dependents, created_at)
 			VALUES (?, ?, ?, ?, ?, ?)
 		`, when, target, r.Reason, r.IncludeDone, r.CascadeDependents, nonEmptyOr(r.CreatedAt, im.now)); err != nil {
@@ -679,6 +746,7 @@ func (im *projectImporter) insertComments(ctx context.Context, tx *Tx) error {
 	for _, c := range im.exp.Comments {
 		tid, ok := im.keyToID[strings.ToUpper(c.Task)]
 		if !ok {
+			im.skip("comment", c.Task, "", fmt.Sprintf(skipNotInExport, c.Task))
 			continue
 		}
 		role := c.AuthorRole
@@ -690,6 +758,7 @@ func (im *projectImporter) insertComments(ctx context.Context, tx *Tx) error {
 		`, tid, tx.userID, string(role), c.AuthorName, c.Body, nonEmptyOr(c.CreatedAt, im.now)); err != nil {
 			return err
 		}
+		im.counts.Comments++
 	}
 	return nil
 }
@@ -716,6 +785,7 @@ func (im *projectImporter) insertNotes(ctx context.Context, tx *Tx) error {
 		`, im.projID, n.Title, strings.TrimSpace(n.Summary), n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
 			return err
 		}
+		im.counts.Notes++
 	}
 	return nil
 }
@@ -858,12 +928,10 @@ func readJSONL[T any](path string) ([]T, error) {
 		return nil, err
 	}
 	out := []T{}
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lineNo := 0
-	for sc.Scan() {
+	for line := range bytes.Lines(b) {
 		lineNo++
-		line := bytes.TrimSpace(sc.Bytes())
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
@@ -872,9 +940,6 @@ func readJSONL[T any](path string) ([]T, error) {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s line %d: %v", filepath.Base(path), lineNo, err), "")
 		}
 		out = append(out, item)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	return out, nil
 }

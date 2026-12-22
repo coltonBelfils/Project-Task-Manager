@@ -200,6 +200,9 @@ func fetchRemoteExport(ctx context.Context, baseURL, token, project string) (mod
 	return exp, nil
 }
 
+// maxSkippedShown caps the rows left out that the text report of an import lists.
+const maxSkippedShown = 20
+
 func printImportResult(w io.Writer, res model.ImportResult, dir string) {
 	c := res.Imported
 	verb := "Imported"
@@ -208,6 +211,16 @@ func printImportResult(w io.Writer, res model.ImportResult, dir string) {
 	}
 	fmt.Fprintf(w, "%s %s (%s) from %s (%d tasks, %d dependencies, %d references, %d comments, %d notes)\n",
 		verb, res.Key, res.Name, dir, c.Tasks, c.Dependencies, c.References, c.Comments, c.Notes)
+	if n := len(res.Skipped); n > 0 {
+		fmt.Fprintf(w, "Left out %d rows of the export:\n", n)
+		for i, sk := range res.Skipped {
+			if i == maxSkippedShown {
+				fmt.Fprintf(w, "  ... and %d more (all with --json)\n", n-i)
+				break
+			}
+			fmt.Fprintf(w, "  %s %s: %s\n", strings.ReplaceAll(sk.Kind, "_", " "), strings.TrimSuffix(sk.From+" -> "+sk.To, " -> "), sk.Reason)
+		}
+	}
 	for _, rp := range res.Replaced {
 		rc := rp.Counts
 		what := "Deleted"

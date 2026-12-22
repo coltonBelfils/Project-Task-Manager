@@ -136,6 +136,18 @@ type ImportResult struct {
 	RequiresForce bool              `json:"requires_force,omitempty"`
 	Imported      ImportCounts      `json:"imported"`
 	Replaced      []ReplacedProject `json:"replaced,omitempty"`
+	// Skipped lists the links and comments of the export that were not written.
+	Skipped []ImportSkip `json:"skipped,omitempty"`
+}
+
+// ImportSkip is one row of an export that an import left out. Kind is dependency (From depends
+// on To), reference, stale_rule (From is flagged when To is done), comment (on From),
+// needs_update_origin or rolled_up_into.
+type ImportSkip struct {
+	Kind   string `json:"kind"`
+	From   string `json:"from"`
+	To     string `json:"to,omitempty"`
+	Reason string `json:"reason"`
 }
 
 // StaleSummaryReminder follows operations that change task keys or counts wholesale.

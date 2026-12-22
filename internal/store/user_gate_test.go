@@ -170,3 +170,71 @@ func TestAgentEditsOfAUserDecisionAreVisible(t *testing.T) {
 		t.Fatalf("the old question is not on the task: %+v", c)
 	}
 }
+
+// PTM-965: a parent waits for its subtasks, so agent work under a decision hides it too.
+func TestAnAgentCannotHideAUserDecisionBehindASubtask(t *testing.T) {
+	s, ctx := setupProject(t)
+	d := decision(t, s, ctx, "Which database?", "")
+	work := add(t, s, ctx, CreateTaskInput{Title: "Work"})
+	create := func(role model.OwnerRole, in CreateTaskInput) (model.Task, error) {
+		in.ProjectKey, in.ActorRole = "RV", role
+		return s.CreateTask(ctx, in)
+	}
+
+	_, err := create(agent, CreateTaskInput{Title: "Compare them", ParentRef: d.Key})
+	wantUserGuard(t, err, d.Key)
+	_, err = s.BatchCreateTasks(ctx, BatchCreateTasksInput{ProjectKey: "RV", ActorRole: agent, Tasks: []BatchTaskItem{{Title: "Compare them", ParentRef: d.Key}}})
+	wantUserGuard(t, err, d.Key)
+	forAgent := model.OwnerAgent
+	_, err = s.SplitTask(ctx, "RV", d.Key, []string{"Compare", "Measure"}, false, &forAgent, agent, "")
+	wantUserGuard(t, err, d.Key)
+	_, err = s.MoveTask(ctx, "", work.Key, d.Key, agent, "")
+	wantUserGuard(t, err, d.Key)
+	other, err := s.CreateProject(ctx, CreateProjectInput{Key: "OTH", Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	far, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: other.Key, Title: "Far"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.MoveTaskToProject(ctx, "", far.Key, "RV", d.Key, agent, "")
+	wantUserGuard(t, err, d.Key)
+	if inQueue(t, s, ctx, d.Key) == nil {
+		t.Fatal("the decision left the user's queue")
+	}
+
+	// Reopening finished work below the decision by adding to it hides the decision as well.
+	doneWork, err := create(model.OwnerUser, CreateTaskInput{Title: "Notes", ParentRef: d.Key})
+	if err != nil {
+		t.Fatalf("the user may add to their own task: %v", err)
+	}
+	if _, err := s.CompleteTask(ctx, "", doneWork.Key, "Written", false, false, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if inQueue(t, s, ctx, d.Key) == nil {
+		t.Fatal("the decision is not back in the queue")
+	}
+	_, err = create(agent, CreateTaskInput{Title: "More notes", ParentRef: doneWork.Key})
+	wantUserGuard(t, err, d.Key)
+
+	// A question under a question leaves the user one to answer, and work may go beside it.
+	sub, err := create(agent, CreateTaskInput{Title: "SQL at all?", Kind: model.KindDecision, OwnerRole: model.OwnerUser, ParentRef: d.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inQueue(t, s, ctx, sub.Key) == nil {
+		t.Fatal("the sub-decision is not in the queue")
+	}
+	if _, err := create(agent, CreateTaskInput{Title: "Compare them", ParentRef: d.Key}); err != nil {
+		t.Fatal(err)
+	}
+	// Splitting a decision into questions works, and so do new decisions with their own work.
+	bundle := decision(t, s, ctx, "Names and colors?", "")
+	if _, err := s.SplitTask(ctx, "RV", bundle.Key, []string{"Names?", "Colors?"}, false, nil, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MoveTask(ctx, "", work.Key, bundle.Key, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+}

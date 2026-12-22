@@ -13,6 +13,30 @@ import (
 type userGates struct {
 	waits  map[[2]int64]bool // {open agent task, open for:user task it waits for}
 	hidden map[int64]bool    // open for:user tasks kept out of the user's queue by agent work
+	asked  map[int64]bool    // open for:user tasks
+}
+
+// keepUserQueueTx is keepUserGatesTx for a change that puts new tasks under parents. Only an
+// open for:user task among those and their ancestors can be hidden by it (PTM-965), so without
+// one the graph is not loaded.
+func keepUserQueueTx(ctx context.Context, tx *Tx, actorRole model.OwnerRole, parents []int64, change func() error) error {
+	if actorRole == model.OwnerUser || len(parents) == 0 {
+		return change()
+	}
+	var asked bool
+	if err := tx.QueryRowContext(ctx, `
+		WITH RECURSIVE up(id) AS (
+			SELECT value FROM json_each(?)
+			UNION SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id WHERE t.parent_id IS NOT NULL
+		)
+		SELECT EXISTS (SELECT 1 FROM tasks t JOIN up ON t.id = up.id
+			WHERE t.owner_role = 'user' AND t.status NOT IN ('done', 'cancelled'))`, idList(parents)).Scan(&asked); err != nil {
+		return err
+	}
+	if !asked {
+		return change()
+	}
+	return keepUserGatesTx(ctx, tx, actorRole, change)
 }
 
 // keepUserGatesTx makes a change to the graph and refuses it, when an agent makes it, if it
@@ -54,20 +78,20 @@ func keepUserGatesTx(ctx context.Context, tx *Tx, actorRole model.OwnerRole, cha
 	}
 	var hidden int64
 	for id := range after.hidden {
-		if !before.hidden[id] && (hidden == 0 || id < hidden) {
+		if before.asked[id] && !before.hidden[id] && (hidden == 0 || id < hidden) {
 			hidden = id
 		}
 	}
 	if hidden != 0 {
 		return model.NewAppError(model.ErrCodeGuardrailUserTask,
 			fmt.Sprintf("this change would take %s, which waits for the user, out of their queue until other work is done", byID[hidden].key),
-			"Put the dependency on the tasks that need it instead. If the question can only be answered later, tell the user; they can make this change.")
+			"Put the dependency on, or the subtask under, the work that needs it instead. If the question can only be answered later, tell the user; they can make this change.")
 	}
 	return nil
 }
 
 func userGatesTx(ctx context.Context, tx *Tx) (userGates, error) {
-	g := userGates{waits: map[[2]int64]bool{}, hidden: map[int64]bool{}}
+	g := userGates{waits: map[[2]int64]bool{}, hidden: map[int64]bool{}, asked: map[int64]bool{}}
 	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
 	if err != nil {
 		return g, err
@@ -96,6 +120,21 @@ func userGatesTx(ctx context.Context, tx *Tx) (userGates, error) {
 	for id, t := range byID {
 		if !open(id) {
 			continue
+		}
+		if t.ownerRole == model.OwnerUser {
+			g.asked[id] = true
+			// Open subtasks go before their parent. While one of them is the user's, they still
+			// have something to answer.
+			agents, users := false, false
+			for _, c := range childrenOf[id] {
+				if open(c) {
+					users = users || byID[c].ownerRole == model.OwnerUser
+					agents = agents || byID[c].ownerRole != model.OwnerUser
+				}
+			}
+			if agents && !users {
+				g.hidden[id] = true
+			}
 		}
 		// A task waits for its own prerequisites and its ancestors'.
 		for cur, depth := t, 0; depth <= len(byID); depth++ {

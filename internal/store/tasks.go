@@ -428,66 +428,69 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 			return err
 		}
 		var parentID any
+		var parents []int64
 		if parentTask != nil {
-			parentID = parentTask.ID
+			parentID, parents = parentTask.ID, []int64{parentTask.ID}
 		}
 
-		taskNum := proj.NextTaskNum
-		key := fmt.Sprintf("%s-%d", proj.Key, taskNum)
-		now := nowUTC()
+		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), parents, func() error {
+			taskNum := proj.NextTaskNum
+			key := fmt.Sprintf("%s-%d", proj.Key, taskNum)
+			now := nowUTC()
 
-		if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 			UPDATE projects SET next_task_num = next_task_num + 1, updated_at = ? WHERE id = ?
 		`, now, proj.ID); err != nil {
-			return err
-		}
-
-		taskID, err := insertNewTaskTx(ctx, tx, proj.ID, taskNum, key, parentID, v, now)
-		if err != nil {
-			return err
-		}
-		if err := reconcileInheritedStalenessTx(ctx, tx, taskID, nil); err != nil {
-			return err
-		}
-
-		if len(in.Tags) > 0 {
-			if err := setTaskTagsTx(ctx, tx, proj.ID, taskID, in.Tags); err != nil {
 				return err
 			}
-		}
 
-		if err := addCreateDependenciesTx(ctx, tx, proj.Key, taskID, in.DependsOn, now); err != nil {
-			return err
-		}
-		hasDiscoveredFrom, err := addCreateRefsTx(ctx, tx, proj.Key, taskID, key, normRefs, now)
-		if err != nil {
-			return err
-		}
-
-		if !in.DisableAutoDiscoveredFrom && !hasDiscoveredFrom && model.OwnerRole(actorRole) == model.OwnerAgent {
-			if err := autoLinkDiscoveredFromTx(ctx, tx, proj.ID, taskID, parentTask, now); err != nil {
+			taskID, err := insertNewTaskTx(ctx, tx, proj.ID, taskNum, key, parentID, v, now)
+			if err != nil {
 				return err
 			}
-		}
-
-		if parentTask != nil {
-			if _, _, err := syncAncestorsTx(ctx, tx, &parentTask.ID, actorRole, actorName); err != nil {
+			if err := reconcileInheritedStalenessTx(ctx, tx, taskID, nil); err != nil {
 				return err
 			}
-		}
 
-		if err := logActivityTx(ctx, tx, proj.ID, &taskID, actorRole, actorName, "task_created", map[string]any{
-			"key":        key,
-			"title":      v.title,
-			"owner":      v.owner,
-			"kind":       v.kind,
-			"difficulty": v.diff,
-		}); err != nil {
-			return err
-		}
+			if len(in.Tags) > 0 {
+				if err := setTaskTagsTx(ctx, tx, proj.ID, taskID, in.Tags); err != nil {
+					return err
+				}
+			}
 
-		outKey = key
-		return nil
+			if err := addCreateDependenciesTx(ctx, tx, proj.Key, taskID, in.DependsOn, now); err != nil {
+				return err
+			}
+			hasDiscoveredFrom, err := addCreateRefsTx(ctx, tx, proj.Key, taskID, key, normRefs, now)
+			if err != nil {
+				return err
+			}
+
+			if !in.DisableAutoDiscoveredFrom && !hasDiscoveredFrom && model.OwnerRole(actorRole) == model.OwnerAgent {
+				if err := autoLinkDiscoveredFromTx(ctx, tx, proj.ID, taskID, parentTask, now); err != nil {
+					return err
+				}
+			}
+
+			if parentTask != nil {
+				if _, _, err := syncAncestorsTx(ctx, tx, &parentTask.ID, actorRole, actorName); err != nil {
+					return err
+				}
+			}
+
+			if err := logActivityTx(ctx, tx, proj.ID, &taskID, actorRole, actorName, "task_created", map[string]any{
+				"key":        key,
+				"title":      v.title,
+				"owner":      v.owner,
+				"kind":       v.kind,
+				"difficulty": v.diff,
+			}); err != nil {
+				return err
+			}
+
+			outKey = key
+			return nil
+		})
 	})
 	if err != nil {
 		return model.Task{}, err
@@ -732,6 +735,19 @@ func (b *batchCreate) resolveExternalParentTx(ctx context.Context, tx *Tx, parRe
 	return par.ID, nil
 }
 
+// existingParentsTx returns the parents that exist already. insertTasksTx reports bad ones.
+func (b *batchCreate) existingParentsTx(ctx context.Context, tx *Tx) []int64 {
+	var ids []int64
+	for _, v := range b.items {
+		if ref := strings.TrimSpace(v.item.ParentRef); ref != "" && !strings.HasPrefix(ref, "@") {
+			if par, err := resolveTaskTx(ctx, tx, b.proj.Key, ref); err == nil {
+				ids = append(ids, par.ID)
+			}
+		}
+	}
+	return ids
+}
+
 // insertTasksTx is pass 1: allocate keys, insert tasks, attach tags, and resolve existing
 // non-symbolic parents.
 func (b *batchCreate) insertTasksTx(ctx context.Context, tx *Tx) error {
@@ -877,34 +893,36 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 		b.proj = proj
 		b.now = nowUTC()
 
-		if err := b.insertTasksTx(ctx, tx); err != nil {
-			return err
-		}
-		// Pass 2: wire symbolic @tmp_id parents, dependencies, combined graph validation, and refs.
-		if err := b.wireSymbolicParentsTx(ctx, tx); err != nil {
-			return err
-		}
-		if err := b.wireDependenciesTx(ctx, tx); err != nil {
-			return err
-		}
-		if err := b.wireRefsTx(ctx, tx); err != nil {
-			return err
-		}
+		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), b.existingParentsTx(ctx, tx), func() error {
+			if err := b.insertTasksTx(ctx, tx); err != nil {
+				return err
+			}
+			// Pass 2: wire symbolic @tmp_id parents, dependencies, combined graph validation, and refs.
+			if err := b.wireSymbolicParentsTx(ctx, tx); err != nil {
+				return err
+			}
+			if err := b.wireDependenciesTx(ctx, tx); err != nil {
+				return err
+			}
+			if err := b.wireRefsTx(ctx, tx); err != nil {
+				return err
+			}
 
-		for _, pid := range b.externalParentIDs {
-			pidCopy := pid
-			if _, _, err := syncAncestorsTx(ctx, tx, &pidCopy, actorRole, actorName); err != nil {
-				return err
+			for _, pid := range b.externalParentIDs {
+				pidCopy := pid
+				if _, _, err := syncAncestorsTx(ctx, tx, &pidCopy, actorRole, actorName); err != nil {
+					return err
+				}
 			}
-		}
-		for _, id := range b.createdIDs {
-			if err := reconcileInheritedStalenessTx(ctx, tx, id, nil); err != nil {
-				return err
+			for _, id := range b.createdIDs {
+				if err := reconcileInheritedStalenessTx(ctx, tx, id, nil); err != nil {
+					return err
+				}
 			}
-		}
-		return logActivityTx(ctx, tx, proj.ID, nil, actorRole, actorName, "tasks_batch_created", map[string]any{
-			"count": len(b.createdKeys),
-			"keys":  b.createdKeys,
+			return logActivityTx(ctx, tx, proj.ID, nil, actorRole, actorName, "tasks_batch_created", map[string]any{
+				"count": len(b.createdKeys),
+				"keys":  b.createdKeys,
+			})
 		})
 	})
 	if err != nil {
@@ -2529,26 +2547,27 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 
 		now := nowUTC()
 		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
-			_, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?
-			`, newParentVal, now, t.ID)
-			return err
+			`, newParentVal, now, t.ID); err != nil {
+				return err
+			}
+			if err := reconcileInheritedStalenessTx(ctx, tx, t.ID, oldAncestors); err != nil {
+				return err
+			}
+			if oldParentID != nil {
+				if _, _, err := syncAncestorsTx(ctx, tx, oldParentID, roleStr, nameStr); err != nil {
+					return err
+				}
+			}
+			if newParentID > 0 {
+				if _, _, err := syncAncestorsTx(ctx, tx, &newParentID, roleStr, nameStr); err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			return err
-		}
-		if err := reconcileInheritedStalenessTx(ctx, tx, t.ID, oldAncestors); err != nil {
-			return err
-		}
-
-		if oldParentID != nil {
-			if _, _, err := syncAncestorsTx(ctx, tx, oldParentID, roleStr, nameStr); err != nil {
-				return err
-			}
-		}
-		if newParentID > 0 {
-			if _, _, err := syncAncestorsTx(ctx, tx, &newParentID, roleStr, nameStr); err != nil {
-				return err
-			}
 		}
 
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_moved", map[string]any{
@@ -2804,27 +2823,29 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 		}
 
 		now := nowUTC()
-		b, err := insertSplitChildrenTx(ctx, tx, proj, parent, validated, defaultOwner, now)
-		if err != nil {
-			return err
-		}
-		if err := b.wireSplitDependenciesTx(ctx, tx, chain); err != nil {
-			return err
-		}
-		if err := b.wireRefsTx(ctx, tx); err != nil {
-			return err
-		}
-		if err := resetSplitParentTx(ctx, tx, parent, now); err != nil {
-			return err
-		}
-		if _, _, err := syncAncestorsTx(ctx, tx, &parent.ID, roleStr, nameStr); err != nil {
-			return err
-		}
-		createdIDs = b.createdIDs
-		return logActivityTx(ctx, tx, proj.ID, &parent.ID, roleStr, nameStr, "task_split", map[string]any{
-			"parent":   parent.Key,
-			"children": b.createdKeys,
-			"chained":  chain,
+		return keepUserQueueTx(ctx, tx, model.OwnerRole(roleStr), []int64{parent.ID}, func() error {
+			b, err := insertSplitChildrenTx(ctx, tx, proj, parent, validated, defaultOwner, now)
+			if err != nil {
+				return err
+			}
+			if err := b.wireSplitDependenciesTx(ctx, tx, chain); err != nil {
+				return err
+			}
+			if err := b.wireRefsTx(ctx, tx); err != nil {
+				return err
+			}
+			if err := resetSplitParentTx(ctx, tx, parent, now); err != nil {
+				return err
+			}
+			if _, _, err := syncAncestorsTx(ctx, tx, &parent.ID, roleStr, nameStr); err != nil {
+				return err
+			}
+			createdIDs = b.createdIDs
+			return logActivityTx(ctx, tx, proj.ID, &parent.ID, roleStr, nameStr, "task_split", map[string]any{
+				"parent":   parent.Key,
+				"children": b.createdKeys,
+				"chained":  chain,
+			})
 		})
 	})
 	if err != nil {

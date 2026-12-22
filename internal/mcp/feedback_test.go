@@ -401,8 +401,18 @@ func TestDoneWarnsAboutMissingFileRefs(t *testing.T) {
 
 func TestUserParentIsNotAutoCompleted(t *testing.T) {
 	srv, _ := feedbackServer(t)
-	decision := addTask(t, srv, map[string]any{"title": "Name, short name and icon", "kind": "decision", "owner_role": "user"})
-	research := addTask(t, srv, map[string]any{"title": "Research name options", "parent": decision.Key, "owner_role": "agent"})
+	// Planned together: agent work added later would take the decision out of the queue (PTM-965).
+	var plan struct {
+		Tasks []model.Task `json:"tasks"`
+	}
+	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "FB", "tasks": []map[string]any{
+		{"tmp_id": "name", "title": "Name, short name and icon", "kind": "decision", "owner_role": "user"},
+		{"title": "Research name options", "parent": "@name", "owner_role": "agent"},
+	}}, &plan)
+	if len(plan.Tasks) != 2 {
+		t.Fatalf("ptm_add: %+v", plan)
+	}
+	decision, research := plan.Tasks[0], plan.Tasks[1]
 
 	var done writeReply
 	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": research.Key, "resolution": "3 options"}, &done)

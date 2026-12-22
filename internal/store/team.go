@@ -1099,7 +1099,8 @@ func endGoneAgentTx(ctx context.Context, tx *Tx, a model.Agent, reason string) e
 		reason = "its session ended"
 	}
 	for _, at := range tasks {
-		t, err := resolveWritableTaskTx(ctx, tx, a.ProjectKey, at.Key)
+		// Not resolveWritableTaskTx: this is housekeeping, which an archived project allows too.
+		t, err := resolveTaskTx(ctx, tx, a.ProjectKey, at.Key)
 		if err != nil {
 			return err
 		}

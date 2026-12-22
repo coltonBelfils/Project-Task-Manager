@@ -266,3 +266,31 @@ func TestArchivedProjectAllowsReadsMetadataAndUnarchive(t *testing.T) {
 		t.Fatalf("create after unarchive: %v", err)
 	}
 }
+
+// Releasing a dead agent's claims is housekeeping, so an archived project does not stop it (PTM-939).
+func TestGoneAgentLeavesAnArchivedProject(t *testing.T) {
+	s, ctx := setupProject(t)
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	parent := add(t, s, ctx, CreateTaskInput{Title: "parent"})
+	held := add(t, s, ctx, CreateTaskInput{Title: "held", ParentRef: parent.Key})
+	if _, err := s.StartTask(WithAgent(ctx, "alice"), "RV", held.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	archived := true
+	if _, err := s.UpdateProject(ctx, "RV", UpdateProjectInput{Archived: &archived}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "alice", Gone: "its thread was archived"}); err != nil {
+		t.Fatalf("report gone: %v", err)
+	}
+	if a, err := s.GetAgent(ctx, "alice"); err == nil {
+		t.Fatalf("alice is still on the team: %+v", a)
+	}
+	for _, key := range []string{held.Key, parent.Key} {
+		if d := status(t, s, ctx, key); d.Task.Status != model.StatusTodo {
+			t.Fatalf("%s is %s, want todo", key, d.Task.Status)
+		}
+	}
+}

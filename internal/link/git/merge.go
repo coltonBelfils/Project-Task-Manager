@@ -968,7 +968,7 @@ func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, e
 		}
 	}
 
-	rec = recordForTask(rec, explicitTask)
+	rec = recordForTask(rec, explicitTask, "")
 
 	remote := strings.TrimSpace(explicitRemote)
 	explicitRem := remote != ""

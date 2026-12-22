@@ -18,8 +18,11 @@ func DefaultBranchName(taskKey string) string { return model.TaskBranchName(task
 
 // PrepareWorktreeOptions configures Engine.PrepareWorktree.
 type PrepareWorktreeOptions struct {
-	RepoDir         string
-	TaskKey         string
+	RepoDir string
+	TaskKey string
+	// TaskCreatedAt is when the task was created (RFC 3339), which tells it from an earlier
+	// task with the same key; "" if not known.
+	TaskCreatedAt   string
 	Branch          string
 	ParentBranch    string
 	Remote          string
@@ -90,7 +93,7 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 			branch = DefaultBranchName(opts.TaskKey)
 		}
 		if rec, err := loadBranchRecord(info.GitCommonDir, branch); err == nil {
-			if rec = recordForTask(rec, opts.TaskKey); rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
+			if rec = recordForTask(rec, opts.TaskKey, opts.TaskCreatedAt); rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
 				opts.ParentBranch = rec.ParentBranch
 			}
 		}
@@ -156,6 +159,9 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 		if info, err = e.clearMissingFor(ctx, info, reqBranch, ""); err != nil {
 			return nil, err
 		}
+		if err := e.clearLeftover(ctx, info, reqBranch, opts.TaskKey, opts.TaskCreatedAt, parentHint(info, opts, reqBranch), remote, false); err != nil {
+			return nil, err
+		}
 		for _, other := range info.Worktrees {
 			if other.Path != targetDir && other.Branch == reqBranch {
 				return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out at %s", reqBranch, other.Path), "")
@@ -187,9 +193,12 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 	if err != nil {
 		return nil, err
 	}
-	rec = recordForTask(rec, opts.TaskKey)
+	rec = recordForTask(rec, opts.TaskKey, opts.TaskCreatedAt)
 	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 	if err != nil {
+		return nil, err
+	}
+	if err := e.clearLeftover(ctx, info, branch, opts.TaskKey, opts.TaskCreatedAt, parentBranch, remote, true); err != nil {
 		return nil, err
 	}
 
@@ -224,6 +233,7 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 
 	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
 		TaskKey:         taskKey,
+		TaskCreatedAt:   recordedCreation(opts, rec),
 		Branch:          branch,
 		ParentBranch:    parentBranch,
 		Remote:          remote,
@@ -275,9 +285,9 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 	if err != nil {
 		return nil, err
 	}
-	parentHint := strings.TrimSpace(opts.ParentBranch)
-	if parentHint == "" && info.Branch != branch {
-		parentHint = info.Branch
+	parent := parentHint(info, opts, branch)
+	if err := e.clearLeftover(ctx, info, branch, opts.TaskKey, opts.TaskCreatedAt, parent, remote, false); err != nil {
+		return nil, err
 	}
 	// Check if the branch is already checked out in any worktree.
 	for _, wt := range info.Worktrees {
@@ -290,7 +300,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		if reqWt != "" && reqWt != wt.Path {
 			return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out in worktree %s", branch, wt.Path), "")
 		}
-		sync, err := e.syncRemoteBranch(ctx, info, branch, parentHint, remote, true)
+		sync, err := e.syncRemoteBranch(ctx, info, branch, parent, remote, true)
 		if err != nil {
 			return nil, err
 		}
@@ -303,7 +313,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		}
 	}
 
-	sync, err := e.syncRemoteBranch(ctx, info, branch, parentHint, remote, true)
+	sync, err := e.syncRemoteBranch(ctx, info, branch, parent, remote, true)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +323,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		if err != nil {
 			return nil, err
 		}
-		rec = recordForTask(rec, opts.TaskKey)
+		rec = recordForTask(rec, opts.TaskKey, opts.TaskCreatedAt)
 		parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 		if err != nil {
 			return nil, err
@@ -355,6 +365,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		}
 		if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
 			TaskKey:         taskKey,
+			TaskCreatedAt:   recordedCreation(opts, rec),
 			Branch:          branch,
 			ParentBranch:    parentBranch,
 			Remote:          remote,
@@ -428,6 +439,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 
 	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
 		TaskKey:         strings.TrimSpace(opts.TaskKey),
+		TaskCreatedAt:   strings.TrimSpace(opts.TaskCreatedAt),
 		Branch:          branch,
 		ParentBranch:    parentBranch,
 		Remote:          remote,
@@ -454,12 +466,35 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 	}, nil
 }
 
+// parentHint is the best guess at a task branch's parent branch before its record is read.
+func parentHint(info *RepoInfo, opts PrepareWorktreeOptions, branch string) string {
+	if p := strings.TrimSpace(opts.ParentBranch); p != "" {
+		return p
+	}
+	if info.Branch != "" && info.Branch != branch {
+		return info.Branch
+	}
+	if mb := mainWorktreeBranch(info); mb != branch {
+		return mb
+	}
+	return ""
+}
+
+// recordedCreation is the task's creation date to keep in the branch record: the caller's, or
+// the one recorded before when the caller sends none.
+func recordedCreation(opts PrepareWorktreeOptions, rec *BranchRecord) string {
+	if c := strings.TrimSpace(opts.TaskCreatedAt); c != "" || rec == nil {
+		return c
+	}
+	return rec.TaskCreatedAt
+}
+
 func (e *Engine) reuseLinkedWorktree(ctx context.Context, info *RepoInfo, wt WorktreeInfo, opts PrepareWorktreeOptions, branch, remote, baseDir string, fetched, mainDirty bool) (*WorktreeResult, error) {
 	rec, err := loadBranchRecord(info.GitCommonDir, branch)
 	if err != nil {
 		return nil, err
 	}
-	rec = recordForTask(rec, opts.TaskKey)
+	rec = recordForTask(rec, opts.TaskKey, opts.TaskCreatedAt)
 	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 	if err != nil {
 		return nil, err
@@ -486,6 +521,7 @@ func (e *Engine) reuseLinkedWorktree(ctx context.Context, info *RepoInfo, wt Wor
 
 	if err := saveBranchRecord(info.GitCommonDir, BranchRecord{
 		TaskKey:         taskKey,
+		TaskCreatedAt:   recordedCreation(opts, rec),
 		Branch:          branch,
 		ParentBranch:    parentBranch,
 		Remote:          remote,

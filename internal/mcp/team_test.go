@@ -786,12 +786,12 @@ func TestGitActionsSendAncestorBranchChain(t *testing.T) {
 		return p
 	}
 	want := []model.BranchAncestor{
-		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key)},
-		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key)},
+		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key), TaskCreatedAt: mid.CreatedAt},
+		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key), TaskCreatedAt: epic.CreatedAt},
 	}
 
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key}, nil)
-	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" {
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" || p.TaskCreatedAt != leaf.CreatedAt {
 		t.Fatalf("leaf git.branch payload = %+v", p)
 	}
 

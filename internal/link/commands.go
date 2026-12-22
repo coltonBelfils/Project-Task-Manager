@@ -290,16 +290,17 @@ func (d *Daemon) runGitBranchCmd(ctx context.Context, cmd model.LinkCommand) (an
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
 	opts := linkgit.PrepareWorktreeOptions{
-		RepoDir:      p.RepoDir,
-		TaskKey:      p.TaskKey,
-		Branch:       p.Branch,
-		ParentBranch: p.ParentBranch,
-		Remote:       p.Remote,
-		Fetch:        p.Fetch,
-		WorktreeDir:  p.WorktreeDir,
-		BindExisting: p.BindExisting,
-		Ancestors:    p.Ancestors,
-		BaseBranch:   p.BaseBranch,
+		RepoDir:       p.RepoDir,
+		TaskKey:       p.TaskKey,
+		TaskCreatedAt: p.TaskCreatedAt,
+		Branch:        p.Branch,
+		ParentBranch:  p.ParentBranch,
+		Remote:        p.Remote,
+		Fetch:         p.Fetch,
+		WorktreeDir:   p.WorktreeDir,
+		BindExisting:  p.BindExisting,
+		Ancestors:     p.Ancestors,
+		BaseBranch:    p.BaseBranch,
 	}
 	if opts.RepoDir == "" && p.Agent != "" {
 		opts.RepoDir = d.sessionCheckout(p.Agent)

@@ -139,11 +139,7 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 		if anc.Status != model.StatusDone || !c.closed[anc.Key] || l.handOver(c, anc.Key) {
 			return out, nil
 		}
-		var keys []string
-		for _, a := range ancestors[i+1:] {
-			keys = append(keys, a.Key)
-		}
-		o := l.landOne(landCtx, req, anc, model.ResolveBranchChain(keys, "").Ancestors, strategy)
+		o := l.landOne(landCtx, req, anc, model.BranchAncestors(ancestors[i+1:]), strategy)
 		out = append(out, o)
 		if o.Status != model.LandMerged && o.Status != model.LandNoBranch && o.Status != model.LandNothing {
 			return out, nil
@@ -153,7 +149,7 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 
 func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain []model.BranchAncestor, strategy string) Outcome {
 	branch := model.TaskBranchName(anc.Key)
-	payload := model.GitLandPayload{Agent: req.Agent, RepoDir: req.RepoDir, TaskKey: anc.Key, Branch: branch, Ancestors: chain}
+	payload := model.GitLandPayload{Agent: req.Agent, RepoDir: req.RepoDir, TaskKey: anc.Key, TaskCreatedAt: anc.CreatedAt, Branch: branch, Ancestors: chain}
 	if strategy == model.MergePR {
 		payload.Strategy = model.MergePR
 		payload.PRTitle, payload.PRBody = model.PullRequestText(anc.Key, anc.Title, anc.Description)

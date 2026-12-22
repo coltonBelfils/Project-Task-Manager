@@ -22,7 +22,10 @@ type LandOptions struct {
 	// TaskKey is the parent task whose integration branch lands; Branch defaults to its
 	// DefaultBranchName.
 	TaskKey string
-	Branch  string
+	// TaskCreatedAt is when the parent task was created, "" if not known: the branch of an
+	// earlier task with the same key is not landed.
+	TaskCreatedAt string
+	Branch        string
 	// Ancestors are the parent task's own parent tasks' branches, nearest first, and
 	// BaseBranch what the outermost forks from. The branch lands in its recorded parent
 	// branch, else Ancestors[0], else BaseBranch, else the main checkout's branch.
@@ -79,6 +82,13 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	result := func(status, parent string) *MergeResult {
 		return &MergeResult{Status: status, MainRoot: info.MainRoot, Branch: branch, ParentBranch: parent, Remote: remote}
 	}
+	rec, err := loadBranchRecord(info.GitCommonDir, branch)
+	if err != nil {
+		return nil, err
+	}
+	if rec.ofEarlierTask(opts.TaskKey, opts.TaskCreatedAt) {
+		return result(LandStatusNoBranch, ""), nil
+	}
 	if !e.refExists(ctx, info.MainRoot, localRef) {
 		if !hasRemote || !e.refExists(ctx, info.MainRoot, remoteRef) {
 			return result(LandStatusNoBranch, ""), nil
@@ -88,10 +98,6 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		}
 	}
 
-	rec, err := loadBranchRecord(info.GitCommonDir, branch)
-	if err != nil {
-		return nil, err
-	}
 	parent := ""
 	switch {
 	case rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch:
@@ -107,7 +113,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		return nil, newError(ErrDetachedHead, fmt.Sprintf("cannot determine where %s lands", branch), "")
 	}
 	if rec == nil || rec.ParentBranch != parent {
-		nr := BranchRecord{TaskKey: opts.TaskKey, Branch: branch, ParentBranch: parent, Remote: remote}
+		nr := BranchRecord{TaskKey: opts.TaskKey, TaskCreatedAt: opts.TaskCreatedAt, Branch: branch, ParentBranch: parent, Remote: remote}
 		if rec != nil {
 			nr.CreatedAt, nr.BaseCommit, nr.WorktreePath, nr.ManagedWorktree = rec.CreatedAt, rec.BaseCommit, rec.WorktreePath, rec.ManagedWorktree
 		}

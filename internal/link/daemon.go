@@ -1654,7 +1654,7 @@ func (d *Daemon) GitLand(ctx context.Context, p model.GitLandPayload) (*linkgit.
 			dir = s
 		}
 	}
-	opts := linkgit.LandOptions{RepoDir: dir, TaskKey: p.TaskKey, Branch: p.Branch, Ancestors: p.Ancestors, BaseBranch: p.BaseBranch,
+	opts := linkgit.LandOptions{RepoDir: dir, TaskKey: p.TaskKey, TaskCreatedAt: p.TaskCreatedAt, Branch: p.Branch, Ancestors: p.Ancestors, BaseBranch: p.BaseBranch,
 		Remote: p.Remote, Agent: p.Agent, SkipVerify: p.SkipVerify, Strategy: p.Strategy, PRTitle: p.PRTitle, PRBody: p.PRBody}
 	if strings.TrimSpace(d.Client.Server) != "" {
 		opts.TaskLookup = daemonTaskLookup{client: d.Client}

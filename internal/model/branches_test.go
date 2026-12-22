@@ -6,11 +6,11 @@ import (
 )
 
 func TestResolveBranchChain(t *testing.T) {
-	two := []string{"PTM-2", "PTM-1"} // nearest first
-	full := []BranchAncestor{{"PTM-2", "ptm-2"}, {"PTM-1", "ptm-1"}}
+	two := []Task{{Key: "PTM-2", CreatedAt: "b"}, {Key: "PTM-1", CreatedAt: "a"}} // nearest first
+	full := []BranchAncestor{{"PTM-2", "ptm-2", "b"}, {"PTM-1", "ptm-1", "a"}}
 	cases := []struct {
 		name     string
-		keys     []string
+		parents  []Task
 		explicit string
 		want     BranchChain
 	}{
@@ -22,7 +22,7 @@ func TestResolveBranchChain(t *testing.T) {
 		{"child, explicit base", two, "develop", BranchChain{ParentBranch: "ptm-2", Ancestors: full, BaseBranch: "develop"}},
 	}
 	for _, c := range cases {
-		if got := ResolveBranchChain(c.keys, c.explicit); !reflect.DeepEqual(got, c.want) {
+		if got := ResolveBranchChain(BranchAncestors(c.parents), c.explicit); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
 		}
 	}

@@ -734,11 +734,7 @@ func (s *Server) taskBranchChain(ctx context.Context, projectKey, taskKey, expli
 	if err != nil {
 		return model.BranchChain{}, err
 	}
-	keys := make([]string, 0, len(ancestors))
-	for _, a := range ancestors {
-		keys = append(keys, a.Key)
-	}
-	return model.ResolveBranchChain(keys, explicitParent), nil
+	return model.ResolveBranchChain(model.BranchAncestors(ancestors), explicitParent), nil
 }
 
 func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput) (any, error) {
@@ -768,20 +764,20 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 		)
 	}
 
-	taskKey, taskTitle, taskDesc := "", "", ""
+	taskKey, taskTitle, taskDesc, taskCreated := "", "", "", ""
 	guessed := false // no task was named: taskKey is the one the agent holds, which need not be the branch's
 	if ref := strings.TrimSpace(in.Task); ref != "" {
 		d, err := s.store.GetTask(ctx, ag.ProjectKey, ref)
 		if err != nil {
 			return nil, err
 		}
-		taskKey, taskTitle, taskDesc = d.Task.Key, d.Task.Title, d.Task.Description
+		taskKey, taskTitle, taskDesc, taskCreated = d.Task.Key, d.Task.Title, d.Task.Description, d.Task.CreatedAt
 	} else if agents, err := s.store.ListAgents(ctx, ag.ProjectKey); err == nil {
 		for _, a := range agents {
 			if a.Name == ag.Name && len(a.Tasks) == 1 {
 				taskKey, taskTitle, guessed = a.Tasks[0].Key, a.Tasks[0].Title, true
 				if d, err := s.store.GetTask(ctx, ag.ProjectKey, taskKey); err == nil {
-					taskDesc = d.Task.Description
+					taskDesc, taskCreated = d.Task.Description, d.Task.CreatedAt
 				}
 				break
 			}
@@ -833,14 +829,15 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 	case "git_branch":
 		kind = model.LinkCmdGitBranch
 		payload = model.GitBranchPayload{
-			Agent:        ag.Name,
-			RepoDir:      dir,
-			TaskKey:      taskKey,
-			Branch:       strings.TrimSpace(in.Branch),
-			ParentBranch: chain.ParentBranch,
-			Ancestors:    chain.Ancestors,
-			BaseBranch:   chain.BaseBranch,
-			Fetch:        true,
+			Agent:         ag.Name,
+			RepoDir:       dir,
+			TaskKey:       taskKey,
+			TaskCreatedAt: taskCreated,
+			Branch:        strings.TrimSpace(in.Branch),
+			ParentBranch:  chain.ParentBranch,
+			Ancestors:     chain.Ancestors,
+			BaseBranch:    chain.BaseBranch,
+			Fetch:         true,
 		}
 	case "git_commit":
 		kind = model.LinkCmdGitCommit

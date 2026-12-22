@@ -17,7 +17,9 @@ import (
 // BranchRecord stores task-branch metadata inside the shared git common directory
 // so later merge and cleanup stages know which parent branch to merge back into.
 type BranchRecord struct {
-	TaskKey         string `json:"task_key,omitempty"`
+	TaskKey string `json:"task_key,omitempty"`
+	// TaskCreatedAt tells the task from an earlier or later one with the same key (owner.go).
+	TaskCreatedAt   string `json:"task_created_at,omitempty"`
 	Branch          string `json:"branch"`
 	ParentBranch    string `json:"parent_branch"`
 	Remote          string `json:"remote,omitempty"`
@@ -223,9 +225,13 @@ func (r *BranchRecord) managesWorktree(wtPath string) bool {
 }
 
 // recordForTask returns rec, or nil when it was left by another task that is finished with the
-// branch, so its parent branch says nothing about taskKey.
-func recordForTask(rec *BranchRecord, taskKey string) *BranchRecord {
+// branch, so its parent branch says nothing about taskKey. createdAt is when the task was
+// created, "" if not known.
+func recordForTask(rec *BranchRecord, taskKey, createdAt string) *BranchRecord {
 	taskKey = strings.TrimSpace(taskKey)
+	if rec.ofEarlierTask(taskKey, createdAt) {
+		return nil
+	}
 	if rec != nil && rec.Released && taskKey != "" && !strings.EqualFold(taskKey, rec.TaskKey) {
 		return nil
 	}

@@ -119,16 +119,9 @@ func (o Store) Complete(ctx context.Context, project, task, agent, resolution st
 	return err
 }
 
-func (o Store) Ancestors(ctx context.Context, project, task string) ([]string, error) {
+func (o Store) Ancestors(ctx context.Context, project, task string) ([]model.BranchAncestor, error) {
 	tasks, err := o.S.TaskAncestors(ctx, project, task)
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(tasks))
-	for _, t := range tasks {
-		keys = append(keys, t.Key)
-	}
-	return keys, nil
+	return model.BranchAncestors(tasks), err
 }
 
 func (o Store) MergeStrategy(ctx context.Context, project string) (string, error) {

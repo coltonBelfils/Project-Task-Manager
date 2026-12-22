@@ -50,8 +50,8 @@ type Store interface {
 	Complete(ctx context.Context, project, task, agent, resolution string) error
 	// MergeStrategy is the project's merge strategy: model.MergeDirect or model.MergePR.
 	MergeStrategy(ctx context.Context, project string) (string, error)
-	// Ancestors lists the keys of the tasks above task, nearest parent first.
-	Ancestors(ctx context.Context, project, task string) ([]string, error)
+	// Ancestors lists the branches of the tasks above task, nearest parent first.
+	Ancestors(ctx context.Context, project, task string) ([]model.BranchAncestor, error)
 	// AwaitPR stores resolution and blocks task until pr merges; ptm then completes it. A task
 	// that waits on pr already stays as it is.
 	AwaitPR(ctx context.Context, project, task, agent string, pr PullRequest, resolution string) error
@@ -639,11 +639,11 @@ func (o *Orchestrator) machineRepo(ctx context.Context, project, machine string)
 // chainFor resolves task's branch chain (model.ResolveBranchChain) from its parent tasks
 // and an explicit parent branch. A lookup failure gives the explicit branch alone.
 func (o *Orchestrator) chainFor(ctx context.Context, project, task, explicitParent string) model.BranchChain {
-	keys, err := o.Store.Ancestors(ctx, project, task)
+	parents, err := o.Store.Ancestors(ctx, project, task)
 	if err != nil {
 		return model.BranchChain{ParentBranch: explicitParent}
 	}
-	return model.ResolveBranchChain(keys, explicitParent)
+	return model.ResolveBranchChain(parents, explicitParent)
 }
 
 // runChain is the part of run's task's branch chain that starts at the run's parent
@@ -701,7 +701,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 			Branch       string `json:"branch"`
 		}
 		res, err := o.cmd(ctx, run, model.LinkCmdGitBranch, model.GitBranchPayload{Agent: run.AgentName, RepoDir: repo.RootPath,
-			TaskKey: t.Key, Fetch: true, Branch: run.TaskBranch, ParentBranch: run.ParentBranch, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &wt)
+			TaskKey: t.Key, TaskCreatedAt: t.CreatedAt, Fetch: true, Branch: run.TaskBranch, ParentBranch: run.ParentBranch, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &wt)
 		if err != nil {
 			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not prepare the task worktree: " + err.Error()})
 		}

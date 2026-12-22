@@ -394,15 +394,18 @@ const (
 
 // GitBranchPayload configures git.branch on ptm-link.
 type GitBranchPayload struct {
-	Agent        string `json:"agent,omitempty"`
-	RepoDir      string `json:"repo_dir,omitempty"`
-	TaskKey      string `json:"task_key,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	ParentBranch string `json:"parent_branch,omitempty"`
-	Remote       string `json:"remote,omitempty"`
-	WorktreeDir  string `json:"worktree_dir,omitempty"`
-	Fetch        bool   `json:"fetch,omitempty"`
-	BindExisting bool   `json:"bind_existing,omitempty"`
+	Agent   string `json:"agent,omitempty"`
+	RepoDir string `json:"repo_dir,omitempty"`
+	TaskKey string `json:"task_key,omitempty"`
+	// TaskCreatedAt tells the task from an earlier one with the same key, whose branch of the
+	// same name may still be around.
+	TaskCreatedAt string `json:"task_created_at,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	ParentBranch  string `json:"parent_branch,omitempty"`
+	Remote        string `json:"remote,omitempty"`
+	WorktreeDir   string `json:"worktree_dir,omitempty"`
+	Fetch         bool   `json:"fetch,omitempty"`
+	BindExisting  bool   `json:"bind_existing,omitempty"`
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
@@ -422,17 +425,18 @@ type GitEnsureBranchesPayload struct {
 // GitLandPayload configures git.land on ptm-link: TaskKey is the parent task whose
 // integration branch lands; Ancestors are its own parent tasks' branches.
 type GitLandPayload struct {
-	Agent      string           `json:"agent,omitempty"`
-	RepoDir    string           `json:"repo_dir,omitempty"`
-	TaskKey    string           `json:"task_key"`
-	Branch     string           `json:"branch,omitempty"`
-	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
-	BaseBranch string           `json:"base_branch,omitempty"`
-	Remote     string           `json:"remote,omitempty"`
-	SkipVerify bool             `json:"skip_verify,omitempty"`
-	Strategy   string           `json:"strategy,omitempty"`
-	PRTitle    string           `json:"pr_title,omitempty"`
-	PRBody     string           `json:"pr_body,omitempty"`
+	Agent         string           `json:"agent,omitempty"`
+	RepoDir       string           `json:"repo_dir,omitempty"`
+	TaskKey       string           `json:"task_key"`
+	TaskCreatedAt string           `json:"task_created_at,omitempty"` // as in GitBranchPayload
+	Branch        string           `json:"branch,omitempty"`
+	Ancestors     []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch    string           `json:"base_branch,omitempty"`
+	Remote        string           `json:"remote,omitempty"`
+	SkipVerify    bool             `json:"skip_verify,omitempty"`
+	Strategy      string           `json:"strategy,omitempty"`
+	PRTitle       string           `json:"pr_title,omitempty"`
+	PRBody        string           `json:"pr_body,omitempty"`
 }
 
 // GitCommitPayload configures git.commit on ptm-link.

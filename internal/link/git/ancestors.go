@@ -48,6 +48,7 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 		if err != nil {
 			return nil, err
 		}
+		rec = recordForTask(rec, a.TaskKey, a.TaskCreatedAt)
 
 		parent := ""
 		if i+1 < len(ancestors) {
@@ -69,6 +70,10 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 		}
 		if parent == branch {
 			return nil, newError(ErrInvalidRef, fmt.Sprintf("task branch %q cannot equal its parent branch", branch), "")
+		}
+
+		if err := e.clearLeftover(ctx, info, branch, a.TaskKey, a.TaskCreatedAt, parent, remote, false); err != nil {
+			return nil, err
 		}
 
 		res := AncestorBranchResult{TaskKey: a.TaskKey, Branch: branch, ParentBranch: parent}
@@ -93,12 +98,15 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 			res.Created = true
 		}
 
-		if rec == nil || rec.ParentBranch != parent {
-			nr := BranchRecord{TaskKey: a.TaskKey, Branch: branch, ParentBranch: parent, Remote: remote}
+		if rec == nil || rec.ParentBranch != parent || (rec.TaskCreatedAt == "" && a.TaskCreatedAt != "") {
+			nr := BranchRecord{TaskKey: a.TaskKey, TaskCreatedAt: a.TaskCreatedAt, Branch: branch, ParentBranch: parent, Remote: remote}
 			if rec != nil {
 				nr.CreatedAt, nr.WorktreePath, nr.ManagedWorktree = rec.CreatedAt, rec.WorktreePath, rec.ManagedWorktree
 				if nr.TaskKey == "" {
 					nr.TaskKey = rec.TaskKey
+				}
+				if nr.TaskCreatedAt == "" {
+					nr.TaskCreatedAt = rec.TaskCreatedAt
 				}
 			}
 			if tip, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil {

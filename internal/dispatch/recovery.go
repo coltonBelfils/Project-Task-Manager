@@ -767,9 +767,18 @@ func (o *Orchestrator) checkAway(ctx context.Context, run model.DispatchRun) (mo
 	}
 	// A live or interrupted run first notes that its machine is away, with the command it waits
 	// for: changing the run before that would make the command look like an earlier step's.
-	waits := run.Meta.OfflineSince != "" || run.State == model.RunQueued || run.State == model.RunPausedRateLimit
+	waits := run.Meta.OfflineSince != ""
+	switch run.State {
+	case model.RunQueued, model.RunPausedRateLimit, model.RunEscalating, model.RunFailingOver: // waits for no command
+		waits = true
+	}
 	if !waits || o.now().Sub(since) < limit {
 		return run, nil
+	}
+	if run.State == model.RunEscalating { // while its consult is open, that run asks if it has to
+		if open, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, true); err != nil || len(open) > 1 {
+			return run, err
+		}
 	}
 	gone := since.UTC().Format("2006-01-02 15:04 UTC")
 	text := fmt.Sprintf("Dispatch run %d of %s (%s) needs %s, whose ptm-link has not been connected since %s. ptm does not start the work again elsewhere, "+

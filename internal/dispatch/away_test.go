@@ -106,7 +106,7 @@ func (e *env) openQuestions() (out []model.Task) {
 
 func TestALongAbsenceAsksTheUserOnce(t *testing.T) {
 	const day = 24 * time.Hour
-	for _, state := range []string{model.RunRunning, model.RunVerifying, model.RunMerging, model.RunPausedRateLimit} {
+	for _, state := range []string{model.RunQueued, model.RunRunning, model.RunVerifying, model.RunMerging, model.RunPausedRateLimit, model.RunEscalating, model.RunFailingOver} {
 		// asked leaves a run in state on a machine that has been away for a bit over a day.
 		asked := func(t *testing.T) (*env, model.DispatchRun, model.Task, func()) {
 			e := newEnv(t)
@@ -128,7 +128,13 @@ func TestALongAbsenceAsksTheUserOnce(t *testing.T) {
 			if len(u) != 1 || !strings.Contains(u[0].Title+u[0].Description, r.Machine) || !strings.Contains(u[0].Title+u[0].Description, r.TaskKey) {
 				t.Fatalf("want one question about %s on %s: %+v", r.TaskKey, r.Machine, u)
 			}
-			return e, e.run(r.ID), u[0], back
+			before := e.run(r.ID)
+			e.now = since.Add(3 * day)
+			e.tick()
+			if got := e.run(r.ID); got.UpdatedAt != before.UpdatedAt || got.State != before.State || len(e.runs(r.TaskKey)) != 1 {
+				t.Fatalf("a run that waits for its machine was worked on: %+v, before %+v", got, before)
+			}
+			return e, before, u[0], back
 		}
 		t.Run(state+"/the machine comes back", func(t *testing.T) {
 			e, r, _, back := asked(t)
@@ -186,5 +192,36 @@ func TestALongAbsenceAsksTheUserOnce(t *testing.T) {
 			back()
 			e.dispatch(r.TaskKey) // nothing holds or blocks the task
 		})
+	}
+}
+
+// A server that starts after its machine has been away for days asks, and still takes the
+// answer to the command the machine is working on.
+func TestALongAbsenceKeepsTheCommandInFlight(t *testing.T) {
+	e := newEnv(t)
+	tk, r := e.leftIn(model.RunVerifying)
+	cmd := e.sent(r, model.LinkCmdVerifyRun, "", "")
+	back := e.away(e.now, r.Machine)
+	e.now = e.now.Add(48 * time.Hour)
+	e.tick()
+	e.tick()
+	if q := e.openQuestions(); len(q) != 1 {
+		t.Fatalf("questions: %+v", q)
+	}
+	back()
+	e.answer(cmd, model.CommandSucceeded, verifyPassed)
+	if err := e.o.Reconnected(e.ctx, r.Machine); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	e.tick()
+	if n := e.count(model.LinkCmdVerifyRun); n != 0 {
+		t.Errorf("verified again %d times", n)
+	}
+	if got := e.run(r.ID); got.State != model.RunSucceeded || len(e.openQuestions()) != 0 {
+		t.Fatalf("run %+v, questions %+v", got, e.openQuestions())
+	}
+	if e.taskState(tk.Key).Status != model.StatusDone {
+		t.Error("the task is not done")
 	}
 }

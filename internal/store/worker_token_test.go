@@ -200,3 +200,15 @@ func TestWorkerTokenListed(t *testing.T) {
 		t.Fatalf("user token listed as %+v", list[1])
 	}
 }
+
+// PTM-850: a task whose subtasks were all cancelled is a leaf again.
+func TestWorkerTokenForATaskWithCancelledSubtasks(t *testing.T) {
+	ctx := context.Background()
+	acc, local, s := workerFixture(t)
+	if _, _, err := s.CancelTask(ctx, "WK", "WK-3", "no", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-2"}); err != nil {
+		t.Fatal(err)
+	}
+}

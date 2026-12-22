@@ -1067,8 +1067,12 @@ func (s *Server) registerLegacyReopenTool() {
 			if err := s.refuseDispatched(ctx, projKey, in.Task, false); err != nil {
 				return writeOutcome{}, err
 			}
-			t, err := s.store.ReopenTask(ctx, projKey, in.Task, s.opts.ActorRole, s.opts.ActorName)
-			return writeOutcome{task: t}, err
+			t, dependents, err := s.store.ReopenTaskWithOptions(ctx, projKey, in.Task, store.ReopenOptions{}, s.opts.ActorRole, s.opts.ActorName)
+			var warnings []string
+			if w := store.ReopenWarning(t.Key, dependents); w != "" {
+				warnings = append(warnings, w)
+			}
+			return writeOutcome{task: t, warnings: warnings}, err
 		})
 	})
 }

@@ -38,6 +38,7 @@ func (s *Server) handleSaveModelPrice(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "model_price"})
 	httpcore.WriteData(w, http.StatusOK, in)
 }
 
@@ -51,5 +52,6 @@ func (s *Server) handleDeleteModelPrice(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "model_price"})
 	httpcore.WriteData(w, http.StatusOK, nil)
 }

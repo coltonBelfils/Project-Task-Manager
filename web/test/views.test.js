@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { layout } from '../js/graph.js';
 import { computeVisibleSet } from '../js/tree.js';
+import { renderInboxView } from '../js/inbox.js';
 
 const node = (key, extra = {}, children = []) => ({ key, title: `Title of ${key}`, status: 'todo', owner_role: 'agent', kind: 'task', effective_state: 'ready', children, ...extra });
 const filters = (extra = {}) => ({ status: 'open', owner: '', kind: '', difficulty: '', staleOnly: false, readyOnly: false, query: '', ...extra });
@@ -42,4 +43,16 @@ test('the graph puts every task right of what it waits on, without overlaps', ()
 test('the graph still places tasks that wait on each other', () => {
   const pos = layout([{ key: 'A' }, { key: 'B' }], [{ from: 'A', to: 'B', type: 'parent' }, { from: 'B', to: 'A', type: 'depends_on' }]);
   for (const p of pos.values()) assert.ok(Number.isFinite(p.x) && Number.isFinite(p.y));
+});
+
+test('the inbox says which blocked parent a question sits under', async () => {
+  const item = (key, extra = {}) => ({ key, title: `Title of ${key}`, kind: 'decision', waiting_tasks: [], ...extra });
+  const container = document.createElement('div');
+  await renderInboxView(container, { scopeAllProjects: false, activeProjectKey: 'A' }, {
+    load: { getUserQueue: async () => [item('A-1', { under_block: { key: 'A-9', reason: 'waiting for the vendor' } }), item('A-2')] },
+  });
+  const cards = container.childNodes.filter((n) => /Title of/.test(n.textContent));
+  assert.equal(cards.length, 2);
+  assert.match(cards[0].textContent, /A-9.*blocked.*waiting for the vendor/);
+  assert.doesNotMatch(cards[1].textContent, /blocked/);
 });

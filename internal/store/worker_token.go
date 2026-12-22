@@ -111,7 +111,7 @@ func (a *Accounts) CreateWorkerToken(ctx context.Context, actor model.User, in W
 		var taskKey, status string
 		var children int
 		err = tx.QueryRowContext(ctx, `
-			SELECT t.id, t.key, t.status, (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id)
+			SELECT t.id, t.key, t.status, (SELECT COUNT(*) FROM tasks c WHERE c.parent_id = t.id AND c.status != 'cancelled')
 			FROM tasks t JOIN projects p ON p.id = t.project_id
 			WHERE p.owner_id = ? AND UPPER(t.key) = ?`, actor.ID, key).Scan(&taskID, &taskKey, &status, &children)
 		if errors.Is(err, sql.ErrNoRows) {

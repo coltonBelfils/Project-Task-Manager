@@ -26,6 +26,7 @@ func (s *Server) handleRecalibrateExpenseTiers(w http.ResponseWriter, r *http.Re
 		writeAppError(w, err)
 		return
 	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "expense_tier"})
 	httpcore.WriteData(w, http.StatusOK, rep)
 }
 
@@ -57,5 +58,6 @@ func (s *Server) handleDecideExpenseTierChange(w http.ResponseWriter, r *http.Re
 		writeAppError(w, err)
 		return
 	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "expense_tier"})
 	httpcore.WriteData(w, http.StatusOK, c)
 }

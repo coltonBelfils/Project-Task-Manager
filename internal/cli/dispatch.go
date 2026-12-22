@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -186,26 +187,30 @@ func (a *App) newDispatchRunCmd() *cobra.Command {
 			p.ParentBranch, p.Script = parentBranch, script
 			var made []model.DispatchRequest
 			var errs []string
+			var refused error
 			for _, t := range args {
 				q, err := st.EnqueueDispatchRequest(cmd.Context(), model.NewDispatchRequest{ProjectKey: project, TaskKey: t,
 					Action: model.RequestDispatch, Payload: p, RequestedBy: by})
 				if err != nil {
-					if len(args) == 1 {
-						return err
-					}
+					refused = cmp.Or(refused, err)
 					errs = append(errs, t+": "+err.Error())
 					continue
 				}
 				made = append(made, q)
 			}
-			if a.JSONOutput {
+			if a.JSONOutput && len(made) > 0 {
 				return a.printJSON(map[string]any{"requests": made, "errors": errs})
 			}
 			for _, q := range made {
 				a.printRequest(q)
 			}
-			for _, e := range errs {
-				fmt.Fprintln(a.ErrOut, "Not dispatched: "+e)
+			if len(args) > 1 && !a.JSONOutput {
+				for _, e := range errs {
+					fmt.Fprintln(a.ErrOut, "Not dispatched: "+e)
+				}
+			}
+			if len(made) == 0 {
+				return refused
 			}
 			return nil
 		},

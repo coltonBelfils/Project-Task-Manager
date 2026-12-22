@@ -158,7 +158,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 		}),
 		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
 		"wait_target":        strProp("With wait_kind: YYYY-MM-DD, or a PR number or workflow run id (or owner/repo#number)."),
-		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
+		"flag_dependents":    boolProp("On cancel, reopen: flag dependents."),
 		"flag_stale":         strProp("Flag this task and its open subtasks needs_update, with this reason (what changed)."),
 		"include_done":       boolProp("With flag_stale: also flag done subtasks."),
 		"cascade_dependents": boolProp("With flag_stale: also flag tasks that depend on this subtree."),
@@ -211,8 +211,12 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 
 	switch it.Action {
 	case "reopen":
-		if _, err := s.store.ReopenTask(ctx, projKey, key, role, name); err != nil {
+		_, dependents, err := s.store.ReopenTaskWithOptions(ctx, projKey, key, store.ReopenOptions{FlagDependents: it.FlagDependents}, role, name)
+		if err != nil {
 			return "", nil, err
+		}
+		if w := store.ReopenWarning(key, dependents); w != "" && !it.FlagDependents {
+			warnings = append(warnings, w+" Check them, or flag them with ptm_update {flag_stale, include_done: true}.")
 		}
 		did = true
 	case "unblock":

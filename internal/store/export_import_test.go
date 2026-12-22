@@ -426,3 +426,32 @@ func TestExportedHugeDescriptionImportsAgain(t *testing.T) {
 		t.Fatalf("the description came back with %d bytes, want %d", len(d.Task.Description), len(huge))
 	}
 }
+
+// PTM-849: a task that ptm finishes when its pull request merges still does after an import.
+func TestImportKeepsWhatAWaitDoesWhenItClears(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "One"})
+	if _, err := s.AwaitPullRequest(ctx, "", tk.Key, "o/r", 1, "", "x", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := s.ExportProject(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "dst.db")))
+	if _, err := s2.ImportProject(ctx, exp, ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetWaitChecker(fixedWaits{"o/r#1": WaitCleared})
+	if _, err := s2.EvaluateWaits(ctx, "RV", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s2, ctx, tk.Key); got.Status != model.StatusDone {
+		t.Fatalf("after the merge the task is %s", got.Status)
+	}
+
+	exp.Tasks[0].WaitThen = "explode"
+	if _, err := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "bad.db"))).ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("a bad wait_then: %v", err)
+	}
+}

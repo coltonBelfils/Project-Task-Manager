@@ -959,7 +959,8 @@ func (a *App) newCancelCmd() *cobra.Command {
 }
 
 func (a *App) newReopenCmd() *cobra.Command {
-	return &cobra.Command{
+	var flagDeps bool
+	cmd := &cobra.Command{
 		Use:   "reopen <id>",
 		Short: "Reopen a done or cancelled task",
 		Args:  cobra.ExactArgs(1),
@@ -972,21 +973,31 @@ func (a *App) newReopenCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := st.ReopenTask(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0], role, name)
+			t, dependents, err := st.ReopenTaskWithOptions(cmd.Context(), a.optionalProjectKey(cmd.Context()), args[0],
+				store.ReopenOptions{FlagDependents: flagDeps}, role, name)
 			if err != nil {
 				return err
 			}
+			var warnings []string
+			if w := store.ReopenWarning(t.Key, dependents); w != "" && !flagDeps {
+				warnings = append(warnings, w)
+			}
 			if a.JSONOutput {
-				return a.printJSON(t)
+				return a.printJSON(t, warnings...)
 			}
 			if a.Quiet {
 				fmt.Fprintln(a.Out, t.Key)
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Reopened %s\n", t.Key)
+			for _, w := range warnings {
+				fmt.Fprintf(a.Out, "Warning: %s\n", w)
+			}
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&flagDeps, "flag-dependents", false, "Mark the tasks that depend on it, finished ones too, as needs_update")
+	return cmd
 }
 
 func (a *App) newReleaseCmd() *cobra.Command {

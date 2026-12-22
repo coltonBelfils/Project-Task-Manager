@@ -1,6 +1,8 @@
 package api
 
 import (
+	"cmp"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,10 +81,8 @@ func (s *Server) handleDispatchPlan(w http.ResponseWriter, r *http.Request) {
 		out["task"] = map[string]any{"key": t.Key, "title": t.Title, "status": t.Status, "difficulty": t.Difficulty,
 			"worker_ready": model.WorkerReady(t.Task), "readiness_gaps": model.ReadinessGaps(t.Task), "effective_state": t.EffectiveState}
 		open := []string{}
-		for _, d := range t.Dependencies {
-			if d.Status != model.StatusDone && d.Status != model.StatusCancelled {
-				open = append(open, d.Key)
-			}
+		for _, d := range t.BlockingDeps {
+			open = append(open, d.Key)
 		}
 		out["task"].(map[string]any)["blocked_by"] = open
 	}
@@ -143,17 +143,19 @@ func (s *Server) handleCreateDispatchRuns(w http.ResponseWriter, r *http.Request
 	}
 	reqs := []model.DispatchRequest{}
 	var errs []map[string]string
+	var refused error
 	for _, t := range tasks {
 		q, err := st.EnqueueDispatchRequest(r.Context(), model.NewDispatchRequest{ProjectKey: project, TaskKey: t,
 			Action: model.RequestDispatch, Payload: in.DispatchRequestPayload, RequestedBy: requestedBy(r)})
 		if err != nil {
+			refused = cmp.Or(refused, err)
 			errs = append(errs, map[string]string{"task": t, "error": err.Error()})
 			continue
 		}
 		reqs = append(reqs, q)
 	}
 	if len(reqs) == 0 {
-		writeAppError(w, model.NewAppError(model.ErrCodeConflict, errs[0]["error"], ""))
+		writeAppError(w, refused)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "dispatch_request", Key: strings.ToUpper(project)})
@@ -280,7 +282,14 @@ func (s *Server) handleDispatchMachines(w http.ResponseWriter, r *http.Request) 
 
 // GET /api/v1/dispatch/models[?project=KEY&band=N]: the ladder and provider cooldowns.
 func (s *Server) handleDispatchModels(w http.ResponseWriter, r *http.Request) {
-	band, _ := strconv.Atoi(r.URL.Query().Get("band"))
+	band := 0
+	if raw := r.URL.Query().Get("band"); raw != "" {
+		var err error
+		if band, err = strconv.Atoi(raw); err != nil || !model.ValidBand(band, false) {
+			badRequest(w, fmt.Sprintf("invalid band %q", raw), "Use a band from 1 to 9, or leave it out for all.")
+			return
+		}
+	}
 	st := s.st(r)
 	profiles, err := st.ListModelProfiles(r.Context(), store.ModelProfileFilter{ProjectKey: r.URL.Query().Get("project"), Band: band})
 	if err != nil {

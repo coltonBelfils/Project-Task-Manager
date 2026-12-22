@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -850,5 +851,45 @@ func TestTeamStreamSnapshot(t *testing.T) {
 	}
 	if len(agents3) != 2 || len(unread3) != 0 {
 		t.Fatalf("after leave len(agents)=%d unread=%+v", len(agents3), unread3)
+	}
+}
+
+// PTM-850: calls for one agent that run at the same time never both get the same message.
+func TestTakeUnreadGivesEachMessageOnce(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "blue")
+	join(t, s, "green")
+	const n = 60
+	for i := range n {
+		if _, err := s.SendTeamMessage(ctx, SendInput{From: "blue", To: "green", Body: fmt.Sprint(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	seen := map[int64]int{}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range n / 4 {
+				got, err := s.TakeUnread(ctx, "green", 2)
+				if err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				for _, m := range got {
+					seen[m.ID]++
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if len(seen) != n {
+		t.Errorf("%d of %d messages arrived", len(seen), n)
+	}
+	for id, c := range seen {
+		if c != 1 {
+			t.Errorf("message %d arrived %d times", id, c)
+		}
 	}
 }

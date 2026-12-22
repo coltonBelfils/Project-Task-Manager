@@ -1695,7 +1695,9 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 	if err != nil {
 		return err
 	}
-	if extBlocked || t.EffectiveState == model.EffectiveBlockedExternal {
+	// The user can answer a question whatever became of the work around it (PTM-950).
+	answer := t.OwnerRole == model.OwnerUser && t.Status != model.StatusBlocked
+	if (extBlocked || t.EffectiveState == model.EffectiveBlockedExternal) && !answer {
 		return model.NewAppError(
 			model.ErrCodeGuardrailBlocked,
 			fmt.Sprintf("%s is blocked externally and cannot be completed", t.Key),
@@ -1755,7 +1757,8 @@ func completeDescendantsTx(ctx context.Context, tx *Tx, taskID int64, actorRole 
 	for _, cid := range descIDs {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
-			SET status = 'done', blocked_reason = '', review_after = '', completed_at = COALESCE(NULLIF(completed_at,''), ?),
+			SET status = 'done', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '',
+			    completed_at = COALESCE(NULLIF(completed_at,''), ?),
 			    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
 			    needs_update_reason = '', needs_update_at = NULL,
 			    version = version + 1, updated_at = ?
@@ -1945,6 +1948,7 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks
 			SET status = 'done', resolution = ?, blocked_reason = '', review_after = '',
+			    wait_kind = '', wait_target = '', wait_then = '',
 			    completed_at = ?, needs_update = 0, needs_update_source = NULL,
 			    needs_update_origin_id = NULL, needs_update_reason = '', needs_update_at = NULL,
 			    version = version + 1, updated_at = ?
@@ -2047,6 +2051,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 	}
 	if waitKind != "" && reason == "" {
 		reason = defaultWaitReason(waitKind, waitTarget)
+	}
+	if reason == "" {
+		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "block needs a reason", "Say what the task waits for, or pass wait_kind and wait_target for a self-clearing wait.")
 	}
 	waitThen := strings.TrimSpace(opts.WaitThen)
 	if waitThen != "" && (waitThen != model.WaitThenDone || waitKind == "") {
@@ -2246,7 +2253,7 @@ func (s *Store) UnblockTask(ctx context.Context, projectKey, ref string, actorRo
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', version = version + 1, updated_at = ? WHERE id = ?
+			UPDATE tasks SET status = 'todo', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '', version = version + 1, updated_at = ? WHERE id = ?
 		`, now, t.ID); err != nil {
 			return err
 		}
@@ -2316,7 +2323,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 		for _, id := range allIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
-				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '', wait_kind = '', wait_target = '',
+				SET status = 'cancelled', completed_at = ?, resolution = CASE WHEN id = ? THEN ? ELSE resolution END, blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', wait_then = '',
 				    needs_update = 0, needs_update_source = NULL, needs_update_origin_id = NULL,
 				    needs_update_reason = '', needs_update_at = NULL,
 				    version = version + 1, updated_at = ?
@@ -2411,10 +2418,25 @@ func amendResolutionTx(ctx context.Context, tx *Tx, t model.Task, amendment, rec
 	return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_resolution_amended", payload)
 }
 
-// ReopenTask moves a done or cancelled task back to todo and syncs ancestors.
+// ReopenOptions says what else reopening a task does.
+type ReopenOptions struct {
+	FlagDependents bool // flag the tasks built on it needs_update, done ones too
+	KeepResolution bool // the work stands, as when ptm reopens a parent to wait for its pull request
+}
+
+// ReopenTask is ReopenTaskWithOptions without options, for callers that need only the task.
 func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
+	t, _, err := s.ReopenTaskWithOptions(ctx, projectKey, ref, ReopenOptions{}, actorRole, actorName)
+	return t, err
+}
+
+// ReopenTaskWithOptions moves a done or cancelled task back to todo and syncs its ancestors. Its
+// resolution moves to a comment. When the task was done it returns the tasks, done ones too,
+// that depend on it or on an ancestor this reopened: they were planned or built on its outcome.
+func (s *Store) ReopenTaskWithOptions(ctx context.Context, projectKey, ref string, opts ReopenOptions, actorRole model.OwnerRole, actorName string) (model.Task, []model.TaskRef, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
+	var dependents []model.TaskRef
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
@@ -2436,12 +2458,28 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 				return err
 			}
 		}
+		ancestors, err := ancestorIDsTx(ctx, tx, t.ID)
+		if err != nil {
+			return err
+		}
+		doneBefore, err := doneAmongTx(ctx, tx, ancestors)
+		if err != nil {
+			return err
+		}
 		now := nowUTC()
+		resolution := t.Resolution
+		if !opts.KeepResolution {
+			resolution = ""
+			if err := keepOldResolutionTx(ctx, tx, t, roleStr, nameStr, now); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', rolled_up_into_id = NULL,
+			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = ?, blocked_reason = '', review_after = '',
+			       wait_kind = '', wait_target = '', wait_then = '', rolled_up_into_id = NULL,
 			       version = version + 1, updated_at = ?
 			WHERE id = ?
-		`, now, t.ID); err != nil {
+		`, resolution, now, t.ID); err != nil {
 			return err
 		}
 		// A cancelled task is ignored by cycle checks, so reopening it can resurrect a cycle.
@@ -2451,6 +2489,23 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		if t.ParentID != nil {
 			if _, _, err := syncAncestorsTx(ctx, tx, t.ParentID, roleStr, nameStr); err != nil {
 				return err
+			}
+		}
+		if t.Status == model.StatusDone {
+			stillDone, err := doneAmongTx(ctx, tx, doneBefore)
+			if err != nil {
+				return err
+			}
+			reopened := append([]int64{t.ID}, slices.DeleteFunc(doneBefore, func(id int64) bool { return slices.Contains(stillDone, id) })...)
+			if dependents, err = dependentsOfSetTx(ctx, tx, reopened, true); err != nil {
+				return err
+			}
+			if opts.FlagDependents {
+				for _, dep := range dependents {
+					if _, err := flagSubtreeTx(ctx, tx, dep.ID, dep.ID, fmt.Sprintf("%s was reopened", t.Key), true, roleStr, nameStr); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "task_reopened", map[string]any{
@@ -2464,10 +2519,66 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		return nil
 	})
 	if err != nil {
-		return model.Task{}, err
+		return model.Task{}, nil, err
 	}
 	detail, err := s.GetTask(ctx, projectKey, key)
-	return detail.Task, err
+	return detail.Task, dependents, err
+}
+
+// ReopenWarning says which tasks were built on, or planned with, the outcome of a task that was
+// reopened; "" when there are none.
+func ReopenWarning(key string, dependents []model.TaskRef) string {
+	var done, open []string
+	for _, d := range dependents {
+		if d.Status == model.StatusDone {
+			done = append(done, d.Key)
+		} else {
+			open = append(open, d.Key)
+		}
+	}
+	var parts []string
+	if len(done) > 0 {
+		parts = append(parts, "finished on its old outcome: "+strings.Join(done, ", "))
+	}
+	if len(open) > 0 {
+		parts = append(parts, "waiting for it again: "+strings.Join(open, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Other tasks depend on reopened %s; %s.", key, strings.Join(parts, "; "))
+}
+
+// keepOldResolutionTx copies the resolution of a task about to be reopened to a comment, where
+// the next worker reads it.
+func keepOldResolutionTx(ctx context.Context, tx *Tx, t model.Task, roleStr, nameStr, now string) error {
+	old := strings.TrimSpace(t.Resolution)
+	if old == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+		VALUES (?, ?, ?, ?, ?)
+	`, t.ID, roleStr, nameStr, fmt.Sprintf("Reopened; it was %s with this resolution:\n\n%s", t.Status, old), now)
+	return err
+}
+
+// doneAmongTx returns those of ids whose task is done.
+func doneAmongTx(ctx context.Context, tx *Tx, ids []int64) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM tasks WHERE status = 'done' AND id IN (SELECT value FROM json_each(?))`, idList(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // DeleteTask deletes a task (refusing if it has non-cancelled children unless cascade=true)
@@ -3028,6 +3139,8 @@ func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects
 //   - Any child open & parent was 'done' => auto-reopen parent (status='todo' or 'in_progress')
 //   - Any child is 'in_progress' & parent is 'todo' => bubble up 'in_progress'
 //
+// - A parent left without children that nobody started itself goes from 'in_progress' to 'todo'.
+//
 // Returns auto-completed keys and IDs.
 func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRole, actorName string) ([]string, []int64, error) {
 	var autoKeys []string
@@ -3075,6 +3188,17 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 
 		// Cancelled parents stay cancelled, and externally blocked parents keep their block
 		// until someone runs `ptm unblock`.
+		if total == 0 && parent.Status == model.StatusInProgress {
+			// Its last open child is gone. Unless someone started the parent itself, nobody is
+			// working on it: it is a leaf again and ready (PTM-895).
+			now := nowUTC()
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET status = 'todo', version = version + 1, updated_at = ?
+				WHERE id = ? AND NOT EXISTS (SELECT 1 FROM task_claims WHERE task_id = tasks.id)
+			`, now, parent.ID); err != nil {
+				return nil, nil, err
+			}
+		}
 		if total > 0 && parent.Status != model.StatusCancelled && parent.Status != model.StatusBlocked {
 			now := nowUTC()
 			if doneCount == total && !parent.NeedsUpdate {
@@ -3420,7 +3544,14 @@ func findNewlyUnblockedTx(ctx context.Context, tx *Tx, completedIDs []int64) ([]
 	return out, nil
 }
 
+// findImpactedDependentsForSetTx returns the open tasks outside rootSet that depend on a task in it.
 func findImpactedDependentsForSetTx(ctx context.Context, tx *Tx, rootSet []int64) ([]model.TaskRef, error) {
+	return dependentsOfSetTx(ctx, tx, rootSet, false)
+}
+
+// dependentsOfSetTx returns the tasks outside rootSet that depend on a task in it: the open
+// ones, and with done the finished ones too. Cancelled tasks are left out.
+func dependentsOfSetTx(ctx context.Context, tx *Tx, rootSet []int64, done bool) ([]model.TaskRef, error) {
 	if len(rootSet) == 0 {
 		return nil, nil
 	}
@@ -3432,9 +3563,9 @@ func findImpactedDependentsForSetTx(ctx context.Context, tx *Tx, rootSet []int64
 		SELECT DISTINCT d.id, d.key, d.title, d.status, d.owner_role, d.kind, d.priority, d.difficulty
 		FROM task_dependencies td
 		JOIN tasks d ON d.id = td.task_id
-		WHERE td.depends_on_id IN (SELECT value FROM json_each(?)) AND d.status NOT IN ('done', 'cancelled')
+		WHERE td.depends_on_id IN (SELECT value FROM json_each(?)) AND d.status != 'cancelled' AND (? OR d.status != 'done')
 		ORDER BY d.priority ASC, d.task_num ASC
-	`, idList(rootSet))
+	`, idList(rootSet), done)
 	if err != nil {
 		return nil, err
 	}

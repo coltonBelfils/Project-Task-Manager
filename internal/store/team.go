@@ -1724,22 +1724,36 @@ func IsFreshPing(m model.TeamMessage, now time.Time) bool {
 // TakeUnread returns the agent's unread messages and marks them read. It stops before a fresh
 // ping test message (IsFreshPing), which stays unread for push delivery.
 func (s *Store) TakeUnread(ctx context.Context, name string, limit int) ([]model.TeamMessage, error) {
-	out, err := s.UnreadMessages(ctx, name, 0, limit)
+	out, err := s.takeableUnread(ctx, name, limit)
 	if err != nil || len(out) == 0 {
-		return out, err
+		return nil, err // most calls: nothing to deliver, so no write lock
+	}
+	// Read again under the write lock: another call may have taken them in between (PTM-850).
+	err = s.RunInTx(ctx, func(ctx context.Context) error {
+		var err error
+		if out, err = s.takeableUnread(ctx, name, limit); err != nil || len(out) == 0 {
+			return err
+		}
+		_, err = s.ReportAgent(ctx, model.TeamEvent{Agent: name, ReadTo: out[len(out)-1].ID})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// takeableUnread returns the agent's unread messages before the first fresh ping.
+func (s *Store) takeableUnread(ctx context.Context, name string, limit int) ([]model.TeamMessage, error) {
+	out, err := s.UnreadMessages(ctx, name, 0, limit)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now()
-	for i, m := range out {
-		if IsFreshPing(m, now) {
-			out = out[:i]
-			break
-		}
+	if i := slices.IndexFunc(out, func(m model.TeamMessage) bool { return IsFreshPing(m, now) }); i >= 0 {
+		out = out[:i]
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	_, err = s.ReportAgent(ctx, model.TeamEvent{Agent: name, ReadTo: out[len(out)-1].ID})
-	return out, err
+	return out, nil
 }
 
 type mergeTurn struct {

@@ -144,52 +144,58 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 		if err != nil {
 			return err
 		}
-		byID, depsOf, dependentsOf := g.byID, g.depsOf, g.dependentsOf
-
-		var build func(id int64, stack map[int64]bool) *model.DepTreeNode
-		build = func(id int64, stack map[int64]bool) *model.DepTreeNode {
-			lt, ok := byID[id]
-			if !ok {
-				return nil
-			}
-			node := &model.DepTreeNode{
-				TaskRef: model.TaskRef{
-					ID:         lt.id,
-					Key:        lt.key,
-					Title:      lt.title,
-					Status:     lt.status,
-					OwnerRole:  lt.ownerRole,
-					Kind:       lt.kind,
-					Priority:   lt.priority,
-					Difficulty: lt.difficulty,
-				},
-				NeedsUpdate: lt.needsUpdate,
-				Children:    []*model.DepTreeNode{},
-			}
-			if stack[id] {
-				return node
-			}
-			stack[id] = true
-			defer delete(stack, id)
-
-			var nextIDs []int64
-			if dir == "up" {
-				nextIDs = depsOf[id]
-			} else {
-				nextIDs = dependentsOf[id]
-			}
-			for _, nid := range nextIDs {
-				if child := build(nid, stack); child != nil {
-					node.Children = append(node.Children, child)
-				}
-			}
-			return node
+		next := g.depsOf
+		if dir == "down" {
+			next = g.dependentsOf
 		}
-
-		root = build(t.ID, make(map[int64]bool))
+		root = g.depTree(t.ID, next, maxDepTreeNodes)
 		return nil
 	})
 	return root, err
+}
+
+// maxDepTreeNodes bounds the reply for a very large graph.
+const maxDepTreeNodes = 500
+
+// depTree returns the tasks reachable from id over next. Each task is expanded once, where it
+// is nearest to id; elsewhere it is a repeated node with only its key and status, because a
+// graph has exponentially many paths (PTM-896). A node whose children did not fit in limit
+// says how many it omits.
+func (g *graphSnapshot) depTree(id int64, next map[int64][]int64, limit int) *model.DepTreeNode {
+	node := func(id int64) *model.DepTreeNode {
+		lt := g.byID[id]
+		return &model.DepTreeNode{
+			TaskRef: model.TaskRef{ID: lt.id, Key: lt.key, Title: lt.title, Status: lt.status, OwnerRole: lt.ownerRole,
+				Kind: lt.kind, Priority: lt.priority, Difficulty: lt.difficulty},
+			NeedsUpdate: lt.needsUpdate,
+			Children:    []*model.DepTreeNode{},
+		}
+	}
+	root := node(id)
+	seen := map[int64]bool{id: true}
+	count := 1
+	for queue := []*model.DepTreeNode{root}; len(queue) > 0; queue = queue[1:] {
+		n := queue[0]
+		for _, cid := range next[n.ID] {
+			lt, ok := g.byID[cid]
+			switch {
+			case !ok:
+				continue
+			case count >= limit:
+				n.Omitted++
+				continue
+			case seen[cid]:
+				n.Children = append(n.Children, &model.DepTreeNode{TaskRef: model.TaskRef{ID: lt.id, Key: lt.key, Status: lt.status}, Repeated: true})
+			default:
+				seen[cid] = true
+				c := node(cid)
+				n.Children = append(n.Children, c)
+				queue = append(queue, c)
+			}
+			count++
+		}
+	}
+	return root
 }
 
 // AddReference adds a typed, non-blocking reference between two tasks and returns canonical keys and normalized type.

@@ -352,7 +352,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
 	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-	t.file_refs, t.verify_cmds, t.file_scope_policy, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
+	t.file_refs, t.verify_cmds, t.file_scope_policy, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target, t.wait_then,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.rolled_up_into_id, COALESCE(roll.key, ''),
@@ -388,7 +388,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
 		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
-		&fileRefsJSON, &verifyCmdsJSON, &fileScopeStr, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
+		&fileRefsJSON, &verifyCmdsJSON, &fileScopeStr, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget, &t.WaitThen,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&rolledUpIntoID, &t.RolledUpIntoKey,

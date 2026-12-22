@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -372,6 +373,7 @@ type Task struct {
 	ReviewAfter          string          `json:"review_after,omitempty"`
 	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
 	WaitTarget           string          `json:"wait_target,omitempty"`
+	WaitThen             string          `json:"wait_then,omitempty"` // WaitThenDone: the cleared wait completes the task
 	NeedsUpdate          bool            `json:"needs_update"`
 	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64          `json:"needs_update_origin_id,omitempty"`
@@ -646,6 +648,15 @@ type UserQueueItem struct {
 	// holds the text from before.
 	EditedBy string `json:"edited_by,omitempty"`
 	EditedAt string `json:"edited_at,omitempty"`
+	// UnderBlock is the blocked parent the question sits under, if any: work there is parked,
+	// but the user can still answer.
+	UnderBlock *ParentBlock `json:"under_block,omitempty"`
+}
+
+// ParentBlock names an externally blocked parent and why it is blocked.
+type ParentBlock struct {
+	Key    string `json:"key"`
+	Reason string `json:"reason"`
 }
 
 // StaleGroup groups needs_update tasks under their originating root task.
@@ -779,6 +790,23 @@ type DepTreeNode struct {
 	TaskRef
 	NeedsUpdate bool           `json:"needs_update"`
 	Children    []*DepTreeNode `json:"children"`
+	// Repeated marks a task shown in full elsewhere in the tree: only its key and status are set.
+	Repeated bool `json:"repeated,omitempty"`
+	// Omitted counts the children left out because the tree is too large.
+	Omitted int `json:"omitted,omitempty"`
+}
+
+// MarshalJSON writes a repeated node as just its key and status.
+func (n *DepTreeNode) MarshalJSON() ([]byte, error) {
+	if n.Repeated {
+		return json.Marshal(struct {
+			Key      string `json:"key"`
+			Status   Status `json:"status"`
+			Repeated bool   `json:"repeated"`
+		}{n.Key, n.Status, true})
+	}
+	type plain DepTreeNode
+	return json.Marshal((*plain)(n))
 }
 
 // GraphNode and GraphEdge power the Web UI dependency DAG view.

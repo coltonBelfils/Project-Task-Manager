@@ -144,11 +144,13 @@ func sortTasksForWork(tasks []model.Task) {
 	})
 }
 
-// awaitsUser reports whether an enriched user-owned task belongs in the user queue: open,
-// unblocked, and with no open subtasks. Started and needs_update tasks still wait on the user.
+// awaitsUser reports whether an enriched user-owned task belongs in the user queue: open, not
+// blocked itself, and with no unfinished prerequisites or subtasks. Started and needs_update
+// tasks still wait on the user, and so does a question under a blocked parent: an agent may
+// park the parent, but not take the question out of the user's sight (PTM-950).
 func awaitsUser(t model.Task) bool {
 	return (t.Status == model.StatusTodo || t.Status == model.StatusInProgress) &&
-		t.ChildrenOpen == 0 && len(t.BlockingDeps) == 0 && t.EffectiveState != model.EffectiveBlockedExternal
+		t.ChildrenOpen == 0 && len(t.BlockingDeps) == 0
 }
 
 // GetUserQueue returns all open, unblocked user-owned tasks sorted by how many downstream tasks they unblock.
@@ -198,15 +200,30 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 
 		out = make([]model.UserQueueItem, 0, len(eligible))
 		for _, t := range eligible {
-			waiting := collectWaitingTaskRefs(t.ID, byID, childrenOf, dependentsOf)
-			out = append(out, model.UserQueueItem{
-				Task:         t,
-				WaitingTasks: waiting,
-			})
+			item := model.UserQueueItem{Task: t, WaitingTasks: collectWaitingTaskRefs(t.ID, byID, childrenOf, dependentsOf)}
+			if t.EffectiveState == model.EffectiveBlockedExternal {
+				if item.UnderBlock, err = parentBlockTx(ctx, tx, g, t.ID); err != nil {
+					return err
+				}
+			}
+			out = append(out, item)
 		}
 		return loadUserTaskEditsTx(ctx, tx, out)
 	})
 	return out, err
+}
+
+// parentBlockTx returns the nearest externally blocked parent of a task, nil when there is none.
+func parentBlockTx(ctx context.Context, tx *Tx, g *graphSnapshot, id int64) (*model.ParentBlock, error) {
+	for p, steps := g.byID[id].parentID, 0; p != nil && steps <= len(g.byID); p, steps = g.byID[*p].parentID, steps+1 {
+		if g.byID[*p].status != model.StatusBlocked {
+			continue
+		}
+		var b model.ParentBlock
+		err := tx.QueryRowContext(ctx, `SELECT key, blocked_reason FROM tasks WHERE id = ?`, *p).Scan(&b.Key, &b.Reason)
+		return &b, err
+	}
+	return nil, nil
 }
 
 func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) []model.TaskRef {

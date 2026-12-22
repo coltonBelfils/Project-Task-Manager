@@ -332,6 +332,8 @@ type compactUserItem struct {
 	WaitingTasks []string `json:"waiting_tasks,omitempty"`
 	WaitingCount int      `json:"waiting_count,omitempty"`
 	EditedBy     string   `json:"edited_by,omitempty"`
+	// UnderBlock is the blocked parent of a question that waits on the user all the same.
+	UnderBlock *model.ParentBlock `json:"under_block,omitempty"`
 }
 
 type compactStaleTask struct {
@@ -364,7 +366,7 @@ const maxWaitingKeys = 5
 func compactUserItems(items []model.UserQueueItem) []compactUserItem {
 	out := make([]compactUserItem, 0, len(items))
 	for _, it := range items {
-		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks), EditedBy: it.EditedBy}
+		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks), EditedBy: it.EditedBy, UnderBlock: it.UnderBlock}
 		for i, w := range it.WaitingTasks {
 			if i == maxWaitingKeys {
 				break

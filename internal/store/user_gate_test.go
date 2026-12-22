@@ -238,3 +238,49 @@ func TestAnAgentCannotHideAUserDecisionBehindASubtask(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// PTM-950: an agent may park an epic, but a decision below it stays in front of the user, who
+// sees what it waits on and can still answer it.
+func TestADecisionUnderABlockedEpicStaysVisible(t *testing.T) {
+	s, ctx := setupProject(t)
+	top := add(t, s, ctx, CreateTaskInput{Title: "Top"})
+	epic := add(t, s, ctx, CreateTaskInput{Title: "Epic", ParentRef: top.Key})
+	d := decision(t, s, ctx, "Which database?", epic.Key)
+	work := add(t, s, ctx, CreateTaskInput{Title: "Work", ParentRef: epic.Key})
+	depend(t, s, ctx, work.Key, d.Key)
+	if it := inQueue(t, s, ctx, d.Key); it == nil || it.UnderBlock != nil {
+		t.Fatalf("before the block: %+v", it)
+	}
+	if _, err := s.BlockTask(ctx, "", top.Key, "waiting for the vendor", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	it := inQueue(t, s, ctx, d.Key)
+	if it == nil || it.UnderBlock == nil || it.UnderBlock.Key != top.Key || it.UnderBlock.Reason != "waiting for the vendor" {
+		t.Fatalf("queue item = %+v", it)
+	}
+	next, err := s.GetNext(ctx, "RV", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.BlockingUser) != 1 || next.BlockingUser[0].Key != d.Key {
+		t.Fatalf("blocking_user = %+v", next.BlockingUser)
+	}
+	// Agents still leave the epic's own work alone.
+	if _, err := s.StartTask(ctx, "", work.Key, false, agent, ""); err == nil {
+		t.Fatal("started work under a blocked epic")
+	}
+	if _, err := s.CompleteTask(ctx, "", d.Key, "SQLite", false, false, false, user, ""); err != nil {
+		t.Fatalf("the user cannot answer: %v", err)
+	}
+	if got := status(t, s, ctx, top.Key); got.Status != model.StatusBlocked {
+		t.Fatalf("the answer changed the epic to %s", got.Status)
+	}
+	// A task the user blocked is out of the queue.
+	own := decision(t, s, ctx, "Later?", "")
+	if _, err := s.BlockTask(ctx, "", own.Key, "next year", user, ""); err != nil {
+		t.Fatal(err)
+	}
+	if inQueue(t, s, ctx, own.Key) != nil {
+		t.Fatal("a decision the user put off is still in the queue")
+	}
+}

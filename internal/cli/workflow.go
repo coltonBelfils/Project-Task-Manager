@@ -154,6 +154,9 @@ func (a *App) newUserQueueCmd() *cobra.Command {
 					fmt.Fprintf(a.Out, " -> %s", strings.Join(waitKeys, ","))
 				}
 				fmt.Fprintln(a.Out, ")")
+				if b := u.UnderBlock; b != nil {
+					fmt.Fprintf(a.Out, "    Under %s, which is blocked: %s\n", b.Key, b.Reason)
+				}
 				if u.EditedBy != "" {
 					fmt.Fprintf(a.Out, "    Text changed by %s at %s; the old text is in the comments\n", u.EditedBy, u.EditedAt)
 				}

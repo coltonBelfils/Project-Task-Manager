@@ -477,19 +477,28 @@ func (s *Store) AwaitPullRequest(ctx context.Context, project, task, repo string
 	if strings.TrimSpace(repo) == "" || number <= 0 {
 		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "a pull request needs owner/repo and a number", "")
 	}
-	if r := strings.TrimSpace(resolution); r != "" {
-		if _, err := s.UpdateTask(ctx, project, task, UpdateTaskInput{Resolution: &r, ActorRole: actorRole, ActorName: actorName}); err != nil {
-			return model.Task{}, err
-		}
-	}
 	reason := fmt.Sprintf("Waiting for pull request %s to merge; ptm marks the task done when it does", strings.TrimSpace(url))
 	if strings.TrimSpace(url) == "" {
 		reason = fmt.Sprintf("Waiting for pull request %s#%d to merge; ptm marks the task done when it does", repo, number)
 	}
-	return s.BlockTaskWithOptions(ctx, project, task, BlockOptions{
-		Reason:     reason,
-		WaitKind:   model.WaitGHPR,
-		WaitTarget: fmt.Sprintf("%s#%d", strings.TrimSpace(repo), number),
-		WaitThen:   model.WaitThenDone,
-	}, actorRole, actorName)
+	var out model.Task
+	err := s.RunInTx(ctx, func(ctx context.Context) error {
+		if r := strings.TrimSpace(resolution); r != "" {
+			if _, err := s.UpdateTask(ctx, project, task, UpdateTaskInput{Resolution: &r, ActorRole: actorRole, ActorName: actorName}); err != nil {
+				return err
+			}
+		}
+		var err error
+		out, err = s.BlockTaskWithOptions(ctx, project, task, BlockOptions{
+			Reason:     reason,
+			WaitKind:   model.WaitGHPR,
+			WaitTarget: fmt.Sprintf("%s#%d", strings.TrimSpace(repo), number),
+			WaitThen:   model.WaitThenDone,
+		}, actorRole, actorName)
+		return err
+	})
+	if err != nil {
+		return model.Task{}, err
+	}
+	return out, nil
 }

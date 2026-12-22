@@ -27,5 +27,6 @@ func (s *Server) handleRecalibrateBands(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
+	s.publish(r, ChangeEvent{Source: "api", Action: "model_band"})
 	httpcore.WriteData(w, http.StatusOK, rep)
 }

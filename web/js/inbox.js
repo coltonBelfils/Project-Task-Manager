@@ -37,6 +37,13 @@ export async function renderInboxView(container, state, cb) {
     ]);
     card.append(head);
 
+    if (item.under_block) {
+      card.append(el('p', {
+        class: 'muted',
+        text: `Its parent ${item.under_block.key} is blocked (${item.under_block.reason}). You can still answer.`,
+      }));
+    }
+
     if (item.edited_by) {
       card.append(el('p', {
         class: 'muted',

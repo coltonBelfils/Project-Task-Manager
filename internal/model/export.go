@@ -45,6 +45,7 @@ type ExportTask struct {
 	ReviewAfter          string          `json:"review_after,omitempty"`
 	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
 	WaitTarget           string          `json:"wait_target,omitempty"`
+	WaitThen             string          `json:"wait_then,omitempty"`
 	NeedsUpdate          bool            `json:"needs_update,omitempty"`
 	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginKey string          `json:"needs_update_origin_key,omitempty"`

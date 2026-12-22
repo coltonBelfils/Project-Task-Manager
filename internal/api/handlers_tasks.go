@@ -370,18 +370,28 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
+	var body struct {
+		FlagDependents bool `json:"flag_dependents"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeAppError(w, err)
+		return
+	}
 	role, name := actorFromRequest(r)
 	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
 		writeAppError(w, err)
 		return
 	}
-	t, err := s.st(r).ReopenTask(r.Context(), "", key, role, name)
+	t, dependents, err := s.st(r).ReopenTaskWithOptions(r.Context(), "", key, store.ReopenOptions{FlagDependents: body.FlagDependents}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_reopened", Key: t.Key})
-	httpcore.WriteData(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, struct {
+		model.Task
+		Dependents []model.TaskRef `json:"dependents,omitempty"` // built on, or planned with, the old outcome
+	}{t, dependents})
 }
 
 func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {

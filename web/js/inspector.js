@@ -247,9 +247,16 @@ function actions({ detail, cb, act }) {
     await cb.go({ task: '' }, { replace: true, reload: true });
   };
 
+  const reopen = () => act(async () => {
+    const res = await api.reopenTask(key);
+    if (res?.dependents?.length) {
+      showToast(`These depend on ${key} and may need another look: ${res.dependents.map((d) => d.key).join(', ')}`);
+    }
+  });
+
   return el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;' }, [
     detail.status === 'todo' && detail.is_leaf ? button('Start', () => act(() => confirmStale((ack) => api.startTask(key, ack)))) : null,
-    ...(closed ? [button('Reopen', () => act(() => api.reopenTask(key)))] : [
+    ...(closed ? [button('Reopen', reopen)] : [
       button(detail.owner_role === 'user' ? 'Resolve' : 'Mark Done', done, 'btn btn-primary'),
       detail.status === 'blocked' ? button('Unblock', () => act(() => api.unblockTask(key))) : button('Block', block),
       button('Cancel Task', cancel),

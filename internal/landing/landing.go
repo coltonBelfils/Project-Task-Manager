@@ -268,10 +268,10 @@ func (l *Lander) fileBug(ctx context.Context, project string, parent model.Task,
 // that fails the parent stays done.
 func (l *Lander) awaitPR(ctx context.Context, project string, parent model.Task, lr model.MergeResult) error {
 	return l.Store.RunInTx(ctx, func(ctx context.Context) error {
-		if _, err := l.Store.ReopenTask(ctx, project, parent.Key, model.OwnerAgent, "ptm"); err != nil {
+		if _, _, err := l.Store.ReopenTaskWithOptions(ctx, project, parent.Key, store.ReopenOptions{KeepResolution: true}, model.OwnerAgent, "ptm"); err != nil {
 			return err
 		}
-		_, err := l.Store.AwaitPullRequest(ctx, project, parent.Key, lr.PRRepo, lr.PRNumber, lr.PRURL, parent.Resolution, model.OwnerAgent, "ptm")
+		_, err := l.Store.AwaitPullRequest(ctx, project, parent.Key, lr.PRRepo, lr.PRNumber, lr.PRURL, "", model.OwnerAgent, "ptm")
 		return err
 	})
 }

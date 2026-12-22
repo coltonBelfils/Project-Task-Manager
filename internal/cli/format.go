@@ -423,6 +423,13 @@ func (a *App) renderDepTree(root *model.DepTreeNode, dir string) {
 		if n.NeedsUpdate {
 			stale = " [NEEDS UPDATE]"
 		}
+		if n.Repeated {
+			fmt.Fprintf(a.Out, "%s%s%s %-8s (shown elsewhere)\n", prefix, branch, statusIcon(n.Status), n.Key)
+			return
+		}
+		if n.Omitted > 0 {
+			stale += fmt.Sprintf(" (%d more not shown)", n.Omitted)
+		}
 		fmt.Fprintf(a.Out, "%s%s%s %-8s %s [%s]%s\n", prefix, branch, statusIcon(n.Status), n.Key, n.Title, n.OwnerRole, stale)
 		for i, c := range n.Children {
 			walk(c, nextPrefix, i == len(n.Children)-1, false)

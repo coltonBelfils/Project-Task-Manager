@@ -835,7 +835,7 @@
           "type": "string"
         },
         "flag_dependents": {
-          "description": "On cancel: flag dependents needs_update.",
+          "description": "On cancel, reopen: flag dependents.",
           "type": "boolean"
         },
         "flag_stale": {

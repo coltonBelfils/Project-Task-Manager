@@ -933,3 +933,63 @@ func TestUpdateChecksExpectedVersionBeforeItsAction(t *testing.T) {
 		t.Fatalf("a refused update left its comment: %+v", d.Comments)
 	}
 }
+
+// PTM-897: reopening says which tasks were built on the old outcome, and can flag them.
+func TestReopenNamesOrFlagsDependents(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	a := addTask(t, srv, map[string]any{"title": "A"})
+	b := addTask(t, srv, map[string]any{"title": "B", "depends_on": []string{a.Key}})
+	c := addTask(t, srv, map[string]any{"title": "C", "depends_on": []string{a.Key}})
+	done := func(key string) {
+		mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": key, "resolution": "port 80"}, nil)
+	}
+	done(a.Key)
+	done(b.Key)
+	type reply struct {
+		Warnings     []string `json:"warnings"`
+		FlaggedStale []string `json:"flagged_stale"`
+	}
+	for _, tool := range []string{"ptm_update", "ptm_reopen"} {
+		args := map[string]any{"project": "FB", "task": a.Key}
+		if tool == "ptm_update" {
+			args["action"] = "reopen"
+		}
+		var got reply
+		mustToolJSON(t, srv, tool, args, &got)
+		if w := strings.Join(got.Warnings, " "); !strings.Contains(w, "old outcome: "+b.Key) || !strings.Contains(w, "again: "+c.Key) || len(got.FlaggedStale) != 0 {
+			t.Errorf("%s: %+v", tool, got)
+		}
+		done(a.Key)
+	}
+	var got reply
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": a.Key, "action": "reopen", "flag_dependents": true}, &got)
+	slices.Sort(got.FlaggedStale)
+	if !slices.Equal(got.FlaggedStale, []string{b.Key, c.Key}) || strings.Contains(strings.Join(got.Warnings, " "), "outcome") {
+		t.Errorf("flag_dependents: %+v", got)
+	}
+	var detail model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": a.Key}, &detail)
+	if len(detail.Comments) == 0 || !strings.Contains(detail.Comments[len(detail.Comments)-1].Body, "port 80") {
+		t.Errorf("the old resolution is not shown: %+v", detail.Comments)
+	}
+}
+
+// PTM-950: ptm_next keeps a decision below a blocked epic and says what blocks the epic.
+func TestNextShowsADecisionUnderABlockedEpic(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic"})
+	d := addTask(t, srv, map[string]any{"title": "Which one?", "description": "1 or 2", "kind": "decision", "owner_role": "user", "parent": epic.Key})
+	addTask(t, srv, map[string]any{"title": "Work", "parent": epic.Key, "depends_on": []string{d.Key}})
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": epic.Key, "action": "block", "reason": "vendor"}, nil)
+	var next struct {
+		BlockingUser []struct {
+			Key        string             `json:"key"`
+			UnderBlock *model.ParentBlock `json:"under_block"`
+		} `json:"blocking_user"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	if len(next.BlockingUser) != 1 || next.BlockingUser[0].Key != d.Key || next.BlockingUser[0].UnderBlock == nil ||
+		*next.BlockingUser[0].UnderBlock != (model.ParentBlock{Key: epic.Key, Reason: "vendor"}) {
+		t.Fatalf("blocking_user = %+v", next.BlockingUser)
+	}
+}

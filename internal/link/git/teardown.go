@@ -77,10 +77,10 @@ func (e *Engine) resolveTeardownTarget(ctx context.Context, opts TeardownOptions
 
 	if t.wtPath == "" {
 		switch {
+		case t.matchedWt != nil: // where the branch is now, which the record may not know
+			t.wtPath = t.matchedWt.Path
 		case t.rec != nil && t.rec.WorktreePath != "":
 			t.wtPath = canonicalPath(t.rec.WorktreePath)
-		case t.matchedWt != nil:
-			t.wtPath = t.matchedWt.Path
 		}
 	}
 	if t.branch == "" {
@@ -257,8 +257,8 @@ func (e *Engine) deleteTeardownBranch(ctx context.Context, mainRoot, branch stri
 
 // Teardown cleanly removes a task worktree, prunes stale metadata, deletes the
 // merged branch (unless KeepBranch is set), and removes its BranchRecord.
-// Pre-existing unmanaged worktrees (such as T3-bound worktrees) are left intact
-// unless RemoveUnmanaged is true.
+// Worktrees ptm did not make (such as T3's) are left intact, with their branch and its
+// record, unless RemoveUnmanaged is true.
 func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownResult, error) {
 	t, err := e.resolveTeardownTarget(ctx, opts)
 	if err != nil {
@@ -271,15 +271,21 @@ func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownR
 		ParentBranch: t.parentBranch,
 	}
 
-	if t.rec != nil && !t.rec.ManagedWorktree && !opts.RemoveUnmanaged {
-		if res.RecordRemoved, err = deleteBranchRecord(t.info.GitCommonDir, t.branch); err != nil {
-			return nil, err
+	wtRegistered := t.registered()
+	if !opts.RemoveUnmanaged && !e.mayRemove(t, wtRegistered) {
+		// Keep the record: without it the next merge from here would not know its parent branch
+		// and would land in the main checkout's branch (PTM-953).
+		if t.rec != nil && t.rec.Branch == t.branch {
+			rec := *t.rec
+			rec.WorktreePath, rec.ManagedWorktree, rec.Released, rec.BaseCommit = t.wtPath, false, true, ""
+			if err := saveBranchRecord(t.info.GitCommonDir, rec); err != nil {
+				return nil, err
+			}
 		}
 		res.UnmanagedSkipped = true
 		return res, nil
 	}
 
-	wtRegistered := t.registered()
 	if err := e.checkTeardownSafe(ctx, t, wtRegistered, opts); err != nil {
 		return nil, err
 	}
@@ -295,6 +301,19 @@ func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownR
 		return nil, err
 	}
 	return res, nil
+}
+
+// mayRemove reports whether the target's worktree is ptm's to remove: its record says ptm made
+// it, or it has no record but is in ptm's own worktree folder. With no worktree left, only a
+// record of someone else's worktree stands in the way of deleting the branch.
+func (e *Engine) mayRemove(t *teardownTarget, wtRegistered bool) bool {
+	if !wtRegistered || !pathExists(t.wtPath) {
+		return t.rec == nil || t.rec.ManagedWorktree
+	}
+	if t.rec == nil {
+		return isUnderDir(t.wtPath, e.worktreeBaseDir(t.info.MainRoot, ""))
+	}
+	return t.rec.managesWorktree(t.wtPath)
 }
 
 func (e *Engine) isBranchMerged(ctx context.Context, mainRoot, branch, parentBranch, remote string) bool {

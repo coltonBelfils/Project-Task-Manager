@@ -841,7 +841,7 @@ func TestTeardownCleanDirtyUnmergedAndUnmanaged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Teardown unmanaged skip: %v", err)
 	}
-	if !tdSkip.UnmanagedSkipped || !tdSkip.RecordRemoved || tdSkip.WorktreeRemoved || tdSkip.BranchDeleted {
+	if !tdSkip.UnmanagedSkipped || tdSkip.RecordRemoved || tdSkip.WorktreeRemoved || tdSkip.BranchDeleted {
 		t.Fatalf("unexpected unmanaged skip result: %+v", tdSkip)
 	}
 	if _, err := os.Stat(t3Path); err != nil {

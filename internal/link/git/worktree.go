@@ -108,8 +108,10 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 		if branch == "" {
 			branch = DefaultBranchName(opts.TaskKey)
 		}
-		if rec, err := loadBranchRecord(info.GitCommonDir, branch); err == nil && rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
-			opts.ParentBranch = rec.ParentBranch
+		if rec, err := loadBranchRecord(info.GitCommonDir, branch); err == nil {
+			if rec = recordForTask(rec, opts.TaskKey); rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch {
+				opts.ParentBranch = rec.ParentBranch
+			}
 		}
 	}
 
@@ -224,6 +226,7 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 	if err != nil {
 		return nil, err
 	}
+	rec = recordForTask(rec, opts.TaskKey)
 	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 	if err != nil {
 		return nil, err
@@ -233,7 +236,7 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 	createdAt := ""
 	baseCommit := ""
 	if rec != nil {
-		managed = rec.ManagedWorktree
+		managed = rec.managesWorktree(targetDir)
 		createdAt = rec.CreatedAt
 		baseCommit = rec.BaseCommit
 	}
@@ -324,6 +327,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		if err != nil {
 			return nil, err
 		}
+		rec = recordForTask(rec, opts.TaskKey)
 		parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 		if err != nil {
 			return nil, err
@@ -467,6 +471,7 @@ func (e *Engine) reuseLinkedWorktree(ctx context.Context, info *RepoInfo, wt Wor
 	if err != nil {
 		return nil, err
 	}
+	rec = recordForTask(rec, opts.TaskKey)
 	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
 	if err != nil {
 		return nil, err
@@ -475,7 +480,7 @@ func (e *Engine) reuseLinkedWorktree(ctx context.Context, info *RepoInfo, wt Wor
 	managed := isUnderDir(wt.Path, baseDir)
 	createdAt, baseCommit, taskKey := "", "", strings.TrimSpace(opts.TaskKey)
 	if rec != nil {
-		managed = rec.ManagedWorktree
+		managed = rec.managesWorktree(wt.Path)
 		createdAt = rec.CreatedAt
 		baseCommit = rec.BaseCommit
 		if taskKey == "" {

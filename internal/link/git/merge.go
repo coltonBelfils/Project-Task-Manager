@@ -250,7 +250,7 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 		// A pull request lands nothing on the parent branch here, so no merge turn is needed.
 		opts.TurnClient = nil
 	}
-	mc, err := e.resolveMergeContext(ctx, opts.WorktreeDir, opts.Branch, opts.ParentBranch, opts.Remote, opts.TaskKey, opts.Agent)
+	mc, err := e.resolveMergeContext(ctx, opts.WorktreeDir, opts.Branch, opts.ParentBranch, opts.Remote, opts.TaskKey, opts.Agent, opts.Ancestors)
 	if err != nil {
 		if res := e.landedMerge(ctx, opts); res != nil {
 			return res, nil
@@ -1017,7 +1017,7 @@ func (e *Engine) resumeSyncConflict(ctx context.Context, info *RepoInfo, ms *Mer
 	})
 }
 
-func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, explicitParent, explicitRemote, explicitTask, explicitAgent string) (*mergeContext, error) {
+func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, explicitParent, explicitRemote, explicitTask, explicitAgent string, ancestors []model.BranchAncestor) (*mergeContext, error) {
 	info, err := e.InspectRepo(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -1062,6 +1062,8 @@ func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, e
 		}
 	}
 
+	rec = recordForTask(rec, explicitTask)
+
 	remote := strings.TrimSpace(explicitRemote)
 	explicitRem := remote != ""
 	if remote == "" && rec != nil {
@@ -1074,9 +1076,16 @@ func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, e
 		return nil, newError(ErrInvalidRef, fmt.Sprintf("invalid remote name %q", remote), "")
 	}
 
-	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, explicitParent, branch, remote)
-	if err != nil {
-		return nil, err
+	parentBranch := ""
+	if strings.TrimSpace(explicitParent) == "" && (rec == nil || rec.ParentBranch == "") && len(ancestors) > 0 {
+		// Nothing recorded: the parent task's branch, as for git_branch. mergeAttempt creates it
+		// if it is missing.
+		parentBranch = strings.TrimSpace(ancestors[0].Branch)
+	}
+	if parentBranch == "" || parentBranch == branch {
+		if parentBranch, err = e.resolveExistingParentBranch(ctx, info, rec, explicitParent, branch, remote); err != nil {
+			return nil, err
+		}
 	}
 
 	taskKey := strings.TrimSpace(explicitTask)

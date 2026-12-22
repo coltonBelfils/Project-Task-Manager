@@ -23,8 +23,12 @@ type BranchRecord struct {
 	BaseCommit      string `json:"base_commit,omitempty"`
 	WorktreePath    string `json:"worktree_path,omitempty"`
 	ManagedWorktree bool   `json:"managed_worktree"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	// Released is set once ptm is finished with the branch (merged or torn down) but left its
+	// worktree in place because ptm did not make it. The same task keeps its parent branch if
+	// it goes on there; the next task does not inherit it (recordForTask).
+	Released  bool   `json:"released,omitempty"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 func branchRecordsDir(gitCommonDir string) string {
@@ -129,6 +133,23 @@ func writeJSONAtomic(dir, targetPath string, v any) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// managesWorktree reports whether ptm made the worktree at wtPath, so that ptm may remove it.
+// A record speaks only for its own worktree path: the branch may since have been checked out in
+// a worktree the user made.
+func (r *BranchRecord) managesWorktree(wtPath string) bool {
+	return r != nil && r.ManagedWorktree && (r.WorktreePath == "" || canonicalPath(r.WorktreePath) == canonicalPath(wtPath))
+}
+
+// recordForTask returns rec, or nil when it was left by another task that is finished with the
+// branch, so its parent branch says nothing about taskKey.
+func recordForTask(rec *BranchRecord, taskKey string) *BranchRecord {
+	taskKey = strings.TrimSpace(taskKey)
+	if rec != nil && rec.Released && taskKey != "" && !strings.EqualFold(taskKey, rec.TaskKey) {
+		return nil
+	}
+	return rec
 }
 
 func deleteBranchRecord(gitCommonDir, branch string) (bool, error) {

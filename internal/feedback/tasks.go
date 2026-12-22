@@ -112,10 +112,11 @@ func promotedDescription(entries []Entry) string {
 }
 
 // SyncTasks updates planned entries from the tasks they are linked to: a finished task marks
-// its feedback done, a cancelled one returns it to acknowledged. Tasks the viewer's store
-// cannot see (another user's, or deleted) are left alone. It returns how many changed.
+// its feedback done, a cancelled one returns it to acknowledged. Each link is followed in the
+// store of the user who made it, since another user can have a task with the same key. Entries
+// whose task is gone are left alone. It returns how many changed.
 func (s *Store) SyncTasks(ctx context.Context, v Viewer, main *store.Store) (int, error) {
-	q := `SELECT id, task_ref FROM feedback WHERE status = 'planned' AND task_ref != ''`
+	q := `SELECT id, CASE WHEN task_user_id > 0 THEN task_user_id ELSE user_id END, task_ref FROM feedback WHERE status = 'planned' AND task_ref != ''`
 	args := []any{}
 	if !v.Admin {
 		q += ` AND user_id = ?`
@@ -125,14 +126,18 @@ func (s *Store) SyncTasks(ctx context.Context, v Viewer, main *store.Store) (int
 	if err != nil {
 		return 0, err
 	}
+	type taskKey struct {
+		userID int64
+		ref    string
+	}
 	type link struct {
-		id  int64
-		ref string
+		id   int64
+		task taskKey
 	}
 	var links []link
 	for rows.Next() {
 		var l link
-		if err := rows.Scan(&l.id, &l.ref); err != nil {
+		if err := rows.Scan(&l.id, &l.task.userID, &l.task.ref); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
@@ -142,18 +147,18 @@ func (s *Store) SyncTasks(ctx context.Context, v Viewer, main *store.Store) (int
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	status := map[string]model.Status{}
+	status := map[taskKey]model.Status{}
 	changed := 0
 	for _, l := range links {
-		st, ok := status[l.ref]
+		st, ok := status[l.task]
 		if !ok {
-			t, err := main.GetTask(ctx, "", l.ref)
+			t, err := store.ForUser(main.DB(), l.task.userID).GetTask(ctx, "", l.task.ref)
 			if err != nil {
-				status[l.ref] = ""
+				status[l.task] = ""
 				continue
 			}
 			st = t.Status
-			status[l.ref] = st
+			status[l.task] = st
 		}
 		var next string
 		switch st {

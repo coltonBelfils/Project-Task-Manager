@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/db"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func openTest(t *testing.T) (*Store, string) {
@@ -269,4 +271,83 @@ func TestAddFoldsDuplicates(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("CountSince = %d, %v", n, err)
 	}
+}
+
+// Task keys are unique per user only, so a link is followed in the store of the user who made
+// it (PTM-828).
+func TestSyncTasksFollowsTheLinkersTask(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "ptm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Exec(`INSERT INTO users(id, handle, created_at, updated_at) VALUES (2, 'boss', 'n', 'n'), (3, 'bob', 'n', 'n')`); err != nil {
+		t.Fatal(err)
+	}
+	adminStore, bobStore := store.ForUser(conn, 2), store.ForUser(conn, 3)
+	admin, bob := Viewer{UserID: 2, Admin: true}, Viewer{UserID: 3}
+	for _, st := range []*store.Store{adminStore, bobStore} {
+		if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "APP", Name: "App"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	promote := func(v Viewer, st *store.Store, summary string) (int64, string) {
+		t.Helper()
+		e := add(t, s, Input{UserID: 3, Category: "docs", Summary: summary})
+		res, err := s.Promote(ctx, v, st, PromoteInput{IDs: []int64{e.ID}, ProjectKey: "APP", ActorRole: model.OwnerUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.ID, res.Task.Key
+	}
+	status := func(id int64, want string) {
+		t.Helper()
+		if e, err := s.Get(ctx, admin, id); err != nil || e.Status != want {
+			t.Fatalf("feedback %d: status %q, want %q (%v)", id, e.Status, want, err)
+		}
+	}
+	sync := func(v Viewer, st *store.Store) {
+		t.Helper()
+		if _, err := s.SyncTasks(ctx, v, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish := func(st *store.Store, key string) {
+		t.Helper()
+		if _, err := st.CompleteTask(ctx, "APP", key, "ok", true, false, false, model.OwnerUser, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Both of Bob's entries are linked to an APP-1: his own, and the admin's.
+	byBob, bobTask := promote(bob, bobStore, "bob's own")
+	byAdmin, adminTask := promote(admin, adminStore, "taken by the admin")
+	if bobTask != "APP-1" || adminTask != "APP-1" {
+		t.Fatalf("want the same key twice, got %s and %s", bobTask, adminTask)
+	}
+	finish(adminStore, "APP-1")
+	sync(admin, adminStore)
+	status(byBob, "planned")
+	status(byAdmin, "done")
+
+	finish(bobStore, "APP-1")
+	sync(admin, adminStore)
+	status(byBob, "done")
+
+	// Bob sees the outcome of the admin's task without having access to it.
+	byAdmin2, key := promote(admin, adminStore, "taken as well")
+	finish(adminStore, key)
+	sync(bob, bobStore)
+	status(byAdmin2, "done")
+
+	// A link made before the linker was recorded belongs to the entry's author.
+	old, key := promote(bob, bobStore, "older link")
+	if _, err := s.DB().Exec(`UPDATE feedback SET task_user_id = 0 WHERE id = ?`, old); err != nil {
+		t.Fatal(err)
+	}
+	finish(bobStore, key)
+	sync(admin, adminStore)
+	status(old, "done")
 }

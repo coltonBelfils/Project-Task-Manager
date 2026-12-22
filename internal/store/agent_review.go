@@ -39,8 +39,8 @@ func (s *Store) flagAgentChangeTx(ctx context.Context, tx *Tx, projectKey, role,
 	err := tx.QueryRowContext(ctx, `
 		SELECT t.project_key || '-' || t.task_num FROM (
 			SELECT p.key AS project_key, tk.task_num, tk.id FROM tasks tk JOIN projects p ON p.id = tk.project_id
-			WHERE p.key = ? AND tk.title = ? AND tk.owner_role = 'user' AND tk.status IN ('todo', 'in_progress', 'blocked')
-			ORDER BY tk.id DESC LIMIT 1) t`, projectKey, title).Scan(&key)
+			WHERE p.owner_id = ? AND p.key = ? AND tk.title = ? AND tk.owner_role = 'user' AND tk.status IN ('todo', 'in_progress', 'blocked')
+			ORDER BY tk.id DESC LIMIT 1) t`, tx.userID, projectKey, title).Scan(&key)
 	switch {
 	case err == nil:
 		_, err = s.AddComment(ctx, projectKey, key, "Changed again.\n\n"+detail, model.OwnerAgent, name)
@@ -95,5 +95,5 @@ func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return clipBytes(s, n) + "…"
 }

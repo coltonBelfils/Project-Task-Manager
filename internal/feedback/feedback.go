@@ -462,8 +462,8 @@ func (s *Store) Triage(ctx context.Context, v Viewer, id int64, u Update) (Entry
 		if err := maxRunes("task", ref, MaxShortField); err != nil {
 			return Entry{}, err
 		}
-		sets = append(sets, "task_ref = ?")
-		args = append(args, ref)
+		sets = append(sets, "task_ref = ?", "task_user_id = ?")
+		args = append(args, ref, v.UserID)
 	}
 	if len(sets) == 0 {
 		return Entry{}, validation("nothing to update", "Pass a status, note, task or duplicate-of.")

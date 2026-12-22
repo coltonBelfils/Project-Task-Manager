@@ -192,3 +192,82 @@ func TestLandVerifyFailedKeepsCheckoutChanges(t *testing.T) {
 		t.Fatalf("m.txt = %q %v: the edit was discarded", b, err)
 	}
 }
+
+// PTM-843: a commit added to the integration branch while the checks ran is not dropped by
+// the rollback after they fail; the branch stays where it is and the result says so.
+func TestLandVerifyFailedKeepsNewCommits(t *testing.T) {
+	for _, temp := range []bool{true, false} {
+		name := map[bool]string{true: "temporary worktree", false: "someone's checkout"}[temp]
+		t.Run(name, func(t *testing.T) {
+			mainDir, checkout, eng := landRepo(t, !temp)
+			var added string
+			committing := func(_ context.Context, dir, _ string) (*VerifyOutcome, error) {
+				if !temp && dir != checkout {
+					t.Fatalf("checks ran in %s, want %s", dir, checkout)
+				}
+				writeRepoFile(t, dir, "late.txt", "late\n")
+				runGit(t, dir, "add", "late.txt")
+				runGit(t, dir, "commit", "-m", "late")
+				added = runGit(t, dir, "rev-parse", "HEAD")
+				return &VerifyOutcome{Status: "failed", Passed: false, FailedCmd: "go test ./...", Excerpt: "FAIL"}, nil
+			}
+			r, err := eng.Land(context.Background(), LandOptions{RepoDir: mainDir, TaskKey: "PTM-30", Verify: committing})
+			if err != nil || r.Status != MergeStatusVerifyFailed {
+				t.Fatalf("verify failure: %+v %v", r, err)
+			}
+			if got := runGit(t, mainDir, "rev-parse", "ptm-30"); got != added {
+				t.Fatalf("ptm-30 = %s, want the new commit %s kept", got, added)
+			}
+			if !strings.Contains(r.CleanupWarning, "while the checks ran") || !strings.Contains(r.CleanupWarning, shortID(added)) {
+				t.Fatalf("cleanup warning = %q", r.CleanupWarning)
+			}
+		})
+	}
+}
+
+// PTM-843: whoever has the branch checked out may switch away while the checks run. The
+// rollback then moves the integration branch, not the branch they switched to.
+func TestLandVerifyFailedAfterCheckoutSwitched(t *testing.T) {
+	mainDir, checkout, eng := landRepo(t, true)
+	epicSHA := runGit(t, mainDir, "rev-parse", "ptm-30")
+	var other string
+	switching := func(_ context.Context, dir, _ string) (*VerifyOutcome, error) {
+		runGit(t, dir, "checkout", "-b", "other")
+		other = runGit(t, dir, "rev-parse", "HEAD")
+		return &VerifyOutcome{Status: "failed", Passed: false, FailedCmd: "go test ./...", Excerpt: "FAIL"}, nil
+	}
+	r, err := eng.Land(context.Background(), LandOptions{RepoDir: mainDir, TaskKey: "PTM-30", Verify: switching})
+	if err != nil || r.Status != MergeStatusVerifyFailed || r.CleanupWarning != "" {
+		t.Fatalf("verify failure: %+v %v", r, err)
+	}
+	if got := runGit(t, mainDir, "rev-parse", "ptm-30"); got != epicSHA {
+		t.Fatalf("ptm-30 = %s, want %s rolled back", got, epicSHA)
+	}
+	if got := runGit(t, checkout, "rev-parse", "HEAD"); got != other {
+		t.Fatalf("the branch switched to moved to %s, want %s", got, other)
+	}
+}
+
+// landRepo is a repository whose integration branch ptm-30 has one child merged in and is
+// behind main, optionally checked out in a worktree of its own.
+func landRepo(t *testing.T, withCheckout bool) (mainDir, checkout string, eng *Engine) {
+	t.Helper()
+	ctx := context.Background()
+	eng = New()
+	mainDir, _ = newTestRepo(t, true)
+	chain := anc("PTM-30")
+	wt, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-31", Fetch: true, Ancestors: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitFile(t, eng, wt.WorktreePath, "PTM-31", "a.txt", "a\n")
+	if r, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: chain}); err != nil || r.Status != MergeStatusMerged {
+		t.Fatalf("child merge: %+v %v", r, err)
+	}
+	commitOnMain(t, mainDir, "m.txt", "main\n")
+	if withCheckout {
+		checkout = filepath.Join(t.TempDir(), "epic")
+		runGit(t, mainDir, "worktree", "add", checkout, "ptm-30")
+	}
+	return mainDir, checkout, eng
+}

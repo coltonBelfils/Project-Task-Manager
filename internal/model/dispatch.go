@@ -564,6 +564,13 @@ func IsDispatchCommand(kind string) bool {
 	return kind == LinkCmdScriptRun || strings.HasPrefix(kind, "runner.")
 }
 
+// StartsDispatchedWork reports whether kind is refused by a computer that opted out of
+// dispatch: every dispatch command but those that look at or stop a run, which may have been
+// started before the user opted out (PTM-968).
+func StartsDispatchedWork(kind string) bool {
+	return IsDispatchCommand(kind) && kind != LinkCmdRunnerInspect && kind != LinkCmdRunnerCancel
+}
+
 // RunnerHandle mirrors internal/link/runner.Handle for Pi <-> ptm-link JSON payloads.
 type RunnerHandle struct {
 	Adapter      string `json:"adapter"`

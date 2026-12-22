@@ -206,7 +206,7 @@ type ScriptRunResult struct {
 // executeDispatch runs a script.run or runner.* command. A script that runs and fails is a
 // successful command whose result says ok: false, as with verify.run.
 func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (any, error) {
-	if d.NoDispatch {
+	if d.NoDispatch && model.StartsDispatchedWork(cmd.Kind) {
 		return nil, newCmdError(ErrCodeDispatchDisabled, fmt.Sprintf("%s does not accept dispatched work", d.Machine),
 			"This computer has ~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH.")
 	}

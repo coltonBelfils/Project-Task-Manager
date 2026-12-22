@@ -592,7 +592,7 @@ Consistent with `PTM-261`, `internal/api` exposes one clean REST + SSE contract 
 - **Strict `owner_id` scoping:** Every table (`dispatch_runs`, `link_commands`, `machine_capabilities`, `model_profiles`, `provider_health`) filters strictly by the authenticated token's `owner_id`. One user's Pi server can never enqueue commands to another user's `ptm-link`.
 - **User-only control gates:** Mutating `dispatch_settings`, `model_profiles`, `R3` approvals, and run `cancel`/`redirect` require `model.OwnerUser` (`actorGuard`), preventing agent prompts from escalating their own autonomy or budgets.
 - **Secret redaction:** Every `status_note`, `error`, and verify failure excerpt passes through `store.cleanStatusNote` (redacting `ptm_...`, `sk-...`, `AIza...`, `Bearer ...`) before persistence or UI/SSE broadcast.
-- **Local opt-out:** `~/.config/ptm/link-no-dispatch` ensures a machine explicitly opted out of remote execution can never receive remote `script.*` or `runner.*` commands even if its token is active for messaging.
+- **Local opt-out:** `~/.config/ptm/link-no-dispatch` ensures a machine explicitly opted out of remote execution can never receive remote `script.*` or `runner.*` commands, except `runner.inspect` and `runner.cancel` for a run started before the opt-out (PTM-968), even if its token is active for messaging.
 
 ---
 

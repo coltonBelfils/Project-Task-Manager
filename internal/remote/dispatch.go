@@ -45,10 +45,10 @@ func (a *App) serveLinkCapabilities(w http.ResponseWriter, r *http.Request) {
 	writeData(w, http.StatusOK, out)
 }
 
-// checkDispatchAllowed refuses a dispatch command for a machine whose last snapshot says it
-// opted out, before the command waits in the queue. ptm-link refuses it too.
+// checkDispatchAllowed refuses a command that starts dispatched work on a machine whose last
+// snapshot says it opted out, before the command waits in the queue. ptm-link refuses it too.
 func checkDispatchAllowed(ctx context.Context, st *store.Store, machine, kind string) error {
-	if !model.IsDispatchCommand(kind) {
+	if !model.StartsDispatchedWork(kind) {
 		return nil
 	}
 	machines, err := st.ListMachineCapabilities(ctx)

@@ -270,7 +270,11 @@ func TestLaunchedSessionAdoptsPreclaimedAgentAfterJoining(t *testing.T) {
 }
 
 func TestNoDispatchRefusesDispatchedWork(t *testing.T) {
-	w := newWorld(t, func(d *Daemon) { d.NoDispatch = true })
+	fake := &fakeRunner{next: "th-off"}
+	w := newWorld(t, func(d *Daemon) {
+		d.NoDispatch = true
+		d.Runners = map[string]runner.Runner{runner.AdapterT3: fake}
+	})
 	w.until("capabilities are reported", func() bool { _, ok := w.machine(); return ok })
 	if m, _ := w.machine(); m.DispatchEnabled {
 		t.Fatalf("opted-out machine reported dispatch_enabled: %+v", m)
@@ -284,6 +288,24 @@ func TestNoDispatchRefusesDispatchedWork(t *testing.T) {
 	if _, err := w.d.executeDispatch(context.Background(), model.LinkCommand{Kind: model.LinkCmdRunnerProbe}); err == nil ||
 		!strings.Contains(err.Error(), "does not accept dispatched work") {
 		t.Fatalf("daemon ran runner.probe: %v", err)
+	}
+	for _, kind := range []string{model.LinkCmdRunnerLaunch, model.LinkCmdRunnerDeliver} {
+		if _, err := w.app.RunLinkCommand(context.Background(), w.userID, "pi", model.LinkCommand{Kind: kind}); err == nil ||
+			!strings.Contains(err.Error(), "does not accept dispatched work") {
+			t.Fatalf("server let %s through: %v", kind, err)
+		}
+		if _, err := w.d.executeDispatch(context.Background(), model.LinkCommand{Kind: kind}); err == nil ||
+			!strings.Contains(err.Error(), "does not accept dispatched work") {
+			t.Fatalf("daemon ran %s: %v", kind, err)
+		}
+	}
+	// A run started before the user opted out can still be looked at and stopped (PTM-968).
+	h := model.RunnerHandle{Adapter: runner.AdapterT3, ExternalID: "th-old"}
+	if res := w.cmd(model.LinkCmdRunnerInspect, "", 0, model.RunnerInspectPayload{Handle: h}, nil); !res.OK {
+		t.Fatalf("runner.inspect: %+v", res)
+	}
+	if res := w.cmd(model.LinkCmdRunnerCancel, "", 0, model.RunnerCancelPayload{Handle: h, Reason: "stop"}, nil); !res.OK || len(fake.cancelled) != 1 {
+		t.Fatalf("runner.cancel: %+v, cancelled %v", res, fake.cancelled)
 	}
 	// Messaging and git commands still work.
 	var st struct {

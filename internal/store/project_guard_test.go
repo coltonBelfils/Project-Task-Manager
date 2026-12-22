@@ -182,8 +182,14 @@ func TestProjectRemovalIsRecorded(t *testing.T) {
 	if reset.Action != "reset" || reset.Key != "RV" || reset.Tasks != 2 || reset.OpenTasks != 1 || reset.ActorRole != "user" || reset.ActorName != "Sam" || reset.ByUser {
 		t.Fatalf("reset: %+v", reset)
 	}
-	if one, err := s.ListProjectRemovals(ctx, 1); err != nil || len(one) != 1 || one[0].Action != "delete" {
-		t.Fatalf("limit: %+v %v", one, err)
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "RV", Name: "Again"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteProject(ctx, "RV", ProjectRemovalOptions{ByUser: true}, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if last, err := s.ListProjectRemovals(ctx, 1); err != nil || len(last) != 1 || last[0].Name != "Again" || last[0].ByUser {
+		t.Fatalf("the last one, by_user being for agents only: %+v %v", last, err)
 	}
 }
 
@@ -202,6 +208,9 @@ func TestForcedImportIsGuardedAndRecorded(t *testing.T) {
 	}
 	if _, err := s.ImportProject(ctx, exp, ImportOptions{Force: true}); appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), "dispatch run") {
 		t.Fatalf("under a run: %v", err)
+	}
+	if _, err := s.ImportProject(ctx, exp, ImportOptions{Force: true, DryRun: true}); err != nil {
+		t.Fatalf("a dry run: %v", err)
 	}
 	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
 		t.Fatal(err)
@@ -262,5 +271,47 @@ func TestTheUserIsToldWhatAnArchiveStops(t *testing.T) {
 	}
 	if p, err = s.UpdateProject(ctx, "RV", UpdateProjectInput{Archived: ptr(false), ActorRole: model.OwnerUser}); err != nil || len(p.Warnings) != 0 {
 		t.Fatalf("unarchive: %+v %v", p, err)
+	}
+}
+
+func TestProjectRemovalsBelongToTheirOwner(t *testing.T) {
+	_, alice, bob := twoOwners(t)
+	ctx := t.Context()
+	if _, err := alice.CreateProject(ctx, CreateProjectInput{Key: "GONE", Name: "Secret plans"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.DeleteProject(ctx, "GONE", ProjectRemovalOptions{}, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bob.ListProjectRemovals(ctx, 0); err != nil || len(got) != 0 {
+		t.Fatalf("bob sees %+v %v", got, err)
+	}
+	if got, err := alice.ListProjectRemovals(ctx, 0); err != nil || len(got) != 1 {
+		t.Fatalf("alice sees %+v %v", got, err)
+	}
+}
+
+// What the user started is theirs to give up, and by_user is their word for it.
+func TestByUserCoversTheUsersOwnClaim(t *testing.T) {
+	for name := range projectActions(nil) {
+		s := lifecycleStore(t)
+		ctx := t.Context()
+		tk := add(t, s, ctx, CreateTaskInput{Title: "Mine"})
+		if _, err := s.StartTask(ctx, "", tk.Key, false, model.OwnerUser, ""); err != nil {
+			t.Fatal(err)
+		}
+		if name == "archived" {
+			if err := projectActions(s)[name](ctx, false, agent); appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), "held by the user") {
+				t.Fatalf("without by_user: %v", err)
+			}
+		}
+		err := projectActions(s)[name](ctx, true, agent)
+		if name == "renamed" || name == "merged" { // they take no by_user
+			if appCode(err) != model.ErrCodeConflict {
+				t.Fatalf("%s: %v", name, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s with by_user: %v", name, err)
+		}
 	}
 }

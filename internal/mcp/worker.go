@@ -117,17 +117,13 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 
 	switch {
 	case in.Outcome == "done" && !dispatched:
-		args := map[string]any{"project": t.ProjectKey, "task": t.Key, "resolution": in.Report}
+		args := doneArgs{Project: t.ProjectKey, completeArgs: completeArgs{Task: t.Key, Resolution: in.Report}}
 		if len(in.FileRefs) > 0 {
-			args["file_refs"] = in.FileRefs
+			args.FileRefs = &in.FileRefs
 		}
-		b, err := json.Marshal(args)
-		if err != nil {
-			return nil, err
-		}
-		// The full server's ptm_done, so completion has one implementation.
-		full := NewServer(s.store, Options{ActorRole: s.opts.ActorRole, ActorName: agent})
-		if _, err := full.tools["ptm_done"].handler(ctx, b); err != nil {
+		// ptm_done's own handler, as the worker's agent, so completion has one implementation.
+		full := &Server{store: s.store, opts: Options{ActorRole: s.opts.ActorRole, ActorName: agent}}
+		if _, err := full.doneTask(ctx, args); err != nil {
 			return nil, err
 		}
 	case in.Outcome == "done":

@@ -288,9 +288,7 @@ type pagedList struct {
 
 func pageTasks(tasks []model.Task, offset, limit int) ([]model.Task, int, bool) {
 	total := len(tasks)
-	if offset > total {
-		offset = total
-	}
+	offset = min(max(offset, 0), total)
 	end := total
 	if limit > 0 && offset+limit < total {
 		end = offset + limit
@@ -317,6 +315,9 @@ func clampLimit(limit, def, max int) int {
 }
 
 func shapedPage(tasks []model.Task, offset, limit int, compact *bool, fields []string) (any, error) {
+	if offset < 0 {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid offset %d", offset), "Use 0 or more.")
+	}
 	page, total, truncated := pageTasks(tasks, offset, limit)
 	items, err := shapeTasks(page, compact, fields)
 	if err != nil {

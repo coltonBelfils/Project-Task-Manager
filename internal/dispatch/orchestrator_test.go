@@ -122,6 +122,10 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		if st == "conflict" {
 			out["conflict"] = map[string]any{"summary": "1 file conflicts", "files": []map[string]any{{"path": "a.go"}}}
 		}
+		if st == "scope" || st == "verify_failed" { // ptm-link names files out of scope under policy warn too
+			out["status"], out["verify"] = model.MergeStatusVerifyFailed, map[string]any{"status": "failed", "failed_cmd": "go test ./...",
+				"excerpt": "--- FAIL: TestMerged", "out_of_scope": []string{"secret/other.go"}}
+		}
 		if st == "pr_opened" {
 			out["pr_number"], out["pr_repo"], out["pr_url"] = 9, "acme/w", "https://github.com/acme/w/pull/9"
 		}

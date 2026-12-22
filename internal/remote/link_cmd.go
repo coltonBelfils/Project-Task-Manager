@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"ptm/internal/dispatch"
 	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -168,7 +169,7 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		case <-poll.C:
 			stored, err := st.GetLinkCommand(ctx, enqueued.ID)
 			if err == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
-				return resultFromStoredCommand(stored), nil
+				return stored.Outcome(), nil
 			}
 		case <-timer.C:
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandTimedOut, nil,
@@ -182,7 +183,7 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		case <-ctx.Done():
 			// The server is stopping: a dispatch run's step stays open, so ptm-link's result is
 			// still stored and the run continues from it after the restart (PTM-911).
-			if cmd.RunID != 0 && slices.Contains(model.RunStepCommands, cmd.Kind) {
+			if cmd.RunID != 0 && model.OutlivesServer(cmd.Kind) {
 				return model.LinkCommandResult{}, ctx.Err()
 			}
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandCancelled, nil, "caller cancelled", 0)
@@ -197,26 +198,26 @@ func (a *App) completeCommandBestEffort(userID int64, cmdID, status string, resu
 	_, _ = store.ForUser(a.conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
 }
 
-func resultFromStoredCommand(c model.LinkCommand) model.LinkCommandResult {
-	res := model.LinkCommandResult{
-		CommandID:  c.ID,
-		OK:         c.Status == model.CommandSucceeded,
-		Status:     c.Status,
-		Result:     c.Result,
-		Error:      c.Error,
-		DurationMs: c.DurationMS,
+// stopStrayWorker stops the worker of a launch nobody waits for any more: ptm-link reported its
+// success after the command had timed out, or after its run ended.
+func (a *App) stopStrayWorker(user int64, cmd model.LinkCommand, res model.LinkCommandResult) {
+	var p model.RunnerLaunchPayload
+	var h model.RunnerHandle
+	if json.Unmarshal(payloadOrEmpty(cmd.Payload), &p) != nil || json.Unmarshal(payloadOrEmpty(res.Result), &h) != nil || h.ExternalID == "" {
+		return
 	}
-	if !res.OK && len(bytes.TrimSpace(c.Result)) > 0 {
-		var meta struct {
-			ErrorCode string `json:"error_code"`
-			Hint      string `json:"hint"`
-		}
-		if json.Unmarshal(c.Result, &meta) == nil {
-			res.ErrorCode = meta.ErrorCode
-			res.Hint = meta.Hint
-		}
+	h.Adapter = orDefault(h.Adapter, p.Adapter)
+	payload, err := json.Marshal(model.RunnerCancelPayload{Handle: h, Reason: model.StopUser})
+	if err != nil {
+		return
 	}
-	return res
+	a.background(user, "stop a worker launched too late", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+		out, err := a.RunLinkCommand(ctx, user, cmd.Machine, model.LinkCommand{Kind: model.LinkCmdRunnerCancel, ProjectKey: cmd.ProjectKey, TaskKey: cmd.TaskKey, RunID: cmd.RunID, Payload: payload})
+		if err == nil && !out.OK {
+			err = fmt.Errorf("%s on %s: %s", h.ExternalID, cmd.Machine, out.Error)
+		}
+		return err
+	}, nil, nil)
 }
 
 // serveLinkCommandResult records a finished LinkCommand result from ptm-link (POST /v1/link/command-result).
@@ -258,7 +259,9 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
+	if stored.Kind == model.LinkCmdRunnerLaunch && in.OK && stored.Status != model.CommandSucceeded {
+		a.stopStrayWorker(user.ID, stored, in)
+	} else if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
 		a.logf("%v", err)
 	}
 	a.notifyCmdWaiter(user.ID, in)

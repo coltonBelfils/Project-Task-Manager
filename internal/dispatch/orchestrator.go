@@ -70,9 +70,9 @@ type Store interface {
 	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its
 	// running total, of which only the growth since the last call is counted.
 	RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error
-	// Withdraw cancels an open decision the orchestrator raised (an approval), because the user
+	// Withdraw cancels an open decision the orchestrator raised about task, because the user
 	// cancelled what it was about. Only the user's own controls call it.
-	Withdraw(ctx context.Context, project, key, reason string) error
+	Withdraw(ctx context.Context, project, task, key, reason string) error
 	// Answer resolves an open decision the orchestrator raised with the user's answer, because
 	// the user acted on it through their own controls (a retry answers "how should it continue?").
 	Answer(ctx context.Context, project, key, answer string) error
@@ -511,7 +511,7 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		parked, err := o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ApprovalTaskKey: &key,
 			StatusNote: ptr("waiting for the user's approval (" + key + ")")}})
 		if err != nil {
-			_ = o.Store.Withdraw(ctx, t.ProjectKey, key, "dispatch run "+itoa(run.ID)+" was dropped")
+			_ = o.Store.Withdraw(ctx, t.ProjectKey, t.Key, key, "dispatch run "+itoa(run.ID)+" was dropped")
 			return drop(err)
 		}
 		return parked, nil
@@ -732,10 +732,22 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 		}
 		payload.WorkerMCP = &w
 	}
-	var h model.RunnerHandle
-	res, err := o.cmd(ctx, run, model.LinkCmdRunnerLaunch, payload, &h)
+	res, err := o.cmd(ctx, run, model.LinkCmdRunnerLaunch, payload, nil)
 	if err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: err.Error()})
+	}
+	return o.launched(ctx, run, payload, res)
+}
+
+// launched takes the result of run's runner.launch, which sent p: it records the worker's
+// handle, or handles the failure.
+func (o *Orchestrator) launched(ctx context.Context, run model.DispatchRun, p model.RunnerLaunchPayload, res model.LinkCommandResult) (model.DispatchRun, error) {
+	run.TaskBranch = p.TaskBranch
+	var h model.RunnerHandle
+	if res.OK && len(res.Result) > 0 {
+		if err := json.Unmarshal(res.Result, &h); err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "runner.launch result: " + err.Error()})
+		}
 	}
 	if !res.OK {
 		if res.ErrorCode == model.ErrCodeLinkUpdating {
@@ -752,7 +764,8 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 	if h.ThreadURL != "" {
 		patch.ThreadURL = &h.ThreadURL
 	}
-	if h.WorktreePath != "" && h.WorktreePath != repo.RootPath {
+	worktree := p.WorktreePath
+	if h.WorktreePath != "" && h.WorktreePath != p.RepoPath {
 		worktree = h.WorktreePath
 		if h.Branch != "" && h.Branch != run.ParentBranch {
 			patch.TaskBranch = &h.Branch
@@ -1419,13 +1432,17 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		}
 		return o.transition(ctx, run, Transition{To: stepConflict, Set: withNote("merge conflict sent to the worker")})
 	case model.MergeStatusVerifyFailed:
-		ex := ""
-		scope := ""
+		ex, scope, rejected := "", "", false
 		if m.Verify != nil {
 			ex = strings.TrimSpace(fmt.Sprintf("$ %s\n%s\n%s", m.Verify.FailedCmd, m.Verify.Excerpt, m.Verify.Summary))
-			scope = strings.Join(m.Verify.OutOfScope, ", ")
+			// Files out of scope are named under policy warn too, where they reject nothing.
+			scope, rejected = strings.Join(m.Verify.OutOfScope, ", "), t.FileScopePolicy == model.FileScopeStrict && len(m.Verify.OutOfScope) > 0
 		}
-		return o.verifyFailed(ctx, run, "after merging "+run.ParentBranch+":\n"+ex, false, scope)
+		// The merge is over: from here on this is a failed verification like any other.
+		if run, err = o.transition(ctx, run, Transition{To: stepVerifying}); err != nil {
+			return run, err
+		}
+		return o.verifyFailed(ctx, run, "after merging "+run.ParentBranch+":\n"+ex, rejected, scope)
 	}
 	return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge ended " + orDefault(m.Status, "without a status")})
 }

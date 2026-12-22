@@ -205,14 +205,15 @@ func (a *App) loadGone(ctx context.Context) error {
 	return rows.Err()
 }
 
-// background runs f with the user's orchestrator, logging what fails.
-func (a *App) background(user int64, what string, f func(context.Context, *dispatch.Orchestrator) error, before, after func()) {
+// background runs f with the user's orchestrator, logging what fails. It reports false, and runs
+// neither before nor after, when the server is stopping.
+func (a *App) background(user int64, what string, f func(context.Context, *dispatch.Orchestrator) error, before, after func()) bool {
 	d := a.disp()
 	// Under the lock stopDispatch cancels with, so nothing is added once it waits.
 	d.mu.Lock()
 	if d.ctx.Err() != nil {
 		d.mu.Unlock()
-		return
+		return false
 	}
 	d.wg.Add(1)
 	d.mu.Unlock()
@@ -231,6 +232,7 @@ func (a *App) background(user int64, what string, f func(context.Context, *dispa
 			a.logf("dispatch %s: %v", what, err)
 		}
 	}()
+	return true
 }
 
 // sweep runs Tick or Reconnected for user in the background, one at a time; a tick that finds
@@ -259,7 +261,9 @@ func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, 
 		if held = acquire(); !held {
 			return
 		}
-		a.background(user, what, f, nil, release)
+		if !a.background(user, what, f, nil, release) {
+			release()
+		}
 		return
 	}
 	a.background(user, what, f, func() {

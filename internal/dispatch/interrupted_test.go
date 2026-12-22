@@ -276,6 +276,7 @@ func TestInterruptedAfterDeliveringAMergeVerifyFailure(t *testing.T) {
 	e := newEnv(t)
 	_, r := e.leftIn(model.RunMerging)
 	e.sent(r, model.LinkCmdGitMerge, model.CommandSucceeded, `{"status":"verify_failed","verify":{"failed_cmd":"go test"}}`)
+	e.enter(r.ID, model.RunVerifying) // as afterMerge does before it tells the worker (PTM-840)
 	e.sent(r, model.LinkCmdRunnerDeliver, model.CommandSucceeded, `{"delivered":true}`)
 	e.tick()
 	if got := e.run(r.ID); got.State != model.RunRunning || len(e.link.kinds()) != 0 {

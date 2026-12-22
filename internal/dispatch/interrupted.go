@@ -89,13 +89,20 @@ func (o *Orchestrator) awaitStep(ctx context.Context, run model.DispatchRun, c *
 	if err != nil || o.now().Sub(since) < limit {
 		return err
 	}
+	reason := fmt.Sprintf("the server stopped during %s, and %s did not report its result within %s", c.Kind, run.Machine, limit)
+	if launchLost(run) {
+		if c.Kind == model.LinkCmdRunnerLaunch {
+			reason += "; check whether a worker is running there before you dispatch it again"
+		}
+		_, err = o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: reason})
+		return err
+	}
+	if c.Kind == model.LinkCmdGitMerge || c.Kind == model.LinkCmdGitResume {
+		reason += fmt.Sprintf("; check whether %s already has the work before you dispatch it again", run.ParentBranch)
+	}
 	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {
 		return err
-	}
-	reason := fmt.Sprintf("the server stopped during %s, and %s did not report its result within %s", c.Kind, run.Machine, limit)
-	if c.Kind == model.LinkCmdGitMerge || c.Kind == model.LinkCmdGitResume {
-		reason += fmt.Sprintf("; check whether %s already has the work before you dispatch it again", run.ParentBranch)
 	}
 	_, err = o.giveUp(ctx, run, Failure{Trigger: TriggerMerge, Reason: reason}, o.history(ctx, t))
 	return err
@@ -112,18 +119,8 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 		}
 		// The worker has the failure or the conflict: only the run's state is behind.
 		next := stepRunning
-		if merging {
-			mc, err := o.Store.LastCommand(ctx, run.ID, model.LinkCmdGitMerge, model.LinkCmdGitResume)
-			if err != nil {
-				return true, err
-			}
-			var m model.MergeResult
-			if mc != nil {
-				_ = json.Unmarshal(mc.Result, &m)
-			}
-			if m.Status != model.MergeStatusVerifyFailed {
-				next = stepConflict
-			}
+		if merging { // a merge that failed its checks went back to verifying first
+			next = stepConflict
 		}
 		_, err := o.transition(ctx, run, Transition{To: next, Set: withNote("sent back to the worker"),
 			Meta: func(m *model.RunMeta) { m.MergePaused = next == stepConflict }})
@@ -148,6 +145,56 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 		return true, err
 	}
 	return false, nil
+}
+
+// launchLost reports whether run was left launching by a server that stopped: a launch under way
+// holds the task, so nobody else sees the run in that state.
+func launchLost(run model.DispatchRun) bool {
+	return run.State == model.RunLaunching || run.State == model.RunOrphaned && run.ThreadID == ""
+}
+
+// settleLaunch continues a lost launch (PTM-975) from the last command it sent. It waits for a
+// command that is still open, since a second launch beside it could start a second worker, and
+// takes the worker of a runner.launch that succeeded. Without one the launch is repeated, or for
+// an orphaned run the lost worker relaunched.
+func (o *Orchestrator) settleLaunch(ctx context.Context, run model.DispatchRun) error {
+	c, err := o.Store.LastCommand(ctx, run.ID, model.RunLaunchCommands...)
+	if err != nil {
+		return err
+	}
+	if c != nil && (c.Status == model.CommandQueued || c.Status == model.CommandDispatched) {
+		return o.awaitStep(ctx, run, c)
+	}
+	ended := c != nil && c.Kind == model.LinkCmdRunnerLaunch
+	if ended && (c.Status == model.CommandSucceeded || run.State == model.RunLaunching) {
+		var p model.RunnerLaunchPayload
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			return fmt.Errorf("payload of %s: %w", c.ID, err)
+		}
+		if run, err = o.launched(ctx, run, p, c.Outcome()); err != nil || run.State != model.RunRunning {
+			return err
+		}
+	} else if run.ThreadID != "" { // launched, whatever became of the command
+		if run, err = o.transition(ctx, run, Transition{To: stepRunning}); err != nil {
+			return err
+		}
+	}
+	if run.State == model.RunRunning {
+		st, err := o.inspect(ctx, run) // its worker may have ended since
+		if err != nil {
+			return err
+		}
+		return o.reconcileStatus(ctx, run, st)
+	}
+	if run.State == model.RunOrphaned {
+		return o.reconcileStatus(ctx, run, model.RunnerStatus{State: model.RunnerStateMissing, Error: "it was still launching"})
+	}
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	if err != nil {
+		return err
+	}
+	_, err = o.launch(ctx, run, t, o.previousRun(ctx, run))
+	return err
 }
 
 // sentIn reports whether c was sent since run last changed, so in the step it is in now. The

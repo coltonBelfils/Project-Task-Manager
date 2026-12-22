@@ -62,7 +62,7 @@ var nextSteps = map[Step][]Step{
 	stepVerifying:      {stepRunning, stepReviewing, stepAwaitingReview, stepMerging, stepEscalating, stepFailed, stepCancelled},
 	stepReviewing:      {stepVerifying, stepAwaitingReview, stepEscalating, stepFailed, stepCancelled},
 	stepAwaitingReview: {stepMerging, stepEscalating, stepFailed, stepCancelled},
-	stepMerging:        {stepRunning, stepMergeQueued, stepConflict, stepSucceeded, stepEscalating, stepFailed, stepCancelled},
+	stepMerging:        {stepVerifying, stepMergeQueued, stepConflict, stepSucceeded, stepEscalating, stepFailed, stepCancelled},
 	stepMergeQueued:    {stepMerging, stepEscalating, stepFailed, stepCancelled},
 	stepConflict:       {stepMerging, stepEscalating, stepFailingOver, stepOrphaned, stepFailed, stepCancelled},
 	// A run that escalates or fails over ends when its successor starts.
@@ -138,7 +138,7 @@ func (o *Orchestrator) leave(ctx context.Context, from Step, run model.DispatchR
 		if key == "" {
 			return
 		}
-		if err := o.Store.Withdraw(ctx, run.ProjectKey, key, why); err != nil {
+		if err := o.Store.Withdraw(ctx, run.ProjectKey, run.TaskKey, key, why); err != nil {
 			_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("%s is moot, since %s, but ptm could not withdraw it: %s", key, why, err))
 		}
 	}

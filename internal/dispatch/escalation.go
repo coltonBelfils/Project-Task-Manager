@@ -258,6 +258,7 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 	if err != nil {
 		return failed, err
 	}
+	runs = sinceDispatched(runs)
 	tries := 0
 	for _, r := range runs {
 		if r.Role == model.RoleConsult && !isReview(r) && r.ParentRunID != nil && *r.ParentRunID == failed.ID {
@@ -429,6 +430,7 @@ func (o *Orchestrator) move(ctx context.Context, failed model.DispatchRun, t mod
 	if err != nil {
 		return failed, err
 	}
+	runs = sinceDispatched(runs)
 	moves := 0
 	for _, r := range runs {
 		if model.IsEscalationMove(r.Move) {
@@ -498,6 +500,17 @@ func (o *Orchestrator) lateral(ctx context.Context, failed model.DispatchRun, t 
 	}
 	run, err := o.successor(ctx, failed, t, plan, plan.Candidates[0], model.MoveLateral, "")
 	return run, true, err
+}
+
+// sinceDispatched is the part of a task's runs (newest first) that belongs to its latest attempt:
+// back to the run that a dispatch or the user's retry started, which follows no other run.
+func sinceDispatched(runs []model.DispatchRun) []model.DispatchRun {
+	for i, r := range runs {
+		if r.ParentRunID == nil && r.FailoverFromRunID == nil {
+			return runs[:i+1]
+		}
+	}
+	return runs
 }
 
 // latestAdvice is the newest consult advice among a task's runs (newest first).
@@ -589,7 +602,7 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 		if err != nil {
 			return "", err
 		}
-		if a, ok := latestAdvice(runs); ok {
+		if a, ok := latestAdvice(sinceDispatched(runs)); ok {
 			fmt.Fprintf(&b, "\nA consult's diagnosis: %s\n\nPlan:\n%s\n", a.Diagnosis, a.Plan)
 		}
 	case model.MoveFailover, model.MoveResume:

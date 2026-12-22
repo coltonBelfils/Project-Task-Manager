@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -1381,12 +1382,13 @@ func (s *Store) TakeFinishedTurn(ctx context.Context, id int64) (bool, error) {
 // a server that stopped leaves them open for its successor, which may end the run instead.
 func cancelRunStepsTx(ctx context.Context, tx *Tx, runID int64, now string) error {
 	args := []any{now, runID, tx.userID}
-	for _, k := range model.RunStepCommands {
+	kinds := slices.Concat(model.RunStepCommands, model.RunLaunchCommands)
+	for _, k := range kinds {
 		args = append(args, k)
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = 'cancelled', error = 'the run ended', finished_at = ?
 		WHERE run_id = ? AND owner_id = ? AND status IN ('queued', 'dispatched')
-		AND kind IN (?`+strings.Repeat(", ?", len(model.RunStepCommands)-1)+`)`, args...)
+		AND kind IN (?`+strings.Repeat(", ?", len(kinds)-1)+`)`, args...)
 	return err
 }
 

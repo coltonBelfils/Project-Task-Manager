@@ -42,3 +42,16 @@ func TestNoBackgroundWorkAfterTheServerStopped(t *testing.T) {
 		}
 	}
 }
+
+// A sweep the stopping server refuses does not leave its user marked as being swept (PTM-839).
+func TestARefusedSweepIsNotLeftRunning(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	app.stopDispatch()
+	app.sweep(1, false, "test", func(context.Context, *dispatch.Orchestrator) error { return nil })
+	d := app.disp()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.sweeping) != 0 {
+		t.Fatalf("still sweeping: %v", d.sweeping)
+	}
+}

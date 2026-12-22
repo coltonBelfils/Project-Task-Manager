@@ -81,14 +81,20 @@ func (r *restartRig) eventually(what string, cond func() bool) {
 	r.t.Fatalf("timed out waiting for %s", what)
 }
 
-// dispatch starts a run of a new task.
-func (r *restartRig) dispatch() (model.Task, model.DispatchRun) {
+func (r *restartRig) task() model.Task {
 	r.t.Helper()
 	tk, err := r.st.CreateTask(r.t.Context(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Survives a restart", Difficulty: model.DifficultyMedium,
 		AcceptanceCriteria: "go test ./... passes", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	return tk
+}
+
+// dispatch starts a run of a new task.
+func (r *restartRig) dispatch() (model.Task, model.DispatchRun) {
+	r.t.Helper()
+	tk := r.task()
 	run, err := r.app.Dispatch(r.t.Context(), r.me.ID, dispatch.Request{Project: "DSP", Task: tk.Key})
 	if err != nil {
 		r.t.Fatal(err)
@@ -149,6 +155,79 @@ func TestServerRestartDuringARunsStep(t *testing.T) {
 				t.Fatalf("task: %s %q %v", got.Status, got.Resolution, err)
 			}
 		})
+	}
+}
+
+// launchHeld dispatches a task and stops the server while ptm-link still launches its worker.
+func (r *restartRig) launchHeld() (model.Task, model.DispatchRun, model.LinkCommandResult) {
+	r.t.Helper()
+	tk := r.task()
+	ctx, stopDispatch := context.WithCancel(r.t.Context())
+	done := make(chan struct{})
+	app := r.app
+	go func() {
+		defer close(done)
+		_, _ = app.Dispatch(ctx, r.me.ID, dispatch.Request{Project: "DSP", Task: tk.Key})
+	}()
+	var held []model.LinkCommandResult
+	r.eventually("the launch to run", func() bool {
+		r.link.mu.Lock()
+		defer r.link.mu.Unlock()
+		held = r.link.held
+		return len(held) == 1
+	})
+	stopDispatch()
+	<-done
+	r.stop()
+	r.start(true)
+	runs, err := r.st.ListDispatchRuns(r.t.Context(), store.DispatchRunFilter{ProjectKey: "DSP"})
+	if err != nil || len(runs) != 1 || runs[0].State != model.RunLaunching {
+		r.t.Fatalf("runs after the restart: %+v %v", runs, err)
+	}
+	return tk, runs[0], held[0]
+}
+
+// The server restarts while ptm-link launches a run's worker: that worker is the run's, and no
+// second one is started (PTM-975).
+func TestServerRestartDuringALaunch(t *testing.T) {
+	t.Parallel()
+	link := &linkPlayer{tok: tokA, inspect: map[string]string{}, hold: model.LinkCmdRunnerLaunch}
+	g := newRestartRig(t, link)
+	_, r, late := g.launchHeld()
+	defer func() { g.stop() }()
+	time.Sleep(200 * time.Millisecond) // a few ticks: the launch is still going over there
+	if code := link.post(g.app.Handler(), late); code != 200 {
+		t.Fatalf("late result: %d", code)
+	}
+	g.eventually("the run to have its worker", func() bool {
+		got := g.run(r.ID)
+		return got.State == model.RunRunning && got.ThreadID != "" && got.WorktreePath != ""
+	})
+	time.Sleep(200 * time.Millisecond)
+	if n := strings.Count(link.seen(), model.LinkCmdRunnerLaunch); n != 1 || strings.Contains(link.seen(), model.LinkCmdRunnerCancel) {
+		t.Fatalf("commands: %s", link.seen())
+	}
+}
+
+// The user cancelled the run before its launch was heard of: the worker it started is stopped.
+func TestAWorkerLaunchedAfterItsRunWasCancelledIsStopped(t *testing.T) {
+	t.Parallel()
+	link := &linkPlayer{tok: tokA, inspect: map[string]string{}, hold: model.LinkCmdRunnerLaunch}
+	g := newRestartRig(t, link)
+	_, r, late := g.launchHeld()
+	defer func() { g.stop() }()
+	if _, err := g.app.orchestrator(g.me.ID).Cancel(t.Context(), r.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(link.seen(), model.LinkCmdRunnerCancel) {
+		t.Fatal("cancelled a worker nobody knew of yet")
+	}
+	if code := link.post(g.app.Handler(), late); code != 200 {
+		t.Fatalf("late result: %d", code)
+	}
+	g.eventually("the worker to be stopped", func() bool { return strings.Contains(link.seen(), model.LinkCmdRunnerCancel) })
+	if got := g.run(r.ID); got.State != model.RunCancelled || got.ThreadID != "" {
+		t.Fatalf("run: %+v", got)
 	}
 }
 

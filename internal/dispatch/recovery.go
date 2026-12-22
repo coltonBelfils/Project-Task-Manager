@@ -225,6 +225,7 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 	if err != nil {
 		return run, err
 	}
+	runs = sinceDispatched(runs)
 	switches := 0
 	for _, r := range runs {
 		if r.Move == model.MoveFailover {
@@ -303,6 +304,10 @@ func (o *Orchestrator) tickRun(ctx context.Context, r model.DispatchRun) error {
 		return err
 	}
 	switch {
+	case launchLost(r) && o.online(r.Machine):
+		err = o.settleLaunch(ctx, r)
+	case stepOf(r) == stepQueued && o.online(r.Machine):
+		_, err = o.launchQueued(ctx, r)
 	case liveOnMachine(r.State):
 		if err = o.checkOffline(ctx, r); err == nil && workerTurn(r.State) && hookless(r) && o.online(r.Machine) {
 			err = o.poll(ctx, r)
@@ -376,12 +381,18 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 	if run.State != model.RunAwaitingApproval {
 		return run, nil
 	}
-	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	// The store refuses to leave awaiting_approval until the user resolved the approval task.
+	run, err = o.transition(ctx, run, Transition{To: stepQueued})
 	if err != nil {
 		return run, err
 	}
-	// The store refuses to leave awaiting_approval until the user resolved the approval task.
-	run, err = o.transition(ctx, run, Transition{To: stepQueued})
+	return o.launchQueued(ctx, run)
+}
+
+// launchQueued has run's agent take the task over from the run before it and launches run. The
+// agent may hold the task already, when a server that stopped left the run queued.
+func (o *Orchestrator) launchQueued(ctx context.Context, run model.DispatchRun) (model.DispatchRun, error) {
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {
 		return run, err
 	}
@@ -579,7 +590,7 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 }
 
 // reconcilable reports whether a reconnected machine has run to reconcile. A run with no thread
-// is still launching, which its launch settles, unless it was orphaned meanwhile.
+// is still launching, which its launch or Tick settles, unless it was orphaned meanwhile.
 func reconcilable(run model.DispatchRun, machine string) bool {
 	return run.Machine == machine && liveOnMachine(run.State) && (run.ThreadID != "" || run.State == model.RunOrphaned)
 }
@@ -592,8 +603,8 @@ func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) 
 	if err != nil || !reconcilable(run, machine) {
 		return err
 	}
-	if run.ThreadID == "" {
-		return o.reconcileStatus(ctx, run, model.RunnerStatus{State: model.RunnerStateMissing, Error: "it was still launching"})
+	if launchLost(run) {
+		return o.settleLaunch(ctx, run)
 	}
 	st, err := o.inspect(ctx, run)
 	if err != nil {
@@ -677,7 +688,9 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 	if run, err = o.finishFailed(ctx, run, reason+"; relaunched"); err != nil {
 		return err
 	}
-	_, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder})
+	if _, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder}); err != nil {
+		_, err = o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not relaunch the lost worker: " + err.Error()}, o.history(ctx, t))
+	}
 	return err
 }
 

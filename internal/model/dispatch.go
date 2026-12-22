@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 	_ "time/tzdata" // America/Los_Angeles quota resets work without a system zoneinfo
@@ -586,6 +587,30 @@ const (
 // RunStepCommands are the commands a verifying or merging dispatch run waits on. They outlive a
 // server that stops: ptm-link still reports their results, and the run continues from them.
 var RunStepCommands = []string{LinkCmdVerifyRun, LinkCmdGitMerge, LinkCmdGitResume, LinkCmdRunnerDeliver}
+
+// RunLaunchCommands are the commands a launching dispatch run waits on. They outlive a server
+// that stops too, so a worker started meanwhile is still found (PTM-975).
+var RunLaunchCommands = []string{LinkCmdGitEnsureBranches, LinkCmdGitBranch, LinkCmdRunnerLaunch}
+
+// OutlivesServer reports whether a run's command of this kind stays open when the server stops.
+func OutlivesServer(kind string) bool {
+	return slices.Contains(RunStepCommands, kind) || slices.Contains(RunLaunchCommands, kind)
+}
+
+// Outcome is a finished command's stored result, as ptm-link reported it.
+func (c LinkCommand) Outcome() LinkCommandResult {
+	res := LinkCommandResult{CommandID: c.ID, OK: c.Status == CommandSucceeded, Status: c.Status, Result: c.Result, Error: c.Error, DurationMs: c.DurationMS}
+	if !res.OK {
+		var meta struct {
+			ErrorCode string `json:"error_code"`
+			Hint      string `json:"hint"`
+		}
+		if json.Unmarshal(c.Result, &meta) == nil {
+			res.ErrorCode, res.Hint = meta.ErrorCode, meta.Hint
+		}
+	}
+	return res
+}
 
 // MachineRepo summarizes one local repository checkout reported by ptm-link.
 type MachineRepo struct {

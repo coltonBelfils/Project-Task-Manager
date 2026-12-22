@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"ptm/internal/dispatch"
@@ -201,17 +202,28 @@ func orchNotFound(err error) bool {
 
 // Withdraw cancels an open decision the orchestrator raised, such as a run's approval, when the
 // user cancelled the run it was about. It acts for the user, so only the user's own controls
-// (dispatch requests) may reach it.
-func (o Store) Withdraw(ctx context.Context, project, key, reason string) error {
-	d, err := o.S.GetTask(ctx, project, key)
-	if err != nil {
+// (dispatch requests) may reach it. task, which waited on the decision, stops doing so: a
+// cancelled prerequisite is not a done one, so it would block the task for good. One the user
+// cancelled themselves is closed already and keeps blocking.
+func (o Store) Withdraw(ctx context.Context, project, task, key, reason string) error {
+	const actor = "ptm-dispatch (user request)"
+	return o.S.RunInTx(ctx, func(ctx context.Context) error {
+		d, err := o.S.GetTask(ctx, project, key)
+		if err != nil {
+			return err
+		}
+		if d.Status == model.StatusDone || d.Status == model.StatusCancelled {
+			return nil
+		}
+		if _, _, err = o.S.CancelTask(ctx, project, key, reason, false, model.OwnerUser, actor); err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(d.Dependents, func(t model.TaskRef) bool { return t.Key == task }) {
+			return nil
+		}
+		_, _, err = o.S.RemoveDependency(ctx, project, task, key, model.OwnerUser, actor)
 		return err
-	}
-	if d.Status == model.StatusDone || d.Status == model.StatusCancelled {
-		return nil
-	}
-	_, _, err = o.S.CancelTask(ctx, project, key, reason, false, model.OwnerUser, "ptm-dispatch (user request)")
-	return err
+	})
 }
 
 // Answer resolves an open decision the orchestrator raised with the user's answer, when the user

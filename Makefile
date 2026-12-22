@@ -8,7 +8,7 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-link install-link publish-link deploy test test-unit test-integration test-fuzz test-e2e test-cover vet lint install clean
+.PHONY: build build-link install-link publish-link deploy test test-unit test-integration test-fuzz test-e2e test-cover vet lint install install-pi clean
 
 build:
 	go build -o $(BINARY) ./cmd/ptm
@@ -65,7 +65,7 @@ test-cover:
 	go tool cover -func=coverage.out
 
 vet:
-	@unformatted="$$(gofmt -l ./cmd ./internal)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
+	@unformatted="$$(gofmt -l ./cmd ./internal ./deploy)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
 
 # Static analysis beyond go vet: staticcheck, and deadcode for functions nothing (tests
@@ -105,6 +105,11 @@ deploy:
 	for s in $$services; do systemctl --user is-active --quiet $$s || failed="$$failed $$s"; done; \
 	if [ -n "$$failed" ]; then echo "Not running:$$failed (see journalctl --user -u <service>)" >&2; exit 1; fi; \
 	echo "Deployed. Running:$$services. Every ptm-link updates itself to the new build within a minute."
+
+# The systemd user units and daily backup of the machine that hosts the ptm server. Asks for the
+# listen address and public URL in ~/.config/ptm/server.env the first time; restarts nothing.
+install-pi:
+	deploy/pi/install.sh
 
 clean:
 	rm -rf bin/ coverage.out

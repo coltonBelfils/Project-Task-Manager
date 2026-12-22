@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily ptm SQLite backup
+
+# Fails when a copy does not pass its integrity check: see systemctl --user status ptm-backup.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/bin/ptm-backup.py

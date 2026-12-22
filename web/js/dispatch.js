@@ -225,6 +225,7 @@ function startCard(project, profiles, ready, act, cb) {
     taskInput.defaultValue = v;
     taskInput.value = v;
     if (v) preview();
+    else cb.redraw();
   };
   taskInput.addEventListener('input', () => {
     const v = taskInput.value.trim().toUpperCase();
@@ -295,7 +296,7 @@ function runControls(r, act, cb) {
   }
   if (view.redirectFor === r.id) {
     const sel = select(BANDS.filter((b) => b !== r.band).map((b) => [String(b), `Band ${b}${b > r.band ? ' (stronger)' : ' (cheaper)'}`]),
-      String(Math.min(9, r.band + 1)), null, { 'aria-label': 'New band', dataset: { draft: `new-band:${r.id}` } });
+      String(r.band < 9 ? r.band + 1 : 8), null, { 'aria-label': 'New band', dataset: { draft: `new-band:${r.id}` } });
     return el('div', { class: 'dispatch-inline' }, [
       el('span', { text: `Move to another model band (now ${r.band}). It continues in the same worktree.` }), sel,
       button('Move', () => act(`redirect run ${r.id}`, async () => {

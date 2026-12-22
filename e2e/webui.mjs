@@ -542,6 +542,12 @@ const tests = {
     await page.fill('[aria-label="Task to dispatch"]', 'AA-2');
     await page.key('Enter');
     await page.until(`${$('.dispatch-plan')}`);
+    await page.fill('[aria-label="Task to dispatch"]', ' ');
+    await page.key('Enter');
+    await page.until(`!${$('.dispatch-plan')}`, 'an emptied task box to drop its plan');
+    await page.fill('[aria-label="Task to dispatch"]', 'AA-2');
+    await page.key('Enter');
+    await page.until(`${$('.dispatch-plan')}`);
     await page.click('.proj-btn', 'BB');
     await page.until(`${text('#view-subtitle')}.startsWith('BB') && !${$('.dispatch-plan')} && ${$('[aria-label="Task to dispatch"]')}?.value === ''`);
     await page.click('.proj-btn', 'AA');

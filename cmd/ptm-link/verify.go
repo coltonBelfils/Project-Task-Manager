@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"ptm/internal/config"
 	"ptm/internal/link"
 	"ptm/internal/link/git"
 	"ptm/internal/link/verify"
@@ -38,7 +39,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	keepGoing := fs.Bool("keep-going", false, "run the remaining commands after one fails")
 	asJSON := fs.Bool("json", false, "print the result as JSON")
 	noReport := fs.Bool("no-report", false, "do not record the run in the task's telemetry")
-	server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")
+	server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 	var cmds, refs listFlag
 	fs.Var(&cmds, "cmd", "verify command to run instead of the task's verify_cmds (repeatable)")
 	fs.Var(&refs, "ref", "file_refs entry to check against instead of the task's (repeatable)")
@@ -69,7 +70,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	spec := verify.Spec{}
 	var report link.ReportChecks
 	if task != "" {
-		token := setting("PTM_REMOTE_TOKEN", "token")
+		token := config.LoadLinkConfig().Token
 		if *server == "" || token == "" {
 			return errors.New("verifying a task needs the server and token (see ptm-link help); or pass --cmd and --ref to check without one")
 		}

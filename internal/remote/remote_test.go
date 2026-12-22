@@ -168,26 +168,6 @@ func TestNewValidatesConfig(t *testing.T) {
 	}
 }
 
-func TestBootstrapFromEnv(t *testing.T) {
-	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	sum := store.HashToken(tokA)
-	if b, err := BootstrapFromEnv(env(nil)); b != nil || err != nil {
-		t.Fatalf("empty env = %+v, %v", b, err)
-	}
-	if b, err := BootstrapFromEnv(env(map[string]string{"PTM_BOOTSTRAP_TOKEN_SHA256": sum})); err != nil || b.Handle != DefaultBootstrapAdmin || b.TokenSHA256 != sum {
-		t.Fatalf("digest only = %+v, %v", b, err)
-	}
-	if b, err := BootstrapFromEnv(env(map[string]string{"PTM_BOOTSTRAP_TOKEN_SHA256": sum, "PTM_BOOTSTRAP_ADMIN": "colt"})); err != nil || b.Handle != "colt" {
-		t.Fatalf("with admin = %+v, %v", b, err)
-	}
-	if _, err := BootstrapFromEnv(env(map[string]string{"PTM_BOOTSTRAP_ADMIN": "colt"})); err == nil {
-		t.Fatal("admin without digest accepted")
-	}
-	if _, err := BootstrapFromEnv(env(map[string]string{"PTM_BOOTSTRAP_TOKEN_SHA256": tokA})); err == nil {
-		t.Fatal("plaintext token accepted as digest")
-	}
-}
-
 func TestSplitList(t *testing.T) {
 	if got := strings.Join(SplitList(" a, b\n c,,\td "), "|"); got != "a|b|c|d" {
 		t.Fatalf("SplitList = %q", got)

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"ptm/internal/config"
 	"ptm/internal/model"
 )
 
@@ -46,7 +47,7 @@ func (k Keys) Lookup(provider string) (Preset, string, error) {
 	}
 	key, ok := k.Get(p.KeyEnv)
 	if !ok {
-		return p, "", fmt.Errorf("%s is not set: export it or add %s=... to %s (mode 0600)", p.KeyEnv, p.KeyEnv, Path())
+		return p, "", fmt.Errorf("%s is not set: export it or add %s=... to %s (mode 0600)", p.KeyEnv, p.KeyEnv, config.ProvidersEnvPath())
 	}
 	return p, key, nil
 }

@@ -9,12 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"ptm/internal/config"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -37,10 +37,8 @@ With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 			if strings.TrimSpace(dir) == "" {
 				dir = ".ptm"
 			}
-			remoteURL := strings.TrimSpace(rf.url)
-			if remoteURL == "" {
-				remoteURL = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
-			}
+			remoteCfg := config.LoadRemoteClientConfig(rf.url, rf.tokenFile)
+			remoteURL := remoteCfg.URL
 
 			var exp model.ProjectExport
 			if remoteURL != "" {
@@ -48,7 +46,7 @@ With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 				if projKey == "" {
 					return model.NewAppError(model.ErrCodeValidation, "remote export requires -p <PROJECT>", "Pass -p <KEY> when using --remote.")
 				}
-				tok, err := remoteToken(rf.tokenFile)
+				tok, err := remoteToken(remoteCfg)
 				if err != nil {
 					return err
 				}
@@ -134,14 +132,12 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				rootPtr = &rootPath
 			}
 
-			remoteURL := strings.TrimSpace(rf.url)
-			if remoteURL == "" {
-				remoteURL = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
-			}
+			remoteCfg := config.LoadRemoteClientConfig(rf.url, rf.tokenFile)
+			remoteURL := remoteCfg.URL
 
 			var res model.ImportResult
 			if remoteURL != "" {
-				tok, err := remoteToken(rf.tokenFile)
+				tok, err := remoteToken(remoteCfg)
 				if err != nil {
 					return err
 				}

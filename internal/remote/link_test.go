@@ -358,22 +358,6 @@ func TestNormalizePublicURLAndEnv(t *testing.T) {
 	if _, err := New(Config{DBPath: dbPath, PublicURL: "https://ptm.example.com/mcp"}); err == nil {
 		t.Fatal("New accepted PublicURL with path")
 	}
-
-	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if got := PublicURLFromEnv(env(map[string]string{"PTM_PUBLIC_URL": " https://a.example:8443/ "})); got != "https://a.example:8443/" {
-		t.Fatalf("PublicURLFromEnv = %q", got)
-	}
-	if v, err := TrustProxyFromEnv(env(nil)); err != nil || v {
-		t.Fatalf("unset TrustProxyFromEnv = %v, %v", v, err)
-	}
-	for raw, want := range map[string]bool{"1": true, "true": true, "0": false, "false": false} {
-		if v, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": " " + raw + " "})); err != nil || v != want {
-			t.Errorf("TrustProxyFromEnv(%q) = %v, %v; want %v", raw, v, err, want)
-		}
-	}
-	if _, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": "maybe"})); err == nil {
-		t.Fatal("TrustProxyFromEnv accepted invalid boolean")
-	}
 }
 
 func TestLinkStreamOffersBuild(t *testing.T) {

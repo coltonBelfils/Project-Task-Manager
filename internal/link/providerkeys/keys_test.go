@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ptm/internal/config"
 )
 
 func writeKeys(t *testing.T, body string, mode os.FileMode) string {
@@ -58,13 +60,10 @@ func TestLoadFileRefusesLooseModeAndHidesBadLines(t *testing.T) {
 	}
 }
 
-func TestLookupAndPath(t *testing.T) {
+func TestLookup(t *testing.T) {
 	path := writeKeys(t, "NVIDIA_API_KEY=nvapi-x\n", 0o600)
-	t.Setenv(EnvPath, path)
+	t.Setenv(config.EnvProvidersEnv, path)
 	t.Setenv("NVIDIA_API_KEY", "")
-	if Path() != path {
-		t.Fatalf("path %q", Path())
-	}
 	p, key, err := Lookup("NVIDIA")
 	if err != nil || key != "nvapi-x" || !p.NonCommercialOnly || p.BaseURL == "" {
 		t.Fatalf("nvidia: %+v %q %v", p, key, err)

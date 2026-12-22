@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"ptm/internal/config"
 	"ptm/internal/link/runner"
 )
 
@@ -31,14 +32,11 @@ func (r *Runner) settingsPath() string {
 	}
 	home := r.BaseDir
 	if home == "" {
-		home = os.Getenv("T3CODE_HOME")
-	}
-	if home == "" {
 		h, err := os.UserHomeDir()
 		if err != nil {
 			return ""
 		}
-		home = filepath.Join(h, ".t3")
+		home = config.T3CodeHome(h)
 	}
 	return filepath.Join(home, "userdata", "settings.json")
 }

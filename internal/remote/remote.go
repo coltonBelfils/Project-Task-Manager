@@ -42,6 +42,8 @@ type Config struct {
 	// FeedbackDBPath is the separate database for agent feedback about ptm; empty means
 	// $PTM_FEEDBACK_DB or "<name>-feedback.db" beside DBPath (config.ResolveFeedbackDBPath).
 	FeedbackDBPath string
+	// AllowNewerSchema opens databases that a newer ptm migrated (PTM_ALLOW_NEWER_SCHEMA).
+	AllowNewerSchema bool
 	// Bootstrap, if set, is applied every time the database is opened.
 	Bootstrap *Bootstrap
 	// AllowNoAuth skips authentication and runs every request as the built-in local user:
@@ -157,7 +159,7 @@ func New(cfg Config) (*App, error) {
 
 // open opens the database at DBPath and applies the bootstrap, for New.
 func (a *App) open() error {
-	conn, err := db.Open(a.cfg.DBPath)
+	conn, err := db.Open(a.cfg.DBPath, db.AllowNewerSchema(a.cfg.AllowNewerSchema))
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", a.cfg.DBPath, err)
 	}

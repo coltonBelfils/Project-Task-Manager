@@ -34,21 +34,6 @@ const (
 	ErrCodeDispatchDisabled = "DISPATCH_DISABLED"
 )
 
-// NoDispatch reports whether this computer opted out of dispatched work, and why:
-// ~/.config/ptm/link-no-dispatch exists or $PTM_LINK_NO_DISPATCH is set.
-func NoDispatch() (bool, string) {
-	if os.Getenv("PTM_LINK_NO_DISPATCH") != "" {
-		return true, "$PTM_LINK_NO_DISPATCH is set"
-	}
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		if _, err := os.Stat(filepath.Join(home, ".config", "ptm", "link-no-dispatch")); err == nil {
-			return true, "~/.config/ptm/link-no-dispatch exists"
-		}
-	}
-	return false, ""
-}
-
 // longDispatchCommand reports whether kind takes a dispatch worker slot.
 func longDispatchCommand(kind string) bool {
 	return kind == model.LinkCmdScriptRun || kind == model.LinkCmdRunnerLaunch

@@ -491,10 +491,9 @@ func TestFutureSchemaVersionRejectedAndOverridable(t *testing.T) {
 		t.Fatalf("unexpected error message: %v", err)
 	}
 
-	t.Setenv("PTM_ALLOW_NEWER_SCHEMA", "1")
-	conn2, err := Open(dbPath)
+	conn2, err := Open(dbPath, AllowNewerSchema(true))
 	if err != nil {
-		t.Fatalf("expected Open with PTM_ALLOW_NEWER_SCHEMA=1 to succeed, got: %v", err)
+		t.Fatalf("expected Open with AllowNewerSchema to succeed, got: %v", err)
 	}
 	_ = conn2.Close()
 }

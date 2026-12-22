@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"ptm/internal/config"
 	"ptm/internal/link"
 	"ptm/internal/link/agy"
 	"ptm/internal/link/runner"
@@ -43,16 +44,17 @@ const usage = `ptm-link carries ptm team messages to the AI agents on this machi
                                           keys come from the environment or providers.env and
                                           are never printed
 
-The server address comes from --server, $PTM_LINK_SERVER or ~/.config/ptm/prime-remote.
+The server address comes from --server, $PTM_LINK_SERVER, ~/.config/ptm/prime-remote or
+$PTM_REMOTE_URL.
 The API token comes from $PTM_REMOTE_TOKEN or ~/.config/ptm/token. It must belong to the ptm
 user who owns the projects.
 
 It updates itself when the server has a newer build. To stop that on this computer, create
-~/.config/ptm/link-no-update or set $PTM_LINK_NO_UPDATE.
+~/.config/ptm/link-no-update or set $PTM_LINK_NO_UPDATE=1.
 
 It runs work the server dispatches to this computer (scripts, agent threads in T3 Code). To
 refuse that while keeping messages and hooks, create ~/.config/ptm/link-no-dispatch or set
-$PTM_LINK_NO_DISPATCH.
+$PTM_LINK_NO_DISPATCH=1.
 `
 
 func main() {
@@ -63,21 +65,7 @@ func main() {
 }
 
 func socketPath() string {
-	if s := os.Getenv("PTM_LINK_SOCKET"); s != "" {
-		return s
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "ptm-link", "link.sock")
-}
-
-// setting returns $env, or the content of a file in ~/.config/ptm.
-func setting(env, file string) string {
-	if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-		return v
-	}
-	home, _ := os.UserHomeDir()
-	b, _ := os.ReadFile(filepath.Join(home, ".config", "ptm", file))
-	return strings.TrimSpace(string(b))
+	return config.LoadLinkConfig().Socket
 }
 
 func find(name string) string {
@@ -99,7 +87,7 @@ func scanHarnesses() []link.HarnessStatus {
 	home, _ := os.UserHomeDir()
 	dir, _ := os.Getwd()
 	return link.ScanHarnesses(link.HarnessScan{Home: home, Dir: dir,
-		Server: strings.TrimRight(setting("PTM_LINK_SERVER", "prime-remote"), "/"),
+		Server: config.LoadLinkConfig().Server,
 		LookPath: func(name string) (string, error) {
 			if p := find(name); p != "" {
 				return p, nil
@@ -165,7 +153,7 @@ func run(args []string) error {
 		}
 		return nil
 	case "setup":
-		server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")
+		server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 		host, _ := os.Hostname()
 		host, _, _ = strings.Cut(host, ".")
 		machine := fs.String("machine", host, "name of this machine")
@@ -174,7 +162,7 @@ func run(args []string) error {
 		}
 		return setup(strings.TrimRight(*server, "/"), *machine)
 	case "run", "install":
-		server := fs.String("server", setting("PTM_LINK_SERVER", "prime-remote"), "ptm server URL")
+		server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 		host, _ := os.Hostname()
 		host, _, _ = strings.Cut(host, ".")
 		machine := fs.String("machine", host, "name of this machine")
@@ -184,12 +172,13 @@ func run(args []string) error {
 		if *server == "" {
 			return errors.New("no server: pass --server URL or write it to ~/.config/ptm/prime-remote")
 		}
-		token := setting("PTM_REMOTE_TOKEN", "token")
+		cfg := config.LoadLinkConfig()
+		token := cfg.Token
 		if token == "" {
 			return errors.New("no API token: save it in ~/.config/ptm/token")
 		}
 		if args[0] == "install" {
-			if _ = os.Unsetenv("PTM_REMOTE_TOKEN"); setting("PTM_REMOTE_TOKEN", "token") == "" {
+			if config.SavedToken() == "" {
 				return errors.New("save the API token in ~/.config/ptm/token: the background service does not see $PTM_REMOTE_TOKEN")
 			}
 			return install(*server, *machine)
@@ -199,23 +188,23 @@ func run(args []string) error {
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
 			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf},
 			RunStateDir: runner.DefaultRunStateDir()}
-		if home, err := os.UserHomeDir(); err == nil {
-			d.UsageState = filepath.Join(home, ".config", "ptm", "link-usage.json")
+		if dir := config.Dir(); dir != "" {
+			d.UsageState = filepath.Join(dir, "link-usage.json")
 		}
 		if bin := find("t3"); bin != "" {
-			d.Runners = map[string]runner.Runner{runner.AdapterT3: &t3.Runner{Bin: bin, BaseDir: os.Getenv("T3CODE_HOME"), LookPath: func(name string) (string, error) {
+			d.Runners = map[string]runner.Runner{runner.AdapterT3: &t3.Runner{Bin: bin, BaseDir: cfg.T3Home, LookPath: func(name string) (string, error) {
 				if p := find(name); p != "" {
 					return p, nil
 				}
 				return "", exec.ErrNotFound
 			}}}
 		}
-		if off, why := link.NoDispatch(); off {
+		if cfg.NoDispatch != "" {
 			d.NoDispatch = true
-			log.Printf("not taking dispatched work: %s", why)
+			log.Printf("not taking dispatched work: %s", cfg.NoDispatch)
 		}
 		updated := false
-		if exe, why := updatable(); why != "" {
+		if exe, why := updatable(cfg.NoUpdate); why != "" {
 			log.Printf("not updating itself: %s", why)
 		} else {
 			d.Update = &link.Updater{Exe: exe, Logf: log.Printf, Refresh: refreshHooks, Drain: d.Drain,
@@ -485,14 +474,10 @@ func askToken() (string, error) {
 }
 
 // updatable returns the program to replace when the server offers a new build, or why
-// ptm-link must not update itself.
-func updatable() (exe, why string) {
-	if os.Getenv("PTM_LINK_NO_UPDATE") != "" {
-		return "", "$PTM_LINK_NO_UPDATE is set"
-	}
-	home, _ := os.UserHomeDir()
-	if _, err := os.Stat(filepath.Join(home, ".config", "ptm", "link-no-update")); err == nil {
-		return "", "~/.config/ptm/link-no-update exists"
+// ptm-link must not update itself; optedOut is the user's own reason, if any.
+func updatable(optedOut string) (exe, why string) {
+	if optedOut != "" {
+		return "", optedOut
 	}
 	exe, err := os.Executable()
 	if err != nil {

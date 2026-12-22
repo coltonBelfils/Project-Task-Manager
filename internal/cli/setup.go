@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ptm/docs"
+	"ptm/internal/config"
 	"ptm/internal/model"
 )
 
@@ -61,22 +62,16 @@ With --format antigravity, reads optional SessionStart stdin JSON and emits {"in
 				hookCWD = readAntigravityHookCWD(a.In)
 			}
 
-			url := strings.TrimSpace(remoteURL)
-			if url == "" {
-				url = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
+			server := config.LoadPrimeConfig(remoteURL, tokenFile, a.DBPathFlag != "")
+			if tok := strings.TrimSpace(token); tok != "" {
+				server.Token = tok
 			}
-			if url == "" && a.DBPathFlag == "" && os.Getenv("PTM_DB") == "" {
-				var savedTokenFile string
-				url, savedTokenFile = savedPrimeRemote()
-				if url != "" && tokenFile == "" {
-					tokenFile = savedTokenFile
-				}
-			}
+			url := server.URL
 
 			var report model.NextReport
 			var notice string // what the server says before the report, such as the ptm-link notice
 			if url != "" {
-				tok, err := resolvePrimeToken(token, tokenFile)
+				tok, err := remoteToken(server)
 				if err != nil {
 					return err
 				}
@@ -182,32 +177,6 @@ func writeJSONStdout(w io.Writer, v any) error {
 	}
 	_, err = fmt.Fprintln(w, string(b))
 	return err
-}
-
-// savedPrimeRemote returns this machine's default server for ptm prime and its token file, or
-// "" when none is configured. Only prime reads it, so hooks shared through a repository can
-// use a server without redirecting commands that change data (as $PTM_REMOTE_URL does).
-func savedPrimeRemote() (url, tokenFile string) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", ""
-	}
-	dir := filepath.Join(home, ".config", "ptm")
-	b, err := os.ReadFile(filepath.Join(dir, "prime-remote"))
-	if err != nil {
-		return "", ""
-	}
-	return strings.TrimSpace(string(b)), filepath.Join(dir, "token")
-}
-
-func resolvePrimeToken(flagToken, tokenFile string) (string, error) {
-	if tok := strings.TrimSpace(flagToken); tok != "" {
-		return tok, nil
-	}
-	if tok := strings.TrimSpace(os.Getenv("PTM_TOKEN")); tok != "" {
-		return tok, nil
-	}
-	return remoteToken(tokenFile)
 }
 
 func mcpEndpointURL(base string) string {

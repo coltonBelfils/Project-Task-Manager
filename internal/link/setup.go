@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"ptm/internal/config"
 )
 
 // What `ptm-link setup` does besides starting the service: find the user's API token, and
@@ -61,11 +63,11 @@ func TokenCandidates(home, server string, getenv func(string) string) []TokenCan
 			out = append(out, TokenCandidate{tok, from})
 		}
 	}
-	tokenFile := filepath.Join(home, ".config", "ptm", "token")
+	tokenFile := filepath.Join(config.DirIn(home), "token")
 	if b, err := os.ReadFile(tokenFile); err == nil {
 		add(string(b), "~/.config/ptm/token")
 	}
-	for _, env := range []string{"PTM_REMOTE_TOKEN", "PTM_TOKEN"} {
+	for _, env := range []string{config.EnvRemoteToken, config.EnvLegacyToken} {
 		add(getenv(env), "$"+env)
 	}
 	host := ""
@@ -100,7 +102,7 @@ func readLimited(path string, n int64) ([]byte, error) {
 // SaveToken writes the token to ~/.config/ptm/token, where ptm-link reads it. A different
 // token already there is kept as token.bak.
 func SaveToken(home, tok string) (string, error) {
-	dir := filepath.Join(home, ".config", "ptm")
+	dir := config.DirIn(home)
 	path := filepath.Join(dir, "token")
 	if b, err := os.ReadFile(path); err == nil {
 		if strings.TrimSpace(string(b)) == tok {
@@ -156,11 +158,7 @@ func hookFiles(home string) []hookFile {
 // t3AntigravityProfiles returns T3 Code's Antigravity profile folders: $T3CODE_HOME (or ~/.t3)
 // /userdata/providers/antigravity/*.
 func t3AntigravityProfiles(home string) []string {
-	t3 := os.Getenv("T3CODE_HOME")
-	if t3 == "" {
-		t3 = filepath.Join(home, ".t3")
-	}
-	root := filepath.Join(t3, "userdata", "providers", "antigravity")
+	root := filepath.Join(config.T3CodeHome(home), "userdata", "providers", "antigravity")
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil

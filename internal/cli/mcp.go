@@ -80,7 +80,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				}
 				if worker != "" {
 					opts.WorkerTask = worker
-					opts.WorkerAgent = cmp.Or(os.Getenv("PTM_WORKER_AGENT"), a.ActorName)
+					opts.WorkerAgent = cmp.Or(config.WorkerAgent(), a.ActorName)
 				}
 				// stdout carries the protocol; notes go to stderr.
 				opts.Logf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ptm mcp: "+format+"\n", args...) }
@@ -91,13 +91,13 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				return model.NewAppError(model.ErrCodeValidation, "--worker is for stdio", "Over HTTP, add ?worker=KEY&agent=NAME to the /mcp URL.")
 			}
 
-			if os.Getenv("PTM_MCP_TOKENS") != "" {
-				return model.NewAppError(model.ErrCodeValidation, "$PTM_MCP_TOKENS is no longer supported",
-					"Tokens are per user and stored in the database: unset it and create one with `ptm token create`.")
-			}
-			bootstrap, err := remote.BootstrapFromEnv(os.Getenv)
+			server, err := config.LoadServerConfig()
 			if err != nil {
-				return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
+				return err
+			}
+			var bootstrap *remote.Bootstrap
+			if server.BootstrapTokenSHA256 != "" {
+				bootstrap = &remote.Bootstrap{Handle: server.BootstrapAdmin, TokenSHA256: server.BootstrapTokenSHA256}
 			}
 			if noAuth {
 				if bootstrap != nil {
@@ -108,16 +108,9 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				}
 			}
 
-			pubURL := strings.TrimSpace(publicURL)
-			if pubURL == "" {
-				pubURL = remote.PublicURLFromEnv(os.Getenv)
-			}
+			pubURL := cmp.Or(strings.TrimSpace(publicURL), server.PublicURL)
 			if !cmd.Flags().Changed("trust-proxy") {
-				tp, err := remote.TrustProxyFromEnv(os.Getenv)
-				if err != nil {
-					return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
-				}
-				trustProxy = tp
+				trustProxy = server.TrustProxy
 			}
 
 			dbPath, err := config.ResolveDBPath(a.DBPathFlag)
@@ -125,15 +118,16 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				return err
 			}
 			app, err := remote.New(remote.Config{
-				DBPath:         dbPath,
-				Bootstrap:      bootstrap,
-				AllowNoAuth:    noAuth,
-				AllowedOrigins: allowOrigins,
-				MCP:            opts,
-				LinkDir:        filepath.Join(filepath.Dir(dbPath), "link"),
-				PublicURL:      pubURL,
-				TrustProxy:     trustProxy,
-				Logger:         log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
+				DBPath:           dbPath,
+				AllowNewerSchema: config.AllowNewerSchema(),
+				Bootstrap:        bootstrap,
+				AllowNoAuth:      noAuth,
+				AllowedOrigins:   allowOrigins,
+				MCP:              opts,
+				LinkDir:          filepath.Join(filepath.Dir(dbPath), "link"),
+				PublicURL:        pubURL,
+				TrustProxy:       trustProxy,
+				Logger:           log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
 			})
 			if err != nil {
 				return model.NewAppError(model.ErrCodeValidation, err.Error(), "")

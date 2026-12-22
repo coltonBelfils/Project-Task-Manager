@@ -31,20 +31,32 @@ type MigrationSet struct {
 
 var mainMigrations = MigrationSet{FS: migrationsFS, Dir: "migrations"}
 
+// Option changes how a database is opened.
+type Option func(*options)
+
+type options struct{ allowNewerSchema bool }
+
+// AllowNewerSchema opens a database that a newer ptm has migrated, which is refused otherwise.
+func AllowNewerSchema(allow bool) Option { return func(o *options) { o.allowNewerSchema = allow } }
+
 // Open opens (or creates) the SQLite database with WAL, foreign keys, and busy timeout enabled,
 // and applies any pending embedded migrations. WAL needs shared memory between processes on one
 // host, so the database must live on a local filesystem.
-func Open(dbPath string) (*sql.DB, error) {
-	return openDB(dbPath, mainMigrations, ensureDBDir)
+func Open(dbPath string, opts ...Option) (*sql.DB, error) {
+	return openDB(dbPath, mainMigrations, ensureDBDir, opts...)
 }
 
 // OpenSet opens (or creates) a SQLite database configured like the main ptm database and
 // applies the given migration set to it instead of the main schema.
-func OpenSet(dbPath string, set MigrationSet) (*sql.DB, error) {
-	return openDB(dbPath, set, ensureDBDir)
+func OpenSet(dbPath string, set MigrationSet, opts ...Option) (*sql.DB, error) {
+	return openDB(dbPath, set, ensureDBDir, opts...)
 }
 
-func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
+func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error), opts ...Option) (*sql.DB, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	var dirPermErr error
 	// SQLite URIs (file:...) and :memory: are not plain paths: filepath.Dir would create a
 	// bogus "file:" directory under the cwd, so leave them to SQLite.
@@ -83,7 +95,7 @@ func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMod
 	if err := applyPragmas(conn); err != nil {
 		return fail("", err)
 	}
-	if err := migrateWithBackup(conn, set, dbPath, 0); err != nil {
+	if err := migrateWithBackup(conn, set, dbPath, 0, o.allowNewerSchema); err != nil {
 		return fail("", err)
 	}
 	return conn, nil
@@ -255,12 +267,7 @@ const maxMigrationBackups = 5
 
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
-	return migrateWithBackup(conn, mainMigrations, "", maxVersion)
-}
-
-func allowNewerSchema() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("PTM_ALLOW_NEWER_SCHEMA")))
-	return v == "1" || v == "true" || v == "yes"
+	return migrateWithBackup(conn, mainMigrations, "", maxVersion, false)
 }
 
 func loadMigrations() ([]migrationFile, error) {
@@ -299,7 +306,7 @@ func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
 	return migrations, nil
 }
 
-func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion int) error {
+func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion int, allowNewer bool) error {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
@@ -334,7 +341,7 @@ func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion
 
 	if maxVersion == 0 && len(migrations) > 0 {
 		highestEmbedded := migrations[len(migrations)-1].version
-		if currentVer > highestEmbedded && !allowNewerSchema() {
+		if currentVer > highestEmbedded && !allowNewer {
 			return fmt.Errorf(
 				"database schema version %d is newer than this ptm binary (supports up to %d); upgrade ptm or set PTM_ALLOW_NEWER_SCHEMA=1 to override",
 				currentVer, highestEmbedded,

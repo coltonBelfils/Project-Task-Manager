@@ -193,12 +193,11 @@ func hookCommand(exe, provider string) string {
 
 func agyHooks(cmd string) json.RawMessage {
 	entry := func(c string) map[string]any { return map[string]any{"type": "command", "command": c, "timeout": 5} }
-	b, _ := json.Marshal(map[string]any{
+	return encodeJSON(map[string]any{
 		"PreInvocation": []any{entry(cmd)},
 		"PreToolUse":    []any{map[string]any{"matcher": "*", "hooks": []any{entry(strings.Replace(cmd, `echo '{}'`, `echo '{"decision":"allow"}'`, 1))}}},
 		"Stop":          []any{entry(strings.Replace(cmd, `echo '{}'`, `echo '{"decision":""}'`, 1))},
 	})
-	return b
 }
 
 // setEventHooks replaces ptm-link's hooks in a Claude Code or Codex settings object with cmd
@@ -209,26 +208,19 @@ func setEventHooks(top []field, cmd string, events map[string]string) ([]field, 
 		return nil, fmt.Errorf("hooks: %w", err)
 	}
 	for _, event := range slices.Sorted(maps.Keys(events)) {
-		var groups []map[string]any
+		var groups []json.RawMessage
 		if raw := getField(hooks, event); raw != nil {
 			if err := json.Unmarshal(raw, &groups); err != nil {
 				return nil, fmt.Errorf("hooks.%s: %w", event, err)
 			}
 		}
-		kept := groups[:0]
+		var kept []json.RawMessage
 		for _, g := range groups {
-			list, _ := g["hooks"].([]any)
-			var rest []any
-			for _, h := range list {
-				if m, _ := h.(map[string]any); m == nil || !isOurs(m["command"]) {
-					rest = append(rest, h)
-				}
+			g, err := withoutOurs(g)
+			if err != nil {
+				return nil, fmt.Errorf("hooks.%s: %w", event, err)
 			}
-			switch {
-			case len(list) == 0:
-				kept = append(kept, g)
-			case len(rest) > 0:
-				g["hooks"] = rest
+			if g != nil {
 				kept = append(kept, g)
 			}
 		}
@@ -237,11 +229,11 @@ func setEventHooks(top []field, cmd string, events map[string]string) ([]field, 
 			if m := events[event]; m != "" {
 				g["matcher"] = m
 			}
-			kept = append(kept, g)
+			kept = append(kept, encodeJSON(g))
 		}
 		var raw json.RawMessage
 		if len(kept) > 0 {
-			raw, _ = json.Marshal(kept)
+			raw = encodeJSON(kept)
 		}
 		hooks = setField(hooks, event, raw)
 	}
@@ -252,9 +244,46 @@ func setEventHooks(top []field, cmd string, events map[string]string) ([]field, 
 	return setField(top, "hooks", raw), nil
 }
 
-func isOurs(cmd any) bool {
-	s, _ := cmd.(string)
-	return strings.Contains(s, "ptm-link") && strings.Contains(s, " hook ")
+// withoutOurs returns a group of hooks without ptm-link's: nil if it held nothing else, and the
+// user's own text otherwise.
+func withoutOurs(group json.RawMessage) (json.RawMessage, error) {
+	g, err := parseObject(group)
+	if err != nil {
+		return nil, err
+	}
+	var list, rest []json.RawMessage
+	if json.Unmarshal(getField(g, "hooks"), &list) != nil {
+		return group, nil // not a list: not ours
+	}
+	for _, h := range list {
+		if !isOurs(h) {
+			rest = append(rest, h)
+		}
+	}
+	switch {
+	case len(rest) == len(list):
+		return group, nil
+	case len(rest) == 0:
+		return nil, nil
+	}
+	return encodeObject(setField(g, "hooks", encodeJSON(rest))), nil
+}
+
+func isOurs(hook json.RawMessage) bool {
+	var h struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(hook, &h)
+	return strings.Contains(h.Command, "ptm-link") && strings.Contains(h.Command, " hook ")
+}
+
+// encodeJSON is json.Marshal without its escaping of &, < and >, which are common in commands.
+func encodeJSON(v any) json.RawMessage {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSpace(b.Bytes())
 }
 
 // InstallHooks gives every agent installed on this computer the hooks that call exe. It
@@ -334,8 +363,7 @@ func encodeObject(fields []field) json.RawMessage {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		k, _ := json.Marshal(f.key)
-		b.Write(k)
+		b.Write(encodeJSON(f.key))
 		b.WriteByte(':')
 		b.Write(f.val)
 	}
@@ -369,7 +397,29 @@ func setField(fields []field, key string, val json.RawMessage) []field {
 	return append(fields, field{key, val})
 }
 
-// editObject rewrites a JSON settings file. The first time, it keeps the original next to it.
+// linkTarget follows path while it is a symbolic link (into a dotfiles folder, say) to the file
+// to write, which need not exist yet.
+func linkTarget(path string) (string, error) {
+	for range 40 {
+		to, err := os.Readlink(path)
+		if err != nil {
+			return path, nil // not a link, or nothing there
+		}
+		if !filepath.IsAbs(to) {
+			// The folder may itself be a link, which ".." must start from.
+			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+			if err != nil {
+				return "", err
+			}
+			to = filepath.Join(dir, to)
+		}
+		path = to
+	}
+	return "", fmt.Errorf("too many symbolic links at %s", path)
+}
+
+// editObject rewrites a JSON settings file, through a symbolic link if it is one. The first
+// time, it keeps the original next to path.
 func editObject(path string, edit func([]field) ([]field, error)) error {
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -399,14 +449,18 @@ func editObject(path string, edit func([]field) ([]field, error)) error {
 			}
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	target, err := linkTarget(path)
+	if err != nil {
 		return err
 	}
-	tmp := path + ".ptm-link-tmp"
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	tmp := target + ".ptm-link-tmp"
 	if err := os.WriteFile(tmp, out.Bytes(), mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, target)
 }
 
 func exists(path string) bool {

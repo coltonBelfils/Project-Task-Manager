@@ -194,3 +194,103 @@ func TestProjectFromAgentsMD(t *testing.T) {
 		}
 	}
 }
+
+// Installing hooks leaves the rest of a settings file as the user has it: the symlink into
+// their dotfiles and the text of their own hooks (PTM-921).
+func TestInstallHooksKeepsTheUsersFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", "") // never the real T3 folder
+	dotfiles := filepath.Join(home, "dotfiles", "claude.json")
+	link := filepath.Join(home, ".claude", "settings.json")
+	for _, d := range []string{filepath.Dir(dotfiles), filepath.Dir(link), filepath.Join(home, ".codex")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const own = `"type": "command",
+            "command": "a && b > c <d> caf\u00e9",
+            "timeout": 1.50`
+	mine := `{
+  "a&b": "x > y",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            ` + own + `
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|<x>",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "old/ptm-link hook claude"
+          },
+          {
+            ` + own + `
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+	if err := os.WriteFile(dotfiles, []byte(mine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "dotfiles", "claude.json"), link); err != nil {
+		t.Fatal(err)
+	}
+	// Codex's file is a link whose target does not exist yet.
+	codexTarget := filepath.Join(home, "dotfiles", "new", "codex.json")
+	codexLink := filepath.Join(home, ".codex", "hooks.json")
+	if err := os.Symlink(codexTarget, codexLink); err != nil {
+		t.Fatal(err)
+	}
+
+	install := func() string {
+		t.Helper()
+		if _, err := InstallHooks(home, "/opt/ptm-link"); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range []string{link, codexLink} {
+			if st, err := os.Lstat(l); err != nil || st.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("%s is no longer a symlink: %v %v", l, st, err)
+			}
+		}
+		b, err := os.ReadFile(dotfiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	text := install()
+	if strings.Count(text, own) != 2 || !strings.Contains(text, `"a&b": "x > y"`) {
+		t.Fatalf("the user's own text changed:\n%s", text)
+	}
+	if !strings.Contains(text, "\"matcher\": \"Bash|<x>\",\n        \"hooks\"") {
+		t.Fatalf("the user's group was reordered:\n%s", text)
+	}
+	if strings.Contains(text, "old/ptm-link") || strings.Count(text, "/opt/ptm-link' hook claude") != len(claudeEvents) {
+		t.Fatalf("the target lacks the hooks:\n%s", text)
+	}
+	if st, _ := os.Stat(dotfiles); st.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v", st.Mode())
+	}
+	if b, err := os.ReadFile(codexTarget); err != nil || !strings.Contains(string(b), "hook codex") {
+		t.Fatalf("the dangling link's target: %q %v", b, err)
+	}
+	if again := install(); again != text {
+		t.Fatalf("a second install changed the file:\n%s", again)
+	}
+	if err := RemoveHooks(home); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dotfiles); strings.Contains(string(b), "ptm-link") || strings.Count(string(b), own) != 2 {
+		t.Fatalf("after removal:\n%s", b)
+	}
+}

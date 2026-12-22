@@ -299,7 +299,7 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 	if err := e.checkReadyToMerge(ctx, mc.worktreePath); err != nil {
 		return nil, err
 	}
-	if err := checkPausedMerge(mc); err != nil {
+	if err := e.checkPausedMerge(ctx, mc); err != nil {
 		return nil, err
 	}
 	author, err := e.ResolveAuthor(ctx, mc.worktreePath, opts.Author)
@@ -407,7 +407,7 @@ func (e *Engine) checkReadyToMerge(ctx context.Context, worktreePath string) err
 	}
 	switch {
 	case st.MergeInProgress:
-		return newError(ErrMergeInProgress, "a merge is already in progress in this worktree", "resolve conflicts and call ResumeMerge, or pass Abort=true")
+		return newError(ErrMergeInProgress, "a merge is already in progress in this worktree", "resolve the conflicts, then call git_resume (gave_up: true to abort)")
 	case st.RebaseInProgress:
 		return newError(ErrMergeInProgress, "a rebase is currently in progress in this worktree", "finish or abort the rebase before merging")
 	case st.Dirty:
@@ -420,19 +420,26 @@ func (e *Engine) checkReadyToMerge(ctx context.Context, worktreePath string) err
 	return nil
 }
 
-// checkPausedMerge refuses to land the conflict markers of an earlier merge that stopped, which
-// the agent committed instead of resolving them.
-func checkPausedMerge(mc *mergeContext) error {
+// checkPausedMerge refuses a merge while an earlier one is still to be resumed: a sync conflict
+// is in another worktree, so checkReadyToMerge does not see it, and an agent may have committed
+// a conflict with its markers.
+func (e *Engine) checkPausedMerge(ctx context.Context, mc *mergeContext) error {
 	ms, err := loadMergeState(mc.info.GitCommonDir, mc.branch)
 	if err != nil || ms == nil {
 		return err
+	}
+	if ms.SyncWorktree != "" {
+		if st, err := e.Status(ctx, ms.SyncWorktree); err == nil && (st.MergeInProgress || st.Dirty) {
+			return newError(ErrMergeInProgress, fmt.Sprintf("the merge of %s into %s is still being resolved in %s", ms.SyncParent, ms.SyncBranch, ms.SyncWorktree),
+				"resolve the conflicts there, then call git_resume (gave_up: true to abort)")
+		}
 	}
 	dir := cmp.Or(ms.SyncWorktree, mc.worktreePath)
 	marked, err := markedFiles(dir, ms.Conflicted)
 	if err != nil || len(marked) == 0 {
 		return err
 	}
-	return newError(ErrConflict, fmt.Sprintf("conflict markers remain in %s in %s", strings.Join(marked, ", "), dir),
+	return newError(ErrMergeInProgress, fmt.Sprintf("conflict markers remain in %s in %s", strings.Join(marked, ", "), dir),
 		"resolve them, then call git_resume")
 }
 
@@ -523,7 +530,7 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 		baseSHA = strings.TrimSpace(mbOut)
 	}
 	msg := fmt.Sprintf("Merge branch '%s' into %s", mc.parentBranch, mc.branch)
-	_, mergeStderr, mergeErr := e.run(ctx, mc.worktreePath, 0, env, "merge", "--no-edit", "-m", msg, targetSHA)
+	_, mergeStderr, mergeErr := e.run(ctx, mc.worktreePath, 0, env, mergeArgs(msg, targetSHA)...)
 	if mergeErr == nil {
 		return nil, nil
 	}
@@ -561,6 +568,12 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 	res := mc.result(MergeStatusConflict)
 	res.ExpiredTurn, res.Conflict = turn.expired, packet
 	return res, nil
+}
+
+// mergeArgs are the arguments that merge commit whatever the user's merge.ff and
+// branch.<name>.mergeOptions say.
+func mergeArgs(msg, commit string) []string {
+	return []string{"merge", "--ff", "--commit", "--no-squash", "--no-edit", "-m", msg, commit}
 }
 
 // recordMergedHead notes the merged HEAD and the files changed relative to targetSHA.

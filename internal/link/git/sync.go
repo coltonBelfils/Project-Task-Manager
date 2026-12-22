@@ -87,7 +87,7 @@ func (e *Engine) syncBranch(ctx context.Context, info *RepoInfo, branch, parent,
 		baseSHA = strings.TrimSpace(out)
 	}
 	msg := fmt.Sprintf("Merge branch '%s' into %s", parent, branch)
-	if _, stderr, mErr := e.run(ctx, dir, 0, env, "merge", "--no-edit", "-m", msg, parentSHA); mErr != nil {
+	if _, stderr, mErr := e.run(ctx, dir, 0, env, mergeArgs(msg, parentSHA)...); mErr != nil {
 		if st, stErr := e.Status(ctx, dir); stErr == nil && (st.MergeInProgress || len(st.Conflicted) > 0) {
 			return &syncConflict{Branch: branch, ParentBranch: parent, WorktreePath: dir, Temp: temp, BaseCommit: baseSHA, TargetCommit: parentSHA}, nil
 		}

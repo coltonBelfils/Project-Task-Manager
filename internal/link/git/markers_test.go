@@ -235,3 +235,33 @@ func TestLockedSyncWorktreeIsKept(t *testing.T) {
 		t.Fatal("a locked worktree was deleted")
 	}
 }
+
+// PTM-960: the task worktree is clean during a sync conflict, so git_merge must look for it.
+func TestMergeDuringPausedSyncPointsToResume(t *testing.T) {
+	ctx := context.Background()
+	eng := New()
+	_, wt, syncDir := pausedSync(t, eng)
+	merge := func() {
+		t.Helper()
+		_, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")})
+		if CodeOf(err) != ErrMergeInProgress || !strings.Contains(err.Error(), syncDir) || !strings.Contains(err.Error(), "git_resume") {
+			t.Fatalf("merge: %v", err)
+		}
+	}
+	merge()
+	writeRepoFile(t, syncDir, "shared.txt", "both\n")
+	merge()
+	if b, err := os.ReadFile(filepath.Join(syncDir, "shared.txt")); err != nil || string(b) != "both\n" {
+		t.Fatalf("the resolution is gone: %q %v", b, err)
+	}
+	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}); err != nil || r.Status != MergeStatusMerged {
+		t.Fatalf("resume: %+v %v", r, err)
+	}
+
+	// Someone who removed the sync worktree starts over with git_merge.
+	mainDir, wt, syncDir := pausedSync(t, eng)
+	runGit(t, mainDir, "worktree", "remove", "--force", syncDir)
+	if r, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}); err != nil || r.Status != MergeStatusConflict {
+		t.Fatalf("merge without the sync worktree: %+v %v", r, err)
+	}
+}

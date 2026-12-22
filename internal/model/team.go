@@ -478,34 +478,8 @@ type GitMergePayload struct {
 
 // GitResumePayload configures git.resume on ptm-link.
 type GitResumePayload struct {
-	Agent        string `json:"agent,omitempty"`
-	WorktreeDir  string `json:"worktree_dir,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	ParentBranch string `json:"parent_branch,omitempty"`
-	Remote       string `json:"remote,omitempty"`
-	TaskKey      string `json:"task_key,omitempty"`
-	// TaskGuessed says the caller named no task, so TaskKey is only the one the agent holds:
-	// the task recorded for the branch wins, and Ancestors and BaseBranch then don't apply.
-	TaskGuessed     bool `json:"task_guessed,omitempty"`
-	Abort           bool `json:"abort,omitempty"`
-	SkipVerify      bool `json:"skip_verify,omitempty"`
-	KeepWorktree    bool `json:"keep_worktree,omitempty"`
-	KeepBranch      bool `json:"keep_branch,omitempty"`
-	RemoveUnmanaged bool `json:"remove_unmanaged,omitempty"`
-	MaxPushRetries  int  `json:"max_push_retries,omitempty"`
-	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
-	// what the outermost one forks from (hierarchical task branches, PTM-529).
-	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
-	BaseBranch string           `json:"base_branch,omitempty"`
-	// RepoDir is the repository's main checkout and Head a commit of the task branch. A merge
-	// whose worktree is gone counts as merged if Head is in the parent branch: an earlier try
-	// landed it, and its result was lost (PTM-911).
-	RepoDir string `json:"repo_dir,omitempty"`
-	Head    string `json:"head,omitempty"`
-	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
-	Strategy string `json:"strategy,omitempty"`
-	PRTitle  string `json:"pr_title,omitempty"`
-	PRBody   string `json:"pr_body,omitempty"`
+	GitMergePayload
+	Abort bool `json:"abort,omitempty"`
 }
 
 // GitStatusPayload configures git.status on ptm-link.

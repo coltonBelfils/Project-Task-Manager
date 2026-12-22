@@ -3,11 +3,13 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -15,6 +17,11 @@ const (
 	defaultCmdTimeout   = 30 * time.Second
 	defaultFetchTimeout = 60 * time.Second
 )
+
+// stopGrace is how long a git command that ran out of time gets to clean up (its index.lock,
+// say) before it is killed, and how long one that ended is waited for while a process it left
+// in the background keeps its output open.
+var stopGrace = 5 * time.Second
 
 // Engine runs deterministic local git operations.
 type Engine struct {
@@ -121,7 +128,17 @@ func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, ext
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
+	// Hooks and credential helpers are in git's process group, so stopping it stops them too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = stopGrace
 	err = cmd.Run()
+	if runCtx.Err() != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // whoever ignored SIGTERM
+	}
+	if errors.Is(err, exec.ErrWaitDelay) && runCtx.Err() == nil {
+		err = nil // git itself succeeded
+	}
 	return outBuf.String(), strings.TrimSpace(errBuf.String()), err
 }
 
@@ -233,16 +250,10 @@ func (e *Engine) InspectRepo(ctx context.Context, dir string) (*RepoInfo, error)
 	gitDir := resolve(lines[1])
 	gitCommonDir := resolve(lines[2])
 
-	wtOut, wtErr, err := e.run(ctx, checkoutRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, checkoutRoot)
 	if err != nil {
-		return nil, &Error{
-			Code:    ErrGitCommand,
-			Message: "failed to list git worktrees",
-			Stderr:  wtErr,
-			Err:     err,
-		}
+		return nil, err
 	}
-	worktrees := parseWorktreeList(wtOut)
 
 	mainRoot := ""
 	for _, wt := range worktrees {
@@ -281,6 +292,15 @@ func (e *Engine) InspectRepo(ctx context.Context, dir string) (*RepoInfo, error)
 	}
 
 	return info, nil
+}
+
+// listWorktrees lists the checkouts of the repository that dir belongs to.
+func (e *Engine) listWorktrees(ctx context.Context, dir string) ([]WorktreeInfo, error) {
+	out, stderr, err := e.run(ctx, dir, 0, nil, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, &Error{Code: ErrGitCommand, Message: "failed to list git worktrees", Stderr: stderr, Err: err}
+	}
+	return parseWorktreeList(out), nil
 }
 
 func parseWorktreeList(out string) []WorktreeInfo {
@@ -343,6 +363,11 @@ type FetchResult struct {
 
 // Fetch updates remote-tracking refs from the configured remote.
 func (e *Engine) Fetch(ctx context.Context, repoDir string, opts FetchOptions) (*FetchResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, repoDir)
 	if err != nil {
 		return nil, err

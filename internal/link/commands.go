@@ -370,21 +370,8 @@ func (d *Daemon) runGitCommitCmd(ctx context.Context, cmd model.LinkCommand) (an
 	return trimCommit(res), err
 }
 
-// runGitMergeCmd runs a git.merge command.
-func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
-	p, err := decodeCmdPayload[model.GitMergePayload](cmd, "git.merge")
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(p.TaskKey) == "" {
-		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
-	}
-	if p.TaskGuessed {
-		if err := d.dropWrongGuess(ctx, p.Agent, p.WorktreeDir, p.Branch, p.Strategy == model.MergePR, &p.TaskKey, &p.Ancestors, &p.BaseBranch); err != nil {
-			return nil, err
-		}
-	}
-	res, err := d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
+func mergeOptions(p model.GitMergePayload) linkgit.MergeOptions {
+	return linkgit.MergeOptions{
 		WorktreeDir:     p.WorktreeDir,
 		Branch:          p.Branch,
 		ParentBranch:    p.ParentBranch,
@@ -403,7 +390,24 @@ func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any
 		BaseBranch:      p.BaseBranch,
 		RepoDir:         p.RepoDir,
 		Head:            p.Head,
-	})
+	}
+}
+
+// runGitMergeCmd runs a git.merge command.
+func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any, error) {
+	p, err := decodeCmdPayload[model.GitMergePayload](cmd, "git.merge")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.TaskKey) == "" {
+		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	if p.TaskGuessed {
+		if err := d.dropWrongGuess(ctx, p.Agent, p.WorktreeDir, p.Branch, p.Strategy == model.MergePR, &p.TaskKey, &p.Ancestors, &p.BaseBranch); err != nil {
+			return nil, err
+		}
+	}
+	res, err := d.GitMerge(ctx, p.Agent, mergeOptions(p))
 	return trimMerge(res), err
 }
 
@@ -421,27 +425,7 @@ func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (an
 			return nil, err
 		}
 	}
-	res, err := d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
-		WorktreeDir:     p.WorktreeDir,
-		Branch:          p.Branch,
-		ParentBranch:    p.ParentBranch,
-		Remote:          p.Remote,
-		TaskKey:         p.TaskKey,
-		Agent:           p.Agent,
-		Abort:           p.Abort,
-		SkipVerify:      p.SkipVerify,
-		KeepWorktree:    p.KeepWorktree,
-		KeepBranch:      p.KeepBranch,
-		RemoveUnmanaged: p.RemoveUnmanaged,
-		MaxPushRetries:  p.MaxPushRetries,
-		Strategy:        p.Strategy,
-		PRTitle:         p.PRTitle,
-		PRBody:          p.PRBody,
-		Ancestors:       p.Ancestors,
-		BaseBranch:      p.BaseBranch,
-		RepoDir:         p.RepoDir,
-		Head:            p.Head,
-	})
+	res, err := d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{MergeOptions: mergeOptions(p.GitMergePayload), Abort: p.Abort})
 	return trimMerge(res), err
 }
 
@@ -496,27 +480,19 @@ func (d *Daemon) runVerifyRunCmd(ctx context.Context, cmd model.LinkCommand) (an
 	if taskKey == "" {
 		taskKey = strings.TrimSpace(cmd.TaskKey)
 	}
-	commands, fileRefs, policy := p.Commands, p.FileRefs, p.Policy
-	if taskKey != "" && len(commands) == 0 && len(fileRefs) == 0 && policy == "" && strings.TrimSpace(d.Client.Server) != "" {
-		spec, err := d.Client.VerifySpec(ctx, taskKey)
-		if err != nil {
+	spec := linkverify.Spec{TaskKey: taskKey, Commands: p.Commands, FileRefs: p.FileRefs, Policy: p.Policy}
+	online := strings.TrimSpace(d.Client.Server) != ""
+	if taskKey != "" && len(p.Commands) == 0 && len(p.FileRefs) == 0 && p.Policy == "" && online {
+		if spec, err = d.Client.TaskChecks(ctx, taskKey); err != nil {
 			return nil, err
 		}
-		taskKey = spec.Key
-		commands, fileRefs, policy = spec.VerifyCmds, spec.FileRefs, string(spec.FileScopePolicy)
 	}
-	res := linkverify.Run(ctx, linkverify.Spec{
-		TaskKey:   taskKey,
-		Dir:       dir,
-		Commands:  commands,
-		FileRefs:  fileRefs,
-		Policy:    policy,
-		Base:      p.Base,
-		KeepGoing: p.KeepGoing,
-	}, linkverify.ShellExec, d.gitEngine())
-	if !p.NoReport && taskKey != "" && res.Ran() && strings.TrimSpace(d.Client.Server) != "" {
-		_, _ = d.Client.ReportVerify(ctx, taskKey, res.Passed)
+	spec.Dir, spec.Base, spec.KeepGoing = dir, p.Base, p.KeepGoing
+	var report ReportChecks
+	if !p.NoReport && online {
+		report = d.Client.ReportVerify
 	}
+	res, _ := RunChecks(ctx, spec, d.gitEngine(), report)
 	return res, nil
 }
 

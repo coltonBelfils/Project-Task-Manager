@@ -193,7 +193,7 @@ func TestMergePRStrategyConflictResumeOpensPR(t *testing.T) {
 		t.Fatalf("expected conflict, got %+v err=%v", res, err)
 	}
 	writeRepoFile(t, wt.WorktreePath, "shared.txt", "one\nours and theirs\n")
-	res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Strategy: StrategyPR, PRTitle: "PTM-73: ours"})
+	res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Strategy: StrategyPR, PRTitle: "PTM-73: ours"}})
 	if err != nil {
 		t.Fatalf("ResumeMerge pr: %v", err)
 	}

@@ -604,11 +604,11 @@ func TestMergeConflictPacketResumeAndAbort(t *testing.T) {
 	}
 
 	// Resuming while conflict markers are still present stays paused in conflict.
-	still, err := eng.ResumeMerge(ctx, ResumeMergeOptions{
+	still, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{
 		WorktreeDir: wt.WorktreePath,
 		TurnClient:  turns,
 		TaskLookup:  lookup,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("ResumeMerge with markers: %v", err)
 	}
@@ -618,7 +618,7 @@ func TestMergeConflictPacketResumeAndAbort(t *testing.T) {
 
 	// Resolving the file and calling ResumeMerge (without manual git add/commit) finishes cleanly.
 	writeRepoFile(t, wt.WorktreePath, "shared.txt", "line1\ncombined change\nline3\n")
-	resumed, err := eng.ResumeMerge(ctx, ResumeMergeOptions{
+	resumed, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{
 		WorktreeDir: wt.WorktreePath,
 		TurnClient:  turns,
 		Verify: func(ctx context.Context, dir, baseSHA string) (*VerifyOutcome, error) {
@@ -631,7 +631,7 @@ func TestMergeConflictPacketResumeAndAbort(t *testing.T) {
 			}
 			return &VerifyOutcome{Status: "passed", Passed: true}, nil
 		},
-	})
+	}})
 	if err != nil {
 		t.Fatalf("ResumeMerge resolved: %v", err)
 	}
@@ -685,11 +685,10 @@ func TestMergeConflictPacketResumeAndAbort(t *testing.T) {
 	if err != nil || cRes.Status != MergeStatusConflict {
 		t.Fatalf("expected conflict before abort, got res=%+v err=%v", cRes, err)
 	}
-	aRes, err := eng.ResumeMerge(ctx, ResumeMergeOptions{
+	aRes, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{
 		WorktreeDir: wtAbort.WorktreePath,
-		Abort:       true,
 		TurnClient:  turnsAbort,
-	})
+	}, Abort: true})
 	if err != nil || aRes.Status != MergeStatusAborted {
 		t.Fatalf("expected aborted status, got res=%+v err=%v", aRes, err)
 	}
@@ -853,7 +852,7 @@ func TestConflictPacketTruncationAndDeleteConflict(t *testing.T) {
 	if err := os.Remove(filepath.Join(wt.WorktreePath, "del.txt")); err != nil {
 		t.Fatal(err)
 	}
-	resumed, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt.WorktreePath})
+	resumed, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt.WorktreePath}})
 	if err != nil {
 		t.Fatalf("ResumeMerge after DU conflict: %v", err)
 	}

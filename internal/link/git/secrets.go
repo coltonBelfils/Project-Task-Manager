@@ -3,7 +3,6 @@ package git
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -103,18 +102,12 @@ func CheckSecrets(worktreeDir string, relPaths []string) ([]SecretFinding, error
 			add(SecretFinding{Path: rel, Rule: rule})
 		}
 
-		f, err := os.Open(full)
+		data, binary, err := readText(full, maxSecretScanBytes)
 		if err != nil {
 			return nil, err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxSecretScanBytes))
-		_ = f.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		probeLen := min(len(data), 8192)
-		if bytes.IndexByte(data[:probeLen], 0) >= 0 {
-			continue // binary file
+		if binary {
+			continue
 		}
 
 		lines := bytes.Split(data, []byte{'\n'})

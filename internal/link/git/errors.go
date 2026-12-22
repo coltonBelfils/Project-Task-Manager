@@ -35,6 +35,7 @@ const (
 	ErrVerifyFailed        ErrorCode = "VERIFY_FAILED"
 	ErrRemoteFailed        ErrorCode = "REMOTE_FAILED"
 	ErrGitCommand          ErrorCode = "GIT_COMMAND_FAILED"
+	ErrRepoBusy            ErrorCode = "REPO_BUSY"
 	ErrGHUnavailable       ErrorCode = "GH_UNAVAILABLE"
 	ErrPRFailed            ErrorCode = "PR_FAILED"
 )

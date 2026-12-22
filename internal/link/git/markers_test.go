@@ -68,7 +68,7 @@ func TestResumeRefusesStagedMarkers(t *testing.T) {
 			if commit {
 				runGit(t, wt, "commit", "--no-edit")
 			}
-			r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber"})
+			r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber"}})
 			if err != nil || r.Status != MergeStatusConflict || len(r.Conflict.Files) != 1 || len(r.Conflict.Files[0].Hunks) != 1 ||
 				!strings.Contains(r.Conflict.Summary, "README.md") {
 				t.Fatalf("resume: %+v %v", r, err)
@@ -86,7 +86,7 @@ func TestResumeRefusesStagedMarkers(t *testing.T) {
 			if commit {
 				runGit(t, wt, "commit", "-m", "resolve")
 			}
-			if r, err = eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber"}); err != nil || r.Status != MergeStatusMerged {
+			if r, err = eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber"}}); err != nil || r.Status != MergeStatusMerged {
 				t.Fatalf("resume when resolved: %+v %v", r, err)
 			}
 			if got := runGit(t, mainDir, "show", "main:README.md"); got != "both" {
@@ -99,7 +99,7 @@ func TestResumeRefusesStagedMarkers(t *testing.T) {
 		mainDir, wt, syncDir := pausedSync(t, eng)
 		before := runGit(t, mainDir, "rev-parse", "ptm-10")
 		runGit(t, syncDir, "add", "shared.txt")
-		opts := ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}
+		opts := ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}}
 		r, err := eng.ResumeMerge(ctx, opts)
 		if err != nil || r.Status != MergeStatusConflict || !strings.Contains(r.Conflict.Summary, "shared.txt") {
 			t.Fatalf("resume: %+v %v", r, err)
@@ -158,7 +158,7 @@ func TestResumeKeepsDanglingSymlink(t *testing.T) {
 	eng := New()
 	mainDir, wt := pausedMerge(t, eng)
 	link(wt, "README.md")
-	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber"}); err != nil || r.Status != MergeStatusMerged {
+	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber"}}); err != nil || r.Status != MergeStatusMerged {
 		t.Fatalf("resume: %+v %v", r, err)
 	}
 	if got := runGit(t, mainDir, "show", "main:README.md"); got != "generated/README.md" {
@@ -166,7 +166,7 @@ func TestResumeKeepsDanglingSymlink(t *testing.T) {
 	}
 	mainDir, wt, syncDir := pausedSync(t, eng)
 	link(syncDir, "shared.txt")
-	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}); err != nil || r.Status != MergeStatusMerged {
+	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}}); err != nil || r.Status != MergeStatusMerged {
 		t.Fatalf("resume of a sync: %+v %v", r, err)
 	}
 	if got := runGit(t, mainDir, "show", "ptm-10:shared.txt"); got != "generated/shared.txt" {
@@ -184,7 +184,7 @@ func TestResumeKeepsOtherEditsInSyncWorktree(t *testing.T) {
 	writeRepoFile(t, syncDir, "shared.txt", "both\n")
 	writeRepoFile(t, syncDir, "README.md", "follow-up\n")
 	writeRepoFile(t, syncDir, "new.txt", "new\n")
-	opts := ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}
+	opts := ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}}
 	refused := func() {
 		t.Helper()
 		_, err := eng.ResumeMerge(ctx, opts)
@@ -217,7 +217,7 @@ func TestResumeCommitsStagedExtraFilesWithTheSync(t *testing.T) {
 	writeRepoFile(t, syncDir, "shared.txt", "both\n")
 	writeRepoFile(t, syncDir, "new.txt", "new\n")
 	runGit(t, syncDir, "add", "new.txt")
-	r, err := eng.ResumeMerge(context.Background(), ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")})
+	r, err := eng.ResumeMerge(context.Background(), ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}})
 	if err != nil || r.Status != MergeStatusMerged {
 		t.Fatalf("resume: %+v %v", r, err)
 	}
@@ -254,7 +254,7 @@ func TestMergeDuringPausedSyncPointsToResume(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(syncDir, "shared.txt")); err != nil || string(b) != "both\n" {
 		t.Fatalf("the resolution is gone: %q %v", b, err)
 	}
-	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}); err != nil || r.Status != MergeStatusMerged {
+	if r, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt, Agent: "amber", Ancestors: anc("PTM-10")}}); err != nil || r.Status != MergeStatusMerged {
 		t.Fatalf("resume: %+v %v", r, err)
 	}
 

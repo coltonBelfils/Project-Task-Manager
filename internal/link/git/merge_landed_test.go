@@ -37,8 +37,8 @@ func TestMergeAgainAfterItLanded(t *testing.T) {
 			if err != nil || res.Status != MergeStatusMerged || res.CommitSHA != head || res.Pushed != withRemote {
 				t.Fatalf("second merge: %+v %v", res, err)
 			}
-			res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: opts.WorktreeDir, Branch: opts.Branch, ParentBranch: "main",
-				RepoDir: mainDir, Head: head, Agent: "amber"})
+			res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: opts.WorktreeDir, Branch: opts.Branch, ParentBranch: "main",
+				RepoDir: mainDir, Head: head, Agent: "amber"}})
 			if err != nil || res.Status != MergeStatusMerged {
 				t.Fatalf("resume: %+v %v", res, err)
 			}

@@ -1605,54 +1605,34 @@ func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.Tea
 	return res, nil
 }
 
-func (d *Daemon) prepareMergeOptions(
-	ctx context.Context,
-	agent string,
-	branch string,
-	skipVerify bool,
-	optAgent *string,
-	worktreeDir *string,
-	taskKey *string,
-	turnClient *linkgit.MergeTurnClient,
-	taskLookup *linkgit.TaskContextClient,
-	verifyFn *linkgit.VerifyFunc,
-) {
-	if strings.TrimSpace(*optAgent) == "" {
-		*optAgent = agent
+// fillMergeOptions fills in what the caller of a merge left out: the agent, its checkout, the
+// task, and the server's part of the merge (turns, task texts, checks).
+func (d *Daemon) fillMergeOptions(ctx context.Context, agent string, opts *linkgit.MergeOptions) {
+	if strings.TrimSpace(opts.Agent) == "" {
+		opts.Agent = agent
 	}
-	d.mu.Lock()
-	if s := d.sessionByAgentLocked(agent); s != nil && *worktreeDir == "" {
-		if s.root != "" {
-			*worktreeDir = s.root
-		} else {
-			*worktreeDir = s.repo
-		}
+	if opts.WorktreeDir == "" {
+		opts.WorktreeDir = d.sessionCheckout(agent)
 	}
-	d.mu.Unlock()
-
-	*taskKey = d.resolveTaskKeyForMerge(ctx, agent, *worktreeDir, branch, *taskKey)
-	if strings.TrimSpace(d.Client.Server) != "" {
-		if *turnClient == nil && strings.TrimSpace(*optAgent) != "" {
-			*turnClient = daemonTurnClient{client: d.Client}
-		}
-		if *taskLookup == nil {
-			*taskLookup = daemonTaskLookup{client: d.Client}
-		}
-		if !skipVerify && *verifyFn == nil {
-			tk := *taskKey
-			*verifyFn = func(vCtx context.Context, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
-				return d.verifyForMerge(vCtx, tk, dir, baseSHA)
-			}
-		}
+	opts.TaskKey = d.resolveTaskKeyForMerge(ctx, agent, opts.WorktreeDir, opts.Branch, opts.TaskKey)
+	if strings.TrimSpace(d.Client.Server) == "" {
+		return
+	}
+	if opts.TurnClient == nil && strings.TrimSpace(opts.Agent) != "" {
+		opts.TurnClient = daemonTurnClient{client: d.Client}
+	}
+	if opts.TaskLookup == nil {
+		opts.TaskLookup = daemonTaskLookup{client: d.Client}
+	}
+	if !opts.SkipVerify && opts.Verify == nil {
+		opts.Verify = d.verifyForMerge(opts.TaskKey)
 	}
 }
 
 // GitMerge merges agent's task branch into its recorded parent branch, runs verify,
 // non-force pushes with retry, fast-forwards parent, reports merge_done, and cleans up.
 func (d *Daemon) GitMerge(ctx context.Context, agent string, opts linkgit.MergeOptions) (*linkgit.MergeResult, error) {
-	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
-		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
-
+	d.fillMergeOptions(ctx, agent, &opts)
 	res, err := d.gitEngine().Merge(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -1679,10 +1659,7 @@ func (d *Daemon) GitLand(ctx context.Context, p model.GitLandPayload) (*linkgit.
 	if strings.TrimSpace(d.Client.Server) != "" {
 		opts.TaskLookup = daemonTaskLookup{client: d.Client}
 		if !p.SkipVerify {
-			tk := p.TaskKey
-			opts.Verify = func(vCtx context.Context, wd, baseSHA string) (*linkgit.VerifyOutcome, error) {
-				return d.verifyForMerge(vCtx, tk, wd, baseSHA)
-			}
+			opts.Verify = d.verifyForMerge(p.TaskKey)
 		}
 	}
 	return d.gitEngine().Land(ctx, opts)
@@ -1695,9 +1672,7 @@ func dirExists(p string) bool {
 
 // GitResumeMerge resolves/aborts a paused conflict merge and runs the rest of the merge pipeline.
 func (d *Daemon) GitResumeMerge(ctx context.Context, agent string, opts linkgit.ResumeMergeOptions) (*linkgit.MergeResult, error) {
-	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
-		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
-
+	d.fillMergeOptions(ctx, agent, &opts.MergeOptions)
 	res, err := d.gitEngine().ResumeMerge(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -1787,42 +1762,35 @@ func (d *Daemon) dropWrongGuess(ctx context.Context, agent, worktreeDir, branch 
 	return nil
 }
 
-func (d *Daemon) verifyForMerge(ctx context.Context, taskKey, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
-	if strings.TrimSpace(taskKey) == "" || strings.TrimSpace(d.Client.Server) == "" {
-		return nil, nil
-	}
-	spec, err := d.Client.VerifySpec(ctx, taskKey)
-	if err != nil {
-		return nil, err
-	}
-	res := linkverify.Run(ctx, linkverify.Spec{
-		TaskKey:  spec.Key,
-		Dir:      dir,
-		Commands: spec.VerifyCmds,
-		FileRefs: spec.FileRefs,
-		Policy:   string(spec.FileScopePolicy),
-		Base:     baseSHA,
-	}, linkverify.ShellExec, d.gitEngine())
-	if res.Ran() {
+func (d *Daemon) verifyForMerge(taskKey string) linkgit.VerifyFunc {
+	return func(ctx context.Context, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
+		if strings.TrimSpace(taskKey) == "" {
+			return nil, nil
+		}
+		spec, err := d.Client.TaskChecks(ctx, taskKey)
+		if err != nil {
+			return nil, err
+		}
+		spec.Dir, spec.Base = dir, baseSHA
 		// A recheck: a dispatched run was already verified by verify.run, and counting this
 		// one too would leave no merged run first-pass in calibration (PTM-439).
-		_, _ = d.Client.ReportVerifyRecheck(ctx, spec.Key, res.Passed)
-	}
-	out := &linkgit.VerifyOutcome{
-		Status:     res.Status,
-		Passed:     res.Passed,
-		Summary:    strings.TrimSpace(res.Text()),
-		OutOfScope: res.Scope.OutOfScope,
-		DurationMs: res.DurationMs,
-	}
-	for _, c := range res.Commands {
-		if c.Status != linkverify.StatusPassed && c.Status != linkverify.StatusSkipped {
-			out.FailedCmd = c.Cmd
-			out.Excerpt = c.Excerpt
-			break
+		res, _ := RunChecks(ctx, spec, d.gitEngine(), d.Client.ReportVerifyRecheck)
+		out := &linkgit.VerifyOutcome{
+			Status:     res.Status,
+			Passed:     res.Passed,
+			Summary:    strings.TrimSpace(res.Text()),
+			OutOfScope: res.Scope.OutOfScope,
+			DurationMs: res.DurationMs,
 		}
+		for _, c := range res.Commands {
+			if c.Status != linkverify.StatusPassed && c.Status != linkverify.StatusSkipped {
+				out.FailedCmd = c.Cmd
+				out.Excerpt = c.Excerpt
+				break
+			}
+		}
+		return out, nil
 	}
-	return out, nil
 }
 
 type daemonTurnClient struct {

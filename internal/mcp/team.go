@@ -852,9 +852,8 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			TaskTitle:   taskTitle,
 			Files:       in.Files,
 		}
-	case "git_merge":
-		kind = model.LinkCmdGitMerge
-		payload = model.GitMergePayload{
+	case "git_merge", "git_resume":
+		merge := model.GitMergePayload{
 			Agent:        ag.Name,
 			WorktreeDir:  dir,
 			Branch:       strings.TrimSpace(in.Branch),
@@ -867,21 +866,9 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			PRTitle:      prTitle,
 			PRBody:       prBody,
 		}
-	case "git_resume":
-		kind = model.LinkCmdGitResume
-		payload = model.GitResumePayload{
-			Agent:        ag.Name,
-			WorktreeDir:  dir,
-			Branch:       strings.TrimSpace(in.Branch),
-			ParentBranch: strings.TrimSpace(in.ParentBranch),
-			Ancestors:    chain.Ancestors,
-			BaseBranch:   chain.BaseBranch,
-			TaskKey:      taskKey,
-			TaskGuessed:  guessed,
-			Abort:        in.GaveUp,
-			Strategy:     strategy,
-			PRTitle:      prTitle,
-			PRBody:       prBody,
+		kind, payload = model.LinkCmdGitMerge, merge
+		if in.Action == "git_resume" {
+			kind, payload = model.LinkCmdGitResume, model.GitResumePayload{GitMergePayload: merge, Abort: in.GaveUp}
 		}
 	}
 	rawPayload, err := json.Marshal(payload)
@@ -942,7 +929,7 @@ func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
 		code = model.ErrCodeValidation
 	case model.ErrCodeConflict, "DIRTY_TREE", "WORKTREE_DIRTY", "PARENT_CHECKOUT_DIRTY",
 		"BRANCH_IN_USE", "WORKTREE_MISMATCH", "MERGE_IN_PROGRESS", "MERGE_CONFLICT",
-		"DIVERGED_PARENT", "NON_FAST_FORWARD", "PUSH_REJECTED", "UNMERGED_BRANCH", "SECRET_DETECTED":
+		"DIVERGED_PARENT", "NON_FAST_FORWARD", "PUSH_REJECTED", "UNMERGED_BRANCH", "SECRET_DETECTED", "REPO_BUSY":
 		code = model.ErrCodeConflict
 	}
 	msg := strings.TrimSpace(res.Error)

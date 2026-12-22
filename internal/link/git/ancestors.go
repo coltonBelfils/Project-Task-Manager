@@ -18,6 +18,11 @@ func (e *Engine) EnsureAncestorBranches(ctx context.Context, repoDir string, anc
 	if len(ancestors) == 0 {
 		return nil, nil
 	}
+	ctx, unlock, err := e.lockRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, repoDir)
 	if err != nil {
 		return nil, err

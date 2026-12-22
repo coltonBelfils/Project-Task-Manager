@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"ptm/internal/link"
 	"ptm/internal/link/git"
@@ -67,20 +66,23 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	spec := verify.Spec{TaskKey: task, Dir: *dir, Base: *base, Timeout: *timeout, CmdTimeout: *cmdTimeout, KeepGoing: *keepGoing}
-	var client *link.Client
+	spec := verify.Spec{}
+	var report link.ReportChecks
 	if task != "" {
 		token := setting("PTM_REMOTE_TOKEN", "token")
 		if *server == "" || token == "" {
 			return errors.New("verifying a task needs the server and token (see ptm-link help); or pass --cmd and --ref to check without one")
 		}
-		client = &link.Client{Server: *server, Token: token}
-		ts, err := client.VerifySpec(ctx, task)
-		if err != nil {
+		client := link.Client{Server: *server, Token: token}
+		var err error
+		if spec, err = client.TaskChecks(ctx, task); err != nil {
 			return fmt.Errorf("read %s: %w", task, err)
 		}
-		spec.TaskKey, spec.Commands, spec.FileRefs, spec.Policy = ts.Key, ts.VerifyCmds, ts.FileRefs, string(ts.FileScopePolicy)
+		if !*noReport {
+			report = client.ReportVerify
+		}
 	}
+	spec.Dir, spec.Base, spec.Timeout, spec.CmdTimeout, spec.KeepGoing = *dir, *base, *timeout, *cmdTimeout, *keepGoing
 	if len(cmds) > 0 {
 		spec.Commands = cmds
 	}
@@ -96,7 +98,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	res := verify.Run(ctx, spec, verify.ShellExec, git.New())
+	res, reportErr := link.RunChecks(ctx, spec, git.New(), report)
 
 	if *asJSON {
 		b, _ := json.MarshalIndent(res, "", "  ")
@@ -104,12 +106,8 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	} else {
 		fmt.Fprint(stdout, res.Text())
 	}
-	if client != nil && !*noReport && res.Ran() {
-		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := client.ReportVerify(rctx, spec.TaskKey, res.Passed); err != nil {
-			fmt.Fprintf(stderr, "ptm-link: could not record the run in %s's telemetry: %v\n", spec.TaskKey, err)
-		}
+	if reportErr != nil {
+		fmt.Fprintf(stderr, "ptm-link: could not record the run in %s's telemetry: %v\n", spec.TaskKey, reportErr)
 	}
 	if res.Ran() && !res.Passed {
 		return errVerifyFailed

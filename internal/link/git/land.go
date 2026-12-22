@@ -46,6 +46,11 @@ type LandOptions struct {
 // caller reports it as work for an agent. The integration branch is deleted after it
 // lands, locally and on the remote.
 func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.RepoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, opts.RepoDir)
 	if err != nil {
 		return nil, err
@@ -168,7 +173,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	}
 	switch res.Status {
 	case MergeStatusConflict:
-		if _, abErr := e.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: dir, Branch: branch, Abort: true}); abErr != nil {
+		if _, abErr := e.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: dir, Branch: branch}, Abort: true}); abErr != nil {
 			return nil, abErr
 		}
 		if temp {

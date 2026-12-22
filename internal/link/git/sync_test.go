@@ -110,12 +110,12 @@ func TestMergeChildIntoParentBranchSyncsChain(t *testing.T) {
 		t.Fatalf("merge turn released during a conflict")
 	}
 	// Resuming with markers still present reports the conflict again.
-	again, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt3.WorktreePath, Agent: "amber", Ancestors: chain})
+	again, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt3.WorktreePath, Agent: "amber", Ancestors: chain}})
 	if err != nil || again.Status != MergeStatusConflict {
 		t.Fatalf("resume with markers: %+v %v", again, err)
 	}
 	writeRepoFile(t, syncDir, "shared.txt", "epic side\nmain side\n")
-	res4, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt3.WorktreePath, Agent: "amber", TurnClient: turns3, Ancestors: chain})
+	res4, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt3.WorktreePath, Agent: "amber", TurnClient: turns3, Ancestors: chain}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestMergeSyncConflictAbort(t *testing.T) {
 	if err != nil || res.Status != MergeStatusConflict {
 		t.Fatalf("expected sync conflict: %+v %v", res, err)
 	}
-	ab, err := eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Abort: true, Ancestors: chain})
+	ab, err := eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: chain}, Abort: true})
 	if err != nil || ab.Status != MergeStatusAborted {
 		t.Fatalf("abort: %+v %v", ab, err)
 	}

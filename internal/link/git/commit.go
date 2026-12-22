@@ -99,6 +99,11 @@ func (e *Engine) ResolveAuthor(ctx context.Context, dir string, explicit Author)
 
 // Commit performs a safe, scoped checkpoint commit in WorktreeDir.
 func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.WorktreeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, err := e.Status(ctx, opts.WorktreeDir)
 	if err != nil {
 		return nil, err
@@ -188,12 +193,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		}
 	}
 
-	commitEnv := []string{
-		"GIT_AUTHOR_NAME=" + author.Name,
-		"GIT_AUTHOR_EMAIL=" + author.Email,
-		"GIT_COMMITTER_NAME=" + author.Name,
-		"GIT_COMMITTER_EMAIL=" + author.Email,
-	}
+	commitEnv := authorEnv(author)
 
 	if !hasOtherStaged {
 		if _, stderr, err := e.run(ctx, st.Root, 0, commitEnv, "commit", "-m", msg); err != nil {

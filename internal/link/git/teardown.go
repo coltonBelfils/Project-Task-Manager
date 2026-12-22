@@ -1,6 +1,7 @@
 package git
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -95,21 +96,6 @@ func (e *Engine) resolveTeardownTarget(ctx context.Context, opts TeardownOptions
 		}
 	}
 	return t, nil
-}
-
-// branchRecordForWorktree returns the branch record whose worktree is wtPath, if any.
-func branchRecordForWorktree(gitCommonDir, wtPath string) (*BranchRecord, error) {
-	records, err := listBranchRecordsFromDir(gitCommonDir)
-	if err != nil {
-		return nil, err
-	}
-	for i := range records {
-		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == wtPath {
-			r := records[i]
-			return &r, nil
-		}
-	}
-	return nil, nil
 }
 
 // matchTeardownWorktree finds the registered worktree at wtPath or, with no path, the one
@@ -217,16 +203,11 @@ func (e *Engine) deleteTeardownBranch(ctx context.Context, mainRoot, branch stri
 	if !e.refExists(ctx, mainRoot, "refs/heads/"+branch) {
 		return false, nil
 	}
-	wtOut, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, mainRoot)
 	if err != nil {
-		return false, &Error{
-			Code:    ErrGitCommand,
-			Message: "failed to verify worktrees before branch deletion",
-			Stderr:  stderr,
-			Err:     err,
-		}
+		return false, err
 	}
-	for _, wt := range parseWorktreeList(wtOut) {
+	for _, wt := range worktrees {
 		if wt.Branch == branch {
 			return false, newError(ErrBranchInUse, fmt.Sprintf("branch %q is still checked out in worktree %s", branch, wt.Path), "")
 		}
@@ -247,6 +228,11 @@ func (e *Engine) deleteTeardownBranch(ctx context.Context, mainRoot, branch stri
 // Worktrees ptm did not make (such as T3's) are left intact, with their branch and its
 // record, unless RemoveUnmanaged is true.
 func (e *Engine) Teardown(ctx context.Context, opts TeardownOptions) (*TeardownResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, cmp.Or(strings.TrimSpace(opts.RepoDir), opts.WorktreePath))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	t, err := e.resolveTeardownTarget(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -320,7 +306,7 @@ func (e *Engine) isBranchMerged(ctx context.Context, mainRoot, branch, parentBra
 		targets = append(targets, "HEAD")
 	}
 	for _, target := range targets {
-		if _, _, err := e.run(ctx, mainRoot, 0, nil, "merge-base", "--is-ancestor", branchRef, target); err == nil {
+		if e.isAncestor(ctx, mainRoot, branchRef, target) {
 			return true
 		}
 	}

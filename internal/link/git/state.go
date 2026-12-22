@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,10 +32,6 @@ type BranchRecord struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-func branchRecordsDir(gitCommonDir string) string {
-	return filepath.Join(gitCommonDir, "ptm", "branches")
-}
-
 func sanitizePrefix(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -55,34 +52,94 @@ func sanitizePrefix(s string) string {
 	return out
 }
 
-func branchRecordPath(gitCommonDir, branch string) string {
-	sum := sha256.Sum256([]byte(branch))
-	hash := hex.EncodeToString(sum[:6])
-	return filepath.Join(branchRecordsDir(gitCommonDir), sanitizePrefix(branch)+"-"+hash+".json")
+// branchFiles keeps one JSON file per branch in a folder of the git common dir.
+type branchFiles[T any] struct{ folder string }
+
+var (
+	branchRecords = branchFiles[BranchRecord]{"branches"}
+	mergeStates   = branchFiles[MergeState]{"merges"}
+)
+
+func (f branchFiles[T]) dir(gitCommonDir string) string {
+	return filepath.Join(gitCommonDir, "ptm", f.folder)
 }
 
-func loadBranchRecord(gitCommonDir, branch string) (*BranchRecord, error) {
+func (f branchFiles[T]) path(gitCommonDir, branch string) string {
+	sum := sha256.Sum256([]byte(branch))
+	return filepath.Join(f.dir(gitCommonDir), sanitizePrefix(branch)+"-"+hex.EncodeToString(sum[:6])+".json")
+}
+
+// load returns nil when there is no file for branch.
+func (f branchFiles[T]) load(gitCommonDir, branch string) (*T, error) {
 	if strings.TrimSpace(branch) == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(branchRecordPath(gitCommonDir, branch))
+	return f.read(f.path(gitCommonDir, branch))
+}
+
+func (f branchFiles[T]) read(path string) (*T, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+		return nil, err
+	}
+	var v T
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &v, nil
+}
+
+func (f branchFiles[T]) save(gitCommonDir, branch string, v T) error {
+	if strings.TrimSpace(branch) == "" {
+		return newError(ErrValidation, "a branch is required to save its state", "")
+	}
+	return writeJSONAtomic(f.dir(gitCommonDir), f.path(gitCommonDir, branch), v)
+}
+
+// remove reports whether there was a file for branch.
+func (f branchFiles[T]) remove(gitCommonDir, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	err := os.Remove(f.path(gitCommonDir, branch))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (f branchFiles[T]) list(gitCommonDir string) ([]T, error) {
+	entries, err := os.ReadDir(f.dir(gitCommonDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []T
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
 		}
-		return nil, err
+		v, err := f.read(filepath.Join(f.dir(gitCommonDir), ent.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if v != nil {
+			out = append(out, *v)
+		}
 	}
-	var rec BranchRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
+	return out, nil
+}
+
+func loadBranchRecord(gitCommonDir, branch string) (*BranchRecord, error) {
+	return branchRecords.load(gitCommonDir, branch)
 }
 
 func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
-	if strings.TrimSpace(rec.Branch) == "" {
-		return newError(ErrValidation, "branch is required to save branch record", "")
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if rec.CreatedAt == "" {
 		rec.CreatedAt = now
@@ -91,8 +148,31 @@ func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
 	if rec.WorktreePath != "" {
 		rec.WorktreePath = canonicalPath(rec.WorktreePath)
 	}
+	return branchRecords.save(gitCommonDir, rec.Branch, rec)
+}
 
-	return writeJSONAtomic(branchRecordsDir(gitCommonDir), branchRecordPath(gitCommonDir, rec.Branch), rec)
+func deleteBranchRecord(gitCommonDir, branch string) (bool, error) {
+	return branchRecords.remove(gitCommonDir, branch)
+}
+
+func listBranchRecordsFromDir(gitCommonDir string) ([]BranchRecord, error) {
+	out, err := branchRecords.list(gitCommonDir)
+	sort.Slice(out, func(i, j int) bool { return out[i].Branch < out[j].Branch })
+	return out, err
+}
+
+// branchRecordForWorktree returns the branch record whose worktree is wtPath, if any.
+func branchRecordForWorktree(gitCommonDir, wtPath string) (*BranchRecord, error) {
+	records, err := listBranchRecordsFromDir(gitCommonDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == wtPath {
+			return &records[i], nil
+		}
+	}
+	return nil, nil
 }
 
 func writeJSONAtomic(dir, targetPath string, v any) error {
@@ -152,50 +232,6 @@ func recordForTask(rec *BranchRecord, taskKey string) *BranchRecord {
 	return rec
 }
 
-func deleteBranchRecord(gitCommonDir, branch string) (bool, error) {
-	if strings.TrimSpace(branch) == "" {
-		return false, nil
-	}
-	err := os.Remove(branchRecordPath(gitCommonDir, branch))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-func listBranchRecordsFromDir(gitCommonDir string) ([]BranchRecord, error) {
-	dir := branchRecordsDir(gitCommonDir)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []BranchRecord
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") || strings.HasPrefix(ent.Name(), ".tmp-") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, ent.Name()))
-		if err != nil {
-			return nil, err
-		}
-		var rec BranchRecord
-		if err := json.Unmarshal(data, &rec); err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Branch < out[j].Branch
-	})
-	return out, nil
-}
-
 // GetBranchRecord returns persisted metadata for branch in the repository containing repoDir,
 // or (nil, nil) when no record exists.
 func (e *Engine) GetBranchRecord(ctx context.Context, repoDir, branch string) (*BranchRecord, error) {
@@ -217,17 +253,7 @@ func (e *Engine) FindBranchRecordByWorktree(ctx context.Context, repoDir, worktr
 	if target == "" {
 		return nil, nil
 	}
-	records, err := listBranchRecordsFromDir(info.GitCommonDir)
-	if err != nil {
-		return nil, err
-	}
-	for i := range records {
-		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == target {
-			rec := records[i]
-			return &rec, nil
-		}
-	}
-	return nil, nil
+	return branchRecordForWorktree(info.GitCommonDir, target)
 }
 
 // ListBranchRecords returns all persisted branch records for the repository containing repoDir,
@@ -263,65 +289,20 @@ type MergeState struct {
 	UpdatedAt    string `json:"updated_at"`
 }
 
-// conflicted is ms.Conflicted, for an ms that may be nil.
-func (ms *MergeState) conflicted() []string {
-	if ms == nil {
-		return nil
-	}
-	return ms.Conflicted
-}
-
-func mergeStatesDir(gitCommonDir string) string {
-	return filepath.Join(gitCommonDir, "ptm", "merges")
-}
-
-func mergeStatePath(gitCommonDir, branch string) string {
-	sum := sha256.Sum256([]byte(branch))
-	hash := hex.EncodeToString(sum[:6])
-	return filepath.Join(mergeStatesDir(gitCommonDir), sanitizePrefix(branch)+"-"+hash+".json")
-}
-
 func loadMergeState(gitCommonDir, branch string) (*MergeState, error) {
-	if strings.TrimSpace(branch) == "" {
-		return nil, nil
-	}
-	data, err := os.ReadFile(mergeStatePath(gitCommonDir, branch))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var st MergeState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, err
-	}
-	return &st, nil
+	return mergeStates.load(gitCommonDir, branch)
 }
 
 func saveMergeState(gitCommonDir string, st MergeState) error {
-	if strings.TrimSpace(st.Branch) == "" {
-		return newError(ErrValidation, "branch is required to save merge state", "")
-	}
 	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if st.WorktreePath != "" {
 		st.WorktreePath = canonicalPath(st.WorktreePath)
 	}
-	return writeJSONAtomic(mergeStatesDir(gitCommonDir), mergeStatePath(gitCommonDir, st.Branch), st)
+	return mergeStates.save(gitCommonDir, st.Branch, st)
 }
 
 func deleteMergeState(gitCommonDir, branch string) (bool, error) {
-	if strings.TrimSpace(branch) == "" {
-		return false, nil
-	}
-	err := os.Remove(mergeStatePath(gitCommonDir, branch))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return mergeStates.remove(gitCommonDir, branch)
 }
 
 // GetMergeState returns persisted conflict-pause metadata for branch in the repository containing

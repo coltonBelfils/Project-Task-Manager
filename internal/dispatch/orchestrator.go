@@ -1264,26 +1264,24 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 
 // gitMerge runs git.merge for run.
 func (o *Orchestrator) gitMerge(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m model.MergeResult, err error) {
-	strategy, title, body := o.mergeStrategy(ctx, t)
-	chain := o.runChain(ctx, run)
-	res, err = o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
-		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath, Head: o.checkedHead(ctx, run),
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
-		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
+	res, err = o.cmd(ctx, run, model.LinkCmdGitMerge, o.mergePayload(ctx, run, t), &m)
 	return res, m, err
 }
 
 // gitResume runs git.resume for run.
 func (o *Orchestrator) gitResume(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m model.MergeResult, err error) {
+	res, err = o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{GitMergePayload: o.mergePayload(ctx, run, t)}, &m)
+	return res, m, err
+}
+
+func (o *Orchestrator) mergePayload(ctx context.Context, run model.DispatchRun, t model.Task) model.GitMergePayload {
 	strategy, title, body := o.mergeStrategy(ctx, t)
 	chain := o.runChain(ctx, run)
-	res, err = o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+	return model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
 		RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath, Head: o.checkedHead(ctx, run),
 		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
-		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
-	return res, m, err
+		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}
 }
 
 // checkedHead is the commit run's last checkpoint left its branch at ("" if unknown). When a

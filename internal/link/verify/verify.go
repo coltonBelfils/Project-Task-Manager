@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/link/git"
 	"ptm/internal/model"
 )
 
@@ -46,7 +45,7 @@ type Spec struct {
 	Commands   []string // verify_cmds, run in order through the shell
 	FileRefs   []string
 	Policy     string // file_scope_policy: off, warn (or unset), strict
-	Base       string // commit to diff against; "" finds the branch's parent (see git.ChangedSince)
+	Base       string // commit to diff against; "" finds the branch's parent (see Differ)
 	Env        map[string]string
 	CmdTimeout time.Duration // each command; default DefaultCmdTimeout
 	Timeout    time.Duration // the whole run; default DefaultTimeout
@@ -75,9 +74,10 @@ const (
 // Exec runs one shell command in dir.
 type Exec func(ctx context.Context, dir, command string, env map[string]string, timeout time.Duration) Outcome
 
-// Differ lists the files a checkout changed since base.
+// Differ lists the files a checkout changed since base, or since the commit its branch started
+// from if base is "", and names that commit.
 type Differ interface {
-	ChangedSince(ctx context.Context, dir, base string) (*git.ChangedFiles, error)
+	ChangedPaths(ctx context.Context, dir, base string) (since string, paths []string, err error)
 }
 
 // Run checks spec. Exec runs the commands and Differ lists the changed files.
@@ -165,13 +165,13 @@ func checkScope(ctx context.Context, spec Spec, differ Differ) ScopeResult {
 		sr.Status, sr.Reason = StatusSkipped, "no git checkout"
 		return sr
 	}
-	ch, err := differ.ChangedSince(ctx, spec.Dir, spec.Base)
+	since, paths, err := differ.ChangedPaths(ctx, spec.Dir, spec.Base)
 	if err != nil {
 		sr.Status, sr.Reason = StatusError, firstLine(err.Error())
 		return sr
 	}
-	sr.Base, sr.Changed = ch.Base, len(ch.Paths)
-	out := OutOfScope(ch.Paths, spec.FileRefs)
+	sr.Base, sr.Changed = since, len(paths)
+	out := OutOfScope(paths, spec.FileRefs)
 	sr.OutCount = len(out)
 	if len(out) > maxOutOfScope {
 		out = out[:maxOutOfScope]

@@ -136,8 +136,9 @@ type Orchestrator struct {
 	LockTask func(project, task string) (unlock func())
 	// LockRun, when set, holds one run while Tick or Reconnected handles it. The server takes the
 	// same per-run lock for every event it hands a run (a worker's report, a cancel, a redirect),
-	// so a sweep never moves a run while an event is changing it (PTM-446). Nothing in the
-	// orchestrator takes it otherwise: it is not reentrant.
+	// so a sweep never moves a run while an event is changing it (PTM-446), and marks the
+	// event's context with HoldingRun. An event about a consult or reviewer also takes the lock
+	// of the worker run that waits for it (enter). It is not reentrant.
 	LockRun func(runID int64) (unlock func())
 	// SettleDelay is the pause between reads of a thread still running when its turn ended
 	// (TurnEnded); 0 = 2s.
@@ -985,7 +986,8 @@ func (o *Orchestrator) deliver(ctx context.Context, run model.DispatchRun, text 
 
 // WorkerFinished advances a run whose worker ended its turn or called ptm_finish.
 func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Report) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}

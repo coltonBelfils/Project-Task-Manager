@@ -253,6 +253,10 @@ func (o *Orchestrator) launchReviewer(ctx context.Context, worker model.Dispatch
 		return o.Store.Run(ctx, worker.ID)
 	}
 	cur, err := o.Store.Run(ctx, worker.ID)
+	if err == nil && cur.ErrorCode != ErrCodeReviewing {
+		// The worker stopped waiting while the reviewer launched (cancelled, say).
+		o.withdrawReviewers(ctx, cur, orDefault(cur.StatusNote, cur.State))
+	}
 	if err != nil || cur.ErrorCode != ErrCodeReviewing || model.RunStateTerminal(rv.State) {
 		return cur, err
 	}
@@ -261,16 +265,14 @@ func (o *Orchestrator) launchReviewer(ctx context.Context, worker model.Dispatch
 		ExpectState: cur.State, ExpectErrorCode: ptr(ErrCodeReviewing)})
 }
 
-// reviewedWorker is the worker run a reviewer reviews, if it still waits on that review.
-func (o *Orchestrator) reviewedWorker(ctx context.Context, rv model.DispatchRun) (model.DispatchRun, bool) {
+// reviewedWorker is the worker run a reviewer reviews; ok says whether it still waits on that
+// review.
+func (o *Orchestrator) reviewedWorker(ctx context.Context, rv model.DispatchRun) (w model.DispatchRun, ok bool, err error) {
 	if rv.ParentRunID == nil {
-		return model.DispatchRun{}, false
+		return w, false, nil
 	}
-	w, err := o.Store.Run(ctx, *rv.ParentRunID)
-	if err != nil || w.State != model.RunVerifying || w.ErrorCode != ErrCodeReviewing {
-		return w, false
-	}
-	return w, true
+	w, err = o.Store.Run(ctx, *rv.ParentRunID)
+	return w, err == nil && w.State == model.RunVerifying && w.ErrorCode == ErrCodeReviewing, err
 }
 
 // reviewerName names a reviewer run for notes and resolutions.
@@ -279,8 +281,10 @@ func reviewerName(rv model.DispatchRun) string {
 }
 
 // reviewFinished acts on a reviewer's verdict. The worker is moved on before the reviewer is
-// marked done, so Tick never sees a finished reviewer with a worker still waiting on it.
-func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun, rep Report) (model.DispatchRun, error) {
+// marked done, and the reviewer is marked done before the change merges. If the worker cannot
+// be moved on (the database is busy, say), the reviewer stays active with its report saved as
+// its summary, and Tick acts on it again (checkReviewer).
+func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun, rep Report) (out model.DispatchRun, err error) {
 	v, parsed := ParseVerdict(rep.Summary)
 	summary := strings.TrimSpace(rep.Summary)
 	note := "no verdict"
@@ -288,15 +292,32 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 		raw, _ := json.Marshal(map[string]string{"verdict": v.Verdict, "reasons": string(v.Reasons), "changes": string(v.Changes)})
 		summary, note = string(raw), "verdict: "+v.Verdict
 	}
-	defer func() {
+	ended := false
+	done := func() {
+		if ended {
+			return
+		}
+		ended = true
 		_, _ = o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: &summary, StatusNote: &note,
 			ExpectState: rv.State})
 		o.leaveConsult(ctx, rv)
-	}()
-	w, ok := o.reviewedWorker(ctx, rv)
+	}
+	if _, err := o.Store.UpdateRun(ctx, rv.ID, model.DispatchRunPatch{Summary: ptr(orDefault(summary, "(no report)")), ExpectState: rv.State}); err != nil {
+		return rv, err
+	}
+	w, ok, err := o.reviewedWorker(ctx, rv)
+	if err != nil {
+		return rv, err
+	}
 	if !ok {
+		done()
 		return rv, nil // the worker moved on (cancelled, say): the verdict is moot
 	}
+	defer func() {
+		if err == nil {
+			done()
+		}
+	}()
 	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
 	if err != nil {
 		return w, err
@@ -316,6 +337,7 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 			ExpectState: w.State, ExpectErrorCode: ptr(ErrCodeReviewing)}); err != nil {
 			return w, err
 		}
+		done()
 		return o.merge(ctx, w, t)
 	case parsed && v.Verdict == VerdictRequestChanges:
 		changes := strings.TrimSpace(string(v.Changes))
@@ -330,6 +352,7 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 			ExpectState: w.State, ExpectErrorCode: ptr(ErrCodeReviewing)}); err != nil {
 			return w, err
 		}
+		done()
 		return o.verifyFailed(ctx, w, text, false, "")
 	}
 	if !parsed {
@@ -353,9 +376,9 @@ func (o *Orchestrator) reviewFinished(ctx context.Context, rv model.DispatchRun,
 // reviewer one band higher (PTM-521); without (the user cancelled the reviewer), to the user.
 func (o *Orchestrator) reviewEnded(ctx context.Context, rv model.DispatchRun, why string, climb bool) (model.DispatchRun, error) {
 	o.leaveConsult(ctx, rv)
-	w, ok := o.reviewedWorker(ctx, rv)
-	if !ok {
-		return rv, nil
+	w, ok, err := o.reviewedWorker(ctx, rv)
+	if err != nil || !ok {
+		return rv, err
 	}
 	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
 	if err != nil {
@@ -459,17 +482,27 @@ func joinNotes(a, b string) string {
 	return a + "\n\n" + b
 }
 
-// checkReviewer is Tick's safety net for a worker waiting on a reviewer: if no reviewer run of
-// it is active any more (it ended in a way nothing reported), the user reviews the change.
+// checkReviewer is Tick's safety net for a worker waiting on a reviewer. A reviewer whose
+// verdict could not be acted on yet (reviewFinished) is taken up again; if no reviewer run of
+// it is active any more (it ended in a way nothing reported), the next one reviews the change,
+// or the user.
 func (o *Orchestrator) checkReviewer(ctx context.Context, w model.DispatchRun) error {
 	runs, err := o.Store.Runs(ctx, w.ProjectKey, w.TaskKey, false)
 	if err != nil {
 		return err
 	}
-	for _, r := range runs {
+	var reported *model.DispatchRun
+	for i, r := range runs {
 		if isReview(r) && r.ParentRunID != nil && *r.ParentRunID == w.ID && !model.RunStateTerminal(r.State) {
-			return nil
+			if r.Summary == "" {
+				return nil
+			}
+			reported = &runs[i]
 		}
+	}
+	if reported != nil {
+		_, err := o.reviewFinished(ctx, *reported, Report{Outcome: OutcomeDone, Summary: reported.Summary})
+		return err
 	}
 	t, err := o.Store.Task(ctx, w.ProjectKey, w.TaskKey)
 	if err != nil {

@@ -128,7 +128,8 @@ func (o *Orchestrator) ProviderFailed(ctx context.Context, runID int64, note str
 
 // moveOver is RateLimited and ProviderFailed: checkpoint, cool, and fail over in the band.
 func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt string, providerErr bool) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}
@@ -293,7 +294,8 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 // on the run as it is after any event that changed it since Tick listed the runs.
 func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
 	defer o.lockRun(id)()
-	r, err := o.Store.Run(ctx, id)
+	ctx, r, leave, err := o.enter(HoldingRun(ctx, id), id)
+	defer leave()
 	if err != nil || model.RunStateTerminal(r.State) {
 		return err
 	}
@@ -589,7 +591,8 @@ func reconcilable(run model.DispatchRun, machine string) bool {
 // reconcile is Reconnected for one run: like tickRun it holds the run and reads it again first.
 func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) error {
 	defer o.lockRun(id)()
-	run, err := o.Store.Run(ctx, id)
+	ctx, run, leave, err := o.enter(HoldingRun(ctx, id), id)
+	defer leave()
 	if err != nil || !reconcilable(run, machine) {
 		return err
 	}

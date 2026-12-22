@@ -620,3 +620,22 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 		t.Fatalf("tickOnce did not drop finishedTurn[%d] after run ended outside orchestrator", r4.ID)
 	}
 }
+
+// The orchestrator must know which run's lock an event holds, or a step that comes back to
+// that run would wait for itself (PTM-835).
+func TestRunEventMarksTheRunItHolds(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	held := make(chan bool, 1)
+	app.runEvent(1, 42, "test", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+		held <- dispatch.HoldsRun(ctx, 42) && !dispatch.HoldsRun(ctx, 43)
+		return nil
+	})
+	select {
+	case ok := <-held:
+		if !ok {
+			t.Fatal("the event's context does not name its run")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event never ran")
+	}
+}

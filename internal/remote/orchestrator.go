@@ -260,7 +260,10 @@ func (a *App) runUnlock(runID int64, l *runLock) {
 // runEvent handles one event for a run in the background, after any earlier event for it.
 func (a *App) runEvent(user, runID int64, what string, f func(context.Context, *dispatch.Orchestrator) error) {
 	l := a.runLockRef(runID)
-	a.background(user, what, f, l.mu.Lock, func() { a.runUnlock(runID, l) })
+	held := func(ctx context.Context, o *dispatch.Orchestrator) error {
+		return f(dispatch.HoldingRun(ctx, runID), o)
+	}
+	a.background(user, what, held, l.mu.Lock, func() { a.runUnlock(runID, l) })
 }
 
 // sweep runs Tick or Reconnected for user in the background, one at a time; a tick that finds

@@ -89,7 +89,8 @@ func (o *Orchestrator) Preview(ctx context.Context, project, task string, tg Tar
 // and its work so far committed on the task branch, the task goes back to todo, and a run that
 // waited for approval drops its approval decision.
 func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
 	if err != nil {
 		return run, err
 	}

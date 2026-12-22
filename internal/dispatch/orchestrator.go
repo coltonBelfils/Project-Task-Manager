@@ -1324,7 +1324,37 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
 		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
 		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
+	if err == nil && res.OK && m.Status == mergeConflict {
+		// Still conflicted: the turn counts as a failed attempt, so a worker that cannot resolve
+		// it is not asked forever. The paused merge cannot be checkpointed for a successor, so
+		// the user gets it.
+		attempts := run.VerifyAttempts + 1
+		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{VerifyAttempts: &attempts, ExpectState: run.State}); err != nil {
+			return run, err
+		}
+		settings, err := o.Store.Settings(ctx, run.ProjectKey)
+		if err != nil {
+			return run, err
+		}
+		if attempts > settings.MaxVerifyRetries {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: fmt.Sprintf("the merge conflict is still there after %d attempts", attempts),
+				Evidence: conflictText(run, m)})
+		}
+	}
 	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+// conflictText tells a worker which conflicts the merge into its branch left.
+func conflictText(run model.DispatchRun, m mergeResult) string {
+	var text strings.Builder
+	text.WriteString("Merging " + run.ParentBranch + " into your branch hit conflicts. Resolve them in the worktree, keeping both sides' intent, then finish again; ptm resumes the merge.\n\n")
+	if m.Conflict != nil {
+		text.WriteString(m.Conflict.Summary)
+		for _, f := range m.Conflict.Files {
+			text.WriteString("\n- " + f.Path)
+		}
+	}
+	return text.String()
 }
 
 // cleanupPredecessors removes the worktrees and branches earlier runs of the task left on the
@@ -1384,26 +1414,17 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{ErrorCode: ptr(ErrCodeMergeQueued),
 			StatusNote: ptr("waiting for the merge turn on " + run.ParentBranch), ExpectState: model.RunMerging})
 	case mergeConflict:
-		var text strings.Builder
-		text.WriteString("Merging " + run.ParentBranch + " into your branch hit conflicts. Resolve them in the worktree, keeping both sides' intent, then finish again; ptm resumes the merge.\n\n")
-		if m.Conflict != nil {
-			text.WriteString(m.Conflict.Summary)
-			for _, f := range m.Conflict.Files {
-				text.WriteString("\n- " + f.Path)
-			}
-		}
+		text := conflictText(run, m)
 		if run.Band <= 2 {
-			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge conflict on a small-model band", Evidence: text.String()})
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "merge conflict on a small-model band", Evidence: text})
 		}
-		run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunResolvingConflict),
+		// Delivered before the state says the worker is resolving: until then its last turn still
+		// reads as finished, which a poll would take for the conflict being resolved.
+		if err := o.deliver(ctx, run, text); err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not deliver the conflict packet: " + err.Error(), Evidence: text})
+		}
+		return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunResolvingConflict),
 			StatusNote: ptr("merge conflict sent to the worker"), ExpectState: model.RunMerging})
-		if err != nil {
-			return run, err
-		}
-		if err := o.deliver(ctx, run, text.String()); err != nil {
-			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not deliver the conflict packet: " + err.Error(), Evidence: text.String()})
-		}
-		return run, nil
 	case mergeVerifyFailed:
 		ex := ""
 		scope := ""

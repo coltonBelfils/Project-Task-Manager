@@ -282,7 +282,7 @@ func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
 	}
 	switch {
 	case liveOnMachine(r.State):
-		if err = o.checkOffline(ctx, r); err == nil && r.State == model.RunRunning && hookless(r) && o.online(r.Machine) {
+		if err = o.checkOffline(ctx, r); err == nil && workerTurn(r.State) && hookless(r) && o.online(r.Machine) {
 			err = o.poll(ctx, r)
 		}
 	case r.State == model.RunAwaitingApproval:
@@ -425,7 +425,11 @@ func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.Dispatch
 	if err := o.deliver(ctx, run, resumeText); err != nil {
 		return false, nil // the saved conversation cannot continue: relaunch as before
 	}
-	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr(resumedNote),
+	state := model.RunRunning
+	if run.State == model.RunResolvingConflict {
+		state = run.State // its next finished turn still resumes the merge
+	}
+	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: &state, StatusNote: ptr(resumedNote),
 		ExpectState: run.State})
 	return true, err
 }

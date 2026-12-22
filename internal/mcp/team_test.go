@@ -785,13 +785,20 @@ func TestGitActionsSendAncestorBranchChain(t *testing.T) {
 		}
 		return p
 	}
+	created := func(key string) string {
+		tk, err := srv.store.GetTask(context.Background(), "FB", key)
+		if err != nil || tk.CreatedAt == "" {
+			t.Fatalf("task %s: created %q, err %v", key, tk.CreatedAt, err)
+		}
+		return tk.CreatedAt
+	}
 	want := []model.BranchAncestor{
-		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key), TaskCreatedAt: mid.CreatedAt},
-		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key), TaskCreatedAt: epic.CreatedAt},
+		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key), TaskCreatedAt: created(mid.Key)},
+		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key), TaskCreatedAt: created(epic.Key)},
 	}
 
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key}, nil)
-	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" || p.TaskCreatedAt != leaf.CreatedAt {
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" || p.TaskCreatedAt != created(leaf.Key) {
 		t.Fatalf("leaf git.branch payload = %+v", p)
 	}
 

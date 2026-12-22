@@ -1358,7 +1358,7 @@
   },
   {
     "name": "ptm_project",
-    "description": "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
+    "description": "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1380,7 +1380,7 @@
           "type": "string"
         },
         "archived": {
-          "description": "With update: archive or unarchive.",
+          "description": "update: archive or unarchive.",
           "type": "boolean"
         },
         "by_user": {
@@ -1396,11 +1396,11 @@
           "type": "string"
         },
         "include_archived": {
-          "description": "With list: archived ones too.",
+          "description": "With list: archived too.",
           "type": "boolean"
         },
         "into": {
-          "description": "With merge: destination key.",
+          "description": "merge: destination key.",
           "type": "string"
         },
         "key": {

@@ -441,12 +441,12 @@ func (s *Server) registerProjectTool() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",
-		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
+		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
 		InputSchema: objSchema(map[string]any{
 			"action":           strProp("Default list.", "list", "create", "update", "rename", "merge", "reset", "delete", "removals"),
 			"by_user":          boolProp("With reset, delete or archived: the user told you to."),
 			"renumber":         boolProp("With rename: number the tasks from 1 without gaps."),
-			"into":             strProp("With merge: destination key."),
+			"into":             strProp("merge: destination key."),
 			"confirm":          strProp("With reset or delete: the project key."),
 			"project":          strProp("Project key or slug."),
 			"key":              strProp("New key, for create and rename: 2-10 uppercase letters/digits starting with a letter (e.g. LOWTEMP)."),
@@ -454,8 +454,8 @@ func (s *Server) registerProjectTool() {
 			"slug":             strProp("URL-safe slug."),
 			"description":      strProp("Description."),
 			"root_path":        strProp("Workspace directory (for cwd detection)."),
-			"archived":         boolProp("With update: archive or unarchive."),
-			"include_archived": boolProp("With list: archived ones too."),
+			"archived":         boolProp("update: archive or unarchive."),
+			"include_archived": boolProp("With list: archived too."),
 		}),
 		Annotations: writeHints(false),
 	}

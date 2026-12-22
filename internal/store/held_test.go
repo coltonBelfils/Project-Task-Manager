@@ -35,6 +35,23 @@ func heldActions(s *Store) map[string]func(ctx context.Context, epic, leaf strin
 			_, err := s.SplitTask(ctx, "", leaf, []string{"a", "b"}, false, nil, role, "")
 			return err
 		},
+		"add a subtask": func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
+			_, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "RV", Title: "Sub", ParentRef: leaf, ActorRole: role})
+			return err
+		},
+		"add subtasks in a batch": func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
+			_, err := s.BatchCreateTasks(ctx, BatchCreateTasksInput{ProjectKey: "RV", ActorRole: role,
+				Tasks: []BatchTaskItem{{TmpID: "a", Title: "A", ParentRef: leaf}, {Title: "B", ParentRef: "@a"}}})
+			return err
+		},
+		"move a task under it": func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
+			other, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "RV", Title: "Other"})
+			if err != nil {
+				return err
+			}
+			_, err = s.MoveTask(ctx, "", other.Key, leaf, role, "")
+			return err
+		},
 		"delete": func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
 			_, err := s.DeleteTask(ctx, "", leaf, false, false, role, "")
 			return err
@@ -148,5 +165,39 @@ func TestClearedWaitFinishesAHeldTask(t *testing.T) {
 	}
 	if d, err := s.GetTask(ctx, "", tk.Key); err != nil || d.Task.Status != model.StatusDone {
 		t.Fatalf("after the merge: %+v %v", d.Task, err)
+	}
+}
+
+// PTM-949: a leaf stops being one when a subtask becomes open under it, which ends its
+// holder's claim. That holds for a cancelled subtask reopened and a task moved in from
+// another project too.
+func TestHeldTaskKeepsItsClaimWhenAnotherAgentAddsWork(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "blue")
+	leaf := add(t, s, ctx, CreateTaskInput{Title: "Leaf"})
+	sub := add(t, s, ctx, CreateTaskInput{Title: "Dropped", ParentRef: leaf.Key})
+	if _, _, err := s.CancelTask(ctx, "", sub.Key, "x", false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "SRC", Name: "Source"}); err != nil {
+		t.Fatal(err)
+	}
+	other := add(t, s, ctx, CreateTaskInput{ProjectKey: "SRC", Title: "Elsewhere"})
+	if err := start(s, "blue", leaf.Key); err != nil {
+		t.Fatal(err)
+	}
+	green := WithAgent(ctx, "green")
+	_, reopenErr := s.ReopenTask(green, "", sub.Key, agent, "")
+	_, moveErr := s.MoveTaskToProject(green, "SRC", other.Key, "RV", leaf.Key, agent, "")
+	for name, err := range map[string]error{"reopen": reopenErr, "move to project": moveErr} {
+		if appCode(err) != model.ErrCodeConflict || !strings.Contains(err.Error(), "blue") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if d, err := s.GetTask(ctx, "", leaf.Key); err != nil || d.Task.ClaimedBy != "blue" {
+		t.Fatalf("claim lost: %+v %v", d.Task, err)
+	}
+	if _, err := s.ReopenTask(WithAgent(ctx, "blue"), "", sub.Key, agent, ""); err != nil {
+		t.Fatalf("the holder: %v", err)
 	}
 }

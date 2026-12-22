@@ -131,7 +131,7 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 
 	reqBranch := strings.TrimSpace(opts.Branch)
 	branch := wt.Branch
-	reusedBranch := branch != ""
+	reusedBranch, reusedRemote := branch != "", ""
 
 	if reqBranch == "" && (wt.Detached || branch == "") {
 		if strings.TrimSpace(opts.TaskKey) != "" {
@@ -161,14 +161,16 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 				return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out at %s", reqBranch, other.Path), "")
 			}
 		}
-		exists := e.refExists(ctx, info.MainRoot, "refs/heads/"+reqBranch)
 		var args []string
-		if exists {
+		reusedBranch = false
+		if e.refExists(ctx, info.MainRoot, "refs/heads/"+reqBranch) {
 			args = []string{"checkout", reqBranch}
 			reusedBranch = true
+		} else if ref := e.remoteOnlyRef(ctx, info.MainRoot, reqBranch, opts.ParentBranch, remote); ref != "" && e.onSomeBranch(ctx, targetDir) {
+			args = []string{"checkout", "-b", reqBranch, "--track", ref}
+			reusedBranch, reusedRemote = true, remote+"/"+reqBranch
 		} else {
 			args = []string{"checkout", "-b", reqBranch}
-			reusedBranch = false
 		}
 		if _, stderr, err := e.run(ctx, targetDir, 0, nil, args...); err != nil {
 			return nil, &Error{
@@ -187,6 +189,13 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 	}
 	rec = recordForTask(rec, opts.TaskKey)
 	parentBranch, err := e.resolveExistingParentBranch(ctx, info, rec, opts.ParentBranch, branch, remote)
+	if err != nil {
+		return nil, err
+	}
+
+	// Another tool's worktree, perhaps with an agent already at work in it: report commits
+	// its branch lacks, but do not move it.
+	sync, err := e.syncRemoteBranch(ctx, info, branch, parentBranch, remote, false)
 	if err != nil {
 		return nil, err
 	}
@@ -236,6 +245,8 @@ func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts 
 		HeadCommit:      headCommit,
 		ManagedWorktree: managed,
 		ReusedBranch:    reusedBranch,
+		ReusedRemote:    reusedRemote,
+		Warning:         sync.warning,
 		ReusedWorktree:  true,
 		Fetched:         fetched,
 		MainDirty:       mainDirty,
@@ -264,6 +275,10 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 	if err != nil {
 		return nil, err
 	}
+	parentHint := strings.TrimSpace(opts.ParentBranch)
+	if parentHint == "" && info.Branch != branch {
+		parentHint = info.Branch
+	}
 	// Check if the branch is already checked out in any worktree.
 	for _, wt := range info.Worktrees {
 		if wt.Branch != branch {
@@ -275,7 +290,11 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		if reqWt != "" && reqWt != wt.Path {
 			return nil, newError(ErrBranchInUse, fmt.Sprintf("branch %q is already checked out in worktree %s", branch, wt.Path), "")
 		}
-		return e.reuseLinkedWorktree(ctx, info, wt, opts, branch, remote, baseDir, fetched, mainDirty)
+		sync, err := e.syncRemoteBranch(ctx, info, branch, parentHint, remote, true)
+		if err != nil {
+			return nil, err
+		}
+		return sync.report(e.reuseLinkedWorktree(ctx, info, wt, opts, branch, remote, baseDir, fetched, mainDirty))
 	}
 
 	if reqWt != "" {
@@ -284,6 +303,10 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 		}
 	}
 
+	sync, err := e.syncRemoteBranch(ctx, info, branch, parentHint, remote, true)
+	if err != nil {
+		return nil, err
+	}
 	// Check if the local branch already exists without a worktree.
 	if e.refExists(ctx, info.MainRoot, "refs/heads/"+branch) {
 		rec, err := loadBranchRecord(info.GitCommonDir, branch)
@@ -352,6 +375,8 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 			HeadCommit:      headCommit,
 			ManagedWorktree: true,
 			ReusedBranch:    true,
+			ReusedRemote:    sync.from,
+			Warning:         sync.warning,
 			ReusedWorktree:  false,
 			Fetched:         fetched,
 			MainDirty:       mainDirty,

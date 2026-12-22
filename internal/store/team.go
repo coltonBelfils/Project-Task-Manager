@@ -1186,10 +1186,14 @@ func asSystem(ctx context.Context) context.Context {
 }
 
 // guardHeldTx refuses an agent a change that would end the work on any of the tasks ids while
-// another agent, or the user, holds one of them (PTM-892). Taking a task over goes through
-// StartTask, which tells the old holder.
+// another agent, or the user, holds one of them (PTM-892). An open subtask counts: a task with
+// subtasks is not worked on itself, so the first one ends its holder's claim (PTM-949).
+// Taking a task over goes through StartTask, which tells the old holder.
 func guardHeldTx(ctx context.Context, tx *Tx, ids []int64, actorRole model.OwnerRole, verb string) error {
 	if system, _ := ctx.Value(systemCtxKey{}).(bool); system || actorRole == model.OwnerUser {
+		return nil
+	}
+	if len(ids) == 0 {
 		return nil
 	}
 	byUser, _ := ctx.Value(byUserCtxKey{}).(bool) // the user said so: their own claim is no obstacle

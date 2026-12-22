@@ -540,14 +540,15 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		Result: json.RawMessage(`{
 			"main_root":"/repo","worktree_path":"/repo/.ptm-worktrees/fb-1",
 			"branch":"fb-1","parent_branch":"release/v1","base_commit":"abc1234",
-			"reused_worktree":true
+			"reused_worktree":true,"reused_branch":true,"reused_remote":"origin/fb-1","warning":"look here"
 		}`),
 	}
 	var branchResp map[string]any
 	mustToolJSON(t, srv, "ptm_team", map[string]any{
 		"action": "git_branch", "agent": ag.Name, "parent_branch": "release/v1",
 	}, &branchResp)
-	if branchResp["branch"] != "fb-1" || branchResp["parent_branch"] != "release/v1" || branchResp["reused_worktree"] != true {
+	if branchResp["branch"] != "fb-1" || branchResp["parent_branch"] != "release/v1" || branchResp["reused_worktree"] != true ||
+		branchResp["reused_remote"] != "origin/fb-1" || branchResp["warning"] != "look here" {
 		t.Fatalf("git_branch resp = %+v", branchResp)
 	}
 	var sentBranch model.GitBranchPayload

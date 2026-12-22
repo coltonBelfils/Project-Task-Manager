@@ -20,8 +20,14 @@ type WorktreeResult struct {
 	ManagedWorktree bool   `json:"managed_worktree"`
 	ReusedBranch    bool   `json:"reused_branch,omitempty"`
 	ReusedWorktree  bool   `json:"reused_worktree,omitempty"`
-	Fetched         bool   `json:"fetched,omitempty"`
-	MainDirty       bool   `json:"main_dirty,omitempty"`
+	// ReusedRemote names the remote copy of the task branch ("origin/ptm-7") when this call
+	// brought commits in from it: another machine pushed them.
+	ReusedRemote string `json:"reused_remote,omitempty"`
+	// Warning says what the caller should settle before working on the branch, such as
+	// commits on its remote copy that could not be brought in.
+	Warning   string `json:"warning,omitempty"`
+	Fetched   bool   `json:"fetched,omitempty"`
+	MainDirty bool   `json:"main_dirty,omitempty"`
 	// Ancestors are the parent tasks' integration branches, outermost first, with
 	// Created set on the ones this call made (PTM-529).
 	Ancestors []AncestorBranchResult `json:"ancestors,omitempty"`

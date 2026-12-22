@@ -433,6 +433,9 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (model.Task,
 		if parentTask != nil {
 			parentID, parents = parentTask.ID, []int64{parentTask.ID}
 		}
+		if err := guardHeldTx(ctx, tx, parents, model.OwnerRole(actorRole), "add a subtask to"); err != nil {
+			return err
+		}
 
 		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), parents, func() error {
 			taskNum := proj.NextTaskNum
@@ -919,7 +922,11 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 		b.proj = proj
 		b.now = nowUTC()
 
-		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), b.existingParentsTx(ctx, tx), func() error {
+		parents := b.existingParentsTx(ctx, tx)
+		if err := guardHeldTx(ctx, tx, parents, model.OwnerRole(actorRole), "add a subtask to"); err != nil {
+			return err
+		}
+		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), parents, func() error {
 			// Read before the batch can put a subtask under the task in progress.
 			current := int64(0)
 			if model.OwnerRole(actorRole) == model.OwnerAgent {
@@ -2428,6 +2435,11 @@ func (s *Store) ReopenTask(ctx context.Context, projectKey, ref string, actorRol
 		} else if anc != "" {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("cannot reopen %s while its ancestor %s is cancelled", t.Key, anc), "Reopen "+anc+" first.")
 		}
+		if t.ParentID != nil {
+			if err := guardHeldTx(ctx, tx, []int64{*t.ParentID}, actorRole, "reopen a subtask of"); err != nil {
+				return err
+			}
+		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE tasks SET status = 'todo', completed_at = NULL, resolution = '', blocked_reason = '', review_after = '', wait_kind = '', wait_target = '', rolled_up_into_id = NULL,
@@ -2592,6 +2604,9 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 				return model.NewAppError(model.ErrCodeValidation, "cannot move task across projects", "")
 			}
 			if err := ensureNotInCancelledTx(ctx, tx, pTask, "cannot move under"); err != nil {
+				return err
+			}
+			if err := guardHeldTx(ctx, tx, []int64{pTask.ID}, actorRole, "move a task under"); err != nil {
 				return err
 			}
 			newParentID = pTask.ID

@@ -161,6 +161,28 @@ type ProjectRemoval struct {
 	// ImpactedDependents are open tasks in other projects that lose a dependency.
 	ImpactedDependents []TaskRef `json:"impacted_dependents"`
 	DryRun             bool      `json:"dry_run,omitempty"`
+	// Refused says, in a dry run, why the caller could not do it now.
+	Refused string `json:"refused,omitempty"`
+}
+
+// ProjectRemovalRecord says who deleted, reset or replaced a project. It outlives the project.
+type ProjectRemovalRecord struct {
+	Action    string `json:"action"` // delete, reset or replace (a forced import)
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	Tasks     int    `json:"tasks"`
+	OpenTasks int    `json:"open_tasks"`
+	Notes     int    `json:"notes"`
+	ActorRole string `json:"actor_role"`
+	ActorName string `json:"actor_name,omitempty"`
+	ByUser    bool   `json:"by_user,omitempty"` // the agent said the user asked for it
+	At        string `json:"at"`
+}
+
+// ProjectUpdate is an edited project, with what the edit stops.
+type ProjectUpdate struct {
+	Project
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // RekeyResult reports a project rename or a move of tasks between projects.

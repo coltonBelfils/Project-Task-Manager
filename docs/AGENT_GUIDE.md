@@ -139,7 +139,7 @@ When the plan changes broadly (a stack switch, a redesign):
 - `VALIDATION_ERROR`, `NOT_FOUND`
 - `CYCLE_DETECTED`, `CONFLICT`, `VERSION_MISMATCH`
 - Workflow guardrails (CLI exit `5`, HTTP 422), listed below
-- Project lifecycle: `ptm_project {action: "rename", project, key, renumber?}`, `{action: "merge", project, into}`, and `ptm_update {task, to_project, parent?}` to move one subtree. Tasks get new keys; links stay, and old keys mentioned in task text, comments and notes are rewritten (not in file or branch names, or the activity log). `reset` (tasks and notes) and `delete` (everything) cannot be undone: without `confirm: "<KEY>"` they only report what would go. Confirm only when the user asked for it. Both refuse while the project has open `for: user` tasks.
+- Project lifecycle: `ptm_project {action: "rename", project, key, renumber?}`, `{action: "merge", project, into}`, and `ptm_update {task, to_project, parent?}` to move one subtree. Tasks get new keys; links stay, and old keys mentioned in task text, comments and notes are rewritten (not in file or branch names, or the activity log). `reset` (tasks and notes) and `delete` (everything) cannot be undone: without `confirm: "<KEY>"` they only report what would go (`refused` says what stands in the way). Only the user can decide them: pass `by_user: true` with `confirm` once they told you to. Rename, merge, reset, delete and archiving (`{action: "update", archived: true}`) are refused (`CONFLICT`) while another agent holds a task of the project or a dispatch run works one, and archiving also needs `by_user` while `for: user` tasks are open. The user may archive anyway and gets `warnings`. `{action: "removals"}` lists the projects that were deleted, reset or replaced by a forced import, with who did it.
 - `PROJECT_ARCHIVED`: archived projects are read-only (tasks, dependencies, references, comments, notes). Reads, export and the project's own metadata still work. Unarchive with `ptm_project {action: "update", project, archived: false}` (CLI: `ptm project archive KEY --unarchive`), but only if the user wants that project active again.
 - `UNAUTHORIZED`, `ACCESS_DENIED`
 - `RATE_LIMITED` (CLI exit `5`, HTTP 429): too much feedback in a short time; what you already sent is recorded
@@ -190,7 +190,8 @@ ptm stale-rule add LOW-45 --when LOW-42 --reason "Parser API will change"   # al
 ptm project rename LOWTEMP LOW --renumber   # new key for the project and all its tasks
 ptm project merge LOWTEMP LOW           # move every task and note into another project
 ptm move TMP-3 --to-project LOW         # move one task with its subtasks (new keys, links kept)
-ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes to do it)
+ptm project reset LOWTEMP --dry-run     # reset: delete tasks and notes; delete: the project too (--yes --by-user to do it)
+ptm project removals                    # which projects were deleted, reset or replaced, and by whom
 ptm activity --limit 100                # activity log, newest first
 ptm note add "Tests use t.TempDir()" --summary "Tests use t.TempDir(), never the real DB" --body "..." --tag testing --pin
 ptm dispatch plan LOW-2                 # how LOW-2 would be dispatched now; run/cancel/retry/redirect/settings need --actor user

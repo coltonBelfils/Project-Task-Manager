@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"strings"
 	"testing"
 
 	"ptm/internal/model"
@@ -51,9 +52,24 @@ func TestProjectLifecycleOverMCP(t *testing.T) {
 	}
 	expectToolAppError(t, srv, "ptm_project", map[string]any{"action": "delete", "project": "NEW", "confirm": "FB"}, model.ErrCodeValidation)
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "merge", "project": "NEW", "into": "FB"}, nil)
-	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "delete", "project": "NEW", "confirm": "NEW"}, nil)
-	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "reset", "project": "FB", "confirm": "fb"}, &reset)
+	if !strings.Contains(r.Refused, "by_user") {
+		t.Fatalf("the report does not say what is missing: %+v", r)
+	}
+	expectToolAppError(t, srv, "ptm_project", map[string]any{"action": "delete", "project": "NEW", "confirm": "NEW"}, model.ErrCodeGuardrailUserTask)
+	expectToolAppError(t, srv, "ptm_project", map[string]any{"action": "reset", "project": "FB", "confirm": "fb"}, model.ErrCodeGuardrailUserTask)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "delete", "project": "NEW", "confirm": "NEW", "by_user": true}, nil)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "reset", "project": "FB", "confirm": "fb", "by_user": true}, &reset)
 	if reset.Counts.Tasks != 2 || reset.DryRun {
 		t.Fatalf("reset: %+v", reset)
 	}
+	var gone []model.ProjectRemovalRecord
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "removals"}, &gone)
+	if len(gone) != 2 || gone[0].Action != "reset" || gone[1].Action != "delete" || gone[1].Key != "NEW" || !gone[1].ByUser {
+		t.Fatalf("removals: %+v", gone)
+	}
+
+	// Archiving: an open question of the user's needs their word too (PTM-938).
+	mustToolJSON(t, srv, "ptm_ask", map[string]any{"project": "FB", "question": "Blue?", "context": "The logo."}, nil)
+	expectToolAppError(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "archived": true}, model.ErrCodeGuardrailUserTask)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "update", "project": "FB", "archived": true, "by_user": true}, nil)
 }

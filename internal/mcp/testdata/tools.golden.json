@@ -1358,7 +1358,7 @@
   },
   {
     "name": "ptm_project",
-    "description": "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete. reset and delete only report until confirm is the project key; confirm only if the user asked.",
+    "description": "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1371,7 +1371,8 @@
             "rename",
             "merge",
             "reset",
-            "delete"
+            "delete",
+            "removals"
           ],
           "type": "string"
         },
@@ -1379,42 +1380,46 @@
           "type": "string"
         },
         "archived": {
-          "description": "Archive (true) or unarchive (false) on update.",
+          "description": "With update: archive or unarchive.",
+          "type": "boolean"
+        },
+        "by_user": {
+          "description": "With reset, delete or archived: the user told you to.",
           "type": "boolean"
         },
         "confirm": {
-          "description": "With reset or delete: the project key, to really do it.",
+          "description": "With reset or delete: the project key.",
           "type": "string"
         },
         "description": {
-          "description": "Project description.",
+          "description": "Description.",
           "type": "string"
         },
         "include_archived": {
-          "description": "Include archived projects in list.",
+          "description": "With list: archived ones too.",
           "type": "boolean"
         },
         "into": {
-          "description": "With merge: destination project key.",
+          "description": "With merge: destination key.",
           "type": "string"
         },
         "key": {
-          "description": "New key, for create and rename: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP).",
+          "description": "New key, for create and rename: 2-10 uppercase letters/digits starting with a letter (e.g. LOWTEMP).",
           "type": "string"
         },
         "name": {
-          "description": "Project name.",
+          "description": "Name.",
           "type": "string"
         },
         "project": {
           "type": "string"
         },
         "renumber": {
-          "description": "With rename: also number the tasks from 1 without gaps.",
+          "description": "With rename: number the tasks from 1 without gaps.",
           "type": "boolean"
         },
         "root_path": {
-          "description": "Workspace directory linked to the project (enables cwd detection).",
+          "description": "Workspace directory (for cwd detection).",
           "type": "string"
         },
         "slug": {

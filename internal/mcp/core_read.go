@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 // coreTools is the listed MCP surface, in display order. Every other registered tool stays
@@ -440,20 +441,21 @@ func (s *Server) registerProjectTool() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",
-		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete. reset and delete only report until confirm is the project key; confirm only if the user asked.",
+		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete, removals (who deleted what). reset and delete only report until confirm is the project key; only if the user asked.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("Default list.", "list", "create", "update", "rename", "merge", "reset", "delete"),
-			"renumber":         boolProp("With rename: also number the tasks from 1 without gaps."),
-			"into":             strProp("With merge: destination project key."),
-			"confirm":          strProp("With reset or delete: the project key, to really do it."),
-			"project":          strProp("Project key or slug to act on."),
-			"key":              strProp("New key, for create and rename: 2-10 uppercase letters/digits starting with a letter, no - or _ (e.g. LOW, LOWTEMP)."),
-			"name":             strProp("Project name."),
+			"action":           strProp("Default list.", "list", "create", "update", "rename", "merge", "reset", "delete", "removals"),
+			"by_user":          boolProp("With reset, delete or archived: the user told you to."),
+			"renumber":         boolProp("With rename: number the tasks from 1 without gaps."),
+			"into":             strProp("With merge: destination key."),
+			"confirm":          strProp("With reset or delete: the project key."),
+			"project":          strProp("Project key or slug."),
+			"key":              strProp("New key, for create and rename: 2-10 uppercase letters/digits starting with a letter (e.g. LOWTEMP)."),
+			"name":             strProp("Name."),
 			"slug":             strProp("URL-safe slug."),
-			"description":      strProp("Project description."),
-			"root_path":        strProp("Workspace directory linked to the project (enables cwd detection)."),
-			"archived":         boolProp("Archive (true) or unarchive (false) on update."),
-			"include_archived": boolProp("Include archived projects in list."),
+			"description":      strProp("Description."),
+			"root_path":        strProp("Workspace directory (for cwd detection)."),
+			"archived":         boolProp("With update: archive or unarchive."),
+			"include_archived": boolProp("With list: archived ones too."),
 		}),
 		Annotations: writeHints(false),
 	}
@@ -466,6 +468,7 @@ func (s *Server) registerProjectTool() {
 			Renumber        bool    `json:"renumber"`
 			Into            string  `json:"into"`
 			Confirm         string  `json:"confirm"`
+			ByUser          bool    `json:"by_user"`
 			Project         string  `json:"project"`
 			Key             string  `json:"key"`
 			Name            *string `json:"name"`
@@ -486,12 +489,14 @@ func (s *Server) registerProjectTool() {
 				Description: deref(in.Description), RootPath: deref(in.RootPath)})
 		case "update":
 			return s.projectUpdate(ctx, projectUpdateArgs{Project: in.Project, Name: in.Name, Slug: in.Slug,
-				Description: in.Description, RootPath: in.RootPath, Archived: in.Archived})
+				Description: in.Description, RootPath: in.RootPath, Archived: in.Archived, ByUser: in.ByUser})
+		case "removals":
+			return s.store.ListProjectRemovals(ctx, 0)
 		case "rename", "merge", "reset", "delete":
 			return s.projectLifecycle(ctx, projectLifecycleArgs{Action: action, Project: in.Project, Key: in.Key,
-				Renumber: in.Renumber, Into: in.Into, Confirm: in.Confirm})
+				Renumber: in.Renumber, Into: in.Into, Confirm: in.Confirm, ByUser: in.ByUser})
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", action), "Use list, create, update, rename, merge, reset or delete.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", action), "Use list, create, update, rename, merge, reset, delete or removals.")
 		}
 	})
 }
@@ -503,6 +508,7 @@ type projectLifecycleArgs struct {
 	Renumber bool
 	Into     string
 	Confirm  string
+	ByUser   bool
 }
 
 func (s *Server) projectLifecycle(ctx context.Context, in projectLifecycleArgs) (any, error) {
@@ -522,12 +528,12 @@ func (s *Server) projectLifecycle(ctx context.Context, in projectLifecycleArgs) 
 	default:
 		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use rename, merge, reset or delete.")
 	}
-	preview, err := remove(ctx, in.Project, true, role, name)
+	preview, err := remove(ctx, in.Project, store.ProjectRemovalOptions{DryRun: true, ByUser: in.ByUser}, role, name)
 	if err != nil || in.Confirm == "" {
 		return preview, err
 	}
 	if !strings.EqualFold(strings.TrimSpace(in.Confirm), preview.Key) {
 		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("confirm must be the project key %s", preview.Key), "")
 	}
-	return remove(ctx, in.Project, false, role, name)
+	return remove(ctx, in.Project, store.ProjectRemovalOptions{ByUser: in.ByUser}, role, name)
 }

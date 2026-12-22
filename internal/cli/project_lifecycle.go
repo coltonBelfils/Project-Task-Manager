@@ -14,7 +14,7 @@ import (
 	"ptm/internal/store"
 )
 
-type projectRemover func(st *store.Store, ctx context.Context, key string, dryRun bool, role model.OwnerRole, name string) (model.ProjectRemoval, error)
+type projectRemover func(st *store.Store, ctx context.Context, key string, opts store.ProjectRemovalOptions, role model.OwnerRole, name string) (model.ProjectRemoval, error)
 
 func (a *App) newProjectDeleteCmd() *cobra.Command {
 	return a.newProjectRemovalCmd("delete", "Permanently delete a project and everything in it",
@@ -29,13 +29,15 @@ func (a *App) newProjectResetCmd() *cobra.Command {
 }
 
 func (a *App) newProjectRemovalCmd(verb, short, long, done string, remove projectRemover) *cobra.Command {
-	var yes, dryRun bool
+	var yes, dryRun, byUser bool
 	cmd := &cobra.Command{
 		Use:   verb + " <key>",
 		Short: short,
 		Long: long + `
 Asks for confirmation after showing what will go; pass --yes to skip the question, or --dry-run to
-only look. An agent cannot do this while the project has open for:user tasks.`,
+only look. An agent needs the user's word for it: --by-user, or the typed confirmation. It is refused
+while a dispatch run or, for an agent, another agent works in the project. ptm project removals lists
+what was deleted and by whom.`,
 		Example: fmt.Sprintf("  ptm project %s LOWTEMP --dry-run\n  ptm project %s LOWTEMP --yes", verb, verb),
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -48,7 +50,7 @@ only look. An agent cannot do this while the project has open for:user tasks.`,
 				return err
 			}
 			if !yes || dryRun {
-				preview, err := remove(st, cmd.Context(), args[0], true, role, name)
+				preview, err := remove(st, cmd.Context(), args[0], store.ProjectRemovalOptions{DryRun: true, ByUser: byUser}, role, name)
 				if err != nil {
 					return err
 				}
@@ -57,14 +59,18 @@ only look. An agent cannot do this while the project has open for:user tasks.`,
 						return a.printJSON(preview)
 					}
 					fmt.Fprintf(a.Out, "Would delete %s\n", describeRemoval(preview))
+					if preview.Refused != "" {
+						fmt.Fprintf(a.Out, "Refused now: %s\n", preview.Refused)
+					}
 					return nil
 				}
 				if a.JSONOutput || !a.confirm(fmt.Sprintf("This deletes %s.\nType %s to continue: ", describeRemoval(preview), preview.Key), preview.Key) {
 					return model.NewAppError(model.ErrCodeValidation,
 						fmt.Sprintf("not confirmed: this deletes %s", describeRemoval(preview)), "Pass --yes to go ahead.")
 				}
+				byUser = true // whoever typed the key is a person
 			}
-			res, err := remove(st, cmd.Context(), args[0], false, role, name)
+			res, err := remove(st, cmd.Context(), args[0], store.ProjectRemovalOptions{ByUser: byUser}, role, name)
 			if err != nil {
 				return err
 			}
@@ -81,6 +87,46 @@ only look. An agent cannot do this while the project has open for:user tasks.`,
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip the confirmation question")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be deleted; write nothing")
+	cmd.Flags().BoolVar(&byUser, "by-user", false, "The user told you to (required for an agent)")
+	return cmd
+}
+
+func (a *App) newProjectRemovalsCmd() *cobra.Command {
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "removals",
+		Short: "List deleted, reset and replaced projects, and who did it",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := a.ensureStore()
+			if err != nil {
+				return err
+			}
+			got, err := st.ListProjectRemovals(cmd.Context(), limit)
+			if err != nil {
+				return err
+			}
+			if a.JSONOutput {
+				return a.printJSON(got)
+			}
+			if len(got) == 0 && !a.Quiet {
+				fmt.Fprintln(a.Out, "No project was deleted, reset or replaced.")
+			}
+			for _, r := range got {
+				if a.Quiet {
+					fmt.Fprintln(a.Out, r.Key)
+					continue
+				}
+				who := strings.TrimSpace(r.ActorRole + " " + r.ActorName)
+				if r.ByUser {
+					who += " (for the user)"
+				}
+				fmt.Fprintf(a.Out, "%s  %-7s  %s (%s): %d tasks (%d open), %d notes, by %s\n", r.At, r.Action, r.Key, r.Name, r.Tasks, r.OpenTasks, r.Notes, who)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum entries")
 	return cmd
 }
 

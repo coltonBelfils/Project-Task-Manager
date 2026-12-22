@@ -52,18 +52,18 @@ func TestDeleteAndResetProject(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dry, err := s.DeleteProject(ctx, "RV", true, agent, "")
+	dry, err := s.DeleteProject(ctx, "RV", ProjectRemovalOptions{DryRun: true}, agent, "")
 	if err != nil || dry.Counts.Tasks != 2 || dry.Counts.Notes != 1 || dry.OpenTasks != 2 || len(dry.ImpactedDependents) != 1 {
 		t.Fatalf("dry run: %+v %v", dry, err)
 	}
 	status(t, s, ctx, a.Key) // still there
-	_, err = s.DeleteProject(ctx, "RV", false, agent, "")
+	_, err = s.DeleteProject(ctx, "RV", ProjectRemovalOptions{}, agent, "")
 	wantCode(t, err, model.ErrCodeGuardrailUserTask)
-	_, err = s.ResetProject(ctx, "RV", false, agent, "")
+	_, err = s.ResetProject(ctx, "RV", ProjectRemovalOptions{}, agent, "")
 	wantCode(t, err, model.ErrCodeGuardrailUserTask)
 	status(t, s, ctx, ask.Key)
 
-	if _, err := s.ResetProject(ctx, "RV", false, model.OwnerUser, ""); err != nil {
+	if _, err := s.ResetProject(ctx, "RV", ProjectRemovalOptions{}, model.OwnerUser, ""); err != nil {
 		t.Fatal(err)
 	}
 	if d := status(t, s, ctx, out.Key); len(d.Dependencies) != 0 || d.EffectiveState != model.EffectiveReady {
@@ -75,7 +75,7 @@ func TestDeleteAndResetProject(t *testing.T) {
 	if notes, err := s.ListNotes(ctx, NoteFilter{ProjectKey: "RV"}); err != nil || len(notes) != 0 {
 		t.Fatalf("notes after reset: %v %v", notes, err)
 	}
-	if hits, err := s.DeleteProject(ctx, "RV", false, agent, ""); err != nil || hits.Counts.Tasks != 1 {
+	if hits, err := s.DeleteProject(ctx, "RV", ProjectRemovalOptions{ByUser: true}, agent, ""); err != nil || hits.Counts.Tasks != 1 {
 		t.Fatalf("delete: %+v %v", hits, err)
 	}
 	_, err = s.GetTask(ctx, "", "RV-1")

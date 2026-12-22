@@ -31,6 +31,7 @@ type UpdateProjectInput struct {
 	Description *string         `json:"description,omitempty"`
 	RootPath    *string         `json:"root_path,omitempty"`
 	Archived    *bool           `json:"archived,omitempty"`
+	ByUser      bool            `json:"by_user,omitempty"` // the user told the agent to archive it
 	ActorRole   model.OwnerRole `json:"-"`
 	ActorName   string          `json:"-"`
 }
@@ -239,8 +240,8 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 }
 
 // UpdateProject updates mutable metadata on a project.
-func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdateProjectInput) (model.Project, error) {
-	var out model.Project
+func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdateProjectInput) (model.ProjectUpdate, error) {
+	var out model.ProjectUpdate
 	err := s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
@@ -283,6 +284,11 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			rootVal = p.RootPath
 		}
 		if in.Archived != nil {
+			if *in.Archived && !p.Archived {
+				if out.Warnings, err = guardArchiveTx(ctx, tx, p, in); err != nil {
+					return err
+				}
+			}
 			p.Archived = *in.Archived
 		}
 		p.UpdatedAt = nowUTC()
@@ -300,7 +306,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			}
 			return err
 		}
-		out = p
+		out.Project = p
 		actorRole, actorName := "user", ""
 		if in.ActorRole != "" || strings.TrimSpace(in.ActorName) != "" {
 			actorRole, actorName = normalizeActor(in.ActorRole, in.ActorName)

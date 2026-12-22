@@ -180,7 +180,7 @@ func TestProjectLifecycleTrimsAction(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "TMP", "title": "One"}, nil)
 
 	var r model.ProjectRemoval
-	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " reset ", "project": "TMP", "confirm": "TMP"}, &r)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " reset ", "project": "TMP", "confirm": "TMP", "by_user": true}, &r)
 	if r.DryRun || r.Counts.Tasks != 1 {
 		t.Fatalf("padded reset: %+v", r)
 	}
@@ -193,12 +193,12 @@ func TestProjectLifecycleTrimsAction(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " merge ", "project": "NEW", "into": "FB"}, nil)
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": "FB-1"}, nil)
 
-	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " delete ", "project": "NEW", "confirm": "NEW"}, nil)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " delete ", "project": "NEW", "confirm": "NEW", "by_user": true}, nil)
 	expectKeys("delete", "FB")
 
 	// Nothing but "delete" may delete, even if the dispatch above it changes.
 	for _, action := range []string{"", "bogus", " delete "} {
-		_, err := srv.projectLifecycle(context.Background(), projectLifecycleArgs{Action: action, Project: "FB", Confirm: "FB"})
+		_, err := srv.projectLifecycle(context.Background(), projectLifecycleArgs{Action: action, Project: "FB", Confirm: "FB", ByUser: true})
 		var appErr *model.AppError
 		if !errors.As(err, &appErr) || appErr.Code != model.ErrCodeValidation {
 			t.Fatalf("projectLifecycle(%q): %v, want a validation error", action, err)

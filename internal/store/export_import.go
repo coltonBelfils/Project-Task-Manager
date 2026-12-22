@@ -25,6 +25,9 @@ type ImportOptions struct {
 	// what would be created and replaced. A dry run without Force reports a conflict through
 	// ImportResult.RequiresForce instead of failing.
 	DryRun bool
+	// Who imports, for the record of a replaced project; no role is an agent.
+	ActorRole model.OwnerRole
+	ActorName string
 }
 
 // errImportDryRun rolls back a dry-run import transaction.
@@ -399,7 +402,15 @@ func replaceExistingProjectTx(ctx context.Context, tx *Tx, target importTarget, 
 				"Pass --force to delete and replace it, or --dry-run to preview the import first.",
 			)
 		}
-		for _, id := range existingIDs {
+		for i, id := range existingIDs {
+			if !opts.DryRun {
+				if err := guardProjectWorkTx(ctx, tx, model.Project{ID: id, Key: existingKeys[i]}, opts.ActorRole, true, "replaced"); err != nil {
+					return err
+				}
+				if err := recordReplacementTx(ctx, tx, id, res.Replaced[i], opts); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id); err != nil {
 				return err
 			}

@@ -33,13 +33,30 @@ func TestProjectLifecycleCommands(t *testing.T) {
 		t.Fatalf("dry run: %q", out)
 	}
 	env.mustRun("show", "REAL-1")
-	if out := env.mustRun("project", "reset", "REAL", "--yes"); !strings.Contains(out, "Reset project REAL") {
+	env.expectError(model.ExitGuardrail, model.ErrCodeGuardrailUserTask, "--json", "project", "delete", "REAL", "--yes")
+	if out := env.mustRun("project", "delete", "REAL", "--dry-run"); !strings.Contains(out, "Refused now: only the user can have REAL deleted") {
+		t.Fatalf("dry run of a refused delete: %q", out)
+	}
+	if out := env.mustRun("project", "reset", "REAL", "--yes", "--by-user"); !strings.Contains(out, "Reset project REAL") {
 		t.Fatalf("reset: %q", out)
 	}
-	if out := env.mustRun("--quiet", "project", "delete", "REAL", "--yes"); strings.TrimSpace(out) != "REAL" {
+	if out := env.mustRun("--quiet", "--actor", "user", "project", "delete", "REAL", "--yes"); strings.TrimSpace(out) != "REAL" {
 		t.Fatalf("delete: %q", out)
 	}
 	env.expectError(model.ExitNotFound, model.ErrCodeNotFound, "--json", "project", "show", "REAL")
+	if out := env.mustRun("project", "removals"); !strings.Contains(out, "delete   REAL (Real): 0 tasks (0 open), 0 notes, by user") || !strings.Contains(out, "reset    REAL (Real): 3 tasks (3 open), 0 notes, by agent (for the user)") {
+		t.Fatalf("removals: %q", out)
+	}
+}
+
+func TestArchiveTellsTheUserWhatIsOpen(t *testing.T) {
+	env := newCLITestEnv(t)
+	env.mustJSON("project", "create", "Old", "--key", "OLD")
+	env.mustJSON("-p", "OLD", "add", "Blue?", "--for", "user")
+	env.expectError(model.ExitGuardrail, model.ErrCodeGuardrailUserTask, "--json", "project", "archive", "OLD")
+	if out := env.mustRun("--actor", "user", "project", "archive", "OLD"); !strings.Contains(out, "Warning: Open tasks that left your queue: OLD-1") {
+		t.Fatalf("archive: %q", out)
+	}
 }
 
 func TestConfirmReadsAnswer(t *testing.T) {

@@ -13,10 +13,16 @@ import (
 // errDryRun rolls a transaction back after it has computed its report.
 var errDryRun = errors.New("dry run")
 
-// DeleteProject permanently removes a project with everything in it. An archived project can be
-// deleted. With dryRun it only reports what would go.
-func (s *Store) DeleteProject(ctx context.Context, keyOrSlug string, dryRun bool, actorRole model.OwnerRole, actorName string) (model.ProjectRemoval, error) {
-	return s.removeProjectContents(ctx, keyOrSlug, dryRun, actorRole, func(tx *Tx, p model.Project) error {
+// ProjectRemovalOptions says how DeleteProject and ResetProject go about it.
+type ProjectRemovalOptions struct {
+	DryRun bool // only report what would go
+	ByUser bool // the user told the calling agent to
+}
+
+// DeleteProject permanently removes a project with everything in it but a record of the removal
+// (ListProjectRemovals). An archived project can be deleted.
+func (s *Store) DeleteProject(ctx context.Context, keyOrSlug string, opts ProjectRemovalOptions, actorRole model.OwnerRole, actorName string) (model.ProjectRemoval, error) {
+	return s.removeProjectContents(ctx, keyOrSlug, "delete", opts, actorRole, actorName, func(tx *Tx, p model.Project) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, p.ID)
 		return err
 	})
@@ -24,9 +30,9 @@ func (s *Store) DeleteProject(ctx context.Context, keyOrSlug string, dryRun bool
 
 // ResetProject deletes a project's tasks and notes and restarts numbering at 1. The project
 // itself and its activity log stay.
-func (s *Store) ResetProject(ctx context.Context, keyOrSlug string, dryRun bool, actorRole model.OwnerRole, actorName string) (model.ProjectRemoval, error) {
+func (s *Store) ResetProject(ctx context.Context, keyOrSlug string, opts ProjectRemovalOptions, actorRole model.OwnerRole, actorName string) (model.ProjectRemoval, error) {
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
-	return s.removeProjectContents(ctx, keyOrSlug, dryRun, actorRole, func(tx *Tx, p model.Project) error {
+	return s.removeProjectContents(ctx, keyOrSlug, "reset", opts, actorRole, actorName, func(tx *Tx, p model.Project) error {
 		if err := ensureWritableProject(p); err != nil {
 			return err
 		}
@@ -47,14 +53,14 @@ func (s *Store) ResetProject(ctx context.Context, keyOrSlug string, dryRun bool,
 	})
 }
 
-func (s *Store) removeProjectContents(ctx context.Context, keyOrSlug string, dryRun bool, actorRole model.OwnerRole, remove func(*Tx, model.Project) error) (model.ProjectRemoval, error) {
+func (s *Store) removeProjectContents(ctx context.Context, keyOrSlug, action string, opts ProjectRemovalOptions, actorRole model.OwnerRole, actorName string, remove func(*Tx, model.Project) error) (model.ProjectRemoval, error) {
 	var out model.ProjectRemoval
 	err := s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
 			return err
 		}
-		out = model.ProjectRemoval{DryRun: dryRun, ImpactedDependents: []model.TaskRef{}}
+		out = model.ProjectRemoval{DryRun: opts.DryRun, ImpactedDependents: []model.TaskRef{}}
 		if out.ReplacedProject, err = countProjectContentsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
@@ -63,14 +69,10 @@ func (s *Store) removeProjectContents(ctx context.Context, keyOrSlug string, dry
 			return err
 		}
 		ids := make([]int64, 0, len(tasks))
-		var userOpen []string
 		for _, t := range tasks {
 			ids = append(ids, t.ID)
 			if !t.Status.IsTerminal() {
 				out.OpenTasks++
-				if t.OwnerRole == model.OwnerUser {
-					userOpen = append(userOpen, t.Key)
-				}
 			}
 		}
 		impacted, err := findImpactedDependentsForSetTx(ctx, tx, ids)
@@ -78,10 +80,11 @@ func (s *Store) removeProjectContents(ctx context.Context, keyOrSlug string, dry
 			return err
 		}
 		out.ImpactedDependents = append(out.ImpactedDependents, impacted...)
-		if len(userOpen) > 0 && actorRole != model.OwnerUser && !dryRun {
-			return model.NewAppError(model.ErrCodeGuardrailUserTask,
-				fmt.Sprintf("%s has open tasks that belong to the user: %s", p.Key, strings.Join(userOpen, ", ")),
-				"Ask the user; they can run the command with --actor user.")
+		if err := guardRemovalTx(ctx, tx, p, action, opts, actorRole); err != nil {
+			if appErr := (*model.AppError)(nil); !opts.DryRun || !errors.As(err, &appErr) {
+				return err
+			}
+			out.Refused = err.Error()
 		}
 		if err := promoteOrphanedStaleOriginsTx(ctx, tx, ids); err != nil {
 			return err
@@ -89,10 +92,10 @@ func (s *Store) removeProjectContents(ctx context.Context, keyOrSlug string, dry
 		if err := remove(tx, p); err != nil {
 			return err
 		}
-		if dryRun {
+		if opts.DryRun {
 			return errDryRun
 		}
-		return nil
+		return recordRemovalTx(ctx, tx, action, out.ReplacedProject, out.OpenTasks, opts.ByUser, actorRole, actorName)
 	})
 	if errors.Is(err, errDryRun) {
 		err = nil
@@ -119,6 +122,9 @@ func (s *Store) RenameProject(ctx context.Context, keyOrSlug, newKey string, ren
 			return err
 		}
 		if err := ensureWritableProject(p); err != nil {
+			return err
+		}
+		if err := guardProjectWorkTx(ctx, tx, p, actorRole, false, "renamed"); err != nil {
 			return err
 		}
 		if p.Key == newKey && !renumber {
@@ -228,6 +234,9 @@ func (s *Store) MergeProject(ctx context.Context, srcKey, destKey string, actorR
 		}
 		dest, err := resolveDestinationTx(ctx, tx, src.ID, destKey)
 		if err != nil {
+			return err
+		}
+		if err := guardProjectWorkTx(ctx, tx, src, actorRole, false, "merged"); err != nil {
 			return err
 		}
 		tasks, err := queryTasksTx(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.project_id = ?`, src.ID)

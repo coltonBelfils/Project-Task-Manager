@@ -496,7 +496,7 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 	}
 
 	// MergeProject updates remaining RV task_attempts.project_id into DEST.
-	if _, err := s.MergeProject(ctx, "RV", "DEST", agent, "heron"); err != nil {
+	if _, err := s.MergeProject(WithAgent(ctx, "heron"), "RV", "DEST", agent, "heron"); err != nil {
 		t.Fatal(err)
 	}
 	destAll, err := s.ListProjectAttempts(ctx, "DEST", false, 0)

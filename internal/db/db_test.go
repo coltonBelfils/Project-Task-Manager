@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 38 {
-		t.Fatalf("expected 38 migrations applied, got %d", count)
+	if count != 39 {
+		t.Fatalf("expected 39 migrations applied, got %d", count)
 	}
 }
 

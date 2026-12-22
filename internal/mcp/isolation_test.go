@@ -475,8 +475,8 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 				{"action": "merge", "project": "ATK", "into": ref},
 				{"action": "reset", "project": ref},
 				{"action": "delete", "project": ref},
-				{"action": "reset", "project": ref, "confirm": "VIC"},
-				{"action": "delete", "project": ref, "confirm": "VIC"},
+				{"action": "reset", "project": ref, "confirm": "VIC", "by_user": true},
+				{"action": "delete", "project": ref, "confirm": "VIC", "by_user": true},
 			}
 			for _, args := range attacks {
 				reply := call(t, s, "tools/call", map[string]any{"name": "ptm_project", "arguments": args})

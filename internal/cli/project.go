@@ -25,6 +25,7 @@ func (a *App) newProjectCmd() *cobra.Command {
 		a.newProjectRenameCmd(),
 		a.newProjectMergeCmd(),
 		a.newProjectResetCmd(),
+		a.newProjectRemovalsCmd(),
 		a.newProjectDeleteCmd(),
 	)
 	return cmd
@@ -198,7 +199,7 @@ func (a *App) newProjectUpdateCmd() *cobra.Command {
 }
 
 func (a *App) newProjectArchiveCmd() *cobra.Command {
-	var unarchive bool
+	var unarchive, byUser bool
 	cmd := &cobra.Command{
 		Use:   "archive <key>",
 		Short: "Archive (or unarchive) a project",
@@ -215,6 +216,7 @@ func (a *App) newProjectArchiveCmd() *cobra.Command {
 			archived := !unarchive
 			p, err := st.UpdateProject(cmd.Context(), args[0], store.UpdateProjectInput{
 				Archived:  &archived,
+				ByUser:    byUser,
 				ActorRole: role,
 				ActorName: actorName,
 			})
@@ -229,9 +231,13 @@ func (a *App) newProjectArchiveCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Fprintf(a.Out, "Project %s archived=%v\n", p.Key, p.Archived)
+			for _, w := range p.Warnings {
+				fmt.Fprintf(a.Out, "Warning: %s\n", w)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&unarchive, "unarchive", false, "Restore an archived project")
+	cmd.Flags().BoolVar(&byUser, "by-user", false, "The user told you to (needed by an agent while for:user tasks are open)")
 	return cmd
 }

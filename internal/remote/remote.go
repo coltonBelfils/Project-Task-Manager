@@ -391,6 +391,9 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		Force:    body.Force,
 		RootPath: body.RootPath,
 		DryRun:   strings.HasSuffix(r.URL.Path, "/preview"),
+		// The request does not say who runs the command; the token is the user's.
+		ActorRole: model.OwnerUser,
+		ActorName: "remote import",
 	})
 	if err != nil {
 		a.writeErr(w, err)

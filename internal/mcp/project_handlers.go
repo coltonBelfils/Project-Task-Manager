@@ -53,6 +53,7 @@ type projectUpdateArgs struct {
 	Description *string `json:"description"`
 	RootPath    *string `json:"root_path"`
 	Archived    *bool   `json:"archived"`
+	ByUser      bool    `json:"by_user"`
 }
 
 func (s *Server) projectUpdate(ctx context.Context, in projectUpdateArgs) (any, error) {
@@ -65,6 +66,7 @@ func (s *Server) projectUpdate(ctx context.Context, in projectUpdateArgs) (any, 
 		Description: in.Description,
 		RootPath:    in.RootPath,
 		Archived:    in.Archived,
+		ByUser:      in.ByUser,
 		ActorRole:   s.opts.ActorRole,
 		ActorName:   s.opts.ActorName,
 	})

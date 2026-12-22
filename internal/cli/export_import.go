@@ -150,10 +150,16 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				if err != nil {
 					return err
 				}
+				role, name, err := a.actor()
+				if err != nil {
+					return err
+				}
 				res, err = st.ImportProject(cmd.Context(), exp, store.ImportOptions{
-					Force:    force,
-					DryRun:   dryRun,
-					RootPath: rootPtr,
+					Force:     force,
+					DryRun:    dryRun,
+					RootPath:  rootPtr,
+					ActorRole: role,
+					ActorName: name,
 				})
 				if err != nil {
 					return err

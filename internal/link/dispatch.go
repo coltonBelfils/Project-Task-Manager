@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -456,17 +455,6 @@ func mainCheckout(root string) string {
 	return root
 }
 
-// defaultBranch is the branch origin/HEAD names, or "" when the clone does not say.
-func defaultBranch(ctx context.Context, root string) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
-}
-
 // Capabilities is this machine's snapshot: its adapters and what they launch, its checkouts,
 // and whether it takes dispatched work.
 func (d *Daemon) Capabilities(ctx context.Context) model.MachineCapabilities {
@@ -485,7 +473,9 @@ func (d *Daemon) Capabilities(ctx context.Context) model.MachineCapabilities {
 	}
 	repos := d.knownRepos()
 	for i := range repos {
-		repos[i].DefaultBranch = defaultBranch(ctx, repos[i].RootPath)
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		repos[i].DefaultBranch = d.gitEngine().DefaultBranch(rctx, repos[i].RootPath, "origin")
+		cancel()
 	}
 	m := model.MachineCapabilities{Machine: d.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		MaxConcurrency: maxDispatchWorkers, DispatchEnabled: !d.NoDispatch}

@@ -40,6 +40,11 @@ type PrepareWorktreeOptions struct {
 // current (parent) branch, or binds a pre-existing linked worktree (e.g. from T3),
 // recording the parent branch for later merge and cleanup.
 func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOptions) (*WorktreeResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.RepoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, opts.RepoDir)
 	if err != nil {
 		return nil, err
@@ -536,7 +541,7 @@ func (e *Engine) resolveStartPoint(ctx context.Context, dir, parentBranch, remot
 		localSHA, errL := e.revParseCommit(ctx, dir, localRef)
 		remoteSHA, errR := e.revParseCommit(ctx, dir, remoteRef)
 		if errL == nil && errR == nil && localSHA != remoteSHA {
-			if _, _, err := e.run(ctx, dir, 0, nil, "merge-base", "--is-ancestor", localRef, remoteRef); err == nil {
+			if e.isAncestor(ctx, dir, localRef, remoteRef) {
 				return remoteRef, nil
 			}
 		}
@@ -580,6 +585,11 @@ func (e *Engine) resolveExistingParentBranch(ctx context.Context, info *RepoInfo
 		return rh, nil
 	}
 	return "", newError(ErrDetachedHead, fmt.Sprintf("cannot determine parent branch for %q", branch), "pass ParentBranch explicitly")
+}
+
+// DefaultBranch is the branch that remote's HEAD names, or "" when the clone does not say.
+func (e *Engine) DefaultBranch(ctx context.Context, dir, remote string) string {
+	return e.remoteHeadBranch(ctx, dir, remote)
 }
 
 func (e *Engine) remoteHeadBranch(ctx context.Context, dir, remote string) string {

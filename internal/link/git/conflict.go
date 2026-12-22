@@ -103,22 +103,15 @@ func (e *Engine) buildConflictPacket(
 		if cf.Status == "" {
 			cf.Status = "UU"
 		}
-		data, readErr := readLimitedFile(filepath.Join(worktreePath, filepath.FromSlash(rel)), maxConflictReadBytes)
-		if readErr == nil && data != nil {
-			probeLen := min(len(data), 8192)
-			if bytes.IndexByte(data[:probeLen], 0) >= 0 {
-				cf.Truncated = true
-			} else {
-				hunks, used, trunc := extractConflictHunks(data, budget)
-				cf.Hunks = hunks
-				cf.Truncated = trunc
-				budget -= used
-				if budget < 0 {
-					budget = 0
-				}
-			}
-		} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		data, binary, readErr := readText(filepath.Join(worktreePath, filepath.FromSlash(rel)), maxConflictReadBytes)
+		switch {
+		case errors.Is(readErr, os.ErrNotExist): // deleted
+		case readErr != nil || binary:
 			cf.Truncated = true
+		default:
+			var used int
+			cf.Hunks, used, cf.Truncated = extractConflictHunks(data, budget)
+			budget = max(0, budget-used)
 		}
 		files = append(files, cf)
 	}
@@ -238,13 +231,16 @@ func formatConflictSummary(branch, parentBranch string, files []ConflictFile, la
 	return msg
 }
 
-func readLimitedFile(path string, limit int64) ([]byte, error) {
+// readText reads at most limit bytes of the file at path. binary says it is no text, as git
+// judges it: a zero byte near the start.
+func readText(path string, limit int64) (data []byte, binary bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, limit))
+	data, err = io.ReadAll(io.LimitReader(f, limit))
+	return data, bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0, err
 }
 
 type lineRange struct {

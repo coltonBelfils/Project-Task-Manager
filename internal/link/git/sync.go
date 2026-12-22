@@ -105,11 +105,11 @@ func (e *Engine) syncBranch(ctx context.Context, info *RepoInfo, branch, parent,
 // syncCheckout returns a clean checkout of branch to merge in: its own worktree if one
 // has it, else a new temporary worktree.
 func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string) (dir string, temp bool, err error) {
-	wtOut, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, info.MainRoot)
 	if err != nil {
-		return "", false, &Error{Code: ErrGitCommand, Message: "failed to list git worktrees", Stderr: stderr, Err: err}
+		return "", false, err
 	}
-	for _, wt := range parseWorktreeList(wtOut) {
+	for _, wt := range worktrees {
 		if wt.Bare || wt.Branch != branch {
 			continue
 		}
@@ -168,52 +168,20 @@ func (e *Engine) isAncestor(ctx context.Context, dir, ancestor, descendant strin
 	return err == nil
 }
 
-// finishSyncConflict commits the resolved sync merge in ms.SyncWorktree, pushes the
-// ancestor branch and removes a temporary sync worktree.
-func (e *Engine) finishSyncConflict(ctx context.Context, info *RepoInfo, ms *MergeState, author Author, lookup TaskContextClient) (*ConflictPacket, error) {
-	dir := ms.SyncWorktree
-	st, err := e.Status(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	marked, err := markedFiles(dir, st.Conflicted, ms.Conflicted)
-	if err != nil {
-		return nil, err
-	}
-	if len(marked) > 0 {
-		packet, err := e.buildConflictPacket(ctx, dir, ms.SyncBranch, ms.SyncParent, ms.BaseCommit, ms.TargetCommit, lookup, marked...)
-		if err != nil {
-			return nil, err
-		}
-		packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s (sync of %s with %s in %s); resolve all markers before calling resume",
-			strings.Join(marked, ", "), ms.SyncBranch, ms.SyncParent, dir)
-		return packet, nil
-	}
-	if st.MergeInProgress {
-		if err := e.stageResolved(ctx, dir, st.Conflicted); err != nil {
-			return nil, err
-		}
-		if st, err = e.Status(ctx, dir); err != nil {
-			return nil, err
-		}
-		if err := e.commitResolvedMerge(ctx, dir, st, author); err != nil {
-			return nil, err
-		}
-	} else if st.Dirty { // the agent committed the merge itself, but not all of its edits
-		return nil, newError(ErrWorktreeDirty, fmt.Sprintf("worktree %s has uncommitted changes (%s)", dir, summarizePaths(st.ChangedPaths())),
-			"commit the ones the merge needs and drop the rest, then call git_resume")
-	}
+// publishSync pushes the ancestor branch whose sync in ms.SyncWorktree is now committed, and
+// removes that worktree if it was temporary.
+func (e *Engine) publishSync(ctx context.Context, info *RepoInfo, ms *MergeState) error {
 	hasRemote, err := e.checkRemoteConfigured(ctx, info.MainRoot, ms.Remote, false)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := e.pushSyncedBranch(ctx, info.MainRoot, ms.SyncBranch, ms.Remote, hasRemote); err != nil {
-		return nil, err
+		return err
 	}
 	if ms.SyncTemp {
-		e.removeSyncWorktree(ctx, info.MainRoot, dir)
+		e.removeSyncWorktree(ctx, info.MainRoot, ms.SyncWorktree)
 	}
-	return nil, nil
+	return nil
 }
 
 // abortSyncConflict abandons a paused sync merge.

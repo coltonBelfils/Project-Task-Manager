@@ -81,39 +81,10 @@ type MergeOptions struct {
 	PRBody   string
 }
 
-// ResumeMergeOptions configures Engine.ResumeMerge.
+// ResumeMergeOptions configures Engine.ResumeMerge. What is left empty comes from the paused merge.
 type ResumeMergeOptions struct {
-	WorktreeDir     string
-	Branch          string
-	ParentBranch    string
-	Remote          string
-	TaskKey         string
-	Agent           string
-	Author          Author
-	Abort           bool
-	TurnClient      MergeTurnClient
-	TaskLookup      TaskContextClient
-	Verify          VerifyFunc
-	SkipVerify      bool
-	KeepWorktree    bool
-	KeepBranch      bool
-	RemoveUnmanaged bool
-	MaxPushRetries  int
-	// Ancestors are the task's parent tasks' integration branches, nearest first, and
-	// BaseBranch what the outermost forks from (PTM-529). When the task's parent branch
-	// is one of them, that branch and those above it first take in their own parents.
-	Ancestors  []model.BranchAncestor
-	BaseBranch string
-	// RepoDir is the main checkout and Head a commit of the task branch: a merge whose worktree
-	// is gone counts as merged if Head is in the parent branch (landedMerge).
-	RepoDir string
-	Head    string
-	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
-	// merges the parent into the task branch and verifies it, then pushes the task branch and
-	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
-	Strategy string
-	PRTitle  string
-	PRBody   string
+	MergeOptions
+	Abort bool
 }
 
 // addWarning appends msg to the result's cleanup warning.
@@ -228,6 +199,11 @@ func authorEnv(author Author) []string {
 // Merge runs the deterministic merge, conflict-packet, verify gate, fast-forward,
 // non-force push with retry, merge_done, and teardown pipeline.
 func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.WorktreeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	prMode, err := normalizeStrategy(opts.Strategy)
 	if err != nil {
 		return nil, err
@@ -326,7 +302,7 @@ func (e *Engine) landedMerge(ctx context.Context, opts MergeOptions) *MergeResul
 		}
 		ref = "refs/remotes/" + remote + "/" + parent
 	}
-	if _, _, err := e.run(ctx, info.MainRoot, 0, nil, "merge-base", "--is-ancestor", head, ref); err != nil {
+	if !e.isAncestor(ctx, info.MainRoot, head, ref) {
 		return nil
 	}
 	res := &MergeResult{Status: MergeStatusMerged, MainRoot: info.MainRoot, WorktreePath: opts.WorktreeDir, Branch: opts.Branch,
@@ -439,7 +415,13 @@ func (e *Engine) mergeAttempt(ctx context.Context, mc *mergeContext, opts MergeO
 	}
 
 	if !opts.SkipVerify && opts.Verify != nil {
-		vOut, err := opts.Verify(ctx, mc.worktreePath, targetSHA)
+		// The checks can take minutes: other operations may use the repository meanwhile.
+		// publishToParent then looks again whether the parent branch moved.
+		var vOut *VerifyOutcome
+		err := withoutRepoLock(ctx, func(ctx context.Context) (err error) {
+			vOut, err = opts.Verify(ctx, mc.worktreePath, targetSHA)
+			return err
+		})
 		if err != nil {
 			return fail(err)
 		}
@@ -472,7 +454,7 @@ func (e *Engine) mergeAttempt(ctx context.Context, mc *mergeContext, opts MergeO
 // already in. A conflict saves the merge state and returns a conflict result; the merge
 // turn stays held while the agent resolves it.
 func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts MergeOptions, turn *mergeTurn, env []string, targetSHA string) (*MergeResult, error) {
-	if _, _, ancErr := e.run(ctx, mc.worktreePath, 0, nil, "merge-base", "--is-ancestor", targetSHA, "HEAD"); ancErr == nil {
+	if e.isAncestor(ctx, mc.worktreePath, targetSHA, "HEAD") {
 		return nil, nil
 	}
 	baseSHA := ""
@@ -555,7 +537,7 @@ func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *me
 	}
 	localParentRef := "refs/heads/" + mc.parentBranch
 	if e.refExists(ctx, mc.info.MainRoot, localParentRef) {
-		if _, _, err := e.run(ctx, mc.info.MainRoot, 0, nil, "merge-base", "--is-ancestor", localParentRef, p.mergedSHA); err != nil {
+		if !e.isAncestor(ctx, mc.info.MainRoot, localParentRef, p.mergedSHA) {
 			if canRetry {
 				return true, nil
 			}
@@ -565,7 +547,8 @@ func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *me
 	}
 	if hasRemote {
 		p.pushAttempts++
-		refspec := "refs/heads/" + mc.branch + ":refs/heads/" + mc.parentBranch
+		// The merged commit, not the branch, which may have gone on while the checks ran.
+		refspec := p.mergedSHA + ":refs/heads/" + mc.parentBranch
 		if _, pushStderr, pushErr := e.run(ctx, mc.worktreePath, e.fetchTimeout(), nil, "push", "--", mc.remote, refspec); pushErr != nil {
 			if isPushNonFastForward(pushStderr) {
 				if canRetry {
@@ -603,11 +586,10 @@ func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *me
 
 // catchUpCommand is the git command that brings the local parent branch up to its remote.
 func (e *Engine) catchUpCommand(ctx context.Context, mc *mergeContext) string {
-	if out, _, err := e.run(ctx, mc.info.MainRoot, 0, nil, "worktree", "list", "--porcelain"); err == nil {
-		for _, wt := range parseWorktreeList(out) {
-			if !wt.Bare && wt.Branch == mc.parentBranch {
-				return fmt.Sprintf("git -C %q merge --ff-only %s/%s", wt.Path, mc.remote, mc.parentBranch)
-			}
+	worktrees, _ := e.listWorktrees(ctx, mc.info.MainRoot)
+	for _, wt := range worktrees {
+		if !wt.Bare && wt.Branch == mc.parentBranch {
+			return fmt.Sprintf("git -C %q merge --ff-only %s/%s", wt.Path, mc.remote, mc.parentBranch)
 		}
 	}
 	return fmt.Sprintf("git -C %q fetch %s %s:%s", mc.info.MainRoot, mc.remote, mc.parentBranch, mc.parentBranch)
@@ -678,11 +660,15 @@ func (t *resumeTarget) result(status string) *MergeResult {
 
 // ResumeMerge finalizes or aborts a paused conflict merge and runs the rest of the merge pipeline.
 func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*MergeResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.WorktreeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	t, err := e.resolveResumeTarget(ctx, opts)
 	if err != nil {
 		if !opts.Abort {
-			if res := e.landedMerge(ctx, MergeOptions{WorktreeDir: opts.WorktreeDir, Branch: opts.Branch, ParentBranch: opts.ParentBranch,
-				Remote: opts.Remote, Strategy: opts.Strategy, KeepBranch: opts.KeepBranch, RepoDir: opts.RepoDir, Head: opts.Head}); res != nil {
+			if res := e.landedMerge(ctx, opts.MergeOptions); res != nil {
 				return res, nil
 			}
 		}
@@ -698,61 +684,41 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 		opts.TurnClient = nil
 	}
 
-	if t.ms != nil && t.ms.SyncBranch != "" {
-		return e.resumeSyncConflict(ctx, t.info, t.ms, t.worktreePath, t.branch, t.parentBranch, t.remote, t.taskKey, t.agent, opts)
-	}
 	if opts.Abort {
 		return e.abortPausedMerge(ctx, t, st, opts)
 	}
-	if conflict, err := e.unresolvedConflicts(ctx, t, st, opts.TaskLookup); err != nil || conflict != nil {
-		return conflict, err
-	}
-	if len(st.Conflicted) > 0 {
-		if err := e.stageResolved(ctx, t.worktreePath, st.Conflicted); err != nil {
-			return nil, err
-		}
-		if st, err = e.Status(ctx, t.worktreePath); err != nil {
-			return nil, err
-		}
-	}
-	if st.MergeInProgress {
-		if err := e.commitResolvedMerge(ctx, t.worktreePath, st, opts.Author); err != nil {
-			return nil, err
-		}
-	} else if st.Dirty {
-		return nil, newError(
-			ErrWorktreeDirty,
-			fmt.Sprintf("worktree %s has uncommitted changes (%s)", t.worktreePath, summarizePaths(st.ChangedPaths())),
-			"commit changes before resuming merge",
-		)
-	}
 
+	// The conflict is in the task's worktree or, when the parent branch's sync with its own
+	// parent stopped, in that branch's.
+	c := conflictedMerge{dir: t.worktreePath, branch: t.branch, parent: t.parentBranch}
+	if t.ms != nil {
+		c.base, c.target, c.conflicted = t.ms.BaseCommit, t.ms.TargetCommit, t.ms.Conflicted
+	}
+	inSync := t.ms != nil && t.ms.SyncBranch != ""
+	if inSync {
+		c.dir, c.branch, c.parent = t.ms.SyncWorktree, t.ms.SyncBranch, t.ms.SyncParent
+		c.where = fmt.Sprintf(" (sync of %s with %s in %s)", c.branch, c.parent, c.dir)
+	}
+	packet, err := e.finishConflictedMerge(ctx, c, opts.Author, opts.TaskLookup)
+	if err != nil {
+		return nil, err
+	}
+	if packet != nil {
+		res := t.result(MergeStatusConflict)
+		res.Conflict = packet
+		return res, nil
+	}
+	if inSync {
+		if err := e.publishSync(ctx, t.info, t.ms); err != nil {
+			return nil, err
+		}
+	}
 	_, _ = deleteMergeState(t.info.GitCommonDir, t.branch)
 
-	return e.Merge(ctx, MergeOptions{
-		WorktreeDir:     t.worktreePath,
-		Branch:          t.branch,
-		ParentBranch:    t.parentBranch,
-		Remote:          t.remote,
-		TaskKey:         t.taskKey,
-		Agent:           t.agent,
-		Author:          opts.Author,
-		TurnClient:      opts.TurnClient,
-		TaskLookup:      opts.TaskLookup,
-		Verify:          opts.Verify,
-		SkipVerify:      opts.SkipVerify,
-		KeepWorktree:    opts.KeepWorktree,
-		KeepBranch:      opts.KeepBranch,
-		RemoveUnmanaged: opts.RemoveUnmanaged,
-		MaxPushRetries:  opts.MaxPushRetries,
-		Strategy:        opts.Strategy,
-		PRTitle:         opts.PRTitle,
-		PRBody:          opts.PRBody,
-		Ancestors:       opts.Ancestors,
-		BaseBranch:      opts.BaseBranch,
-		RepoDir:         opts.RepoDir,
-		Head:            opts.Head,
-	})
+	// For a sync, this syncs the rest of the chain too.
+	mo := opts.MergeOptions
+	mo.WorktreeDir, mo.Branch, mo.ParentBranch, mo.Remote, mo.TaskKey, mo.Agent = t.worktreePath, t.branch, t.parentBranch, t.remote, t.taskKey, t.agent
+	return e.Merge(ctx, mo)
 }
 
 // resolveResumeTarget finds the branch and worktree of the paused merge and fills in its
@@ -809,7 +775,11 @@ func (e *Engine) resolveResumeTarget(ctx context.Context, opts ResumeMergeOption
 
 // abortPausedMerge aborts the paused merge, drops its state and gives the merge turn up.
 func (e *Engine) abortPausedMerge(ctx context.Context, t *resumeTarget, st *TreeStatus, opts ResumeMergeOptions) (*MergeResult, error) {
-	if st.MergeInProgress {
+	if t.ms != nil && t.ms.SyncBranch != "" {
+		if err := e.abortSyncConflict(ctx, t.info, t.ms); err != nil {
+			return nil, err
+		}
+	} else if st.MergeInProgress {
 		if _, stderr, abortErr := e.run(ctx, t.worktreePath, 0, nil, "merge", "--abort"); abortErr != nil {
 			return nil, &Error{
 				Code:    ErrGitCommand,
@@ -830,25 +800,49 @@ func (e *Engine) abortPausedMerge(ctx context.Context, t *resumeTarget, st *Tree
 	return t.result(MergeStatusAborted), nil
 }
 
-// unresolvedConflicts is the conflict result for files that still hold conflict markers, also
-// when the agent staged or committed them, or nil.
-func (e *Engine) unresolvedConflicts(ctx context.Context, t *resumeTarget, st *TreeStatus, lookup TaskContextClient) (*MergeResult, error) {
-	marked, err := markedFiles(t.worktreePath, st.Conflicted, t.ms.conflicted())
-	if err != nil || len(marked) == 0 {
-		return nil, err
-	}
-	baseSHA, targetSHA := "", ""
-	if t.ms != nil {
-		baseSHA, targetSHA = t.ms.BaseCommit, t.ms.TargetCommit
-	}
-	packet, err := e.buildConflictPacket(ctx, t.worktreePath, t.branch, t.parentBranch, baseSHA, targetSHA, lookup, marked...)
+// conflictedMerge is a merge that stopped on conflicts: of parent into branch, in dir.
+type conflictedMerge struct {
+	dir, branch, parent string
+	base, target        string
+	conflicted          []string // the files that had conflicts when it stopped
+	where               string   // for messages, when dir is not the task's worktree
+}
+
+// finishConflictedMerge commits the resolution of c. If files still hold conflict markers, also
+// when the agent staged or committed them, it returns the conflict again instead.
+func (e *Engine) finishConflictedMerge(ctx context.Context, c conflictedMerge, author Author, lookup TaskContextClient) (*ConflictPacket, error) {
+	st, err := e.Status(ctx, c.dir)
 	if err != nil {
 		return nil, err
 	}
-	packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s; resolve all markers before calling resume", strings.Join(marked, ", "))
-	res := t.result(MergeStatusConflict)
-	res.Conflict = packet
-	return res, nil
+	marked, err := markedFiles(c.dir, st.Conflicted, c.conflicted)
+	if err != nil {
+		return nil, err
+	}
+	if len(marked) > 0 {
+		packet, err := e.buildConflictPacket(ctx, c.dir, c.branch, c.parent, c.base, c.target, lookup, marked...)
+		if err != nil {
+			return nil, err
+		}
+		packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s%s; resolve all markers before calling resume", strings.Join(marked, ", "), c.where)
+		return packet, nil
+	}
+	if len(st.Conflicted) > 0 {
+		if err := e.stageResolved(ctx, c.dir, st.Conflicted); err != nil {
+			return nil, err
+		}
+		if st, err = e.Status(ctx, c.dir); err != nil {
+			return nil, err
+		}
+	}
+	if st.MergeInProgress {
+		return nil, e.commitResolvedMerge(ctx, c.dir, st, author)
+	}
+	if st.Dirty { // the agent committed the merge itself, but not all of its edits
+		return nil, newError(ErrWorktreeDirty, fmt.Sprintf("worktree %s has uncommitted changes (%s)", c.dir, summarizePaths(st.ChangedPaths())),
+			"commit the ones the merge needs and drop the rest, then call git_resume")
+	}
+	return nil, nil
 }
 
 // commitResolvedMerge commits the staged merge resolution, refusing unrelated unstaged or
@@ -932,67 +926,9 @@ func (e *Engine) syncConflictResult(ctx context.Context, mc *mergeContext, sc *s
 	}); err != nil {
 		return nil, err
 	}
-	return &MergeResult{
-		Status:       MergeStatusConflict,
-		MainRoot:     mc.info.MainRoot,
-		WorktreePath: mc.worktreePath,
-		Branch:       mc.branch,
-		ParentBranch: mc.parentBranch,
-		Remote:       mc.remote,
-		ExpiredTurn:  expiredTurn,
-		Conflict:     packet,
-	}, nil
-}
-
-// resumeSyncConflict finishes (or aborts) a paused ancestor sync, then runs the task's
-// merge again, which syncs the rest of the chain.
-func (e *Engine) resumeSyncConflict(ctx context.Context, info *RepoInfo, ms *MergeState, worktreePath, branch, parentBranch, remote, taskKey, agent string, opts ResumeMergeOptions) (*MergeResult, error) {
-	if opts.Abort {
-		if err := e.abortSyncConflict(ctx, info, ms); err != nil {
-			return nil, err
-		}
-		_, _ = deleteMergeState(info.GitCommonDir, branch)
-		if opts.TurnClient != nil && agent != "" {
-			_ = opts.TurnClient.MergeDone(ctx, MergeDoneInfo{Agent: agent, Branch: parentBranch, GaveUp: true})
-		}
-		return &MergeResult{Status: MergeStatusAborted, MainRoot: info.MainRoot, WorktreePath: worktreePath, Branch: branch, ParentBranch: parentBranch, Remote: remote}, nil
-	}
-	author, err := e.ResolveAuthor(ctx, ms.SyncWorktree, opts.Author)
-	if err != nil {
-		return nil, err
-	}
-	packet, err := e.finishSyncConflict(ctx, info, ms, author, opts.TaskLookup)
-	if err != nil {
-		return nil, err
-	}
-	if packet != nil {
-		return &MergeResult{Status: MergeStatusConflict, MainRoot: info.MainRoot, WorktreePath: worktreePath, Branch: branch, ParentBranch: parentBranch, Remote: remote, Conflict: packet}, nil
-	}
-	_, _ = deleteMergeState(info.GitCommonDir, branch)
-	return e.Merge(ctx, MergeOptions{
-		WorktreeDir:     worktreePath,
-		Branch:          branch,
-		ParentBranch:    parentBranch,
-		Remote:          remote,
-		TaskKey:         taskKey,
-		Agent:           agent,
-		Author:          opts.Author,
-		TurnClient:      opts.TurnClient,
-		TaskLookup:      opts.TaskLookup,
-		Verify:          opts.Verify,
-		SkipVerify:      opts.SkipVerify,
-		KeepWorktree:    opts.KeepWorktree,
-		KeepBranch:      opts.KeepBranch,
-		RemoveUnmanaged: opts.RemoveUnmanaged,
-		MaxPushRetries:  opts.MaxPushRetries,
-		Strategy:        opts.Strategy,
-		PRTitle:         opts.PRTitle,
-		PRBody:          opts.PRBody,
-		Ancestors:       opts.Ancestors,
-		BaseBranch:      opts.BaseBranch,
-		RepoDir:         opts.RepoDir,
-		Head:            opts.Head,
-	})
+	res := mc.result(MergeStatusConflict)
+	res.ExpiredTurn, res.Conflict = expiredTurn, packet
+	return res, nil
 }
 
 func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, explicitParent, explicitRemote, explicitTask, explicitAgent string, ancestors []model.BranchAncestor) (*mergeContext, error) {
@@ -1027,16 +963,8 @@ func (e *Engine) resolveMergeContext(ctx context.Context, dir, explicitBranch, e
 		return nil, err
 	}
 	if rec == nil {
-		records, listErr := listBranchRecordsFromDir(info.GitCommonDir)
-		if listErr != nil {
-			return nil, listErr
-		}
-		for i := range records {
-			if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == worktreePath {
-				r := records[i]
-				rec = &r
-				break
-			}
+		if rec, err = branchRecordForWorktree(info.GitCommonDir, worktreePath); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1106,11 +1034,11 @@ func (e *Engine) findBranchWorktree(ctx context.Context, info *RepoInfo, branch 
 }
 
 func (e *Engine) ensureParentCheckoutClean(ctx context.Context, mainRoot, parentBranch string) error {
-	wtOut, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, mainRoot)
 	if err != nil {
-		return &Error{Code: ErrGitCommand, Message: "failed to list git worktrees", Stderr: stderr, Err: err}
+		return err
 	}
-	for _, wt := range parseWorktreeList(wtOut) {
+	for _, wt := range worktrees {
 		if wt.Bare || wt.Branch != parentBranch {
 			continue
 		}
@@ -1168,10 +1096,10 @@ func (e *Engine) resolveTargetParent(ctx context.Context, mainRoot, parentBranch
 		if localSHA == remoteSHA {
 			return localRef, localSHA, nil
 		}
-		if _, _, err := e.run(ctx, mainRoot, 0, nil, "merge-base", "--is-ancestor", localRef, remoteRef); err == nil {
+		if e.isAncestor(ctx, mainRoot, localRef, remoteRef) {
 			return remoteRef, remoteSHA, nil
 		}
-		if _, _, err := e.run(ctx, mainRoot, 0, nil, "merge-base", "--is-ancestor", remoteRef, localRef); err == nil {
+		if e.isAncestor(ctx, mainRoot, remoteRef, localRef) {
 			return localRef, localSHA, nil
 		}
 		return "", "", newError(
@@ -1191,11 +1119,11 @@ func (e *Engine) resolveTargetParent(ctx context.Context, mainRoot, parentBranch
 }
 
 func (e *Engine) fastForwardParent(ctx context.Context, mainRoot, parentBranch, targetSHA string) error {
-	wtOut, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, mainRoot)
 	if err != nil {
-		return &Error{Code: ErrGitCommand, Message: "failed to list git worktrees", Stderr: stderr, Err: err}
+		return err
 	}
-	for _, wt := range parseWorktreeList(wtOut) {
+	for _, wt := range worktrees {
 		if wt.Bare || wt.Branch != parentBranch {
 			continue
 		}
@@ -1216,7 +1144,7 @@ func (e *Engine) fastForwardParent(ctx context.Context, mainRoot, parentBranch, 
 		if err != nil {
 			return err
 		}
-		if _, _, ancErr := e.run(ctx, mainRoot, 0, nil, "merge-base", "--is-ancestor", oldSHA, targetSHA); ancErr != nil {
+		if !e.isAncestor(ctx, mainRoot, oldSHA, targetSHA) {
 			return newError(ErrNonFastForward, fmt.Sprintf("cannot fast-forward local %s (%s -> %s)", parentBranch, shortID(oldSHA), shortID(targetSHA)), "")
 		}
 		if _, uStderr, uErr := e.run(ctx, mainRoot, 0, nil, "update-ref", localRef, targetSHA, oldSHA); uErr != nil {

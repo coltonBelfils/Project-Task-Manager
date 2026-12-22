@@ -71,6 +71,15 @@ func (e *Engine) ChangedSince(ctx context.Context, dir, base string) (*ChangedFi
 	return out, nil
 }
 
+// ChangedPaths is ChangedSince for the verify package: the base commit and the changed files.
+func (e *Engine) ChangedPaths(ctx context.Context, dir, base string) (since string, paths []string, err error) {
+	ch, err := e.ChangedSince(ctx, dir, base)
+	if err != nil {
+		return "", nil, err
+	}
+	return ch.Base, ch.Paths, nil
+}
+
 // defaultDiffBase finds the commit the current branch started from.
 func (e *Engine) defaultDiffBase(ctx context.Context, info *RepoInfo) (sha, from string) {
 	root := info.CheckoutRoot
@@ -111,7 +120,7 @@ func (e *Engine) newestMergeBase(ctx context.Context, dir, parent, remote, fallb
 		}
 		if best == "" {
 			best = sha
-		} else if _, _, err := e.run(ctx, dir, 0, nil, "merge-base", "--is-ancestor", best, sha); err == nil {
+		} else if e.isAncestor(ctx, dir, best, sha) {
 			best = sha
 		}
 	}

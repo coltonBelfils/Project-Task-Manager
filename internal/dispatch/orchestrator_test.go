@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
@@ -238,12 +238,7 @@ type env struct {
 
 func newEnv(t *testing.T, machines ...string) *env {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	st := store.NewLocal(conn)
+	st := store.NewLocal(dbtest.Open(t, filepath.Join(t.TempDir(), "test.db")))
 	ctx := context.Background()
 	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "DSP", Name: "Dispatch", RootPath: "/repo"}); err != nil {
 		t.Fatal(err)

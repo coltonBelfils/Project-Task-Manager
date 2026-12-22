@@ -61,6 +61,8 @@ type dispatcher struct {
 	goneSave sync.Mutex
 	// taskLocks serialize starting a task: a dispatch request and auto-dispatch may race.
 	taskLocks map[string]*runLock
+	// landers has one Lander per user, shared by every request and tick (lander).
+	landers map[int64]*landing.Lander
 }
 
 type runLock struct {
@@ -77,6 +79,7 @@ func (a *App) disp() *dispatcher {
 		d.sweeping = map[int64]bool{}
 		d.gone = map[linkMachine]time.Time{}
 		d.taskLocks = map[string]*runLock{}
+		d.landers = map[int64]*landing.Lander{}
 	})
 	return d
 }
@@ -116,7 +119,7 @@ func (a *App) stopDispatch() {
 func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
 	st := store.ForUser(a.conn, user)
 	st.SetWaitChecker(a.waitChecker(user))
-	lander := a.lander(st, user)
+	lander := a.lander(user)
 	st.SetAfterWaitDone(a.landAfterWait(st, lander, user))
 	return &dispatch.Orchestrator{
 		Store: orchestratorStore{Orchestration: store.Orchestration{S: st}, lander: lander},
@@ -391,14 +394,30 @@ func (a *App) landAfterWait(st *store.Store, l *landing.Lander, user int64) func
 	}
 }
 
-// lander lands done parents' integration branches for user, through ptm-link (PTM-533).
-func (a *App) lander(st *store.Store, user int64) *landing.Lander {
-	return &landing.Lander{Store: st, Run: func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
-		if cmd.TimeoutSec <= 0 {
-			cmd.TimeoutSec = maxLinkCmdTimeoutSec // a land runs the whole verify gate
-		}
-		return a.RunLinkCommand(ctx, user, machine, cmd)
-	}}
+// lander returns the one Lander that lands done parents' integration branches for user, through
+// ptm-link (PTM-533). Its work ends when the App closes.
+func (a *App) lander(user int64) *landing.Lander {
+	d := a.disp()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if l := d.landers[user]; l != nil {
+		return l
+	}
+	l := &landing.Lander{Store: store.ForUser(a.conn, user), Logf: a.logf,
+		Run: func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
+			if cmd.TimeoutSec <= 0 {
+				cmd.TimeoutSec = maxLinkCmdTimeoutSec // a land runs the whole verify gate
+			}
+			return a.RunLinkCommand(ctx, user, machine, cmd)
+		},
+		Spawn: func(f func(context.Context)) {
+			a.background(user, "landing", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+				f(ctx)
+				return nil
+			}, nil, nil)
+		}}
+	d.landers[user] = l
+	return l
 }
 
 // workerFinished is mcp.Options.WorkerFinished: a dispatched worker called ptm_finish.

@@ -329,6 +329,7 @@ type compactUserItem struct {
 	model.CompactTask
 	WaitingTasks []string `json:"waiting_tasks,omitempty"`
 	WaitingCount int      `json:"waiting_count,omitempty"`
+	EditedBy     string   `json:"edited_by,omitempty"`
 }
 
 type compactStaleTask struct {
@@ -361,7 +362,7 @@ const maxWaitingKeys = 5
 func compactUserItems(items []model.UserQueueItem) []compactUserItem {
 	out := make([]compactUserItem, 0, len(items))
 	for _, it := range items {
-		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks)}
+		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks), EditedBy: it.EditedBy}
 		for i, w := range it.WaitingTasks {
 			if i == maxWaitingKeys {
 				break

@@ -204,7 +204,9 @@ const tests = {
     cli('add', 'Pick a colour', '-p', 'AA', '--for', 'user', '--kind', 'decision'); // AA-3
     cli('dep', 'add', 'AA-2', '--on', 'AA-3');
     cli('flag-update', 'AA-3', '--reason', 'palette changed');
+    cli('update', 'AA-3', '--desc', 'Blue or green');
     await page.click(tab('inbox'));
+    await page.until(`${text('.inbox-card')}?.includes('Text changed by') && ${text('.inbox-card')}.includes('Blue or green')`);
     await page.fill(draft('resolve:AA-3'), 'Blue');
     page.answers.push(false);
     await page.key('Enter');
@@ -375,7 +377,7 @@ const tests = {
       const { data } = await page.send('Page.captureScreenshot');
       (await import('node:fs')).writeFileSync(process.env.TEAM_SCREENSHOT, Buffer.from(data, 'base64'));
     }
-    cli('cancel', key);
+    cli('cancel', key, '--agent', name);
   },
 
   async 'explains dispatch, previews a ready task and saves settings'() {

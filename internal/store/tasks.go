@@ -1450,7 +1450,11 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 		if err := checkTaskUpdateAllowed(t, in); err != nil {
 			return err
 		}
+		before := t
 		if err := applyTaskUpdateFields(&t, in); err != nil {
+			return err
+		}
+		if err := recordUserTaskEditTx(ctx, tx, before, t, actorRole, actorName); err != nil {
 			return err
 		}
 		now := nowUTC()
@@ -2524,9 +2528,12 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 		}
 
 		now := nowUTC()
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?
-		`, newParentVal, now, t.ID); err != nil {
+		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET parent_id = ?, version = version + 1, updated_at = ? WHERE id = ?
+			`, newParentVal, now, t.ID)
+			return err
+		}); err != nil {
 			return err
 		}
 		if err := reconcileInheritedStalenessTx(ctx, tx, t.ID, oldAncestors); err != nil {

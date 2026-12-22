@@ -642,6 +642,10 @@ type NextReport struct {
 type UserQueueItem struct {
 	Task
 	WaitingTasks []TaskRef `json:"waiting_tasks"`
+	// EditedBy is the agent that last changed the text of the question; a comment on the task
+	// holds the text from before.
+	EditedBy string `json:"edited_by,omitempty"`
+	EditedAt string `json:"edited_at,omitempty"`
 }
 
 // StaleGroup groups needs_update tasks under their originating root task.

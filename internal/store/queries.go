@@ -203,7 +203,7 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 				WaitingTasks: waiting,
 			})
 		}
-		return nil
+		return loadUserTaskEditsTx(ctx, tx, out)
 	})
 	return out, err
 }

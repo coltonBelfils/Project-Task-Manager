@@ -50,6 +50,13 @@ export async function renderInboxView(container, state, cb) {
     ]);
     card.append(head);
 
+    if (item.edited_by) {
+      card.append(el('p', {
+        class: 'muted',
+        text: `Text changed by ${item.edited_by}, ${new Date(item.edited_at).toLocaleString()}. Inspect shows the old text in the comments.`,
+      }));
+    }
+
     if (item.description) {
       const desc = el('div', { class: 'markdown-body', style: 'margin-top:8px;' });
       desc.append(renderMarkdownDOM(item.description));

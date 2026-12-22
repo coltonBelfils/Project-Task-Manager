@@ -65,9 +65,12 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 			return err
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
-		`, t.ID, dep.ID, nowUTC()); err != nil {
+		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
+			`, t.ID, dep.ID, nowUTC())
+			return err
+		}); err != nil {
 			return err
 		}
 
@@ -97,11 +100,17 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 				return err
 			}
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
-		if err != nil {
+		var affected int64
+		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
+			res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
+			if err != nil {
+				return err
+			}
+			affected, _ = res.RowsAffected()
+			return nil
+		}); err != nil {
 			return err
 		}
-		affected, _ := res.RowsAffected()
 		if affected == 0 {
 			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key), "")
 		}

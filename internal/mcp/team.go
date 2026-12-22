@@ -959,6 +959,15 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		if wt.ReusedWorktree {
 			out["reused_worktree"] = true
 		}
+		if wt.ReusedBranch && !wt.ReusedWorktree {
+			out["reused_branch"] = true
+		}
+		if wt.ReusedRemote != "" {
+			out["reused_remote"] = wt.ReusedRemote
+		}
+		if wt.Warning != "" {
+			out["warning"] = wt.Warning
+		}
 		if wt.MainDirty {
 			out["main_dirty"] = true
 		}

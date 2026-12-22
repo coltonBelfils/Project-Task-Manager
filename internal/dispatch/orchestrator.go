@@ -701,7 +701,7 @@ func (o *Orchestrator) launch(ctx context.Context, run model.DispatchRun, t mode
 			Branch       string `json:"branch"`
 		}
 		res, err := o.cmd(ctx, run, model.LinkCmdGitBranch, model.GitBranchPayload{Agent: run.AgentName, RepoDir: repo.RootPath,
-			TaskKey: t.Key, Branch: run.TaskBranch, ParentBranch: run.ParentBranch, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &wt)
+			TaskKey: t.Key, Fetch: true, Branch: run.TaskBranch, ParentBranch: run.ParentBranch, Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &wt)
 		if err != nil {
 			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not prepare the task worktree: " + err.Error()})
 		}

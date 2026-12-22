@@ -12,7 +12,9 @@ import (
 //
 //   - nothing of /Users, /Volumes, the temporary folders or the system keychains can be
 //     read, except the worktree, the temporary HOME, the sandbox's Go build cache, the
-//     repository's git directories, directories on PATH and the Go and Rust toolchains;
+//     repository's git directories, directories on PATH and the Go and Rust toolchains.
+//     Config files among these that hold credentials cannot be read either; the command
+//     gets clean copies (sandbox_secrets.go);
 //   - only the worktree, the temporary HOME (TMPDIR is inside it) and the Go build cache
 //     can be written, and never the git directories;
 //   - the network reaches only this computer, so tests can serve on localhost. Seatbelt
@@ -148,6 +150,15 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 		denied = append(denied, dotgit)
 	}
 	rule("(deny file-write*", "subpath", denied)
+	var masked []string
+	files := maskedFiles(env, realDir)
+	for _, m := range files {
+		masked = append(masked, m.path)
+	}
+	rule("(deny file-read-data", "literal", masked)
+	if env, err = shadowEnv(env, realDir, realHome, files); err != nil {
+		return nil, nil, err
+	}
 	for _, p := range rw {
 		q := seatbeltString(p)
 		b.WriteString("(allow network-bind (local unix-socket (subpath " + q + ")))\n")

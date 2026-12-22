@@ -23,7 +23,8 @@ import (
 //   - read-only: /usr, /bin, /sbin, /lib*, /opt, a short list of /etc entries (users,
 //     certificates, linker cache, alternatives), every directory on PATH outside the
 //     home's private folders, the Go and Rust toolchains and module caches (GOPATH,
-//     GOROOT, CARGO_HOME, RUSTUP_HOME) and the repository's git directories;
+//     GOROOT, RUSTUP_HOME, the parts of CARGO_HOME a build needs) and the repository's git
+//     directories, with credentials taken out of their config files (sandbox_secrets.go);
 //   - writable: the working directory, HOME (the temporary one CleanEnv sets) and the
 //     sandbox's own GOCACHE under the user cache directory (ptm/sandbox/go-build);
 //   - fresh: /tmp, /proc and /dev.
@@ -99,8 +100,13 @@ func (s *Sandbox) readPaths(env []string, dir string) []string {
 	vals := envValues(env)
 	ro := filepath.SplitList(vals["PATH"])
 	ro = append(ro, filepath.SplitList(vals["GOPATH"])...)
-	for _, k := range []string{"GOROOT", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME", "GOENV"} {
+	for _, k := range []string{"GOROOT", "GOMODCACHE", "RUSTUP_HOME", "GOENV"} {
 		ro = append(ro, vals[k])
+	}
+	if c := vals["CARGO_HOME"]; c != "" {
+		for _, p := range cargoParts {
+			ro = append(ro, filepath.Join(c, p))
+		}
 	}
 	return append(ro, gitDirs(dir)...)
 }
@@ -204,7 +210,13 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 			rel, _ := filepath.Rel(realDir, p)
 			args = append(args, "--ro-bind", p, filepath.Join(dir, rel))
 		}
+		mounts = append(mounts, sandboxMount{"--bind", dir})
 	}
+	masks, err := maskArgs(maskedFiles(env, realDir), mounts, home)
+	if err != nil {
+		return nil, nil, err
+	}
+	args = append(args, masks...)
 	args = append(args, "--chdir", realDir, "--")
 	args = append(append([]string{s.Bwrap}, args...), inner...)
 

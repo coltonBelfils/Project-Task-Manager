@@ -6,7 +6,6 @@
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "all_projects": {
@@ -14,15 +13,14 @@
           "type": "boolean"
         },
         "compact": {
-          "description": "Compact tasks (default true; omits user-task descriptions — use ptm_show, section:\"user\", or compact:false for full options).",
+          "description": "Compact tasks, without the descriptions of user decisions (default true).",
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "include_notes": {
-          "description": "Include pinned project notes (default true). Pass false once you have read them in this session.",
+          "description": "Include pinned notes (default true). Pass false once you have read them.",
           "type": "boolean"
         },
         "limit": {
@@ -32,11 +30,10 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "section": {
-          "description": "Optional: \"user\" for the full queue of user decisions/tasks.",
+          "description": "\"user\": the full user queue.",
           "enum": [
             "user"
           ],
@@ -59,11 +56,9 @@
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "deps": {
@@ -75,7 +70,7 @@
           "type": "string"
         },
         "detail": {
-          "description": "brief (default), full, or compact (full context, token-budgeted).",
+          "description": "Default brief.",
           "enum": [
             "brief",
             "full",
@@ -84,15 +79,14 @@
           "type": "string"
         },
         "include_notes": {
-          "description": "On detail:\"full\" or \"compact\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles.",
+          "description": "detail full or compact: notes in full (default true). Pass false, for titles only, once you have read them.",
           "type": "boolean"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "task": {
-          "description": "Task key (e.g. LOW-42), or a bare number when the project is known.",
+          "description": "Task key (e.g. LOW-42).",
           "type": "string"
         }
       },
@@ -110,12 +104,11 @@
   },
   {
     "name": "ptm_find",
-    "description": "Find tasks: query (full-text search), ready:true (actionable leaves by impact), stale:true (needs_update by origin), view:\"tree\" (hierarchy), else a filtered list. Compact and paged.",
+    "description": "Find tasks: query (full-text search), ready, stale, view:\"tree\", else a filtered list. Compact and paged.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "all_projects": {
@@ -127,11 +120,10 @@
           "type": "boolean"
         },
         "compact": {
-          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "description": "Compact tasks, without descriptions (default true).",
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "difficulty": {
@@ -147,7 +139,7 @@
           "type": "string"
         },
         "fields": {
-          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
           "items": {
             "type": "string"
           },
@@ -174,13 +166,13 @@
           "type": "boolean"
         },
         "limit": {
-          "description": "Maximum tasks to return (default 50, max 1000). The reply reports total and truncated.",
+          "description": "Maximum tasks to return (default 50).",
           "maximum": 1000,
           "minimum": 1,
           "type": "integer"
         },
         "match": {
-          "description": "Search matching: word (default), prefix or substring.",
+          "description": "How query matches (default word).",
           "enum": [
             "word",
             "prefix",
@@ -194,7 +186,7 @@
           "type": "integer"
         },
         "offset": {
-          "description": "Skip this many tasks before returning results (for paging).",
+          "description": "Skip this many tasks.",
           "minimum": 0,
           "type": "integer"
         },
@@ -217,7 +209,6 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "query": {
@@ -276,11 +267,10 @@
       "additionalProperties": false,
       "properties": {
         "acceptance_criteria": {
-          "description": "Verification criteria / test command proving completion.",
+          "description": "What proves completion: criteria, a test command.",
           "type": "string"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "chain": {
@@ -288,7 +278,6 @@
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "depends_on": {
@@ -360,13 +349,11 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "refs": {
           "description": "Non-blocking references to attach to this task.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "note": {
                 "type": "string"
@@ -405,9 +392,8 @@
           "type": "array"
         },
         "tasks": {
-          "description": "Ordered list of tasks to create atomically.",
+          "description": "Several tasks, created atomically and in order. Their fields are this tool's parameters, plus tmp_id.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "acceptance_criteria": {
                 "type": "string"
@@ -422,13 +408,6 @@
                 "type": "string"
               },
               "difficulty": {
-                "enum": [
-                  "trivial",
-                  "easy",
-                  "medium",
-                  "hard",
-                  "expert"
-                ],
                 "type": "string"
               },
               "file_refs": {
@@ -438,64 +417,22 @@
                 "type": "array"
               },
               "file_scope_policy": {
-                "enum": [
-                  "off",
-                  "warn",
-                  "strict"
-                ],
                 "type": "string"
               },
               "kind": {
-                "enum": [
-                  "task",
-                  "decision",
-                  "question",
-                  "bug",
-                  "chore",
-                  "epic"
-                ],
                 "type": "string"
               },
               "owner_role": {
-                "enum": [
-                  "agent",
-                  "user"
-                ],
                 "type": "string"
               },
               "parent": {
                 "type": "string"
               },
               "priority": {
-                "maximum": 3,
-                "minimum": 0,
                 "type": "integer"
               },
               "refs": {
                 "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "note": {
-                      "type": "string"
-                    },
-                    "relation_type": {
-                      "enum": [
-                        "related",
-                        "see_also",
-                        "supersedes",
-                        "informed_by",
-                        "duplicates",
-                        "discovered_from"
-                      ],
-                      "type": "string"
-                    },
-                    "to": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "to"
-                  ],
                   "type": "object"
                 },
                 "type": "array"
@@ -535,11 +472,10 @@
           "type": "string"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         },
         "verify_cmds": {
-          "description": "Executable shell commands to verify completion, run in order.",
+          "description": "Shell commands that verify completion, run in order.",
           "items": {
             "type": "string"
           },
@@ -549,9 +485,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -562,7 +496,6 @@
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "blocks": {
@@ -577,7 +510,6 @@
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "kind": {
@@ -606,7 +538,6 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "question": {
@@ -614,7 +545,6 @@
           "type": "string"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         }
       },
@@ -624,9 +554,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -641,27 +569,24 @@
           "type": "boolean"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "brief": {
-          "description": "Skip the context dossier in the reply.",
+          "description": "Reply without the context.",
           "type": "boolean"
         },
         "compact": {
-          "description": "Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.",
+          "description": "A shorter dossier: the task in full, resolutions and comments trimmed, only the notes that share a file or tag with it.",
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "include_notes": {
-          "description": "Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.",
+          "description": "Notes in full (default true). Pass false, for titles only, once you have read them.",
           "type": "boolean"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "take_over": {
@@ -673,7 +598,6 @@
           "type": "string"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         }
       },
@@ -683,7 +607,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -691,7 +614,7 @@
   },
   {
     "name": "ptm_done",
-    "description": "Finish work: task (one), items (several, atomically) or title (work already done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass file_refs you changed; the reply lists possibly_stale tasks to check.",
+    "description": "Finish work: task, items (several, atomically) or title (done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass the file_refs you changed.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -700,11 +623,10 @@
           "type": "boolean"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "by_user": {
-          "description": "Confirm completion as provided by the human user (for for:user tasks).",
+          "description": "The human user confirmed it (for:user tasks).",
           "type": "boolean"
         },
         "complete_children": {
@@ -712,7 +634,6 @@
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "description": {
@@ -720,7 +641,7 @@
           "type": "string"
         },
         "file_refs": {
-          "description": "Replace the task's file references before completing (e.g. where the code actually landed).",
+          "description": "Replaces the task's file references: where the code landed.",
           "items": {
             "type": "string"
           },
@@ -729,7 +650,6 @@
         "items": {
           "description": "Tasks to complete, in order.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "ack_stale": {
                 "type": "boolean"
@@ -751,54 +671,6 @@
               },
               "task": {
                 "type": "string"
-              },
-              "telemetry": {
-                "additionalProperties": false,
-                "properties": {
-                  "cache_write_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "cached_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "duration_ms": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "effort": {
-                    "type": "string"
-                  },
-                  "escalated": {
-                    "type": "boolean"
-                  },
-                  "escalation_reason": {
-                    "type": "string"
-                  },
-                  "input_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "output_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "provider": {
-                    "type": "string"
-                  },
-                  "verify_attempts": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "verify_passed": {
-                    "type": "boolean"
-                  }
-                },
-                "type": "object"
               }
             },
             "required": [
@@ -823,7 +695,6 @@
           "type": "string"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "resolution": {
@@ -841,75 +712,24 @@
           "description": "Task key to complete.",
           "type": "string"
         },
-        "telemetry": {
-          "additionalProperties": false,
-          "properties": {
-            "cache_write_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "cached_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "duration_ms": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "effort": {
-              "type": "string"
-            },
-            "escalated": {
-              "type": "boolean"
-            },
-            "escalation_reason": {
-              "type": "string"
-            },
-            "input_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "model": {
-              "type": "string"
-            },
-            "output_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "provider": {
-              "type": "string"
-            },
-            "verify_attempts": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "verify_passed": {
-              "type": "boolean"
-            }
-          },
-          "type": "object"
-        },
         "title": {
-          "description": "Record work already finished without a task: creates it already done (needs resolution; no task).",
+          "description": "Instead of task: log work already finished (needs resolution).",
           "type": "string"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         }
       },
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "ptm_update",
-    "description": "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan) and clear_stale (after refreshing it). Atomic; use items:[…] for many tasks.",
+    "description": "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan), clear_stale (after refreshing it). items: many, atomically.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -918,7 +738,7 @@
           "type": "string"
         },
         "action": {
-          "description": "block (needs reason or wait_kind+wait_target), unblock, cancel, reopen, release (give back a task you started), escalate (a stronger model is needed; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).",
+          "description": "block (needs reason or wait_kind+wait_target), release (give back a task you started), escalate (needs a stronger model; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).",
           "enum": [
             "block",
             "unblock",
@@ -938,7 +758,6 @@
           "type": "array"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "cascade_dependents": {
@@ -953,16 +772,11 @@
           "description": "Clear needs_update after you refreshed the task.",
           "type": "boolean"
         },
-        "clear_update": {
-          "description": "Atomically clear needs_update flag on this task.",
-          "type": "boolean"
-        },
         "comment": {
           "description": "Add a comment.",
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "description": {
@@ -982,7 +796,6 @@
           "type": "string"
         },
         "evidence": {
-          "additionalProperties": false,
           "properties": {
             "command": {
               "type": "string"
@@ -1038,23 +851,13 @@
           "type": "boolean"
         },
         "items": {
-          "description": "Several change sets (same fields as above, each with task), applied in order in one transaction.",
+          "description": "Several change sets, atomically and in order. Their fields are this tool's parameters.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "acceptance_criteria": {
                 "type": "string"
               },
               "action": {
-                "enum": [
-                  "block",
-                  "unblock",
-                  "cancel",
-                  "reopen",
-                  "release",
-                  "escalate",
-                  "rollup"
-                ],
                 "type": "string"
               },
               "add_deps": {
@@ -1072,9 +875,6 @@
               "clear_stale": {
                 "type": "boolean"
               },
-              "clear_update": {
-                "type": "boolean"
-              },
               "comment": {
                 "type": "string"
               },
@@ -1082,36 +882,12 @@
                 "type": "string"
               },
               "difficulty": {
-                "enum": [
-                  "trivial",
-                  "easy",
-                  "medium",
-                  "hard",
-                  "expert",
-                  "none"
-                ],
                 "type": "string"
               },
               "evidence": {
-                "additionalProperties": false,
-                "properties": {
-                  "command": {
-                    "type": "string"
-                  },
-                  "files": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "type": "array"
-                  },
-                  "output": {
-                    "type": "string"
-                  }
-                },
                 "type": "object"
               },
               "expected_version": {
-                "minimum": 1,
                 "type": "integer"
               },
               "file_refs": {
@@ -1121,12 +897,6 @@
                 "type": "array"
               },
               "file_scope_policy": {
-                "enum": [
-                  "off",
-                  "warn",
-                  "strict",
-                  "none"
-                ],
                 "type": "string"
               },
               "flag_dependents": {
@@ -1142,29 +912,15 @@
                 "type": "boolean"
               },
               "kind": {
-                "enum": [
-                  "task",
-                  "decision",
-                  "question",
-                  "bug",
-                  "chore",
-                  "epic"
-                ],
                 "type": "string"
               },
               "owner_role": {
-                "enum": [
-                  "agent",
-                  "user"
-                ],
                 "type": "string"
               },
               "parent": {
                 "type": "string"
               },
               "priority": {
-                "maximum": 3,
-                "minimum": 0,
                 "type": "integer"
               },
               "reason": {
@@ -1172,29 +928,6 @@
               },
               "refs": {
                 "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "note": {
-                      "type": "string"
-                    },
-                    "relation_type": {
-                      "enum": [
-                        "related",
-                        "see_also",
-                        "supersedes",
-                        "informed_by",
-                        "duplicates",
-                        "discovered_from"
-                      ],
-                      "type": "string"
-                    },
-                    "to": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "to"
-                  ],
                   "type": "object"
                 },
                 "type": "array"
@@ -1207,26 +940,6 @@
               },
               "remove_refs": {
                 "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "relation_type": {
-                      "enum": [
-                        "related",
-                        "see_also",
-                        "supersedes",
-                        "informed_by",
-                        "duplicates",
-                        "discovered_from"
-                      ],
-                      "type": "string"
-                    },
-                    "to": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "to"
-                  ],
                   "type": "object"
                 },
                 "type": "array"
@@ -1239,27 +952,6 @@
               },
               "stale_when": {
                 "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "cascade_dependents": {
-                      "type": "boolean"
-                    },
-                    "include_done": {
-                      "type": "boolean"
-                    },
-                    "reason": {
-                      "type": "string"
-                    },
-                    "remove": {
-                      "type": "boolean"
-                    },
-                    "task": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "task"
-                  ],
                   "type": "object"
                 },
                 "type": "array"
@@ -1272,54 +964,6 @@
               },
               "task": {
                 "type": "string"
-              },
-              "telemetry": {
-                "additionalProperties": false,
-                "properties": {
-                  "cache_write_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "cached_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "duration_ms": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "effort": {
-                    "type": "string"
-                  },
-                  "escalated": {
-                    "type": "boolean"
-                  },
-                  "escalation_reason": {
-                    "type": "string"
-                  },
-                  "input_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "model": {
-                    "type": "string"
-                  },
-                  "output_tokens": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "provider": {
-                    "type": "string"
-                  },
-                  "verify_attempts": {
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "verify_passed": {
-                    "type": "boolean"
-                  }
-                },
-                "type": "object"
               },
               "title": {
                 "type": "string"
@@ -1334,11 +978,6 @@
                 "type": "array"
               },
               "wait_kind": {
-                "enum": [
-                  "date",
-                  "gh_pr",
-                  "gh_run"
-                ],
                 "type": "string"
               },
               "wait_target": {
@@ -1366,7 +1005,7 @@
           "type": "string"
         },
         "owner_role": {
-          "description": "New owner role (guarded on for:user tasks when acting as agent).",
+          "description": "New owner role.",
           "enum": [
             "agent",
             "user"
@@ -1384,7 +1023,6 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "reason": {
@@ -1394,7 +1032,6 @@
         "refs": {
           "description": "Non-blocking references to add or upsert on this task.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "note": {
                 "type": "string"
@@ -1431,7 +1068,6 @@
         "remove_refs": {
           "description": "Remove references ({to, relation_type?}).",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "relation_type": {
                 "enum": [
@@ -1464,9 +1100,8 @@
           "type": "string"
         },
         "stale_when": {
-          "description": "Rules: flag this task needs_update when another task is done ({task, reason?}; remove:true deletes the rule).",
+          "description": "Flag this task needs_update when another task is done; remove:true deletes the rule.",
           "items": {
-            "additionalProperties": false,
             "properties": {
               "cascade_dependents": {
                 "type": "boolean"
@@ -1502,64 +1137,15 @@
           "description": "Task key (e.g. LOW-42) or bare number when project/cwd is active.",
           "type": "string"
         },
-        "telemetry": {
-          "additionalProperties": false,
-          "properties": {
-            "cache_write_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "cached_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "duration_ms": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "effort": {
-              "type": "string"
-            },
-            "escalated": {
-              "type": "boolean"
-            },
-            "escalation_reason": {
-              "type": "string"
-            },
-            "input_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "model": {
-              "type": "string"
-            },
-            "output_tokens": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "provider": {
-              "type": "string"
-            },
-            "verify_attempts": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "verify_passed": {
-              "type": "boolean"
-            }
-          },
-          "type": "object"
-        },
         "title": {
           "description": "New task title.",
           "type": "string"
         },
         "to_project": {
-          "description": "Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there.",
+          "description": "Move the task and its subtasks to this project (new keys; links are kept). parent then names a task there.",
           "type": "string"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         },
         "verify_cmds": {
@@ -1579,22 +1165,20 @@
           "type": "string"
         },
         "wait_target": {
-          "description": "With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run.",
+          "description": "With wait_kind: YYYY-MM-DD, or a PR number or workflow run id (or owner/repo#number).",
           "type": "string"
         }
       },
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "ptm_resolve",
-    "description": "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With tier_change and approve instead of task: record the user's approve/reject of a pending expense tier change from ptm_next's pending_tier_changes (needs by_user: true).",
+    "description": "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. Or, with tier_change and approve, record their decision on one of ptm_next's pending_tier_changes.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1603,7 +1187,6 @@
           "type": "boolean"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "approve": {
@@ -1611,19 +1194,17 @@
           "type": "boolean"
         },
         "by_user": {
-          "description": "Confirm the answer was provided by the human user (required for for:user tasks and tier changes unless server actor is user).",
+          "description": "The answer came from the human user (required for for:user tasks and tier changes).",
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "resolution": {
-          "description": "Recorded user decision, answer, or outcome (required with task). On an answered task: the amendment only, not the whole answer again.",
+          "description": "The answer or outcome (required with task). On an answered task: the amendment only.",
           "type": "string"
         },
         "task": {
@@ -1631,21 +1212,18 @@
           "type": "string"
         },
         "tier_change": {
-          "description": "Instead of task: id of a pending expense tier change (ptm_next pending_tier_changes) the user decided.",
+          "description": "Instead of task: id from pending_tier_changes.",
           "minimum": 1,
           "type": "integer"
         },
         "verbose": {
-          "description": "Reply with full tasks, not a short summary.",
           "type": "boolean"
         }
       },
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -1656,7 +1234,7 @@
       "additionalProperties": false,
       "properties": {
         "action": {
-          "description": "add, update, archive, list (default) or show.",
+          "description": "Default list.",
           "enum": [
             "add",
             "update",
@@ -1667,7 +1245,6 @@
           "type": "string"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "body": {
@@ -1675,7 +1252,6 @@
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "file_refs": {
@@ -1701,7 +1277,7 @@
           "type": "integer"
         },
         "pinned": {
-          "description": "Show the note in every ptm_next.",
+          "description": "Show it in every ptm_next.",
           "type": "boolean"
         },
         "pinned_only": {
@@ -1709,7 +1285,6 @@
           "type": "boolean"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "query": {
@@ -1739,20 +1314,17 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "ptm_delete",
-    "description": "Permanently delete a task (and optionally its subtree with cascade=true).",
+    "description": "Permanently delete a task (cascade: with its subtree).",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "cascade": {
@@ -1760,7 +1332,6 @@
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "force": {
@@ -1768,7 +1339,6 @@
           "type": "boolean"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "task": {
@@ -1782,9 +1352,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": true,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -1795,7 +1363,7 @@
       "additionalProperties": false,
       "properties": {
         "action": {
-          "description": "list (default), create, update, rename, merge, reset or delete.",
+          "description": "Default list.",
           "enum": [
             "list",
             "create",
@@ -1808,7 +1376,6 @@
           "type": "string"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "archived": {
@@ -1840,7 +1407,6 @@
           "type": "string"
         },
         "project": {
-          "description": "Project key or slug to act on.",
           "type": "string"
         },
         "renumber": {
@@ -1859,9 +1425,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -1872,7 +1436,6 @@
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "all_projects": {
@@ -1880,11 +1443,10 @@
           "type": "boolean"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "include": {
-          "description": "Sections to return: lint (default), activity, efficiency, cost.",
+          "description": "Sections to return.",
           "items": {
             "enum": [
               "lint",
@@ -1903,7 +1465,6 @@
           "type": "integer"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         }
       },
@@ -1923,15 +1484,12 @@
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "project": {
-          "description": "With topic setup: the project key to put in AGENTS.md.",
           "type": "string"
         },
         "topic": {
@@ -1995,7 +1553,6 @@
           "type": "string"
         },
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "branch": {
@@ -2007,7 +1564,6 @@
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "files": {
@@ -2022,7 +1578,7 @@
           "type": "boolean"
         },
         "git_flow": {
-          "description": "settings: switch the worktree and merge workflow on or off for the project (on by default; pass false only when the user opts out).",
+          "description": "settings: the worktree and merge workflow (default on; false only when the user opts out).",
           "type": "boolean"
         },
         "link_notice": {
@@ -2054,7 +1610,6 @@
           "type": "string"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "task": {
@@ -2087,20 +1642,17 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
   {
     "name": "ptm_feedback",
-    "description": "Tell the ptm maintainers what would make ptm better for you: extra calls, confusing parameters or errors, missing capabilities, docs, bugs. Name the tool, what you expected and a fix. Never changes tasks.",
+    "description": "Tell the ptm maintainers what got in your way: extra calls, confusing parameters or errors, missing capabilities, bugs. Name the tool, what you expected and a fix.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "agent": {
-          "description": "Your team agent name, if any.",
           "type": "string"
         },
         "category": {
@@ -2118,7 +1670,6 @@
           "type": "string"
         },
         "cwd": {
-          "description": "Workspace path, to detect the project.",
           "type": "string"
         },
         "details": {
@@ -2130,11 +1681,10 @@
           "type": "string"
         },
         "include_context": {
-          "description": "Attach your client's name and version and the shape of your recent ptm calls (tool names, error codes, timings, reply sizes; never arguments or replies). Default true.",
+          "description": "Attach your client's name and version and your recent ptm calls (tool, error code, time, size; never arguments or replies). Default true.",
           "type": "boolean"
         },
         "project": {
-          "description": "Project key; optional if cwd resolves it.",
           "type": "string"
         },
         "severity": {
@@ -2166,9 +1716,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -2211,7 +1759,7 @@
           "type": "boolean"
         },
         "compact": {
-          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "description": "Compact tasks, without descriptions (default true).",
           "type": "boolean"
         },
         "cwd": {
@@ -2231,7 +1779,7 @@
           "type": "string"
         },
         "fields": {
-          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
           "items": {
             "type": "string"
           },
@@ -2246,13 +1794,13 @@
           "type": "boolean"
         },
         "limit": {
-          "description": "Maximum tasks to return (default 50, max 500). The reply reports total and truncated.",
+          "description": "Maximum tasks to return (default 50).",
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
         },
         "offset": {
-          "description": "Skip this many tasks before returning results (for paging).",
+          "description": "Skip this many tasks.",
           "minimum": 0,
           "type": "integer"
         },
@@ -2356,7 +1904,7 @@
           "type": "boolean"
         },
         "compact": {
-          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "description": "Compact tasks, without descriptions (default true).",
           "type": "boolean"
         },
         "cwd": {
@@ -2376,7 +1924,7 @@
           "type": "string"
         },
         "fields": {
-          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
           "items": {
             "type": "string"
           },
@@ -2403,7 +1951,7 @@
           "type": "boolean"
         },
         "limit": {
-          "description": "Maximum tasks to return (default 100, max 1000). The reply reports total and truncated.",
+          "description": "Maximum tasks to return (default 100).",
           "maximum": 1000,
           "minimum": 1,
           "type": "integer"
@@ -2413,7 +1961,7 @@
           "type": "boolean"
         },
         "offset": {
-          "description": "Skip this many tasks before returning results (for paging).",
+          "description": "Skip this many tasks.",
           "minimum": 0,
           "type": "integer"
         },
@@ -2535,7 +2083,7 @@
           "type": "boolean"
         },
         "compact": {
-          "description": "Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.",
+          "description": "Compact tasks, without descriptions (default true).",
           "type": "boolean"
         },
         "cwd": {
@@ -2543,14 +2091,14 @@
           "type": "string"
         },
         "fields": {
-          "description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+          "description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "limit": {
-          "description": "Maximum tasks to return (default 20, max 200). The reply reports total and truncated.",
+          "description": "Maximum tasks to return (default 20).",
           "maximum": 200,
           "minimum": 1,
           "type": "integer"
@@ -2565,7 +2113,7 @@
           "type": "string"
         },
         "offset": {
-          "description": "Skip this many tasks before returning results (for paging).",
+          "description": "Skip this many tasks.",
           "minimum": 0,
           "type": "integer"
         },
@@ -2781,9 +2329,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -2824,7 +2370,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2864,7 +2409,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -2907,7 +2451,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "acceptance_criteria": {
-                    "description": "Verification criteria / test command proving completion.",
+                    "description": "What proves completion: criteria, a test command.",
                     "type": "string"
                   },
                   "depends_on": {
@@ -3024,7 +2568,7 @@
                     "type": "string"
                   },
                   "verify_cmds": {
-                    "description": "Executable shell commands to verify completion, run in order.",
+                    "description": "Shell commands that verify completion, run in order.",
                     "items": {
                       "type": "string"
                     },
@@ -3056,9 +2600,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -3100,7 +2642,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3135,7 +2676,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3178,7 +2718,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3213,7 +2752,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3249,9 +2787,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -3270,12 +2806,12 @@
           "type": "string"
         },
         "tasks": {
-          "description": "Ordered list of tasks to create atomically.",
+          "description": "Several tasks, created atomically and in order. Their fields are this tool's parameters, plus tmp_id.",
           "items": {
             "additionalProperties": false,
             "properties": {
               "acceptance_criteria": {
-                "description": "Verification criteria / test command proving completion.",
+                "description": "What proves completion: criteria, a test command.",
                 "type": "string"
               },
               "depends_on": {
@@ -3399,7 +2935,7 @@
                 "type": "string"
               },
               "verify_cmds": {
-                "description": "Executable shell commands to verify completion, run in order.",
+                "description": "Shell commands that verify completion, run in order.",
                 "items": {
                   "type": "string"
                 },
@@ -3424,9 +2960,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -3460,7 +2994,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3496,7 +3029,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3548,7 +3080,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3596,7 +3127,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3640,7 +3170,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3683,7 +3212,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -3748,7 +3276,7 @@
                 "type": "boolean"
               },
               "file_refs": {
-                "description": "Replace the task's file references before completing (e.g. where the code actually landed).",
+                "description": "Replaces the task's file references: where the code landed.",
                 "items": {
                   "type": "string"
                 },
@@ -3846,9 +3374,7 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": false,
       "openWorldHint": false
     }
   },
@@ -4086,7 +3612,6 @@
       "type": "object"
     },
     "annotations": {
-      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false

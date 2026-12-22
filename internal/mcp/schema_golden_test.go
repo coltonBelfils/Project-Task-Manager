@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,8 +20,8 @@ var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/tools.gol
 // must not change what clients see; an intended change regenerates the file with
 // go test ./internal/mcp -run TestToolSchemasGolden -update-golden.
 func TestToolSchemasGolden(t *testing.T) {
-	srv := NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "golden"})
-	got, err := json.MarshalIndent(srv.AllTools(), "", "  ")
+	srv := NewServer(newTestStore(t), hostedOptions("golden"))
+	got, err := json.MarshalIndent(append(slices.Clone(srv.listed), srv.hidden...), "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

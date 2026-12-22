@@ -58,46 +58,6 @@ func (s *Server) finalizeToolSurface() {
 	s.toolList = listed
 }
 
-// trimNestedSchemas drops descriptions below the top-level parameters of the listed tools.
-// Batch items, telemetry and the like repeat fields already described (or named plainly
-// enough), and every session pays for each copy. tmp_id keeps its text: it exists only there.
-func (s *Server) trimNestedSchemas() {
-	var strip func(v any) any
-	strip = func(v any) any {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return v
-		}
-		out := make(map[string]any, len(m))
-		for k, c := range m {
-			if _, text := c.(string); text && k == "description" {
-				continue
-			}
-			if k == "tmp_id" {
-				out[k] = c
-				continue
-			}
-			out[k] = strip(c)
-		}
-		return out
-	}
-	for _, t := range s.toolList {
-		props, _ := t.InputSchema["properties"].(map[string]any)
-		for name, p := range props {
-			m, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			// Keep the parameter's own description; copy, because legacy schemas share these maps.
-			top := strip(m).(map[string]any)
-			if d, ok := m["description"]; ok {
-				top["description"] = d
-			}
-			props[name] = top
-		}
-	}
-}
-
 // argMap decodes tool arguments into raw fields, rejecting keys the tool's schema does not declare.
 func argMap(raw json.RawMessage, def Tool) (map[string]json.RawMessage, error) {
 	m := map[string]json.RawMessage{}
@@ -158,10 +118,10 @@ func (s *Server) registerNextTool() {
 			"project":       projectProp(),
 			"cwd":           cwdProp(),
 			"all_projects":  allProjectsProp(),
-			"section":       strProp("Optional: \"user\" for the full queue of user decisions/tasks.", "user"),
+			"section":       strProp("\"user\": the full user queue.", "user"),
 			"limit":         intProp("Maximum tasks per section (default 10).", intPtr(1), intPtr(200)),
-			"compact":       boolProp("Compact tasks (default true; omits user-task descriptions — use ptm_show, section:\"user\", or compact:false for full options)."),
-			"include_notes": boolProp("Include pinned project notes (default true). Pass false once you have read them in this session."),
+			"compact":       boolProp("Compact tasks, without the descriptions of user decisions (default true)."),
+			"include_notes": boolProp("Include pinned notes (default true). Pass false once you have read them."),
 		}),
 		Annotations: roHints(),
 	}
@@ -214,10 +174,10 @@ func (s *Server) registerShowTool() {
 		Name:        "ptm_show",
 		Description: "Show one task. detail: brief (default: children, dependencies, references, comments), full (adds ancestors, prerequisite resolutions, relevant notes, why blocked) or compact (full, token-budgeted). deps:\"up\"|\"down\" adds the dependency tree.",
 		InputSchema: objSchema(map[string]any{
-			"task":          strProp("Task key (e.g. LOW-42), or a bare number when the project is known."),
-			"detail":        strProp("brief (default), full, or compact (full context, token-budgeted).", "brief", "full", "compact"),
+			"task":          strProp("Task key (e.g. LOW-42)."),
+			"detail":        strProp("Default brief.", "brief", "full", "compact"),
 			"deps":          strProp("Optional dependency tree: up (prerequisites) or down (dependents).", "up", "down"),
-			"include_notes": boolProp("On detail:\"full\" or \"compact\": include full bodies of relevant/pinned notes (default true). Pass false once you have read them in this session to return only note_titles."),
+			"include_notes": boolProp("detail full or compact: notes in full (default true). Pass false, for titles only, once you have read them."),
 			"project":       projectProp(),
 			"cwd":           cwdProp(),
 		}, "task"),
@@ -287,13 +247,13 @@ func (s *Server) registerFindTool() {
 	// ptm_find: list, ready, search, tree, stale.
 	findDef := Tool{
 		Name:        "ptm_find",
-		Description: "Find tasks: query (full-text search), ready:true (actionable leaves by impact), stale:true (needs_update by origin), view:\"tree\" (hierarchy), else a filtered list. Compact and paged.",
+		Description: "Find tasks: query (full-text search), ready, stale, view:\"tree\", else a filtered list. Compact and paged.",
 		InputSchema: objSchema(map[string]any{
 			"project":           projectProp(),
 			"cwd":               cwdProp(),
 			"all_projects":      allProjectsProp(),
 			"query":             strProp("Search text."),
-			"match":             strProp("Search matching: word (default), prefix or substring.", "word", "prefix", "substring"),
+			"match":             strProp("How query matches (default word).", "word", "prefix", "substring"),
 			"ready":             boolProp("Only ready, unblocked leaf tasks, ordered by how much they unblock."),
 			"stale":             boolProp("Only needs_update tasks, grouped by the task the staleness came from."),
 			"view":              strProp("list (default) or tree.", "list", "tree"),
@@ -397,7 +357,7 @@ func (s *Server) registerAuditTool() {
 			"all_projects": allProjectsProp(),
 			"include": map[string]any{
 				"type":        "array",
-				"description": "Sections to return: lint (default), activity, efficiency, cost.",
+				"description": "Sections to return.",
 				"items":       map[string]any{"type": "string", "enum": []string{"lint", "activity", "efficiency", "cost"}},
 			},
 			"limit": intProp("Activity events to return (1-200, default 50).", intPtr(1), intPtr(200)),
@@ -474,7 +434,7 @@ func (s *Server) registerProjectTool() {
 		Name:        "ptm_project",
 		Description: "Manage projects: list (default), create (key, name), update (project), rename (project, key), merge (project, into), reset (drop its tasks and notes), delete. reset and delete only report until confirm is the project key; confirm only if the user asked.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("list (default), create, update, rename, merge, reset or delete.", "list", "create", "update", "rename", "merge", "reset", "delete"),
+			"action":           strProp("Default list.", "list", "create", "update", "rename", "merge", "reset", "delete"),
 			"renumber":         boolProp("With rename: also number the tasks from 1 without gaps."),
 			"into":             strProp("With merge: destination project key."),
 			"confirm":          strProp("With reset or delete: the project key, to really do it."),

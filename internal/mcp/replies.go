@@ -242,13 +242,13 @@ func validateFields(fields []string) error {
 func fieldsProp() map[string]any {
 	return map[string]any{
 		"type":        "array",
-		"description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+		"description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
 		"items":       map[string]any{"type": "string"},
 	}
 }
 
 func compactProp() map[string]any {
-	return boolProp("Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.")
+	return boolProp("Compact tasks, without descriptions (default true).")
 }
 
 // shapeTasks renders a task list as compact summaries (default), selected fields, or full tasks.
@@ -299,11 +299,11 @@ func pageTasks(tasks []model.Task, offset, limit int) ([]model.Task, int, bool) 
 }
 
 func limitProp(def, max int) map[string]any {
-	return intProp(fmt.Sprintf("Maximum tasks to return (default %d, max %d). The reply reports total and truncated.", def, max), intPtr(1), intPtr(max))
+	return intProp(fmt.Sprintf("Maximum tasks to return (default %d).", def), intPtr(1), intPtr(max))
 }
 
 func offsetProp() map[string]any {
-	return intProp("Skip this many tasks before returning results (for paging).", intPtr(0), nil)
+	return intProp("Skip this many tasks.", intPtr(0), nil)
 }
 
 func clampLimit(limit, def, max int) int {

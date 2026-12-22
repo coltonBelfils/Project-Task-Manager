@@ -51,20 +51,26 @@ func roHints() *ToolAnnotations {
 
 func writeHints(idempotent bool) *ToolAnnotations {
 	return &ToolAnnotations{
-		ReadOnlyHint:    boolPtr(false),
 		DestructiveHint: boolPtr(false),
-		IdempotentHint:  boolPtr(idempotent),
+		IdempotentHint:  trueOrNil(idempotent),
 		OpenWorldHint:   boolPtr(false),
 	}
 }
 
 func destructiveHints(idempotent bool) *ToolAnnotations {
 	return &ToolAnnotations{
-		ReadOnlyHint:    boolPtr(false),
 		DestructiveHint: boolPtr(true),
-		IdempotentHint:  boolPtr(idempotent),
+		IdempotentHint:  trueOrNil(idempotent),
 		OpenWorldHint:   boolPtr(false),
 	}
+}
+
+// trueOrNil leaves out a hint that is false by default (readOnlyHint, idempotentHint).
+func trueOrNil(b bool) *bool {
+	if !b {
+		return nil
+	}
+	return &b
 }
 
 func objSchema(props map[string]any, required ...string) map[string]any {
@@ -196,7 +202,7 @@ func (s *Server) registerTools() {
 	s.registerFeedbackTool()
 	s.finalizeToolSurface()
 	s.addAgentParam()
-	s.trimNestedSchemas()
+	s.listed = s.listedTools()
 }
 
 func (s *Server) registerQueryTools() {
@@ -791,13 +797,13 @@ func (s *Server) registerLegacySplitTool() {
 							"title":               strProp("Imperative subtask title."),
 							"tmp_id":              strProp("Optional local symbolic ID (referenced as @tmp_id in depends_on or refs)."),
 							"description":         strProp("Detailed Markdown description."),
-							"acceptance_criteria": strProp("Verification criteria / test command proving completion."),
+							"acceptance_criteria": strProp("What proves completion: criteria, a test command."),
 							"kind":                strProp("Task kind (default 'task').", kindEnums...),
 							"owner_role":          strProp("Owner role (inherits parent/override if omitted).", ownerEnums...),
 							"priority":            intProp("Priority 0-3 (inherits parent if omitted).", intPtr(0), intPtr(3)),
 							"difficulty":          strProp("Estimated difficulty ('none' clears inherited difficulty).", diffFilterEnums...),
 							"file_refs":           strArrayProp("Relevant file/symbol pointers."),
-							"verify_cmds":         strArrayProp("Executable shell commands to verify completion, run in order."),
+							"verify_cmds":         strArrayProp("Shell commands that verify completion, run in order."),
 							"file_scope_policy":   strProp("Diff-scope check policy against file_refs.", fileScopeEnums...),
 							"tags":                strArrayProp("Tags to attach."),
 							"depends_on":          strArrayProp("Blocking prerequisite task keys or @tmp_id references."),
@@ -861,12 +867,12 @@ func (s *Server) registerLegacyResolveTool() {
 	// 24. ptm_resolve
 	s.registerTool(Tool{
 		Name:        "ptm_resolve",
-		Description: "Record the user's answer for a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With tier_change and approve instead of task: record the user's approve/reject of a pending expense tier change from ptm_next's pending_tier_changes (needs by_user: true).",
+		Description: "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. Or, with tier_change and approve, record their decision on one of ptm_next's pending_tier_changes.",
 		InputSchema: objSchema(map[string]any{
 			"task":        strProp("Task key to resolve."),
-			"resolution":  strProp("Recorded user decision, answer, or outcome (required with task). On an answered task: the amendment only, not the whole answer again."),
-			"by_user":     boolProp("Confirm the answer was provided by the human user (required for for:user tasks and tier changes unless server actor is user)."),
-			"tier_change": intProp("Instead of task: id of a pending expense tier change (ptm_next pending_tier_changes) the user decided.", intPtr(1), nil),
+			"resolution":  strProp("The answer or outcome (required with task). On an answered task: the amendment only."),
+			"by_user":     boolProp("The answer came from the human user (required for for:user tasks and tier changes)."),
+			"tier_change": intProp("Instead of task: id from pending_tier_changes.", intPtr(1), nil),
 			"approve":     boolProp("With tier_change: true applies the move, false rejects it. Only what the user said."),
 			"ack_stale":   boolProp("Allow resolving even if marked needs_update."),
 			"project":     projectProp(),
@@ -1072,7 +1078,7 @@ func (s *Server) registerLegacyDeleteTool() {
 	// 29. ptm_delete
 	s.registerTool(Tool{
 		Name:        "ptm_delete",
-		Description: "Permanently delete a task (and optionally its subtree with cascade=true).",
+		Description: "Permanently delete a task (cascade: with its subtree).",
 		InputSchema: objSchema(map[string]any{
 			"task":    strProp("Task key to delete."),
 			"cascade": boolProp("Delete task along with all child subtasks."),

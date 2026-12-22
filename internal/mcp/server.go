@@ -20,7 +20,7 @@ import (
 	"ptm/internal/store"
 )
 
-const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> unless the server has a default.
+const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> unless the server has a default; verbose: true replies with full tasks.
 
 Every session:
 1. ptm_next first. Follow its pinned notes and raise blocking_user decisions early.
@@ -29,18 +29,22 @@ Every session:
 
 Need the user? ptm_ask, then ptm_resolve {by_user: true} with their answer. Never answer, cancel or route around a for:user task.
 Pass your agent name as agent on every call if you have one. If ptm_next lists a team, read ptm_guide {topic: "team"} before you change code.
-Durable facts: ptm_note. Trouble with ptm itself: ptm_feedback.
-Read ptm_guide once per session; to set up ptm in a repository use ptm_guide {topic: "setup", project}.`
+Durable facts: ptm_note. Trouble with ptm: ptm_feedback.
+Read ptm_guide once per session; topic "setup" (with project) sets up a repository.`
 
 // instructions are the server instructions, with the ptm-link notice when it is due.
 func (s *Server) instructions(ctx context.Context) string {
 	if s.opts.WorkerTask != "" {
 		return workerInstructions
 	}
-	if n := s.linkNotice(ctx); n != "" {
-		return serverInstructions + "\n\n" + n
+	text := serverInstructions
+	if s.opts.Feedback == nil { // then the tool is not listed
+		text = strings.Replace(text, " Trouble with ptm: ptm_feedback.", "", 1)
 	}
-	return serverInstructions
+	if n := s.linkNotice(ctx); n != "" {
+		text += "\n\n" + n
+	}
+	return text
 }
 
 // Options configures an MCP stdio Server instance.
@@ -114,7 +118,8 @@ type Server struct {
 	store    *store.Store
 	opts     Options
 	tools    map[string]toolEntry
-	toolList []Tool
+	toolList []Tool // the core tools' full definitions
+	listed   []Tool // what tools/list shows of them
 	// hidden lists the pre-consolidation tool names that stay callable but unlisted; they
 	// share their typed handlers with the core tools that replaced them (replacedBy).
 	hidden     []Tool
@@ -328,7 +333,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		}
 
 	case "tools/list":
-		tools := s.toolList
+		tools := s.listed
 		if tools == nil {
 			tools = []Tool{}
 		}

@@ -29,6 +29,7 @@ func (s *Server) registerWorkerTools() {
 		"evidence":  strProp("escalate: the failing command and its output."),
 	}, "outcome", "report")
 	s.registerTool(Tool{Name: "ptm_finish", Description: "End your work on the task.", InputSchema: finish}, s.workerFinish)
+	s.listed = s.toolList
 }
 
 // workerTaskDetail loads the connection's task; an unknown key is an error.

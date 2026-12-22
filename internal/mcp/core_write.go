@@ -138,7 +138,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 	}
 	return mergeProps(props, map[string]any{
 		"parent":      strProp("Move the task under this parent; \"none\" makes it top-level."),
-		"to_project":  strProp("Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there."),
+		"to_project":  strProp("Move the task and its subtasks to this project (new keys; links are kept). parent then names a task there."),
 		"add_deps":    strArrayProp("Add prerequisites: this task waits until each of these is done."),
 		"remove_deps": strArrayProp("Remove prerequisites."),
 		"remove_refs": map[string]any{
@@ -149,7 +149,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action": strProp("block (needs reason or wait_kind+wait_target), unblock, cancel, reopen, release (give back a task you started), escalate (a stronger model is needed; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
+		"action": strProp("block (needs reason or wait_kind+wait_target), release (give back a task you started), escalate (needs a stronger model; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
 		"reason": strProp("Reason for block, cancel, release or escalate."),
 		"evidence": objSchema(map[string]any{
 			"command": strProp("The failing command."),
@@ -157,7 +157,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 			"files":   strArrayProp("Files outside file_refs that the task needs."),
 		}),
 		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
-		"wait_target":        strProp("With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run."),
+		"wait_target":        strProp("With wait_kind: YYYY-MM-DD, or a PR number or workflow run id (or owner/repo#number)."),
 		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
 		"flag_stale":         strProp("Flag this task and its open subtasks needs_update, with this reason (what changed)."),
 		"include_done":       boolProp("With flag_stale: also flag done subtasks."),
@@ -168,7 +168,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 		"comment":            strProp("Add a comment."),
 		"stale_when": map[string]any{
 			"type":        "array",
-			"description": "Rules: flag this task needs_update when another task is done ({task, reason?}; remove:true deletes the rule).",
+			"description": "Flag this task needs_update when another task is done; remove:true deletes the rule.",
 			"items": objSchema(map[string]any{
 				"task":               strProp("Task whose completion triggers the flag."),
 				"reason":             strProp("Why this plan will be out of date."),
@@ -431,7 +431,7 @@ func (s *Server) registerAddTool() {
 		switch {
 		case strings.TrimSpace(in.Split) != "":
 			if !hasTasks {
-				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [\"Step A\", \"Step B\"] or rich objects.")
+				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [{\"title\": \"Step A\"}, {\"title\": \"Step B\"}].")
 			}
 			args := splitArgs{Task: in.Split, Chain: in.Chain, Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
 			if _, ok := m["owner_role"]; ok {
@@ -588,9 +588,9 @@ func (s *Server) registerAskTool() {
 func (s *Server) registerStartTool() {
 	// ptm_start: claim a task and get everything needed to work on it.
 	startProps := startToolProps()
-	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
-	startProps["compact"] = boolProp("Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.")
-	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
+	startProps["brief"] = boolProp("Reply without the context.")
+	startProps["compact"] = boolProp("A shorter dossier: the task in full, resolutions and comments trimmed, only the notes that share a file or tag with it.")
+	startProps["include_notes"] = boolProp("Notes in full (default true). Pass false, for titles only, once you have read them.")
 	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
 		Name:        "ptm_start",
@@ -657,14 +657,14 @@ func (s *Server) registerDoneTool() {
 	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
 	doneProps := doneToolProps()
 	doneProps["items"] = batchDoneItemsProp()
-	doneProps["title"] = strProp("Record work already finished without a task: creates it already done (needs resolution; no task).")
+	doneProps["title"] = strProp("Instead of task: log work already finished (needs resolution).")
 	doneProps["parent"] = strProp("With title: parent task for the logged work.")
 	doneProps["kind"] = strProp("With title: task kind (default task).", "task", "bug", "chore")
 	doneProps["tags"] = strArrayProp("With title: tags.")
 	doneProps["description"] = strProp("With title: optional longer description.")
 	doneDef := Tool{
 		Name:        "ptm_done",
-		Description: "Finish work: task (one), items (several, atomically) or title (work already done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass file_refs you changed; the reply lists possibly_stale tasks to check.",
+		Description: "Finish work: task, items (several, atomically) or title (done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass the file_refs you changed.",
 		InputSchema: objSchema(doneProps),
 		Annotations: writeHints(false),
 	}
@@ -766,7 +766,7 @@ func (s *Server) registerUpdateTool() {
 	updProps := mergeProps(map[string]any{}, itemProps)
 	updProps["items"] = map[string]any{
 		"type":        "array",
-		"description": "Several change sets (same fields as above, each with task), applied in order in one transaction.",
+		"description": "Several change sets, atomically and in order. Their fields are this tool's parameters.",
 		"items":       objSchema(itemProps, "task"),
 		"minItems":    1,
 	}
@@ -775,7 +775,7 @@ func (s *Server) registerUpdateTool() {
 	updProps["verbose"] = verboseProp()
 	updDef := Tool{
 		Name:        "ptm_update",
-		Description: "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan) and clear_stale (after refreshing it). Atomic; use items:[…] for many tasks.",
+		Description: "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan), clear_stale (after refreshing it). items: many, atomically.",
 		InputSchema: objSchema(updProps),
 		Annotations: writeHints(false),
 	}
@@ -866,14 +866,14 @@ func (s *Server) registerNoteTool() {
 		Name:        "ptm_note",
 		Description: "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("add, update, archive, list (default) or show.", "add", "update", "archive", "list", "show"),
+			"action":           strProp("Default list.", "add", "update", "archive", "list", "show"),
 			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),
 			"title":            strProp("Short, searchable title."),
 			"summary":          strProp("One line, ≤160 chars. Workers see only this (or the title) for notes off their task."),
 			"body":             strProp("The note (Markdown)."),
 			"tags":             strArrayProp("Tags (match task tags to surface the note on those tasks)."),
 			"file_refs":        strArrayProp("Files or directories the note is about."),
-			"pinned":           boolProp("Show the note in every ptm_next."),
+			"pinned":           boolProp("Show it in every ptm_next."),
 			"query":            strProp("list: text to look for in title, summary, body or tags."),
 			"tag":              strProp("list: only notes with this tag."),
 			"pinned_only":      boolProp("list: only pinned notes."),

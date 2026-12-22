@@ -133,7 +133,9 @@ func expectToolAppError(t *testing.T, srv *Server, name string, args any, wantCo
 
 func TestProtocolLifecycleErrorsAndFraming(t *testing.T) {
 	st := newTestStore(t)
-	srv := NewServer(st, Options{Version: "2.3.4"})
+	opts := hostedOptions("")
+	opts.Version = "2.3.4"
+	srv := NewServer(st, opts)
 
 	// 1. Notifications must emit zero bytes, including notifications/initialized & notifications/cancelled.
 	var emptyOut bytes.Buffer

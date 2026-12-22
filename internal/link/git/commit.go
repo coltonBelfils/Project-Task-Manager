@@ -177,35 +177,16 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 	}
 
 	var toAdd []string
-	var untrackedToAdd []string
 	for _, p := range toCommit {
 		_, isUnstaged := unstagedMap[p]
 		isUntracked := untrackedSet[p]
 		if isUnstaged || isUntracked {
 			toAdd = append(toAdd, p)
-			if isUntracked {
-				untrackedToAdd = append(untrackedToAdd, p)
-			}
-		}
-	}
-
-	if len(untrackedToAdd) > 0 {
-		args := append([]string{"check-ignore", "-z", "--"}, untrackedToAdd...)
-		if ignOut, _, ignErr := e.run(ctx, st.Root, 0, nil, args...); ignErr == nil {
-			var ignored []string
-			for _, tok := range strings.Split(ignOut, "\x00") {
-				if tok != "" {
-					ignored = append(ignored, tok)
-				}
-			}
-			if len(ignored) > 0 {
-				return nil, newError(ErrInvalidPath, fmt.Sprintf("refusing to stage gitignored file(s): %s", strings.Join(ignored, ", ")), "")
-			}
 		}
 	}
 
 	if len(toAdd) > 0 {
-		args := append([]string{"add", "--"}, toAdd...)
+		args := append([]string{"add", "--"}, literalPaths(toAdd...)...)
 		if _, stderr, err := e.run(ctx, st.Root, 0, nil, args...); err != nil {
 			return nil, &Error{
 				Code:    ErrGitCommand,
@@ -258,7 +239,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 			}
 		}
 		sort.Strings(pathspecs)
-		args := append([]string{"commit", "--only", "-m", msg, "--"}, pathspecs...)
+		args := append([]string{"commit", "--only", "-m", msg, "--"}, literalPaths(pathspecs...)...)
 		if _, stderr, err := e.run(ctx, st.Root, 0, commitEnv, args...); err != nil {
 			return nil, &Error{
 				Code:    ErrGitCommand,
@@ -378,13 +359,14 @@ func (e *Engine) resolveScopedCommitFiles(
 			if errors.Is(statErr, os.ErrNotExist) {
 				existsOnDisk = false
 			}
-			_, _, lsErr := e.run(ctx, st.Root, 0, nil, "ls-files", "--error-unmatch", "--", p)
+			_, _, lsErr := e.run(ctx, st.Root, 0, nil, "ls-files", "--error-unmatch", "--", literalPaths(p)[0])
 			if !existsOnDisk {
 				if lsErr != nil {
 					return nil, nil, nil, nil, newError(ErrInvalidPath, fmt.Sprintf("path %q does not exist in working tree or git index", p), "")
 				}
 			} else if lsErr != nil {
-				if _, _, ignErr := e.run(ctx, st.Root, 0, nil, "check-ignore", "-q", "--", p); ignErr == nil {
+				// check-ignore takes no ":(literal)"; "./" keeps a leading ":" from being magic.
+				if _, _, ignErr := e.run(ctx, st.Root, 0, nil, "check-ignore", "-q", "--", "./"+p); ignErr == nil {
 					return nil, nil, nil, nil, newError(ErrInvalidPath, fmt.Sprintf("refusing to stage gitignored file %q", p), "")
 				}
 			}

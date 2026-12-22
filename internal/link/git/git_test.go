@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -862,5 +863,59 @@ func TestTeardownCleanDirtyUnmergedAndUnmanaged(t *testing.T) {
 	}
 	if !tdRemoveUnmanaged.WorktreeRemoved || !tdRemoveUnmanaged.BranchDeleted {
 		t.Fatalf("expected RemoveUnmanaged=true to remove worktree & branch: %+v", tdRemoveUnmanaged)
+	}
+}
+
+// File names are paths, not patterns, to every command the engine gives them to (PTM-906).
+func TestCommitTakesFileNamesLiterally(t *testing.T) {
+	ctx := context.Background()
+	eng := New()
+	dir, _ := newTestRepo(t, false)
+	files := []string{"app/[id]/page.tsx", "app/i/page.tsx", "app/d/page.tsx", ":x.txt", "x.txt", "staged.txt"}
+	for _, f := range files {
+		writeRepoFile(t, dir, f, "one\n")
+	}
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "commit", "-m", "files")
+	// The user's own hooks see an ordinary git environment.
+	hook := filepath.Join(dir, ".git", "hooks", "pre-commit")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\n[ -z \"$GIT_LITERAL_PATHSPECS\" ]\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for round, stageOther := range []bool{false, true} {
+		for _, f := range files {
+			writeRepoFile(t, dir, f, fmt.Sprintf("round %d\n", round))
+		}
+		if stageOther { // makes the engine use git commit --only
+			runGit(t, dir, "add", "staged.txt")
+		}
+		for _, f := range []string{"app/[id]/page.tsx", ":x.txt"} {
+			res, err := eng.Commit(ctx, CommitOptions{WorktreeDir: dir, Files: []string{f}, Message: "commit " + f})
+			if err != nil {
+				t.Fatalf("commit %s: %v", f, err)
+			}
+			if len(res.Files) != 1 || res.Files[0] != f {
+				t.Fatalf("commit of %s (other staged: %v) took %q", f, stageOther, res.Files)
+			}
+		}
+		runGit(t, dir, "add", "-A")
+		runGit(t, dir, "commit", "-m", "the rest")
+	}
+
+	// A new file and an ignored one, both with names git would read as pathspec magic.
+	writeRepoFile(t, dir, ":new.txt", "new\n")
+	writeRepoFile(t, dir, "new.txt", "new\n")
+	if res, err := eng.Commit(ctx, CommitOptions{WorktreeDir: dir, Files: []string{":new.txt"}, Message: "new"}); err != nil || len(res.Files) != 1 || res.Files[0] != ":new.txt" {
+		t.Fatalf("new file: %+v %v", res, err)
+	}
+	writeRepoFile(t, dir, ".git/info/exclude", ":ignored.txt\n")
+	writeRepoFile(t, dir, ":ignored.txt", "x\n")
+	var gitErr *Error
+	if _, err := eng.Commit(ctx, CommitOptions{WorktreeDir: dir, Files: []string{":ignored.txt"}, Message: "ignored"}); !errors.As(err, &gitErr) || gitErr.Code != ErrInvalidPath {
+		t.Fatalf("ignored file: %v", err)
 	}
 }

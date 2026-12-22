@@ -125,6 +125,18 @@ func (e *Engine) run(ctx context.Context, dir string, timeout time.Duration, ext
 	return outBuf.String(), strings.TrimSpace(errBuf.String()), err
 }
 
+// literalPaths marks repository-relative paths so git takes them as names, not patterns: a
+// Next.js folder such as app/[id] is also a glob, and a name that starts with ":" is read as
+// pathspec magic. GIT_LITERAL_PATHSPECS would do the same for every command, but git passes it
+// on to the user's hooks, and check-ignore refuses to run with it.
+func literalPaths(paths ...string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = ":(literal)" + p
+	}
+	return out
+}
+
 // canonicalPath normalizes p to an absolute symlink-resolved path even when leaf
 // directories do not exist yet.
 func canonicalPath(p string) string {

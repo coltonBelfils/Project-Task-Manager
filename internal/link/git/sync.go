@@ -250,12 +250,12 @@ func (e *Engine) stageResolved(ctx context.Context, dir string, conflicted []str
 		if len(findings) > 0 {
 			return &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge", Findings: findings}
 		}
-		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"add", "--"}, toAdd...)...); err != nil {
+		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"add", "--"}, literalPaths(toAdd...)...)...); err != nil {
 			return &Error{Code: ErrGitCommand, Message: "failed to stage resolved conflict files", Stderr: stderr, Err: err}
 		}
 	}
 	if len(toRemove) > 0 {
-		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"rm", "--"}, toRemove...)...); err != nil {
+		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"rm", "--"}, literalPaths(toRemove...)...)...); err != nil {
 			return &Error{Code: ErrGitCommand, Message: "failed to stage deleted conflict files", Stderr: stderr, Err: err}
 		}
 	}

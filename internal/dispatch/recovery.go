@@ -55,6 +55,10 @@ const ErrCodeTooLarge = "REQUEST_TOO_LARGE"
 // and its pool cools for ProviderErrorCooldown.
 const ErrCodeProviderError = "PROVIDER_ERROR"
 
+// MaxConsultTries caps the diagnosis consults one failed run gets when they fail themselves; its
+// escalation then goes on without advice.
+const MaxConsultTries = 3
+
 // ProviderErrorCooldown is how long a provider-side API error cools the run's pool: long enough
 // that other tasks skip a broken provider for a while, short enough that a blip costs little.
 const ProviderErrorCooldown = 10 * time.Minute
@@ -157,8 +161,16 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		_, _ = o.finishFailed(ctx, run, what+": "+note) // the worker has moved on either way
 		return w, err
 	}
+	code := "RATE_LIMITED"
+	switch {
+	case providerErr:
+		code = ErrCodeProviderError
+	case tooLarge:
+		code = ErrCodeTooLarge
+	}
 	if run.Role == model.RoleConsult {
-		if run, err = o.finishFailed(ctx, run, what+": "+note); err != nil {
+		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed), ErrorCode: &code,
+			StatusNote: ptr(what + ": " + note), ExpectState: run.State}); err != nil {
 			return run, err
 		}
 		o.leaveConsult(ctx, run)
@@ -178,19 +190,24 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 	if run.WorktreePath != "" {
 		_ = o.checkpoint(ctx, run, t, "WIP before "+what+" failover")
 	}
-	code := "RATE_LIMITED"
-	switch {
-	case providerErr:
-		code = ErrCodeProviderError
-	case tooLarge:
-		code = ErrCodeTooLarge
-	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr(code),
+	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: &code,
 		StatusNote: ptr(what + ": " + note), ExpectState: run.State})
 	if err != nil {
 		return run, err
 	}
 	return o.failover(ctx, run, t)
+}
+
+// brokenModels excludes the models whose provider failed on, or whose cap was too small for, one
+// of a task's runs: trying them on the task again would end the same way.
+func brokenModels(runs []model.DispatchRun) []Exclusion {
+	var out []Exclusion
+	for _, r := range runs {
+		if (r.ErrorCode == ErrCodeTooLarge || r.ErrorCode == ErrCodeProviderError) && r.Provider != "" {
+			out = append(out, Exclusion{Provider: r.Provider, Model: r.Model})
+		}
+	}
+	return out
 }
 
 // failover moves a rate-limited, provider-failed or paused run to a candidate whose pool is
@@ -205,16 +222,12 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 		return run, err
 	}
 	switches := 0
-	var exclude []Exclusion
 	for _, r := range runs {
 		if r.Move == model.MoveFailover {
 			switches++
 		}
-		if (r.ErrorCode == ErrCodeTooLarge || r.ErrorCode == ErrCodeProviderError) && r.Provider != "" {
-			exclude = append(exclude, Exclusion{Provider: r.Provider, Model: r.Model})
-		}
 	}
-	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript, exclude: exclude})
+	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript, exclude: brokenModels(runs)})
 	if err != nil {
 		return run, err
 	}

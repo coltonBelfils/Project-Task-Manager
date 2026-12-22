@@ -237,8 +237,29 @@ func (o *Orchestrator) holder(ctx context.Context, t model.Task, run model.Dispa
 	return run.AgentName
 }
 
-// consult starts the read-only diagnosis run at consult_band, preferring another company.
+// consult starts the read-only diagnosis run at consult_band, preferring another company. It
+// skips models that already broke on this task, and after MaxConsultTries consults for the
+// failed run it makes the move without advice. It does nothing once the failed run no longer
+// waits for its escalation (the user cancelled it, say).
 func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t model.Task, settings model.DispatchSettings, f Failure) (model.DispatchRun, error) {
+	failed, err := o.Store.Run(ctx, failed.ID)
+	if err != nil || failed.State != model.RunEscalating {
+		return failed, err
+	}
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return failed, err
+	}
+	tries := 0
+	for _, r := range runs {
+		if r.Role == model.RoleConsult && !isReview(r) && r.ParentRunID != nil && *r.ParentRunID == failed.ID {
+			tries++
+		}
+	}
+	if tries >= MaxConsultTries {
+		return o.move(ctx, failed, t, f, settings)
+	}
+	broken := brokenModels(runs)
 	band := settings.ConsultBand
 	if !model.ValidBand(band, false) {
 		band = model.DefaultConsultBand
@@ -247,12 +268,13 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 	if err != nil {
 		return failed, err
 	}
-	plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine, exclude: CompanyExclusions(profiles, ModelCompany(failed.Model))})
+	plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine,
+		exclude: append(CompanyExclusions(profiles, ModelCompany(failed.Model)), broken...)})
 	if err != nil {
 		return failed, err
 	}
 	if plan.Deferred {
-		if plan, err = o.route(ctx, t, routeOpts{band: band, machine: failed.Machine}); err != nil {
+		if plan, err = o.route(ctx, t, routeOpts{band: band, machine: failed.Machine, exclude: broken}); err != nil {
 			return failed, err
 		}
 	}

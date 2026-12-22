@@ -94,9 +94,9 @@ func gitConfigs(dir string) []string {
 		if err != nil {
 			continue
 		}
-		for _, m := range gitInclude.FindAllStringSubmatch(string(b), -1) {
-			p := strings.TrimSpace(m[1])
-			if strings.HasPrefix(p, "~") {
+		for _, m := range gitInclude.FindAllStringSubmatch(joinGitLines(string(b)), -1) {
+			p := gitValue(m[1])
+			if p == "" || strings.HasPrefix(p, "~") {
 				continue // the home is hidden
 			}
 			if !filepath.IsAbs(p) {
@@ -109,7 +109,7 @@ func gitConfigs(dir string) []string {
 }
 
 var (
-	gitInclude = regexp.MustCompile(`(?im)^\s*(?:\[include[^\n]*?\]\s*)?path\s*=\s*"?([^"\n]+)`)
+	gitInclude = regexp.MustCompile(`(?im)^\s*(?:\[include[^\n]*?\]\s*)?path[ \t]*=([^\n]*)$`)
 	// urlUser is the user part of a web address, which may itself be a token, and urlPass a
 	// user part with a password in any other address (ssh://git@host is none).
 	urlUser  = regexp.MustCompile(`(?i)((?:https?|ftps?|socks[45][ah]?)://)[^/\s]*@`)
@@ -119,6 +119,8 @@ var (
 	// shell snippet; the section header it may share the line with stays.
 	gitSecret = regexp.MustCompile(`(?im)^([ \t]*[#;]*[ \t]*(?:\[[^\n]*?\][ \t]*)?)(?:[\w-]*(?:token|secret|passw|extraheader|api-?key)[\w-]*|[\w-]*pass)[ \t]*=.*$`)
 	gitHelper = regexp.MustCompile(`(?im)^([ \t]*[#;]*[ \t]*(?:\[[^\n]*?\][ \t]*)?)helper[ \t]*=[ \t]*"?!.*$`)
+	// gitProxy is a config line that names a proxy, whose address needs no scheme.
+	gitProxy = regexp.MustCompile(`(?im)^([ \t]*[#;]*[ \t]*(?:\[[^\n]*?\][ \t]*)?[\w-]*proxy[ \t]*=)([^\n]*)$`)
 	// tomlSecret is a TOML key that names a secret, with its value.
 	tomlSecret = regexp.MustCompile(`(?is)(["']?[\w.-]*(?:token|secret|passw|api[-_]?key|private[-_]?key)[\w-]*["']?\s*=\s*)` + tomlValue)
 	tomlProxy  = regexp.MustCompile(`(?i)(proxy["']?\s*=\s*["'])[^"'\s/]*@`)
@@ -130,12 +132,36 @@ func redactURLs(s string) string {
 	return urlQuery.ReplaceAllString(urlPass.ReplaceAllString(urlUser.ReplaceAllString(s, "$1"), "$1"), "$1")
 }
 
-// redactGitConfig removes credentials from a git config file. Lines git would join (a
-// trailing backslash) are joined first, so a secret split over two of them is found.
+// redactGitConfig removes credentials from a git config file.
 func redactGitConfig(s string) string {
-	lines := strings.SplitAfter(s, "\n")
+	in := joinGitLines(s)
+	out := redactURLs(gitHelper.ReplaceAllString(gitSecret.ReplaceAllString(in, "$1"), "$1"))
+	out = gitProxy.ReplaceAllStringFunc(out, func(line string) string {
+		m := gitProxy.FindStringSubmatch(line)
+		v := gitValue(m[2])
+		at := strings.LastIndex(v, "@")
+		if at < 0 {
+			return line
+		}
+		scheme, _, ok := strings.Cut(v[:at], "://")
+		if ok {
+			scheme += "://"
+		} else {
+			scheme = ""
+		}
+		return m[1] + ` "` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(scheme+v[at+1:]) + `"`
+	})
+	if out == in {
+		return s
+	}
+	return out
+}
+
+// joinGitLines joins the lines of a git config file that git would join (a trailing backslash),
+// so that a secret or a path split over two of them is found.
+func joinGitLines(s string) string {
 	var joined strings.Builder
-	for _, l := range lines {
+	for _, l := range strings.SplitAfter(s, "\n") {
 		text := strings.TrimRight(l, "\r\n")
 		slashes := len(text) - len(strings.TrimRight(text, `\`))
 		if t := strings.TrimSpace(text); slashes%2 == 1 && !strings.HasPrefix(t, "#") && !strings.HasPrefix(t, ";") {
@@ -143,12 +169,40 @@ func redactGitConfig(s string) string {
 		}
 		joined.WriteString(l)
 	}
-	in := joined.String()
-	out := redactURLs(gitHelper.ReplaceAllString(gitSecret.ReplaceAllString(in, "$1"), "$1"))
-	if out == in {
-		return s
+	return joined.String()
+}
+
+// gitValue reads the text after a config line's equals sign as git does: without quotes, escapes
+// and a comment outside quotes.
+func gitValue(raw string) string {
+	var out strings.Builder
+	quoted, keep := false, 0 // keep: the length up to the last character that is not trailing space
+	raw = strings.TrimLeft(raw, " \t\r")
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '"':
+			quoted = !quoted
+			keep = out.Len()
+			continue
+		case !quoted && (c == '#' || c == ';'):
+			return out.String()[:keep]
+		case c == '\\' && i+1 < len(raw):
+			i++
+			c = raw[i]
+			if e := strings.IndexByte("ntb", c); e >= 0 {
+				c = "\n\t\b"[e]
+			}
+			out.WriteByte(c)
+			keep = out.Len()
+			continue
+		}
+		out.WriteByte(c)
+		if quoted || (c != ' ' && c != '\t' && c != '\r') {
+			keep = out.Len()
+		}
 	}
-	return out
+	return out.String()[:keep]
 }
 
 // redactCargoConfig removes credentials from a Cargo config file.

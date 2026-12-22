@@ -217,7 +217,8 @@ func TestRedactConfigs(t *testing.T) {
 	for _, line := range []string{
 		"[remote \"o\"]\n\turl = https://user:X@h/r", "[remote \"o\"]\n\turl = https://X@h/r", "[remote \"o\"]\n\turl = \"https://user:p@X@h/r\"",
 		"[remote \"o\"]\n\turl = https://user:s3cr\\\n3tleak@h/r", "[url \"https://t:X@h/\"]\n\tinsteadOf = https://h/", "[http] extraHeader = Authorization: X",
-		"[http]\n\tproxy = http://u:X@p:80", "[remote \"o\"]\n\tpushurl = ssh://u:X@h/r", "[github]\n\toauth-token = X", "[sendemail]\n\tsmtpPass = X",
+		"[http]\n\tproxy = u:X@p:80", "[http]\n\tproxy = \"u:X@p:80\" # mine", "[remote \"o\"]\n\tproxy=u:\"X\"@p:80", "[http] proxy = X@p:80", "# proxy = u:X@p:80",
+		"[http]\n\tproxy = u:p/X@p:80", "[http]\n\tproxy = http://u:p/X@p:80", "[http]\n\tproxy = http://u:X@p:80", "[remote \"o\"]\n\tpushurl = ssh://u:X@h/r", "[github]\n\toauth-token = X", "[sendemail]\n\tsmtpPass = X",
 		"[credential]\n\thelper = \"!f() { echo password=X; }; f\"", "[remote \"o\"]\n\turl = https://h/r?private_token=X", "#\turl = https://u:X@h/r", "; token = X",
 	} {
 		in := keep + strings.ReplaceAll(line, "X", leak) + "\n[alias]\n\tst = status\n"
@@ -231,6 +232,38 @@ func TestRedactConfigs(t *testing.T) {
 		out := redactCargoConfig("[net]\noffline = true\n" + strings.ReplaceAll(line, "X", leak) + "\n[build]\njobs = 2\n")
 		if strings.Contains(out, leak) || !strings.Contains(out, "offline = true") || !strings.Contains(out, "jobs = 2") {
 			t.Errorf("%q became:\n%s", line, out)
+		}
+	}
+}
+
+// PTM-964: git accepts a proxy without a scheme, and the clean copy must still be valid.
+func TestRedactedProxyStillWorks(t *testing.T) {
+	for in, want := range map[string]string{
+		"u:p@h:80":                 "h:80",
+		`"u:p@h:80" # ask me@work`: "h:80",
+		"http://u:p@h:80 ; note":   "http://h:80",
+		"h:80 # me@work":           "h:80",
+		`socks5://u:"a b"@h:80`:    "socks5://h:80",
+	} {
+		f := write(t, filepath.Join(t.TempDir(), "config"), redactGitConfig("[http]\n\tproxy = "+in+"\n"))
+		if got := git(t, t.TempDir(), "config", "--file", f, "http.proxy"); strings.TrimSpace(got) != want {
+			t.Errorf("proxy = %s: git reads %q, want %q", in, got, want)
+		}
+	}
+}
+
+// PTM-964: gitConfigs must look for an included file under the name git reads.
+func TestIncludedConfigsAreFound(t *testing.T) {
+	wt, common := tokenRepo(t)
+	config := filepath.Join(common, "config")
+	for _, line := range []string{"extra.inc", "extra.inc # comment", "extra.inc ; comment", "extra.inc\t#comment", `"extra.inc"`, `"extra.inc" # comment`, `ex"tra".inc`, "extra\\\n.inc"} {
+		write(t, config, "[core]\n\tbare = false\n[include]\n\tpath = "+line+"\n")
+		extra := write(t, filepath.Join(common, "extra.inc"), "[http]\n\tproxy = u:"+leak+"@h:80\n")
+		if got := git(t, wt, "config", "--file", config, "--includes", "http.proxy"); !strings.Contains(got, leak) {
+			t.Fatalf("path = %s: git does not read the file: %q", line, got)
+		}
+		if !slices.Contains(gitConfigs(wt), extra) {
+			t.Errorf("path = %s: the included file is not masked", line)
 		}
 	}
 }

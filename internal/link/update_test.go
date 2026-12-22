@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +23,7 @@ func hashOf(b []byte) string {
 }
 
 func TestUpdaterReplacesItself(t *testing.T) {
-	newProgram := []byte("new program")
+	newProgram := []byte("#!/bin/sh\n# new program\n")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/link/ptm-link-darwin-arm64" {
 			http.NotFound(w, r)
@@ -79,6 +82,9 @@ func TestUpdaterReplacesItself(t *testing.T) {
 		if content(t, exe) != string(newProgram) || u.Build() != hashOf(newProgram) {
 			t.Fatalf("program: %q build %s", content(t, exe), u.Build())
 		}
+		if got := content(t, exe+PreviousSuffix); got != "old program" {
+			t.Fatalf("previous program = %q", got)
+		}
 		if st, _ := os.Stat(exe); st.Mode().Perm() != 0o755 {
 			t.Fatalf("mode %v", st.Mode())
 		}
@@ -130,7 +136,7 @@ func TestUpdaterRetriesNetworkTrouble(t *testing.T) {
 	old := updateRetry
 	updateRetry = 10 * time.Millisecond
 	defer func() { updateRetry = old }()
-	program := []byte("new program")
+	program := []byte("#!/bin/sh\n# new program\n")
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls++; calls == 1 {
@@ -155,5 +161,55 @@ func TestUpdaterRetriesNetworkTrouble(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("calls = %d", calls)
+	}
+}
+
+// PTM-954: a build that does not run here never replaces the running program, which would
+// leave the service restarting a broken one that cannot fetch a fixed build.
+func TestUpdaterRefusesProgramThatDoesNotRun(t *testing.T) {
+	for name, program := range map[string]string{
+		"not executable here": "not a program",
+		"fails":               "#!/bin/sh\necho cannot start >&2\nexit 3\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var downloads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				downloads.Add(1)
+				_, _ = w.Write([]byte(program))
+			}))
+			defer srv.Close()
+			exe := filepath.Join(t.TempDir(), "ptm-link")
+			if err := os.WriteFile(exe, []byte("old program"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			logged := make(chan string, 8)
+			u := &Updater{Exe: exe, Logf: func(f string, a ...any) { logged <- fmt.Sprintf(f, a...) },
+				Refresh: func(context.Context, string) error { t.Error("hooks refreshed"); return nil },
+				Done:    func() { t.Error("restarted") }}
+			offer := func() {
+				u.Offer(context.Background(), Client{Server: srv.URL}, model.LinkBuild{File: "f", SHA256: hashOf([]byte(program))})
+			}
+			offer()
+			select {
+			case msg := <-logged:
+				if !strings.Contains(msg, "does not run on this computer") {
+					t.Fatalf("logged %q", msg)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("nothing logged")
+			}
+			if b, err := os.ReadFile(exe); err != nil || string(b) != "old program" {
+				t.Fatalf("program = %q %v", b, err)
+			}
+			if left, _ := filepath.Glob(filepath.Join(filepath.Dir(exe), "*ptm-link*")); len(left) != 1 {
+				t.Fatalf("files: %v", left)
+			}
+			// The server offers it again on each connection: it is not downloaded each time.
+			offer()
+			time.Sleep(200 * time.Millisecond)
+			if n := downloads.Load(); n != 1 {
+				t.Fatalf("downloaded %d times", n)
+			}
+		})
 	}
 }

@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -19,6 +23,10 @@ import (
 const maxProgram = 128 << 20
 
 const updateTries = 3
+
+// PreviousSuffix, added to the program's path, names the copy of the program that the last
+// update replaced: the way back from a build that runs but does not work.
+const PreviousSuffix = ".previous"
 
 var (
 	updateRetry    = time.Minute
@@ -37,9 +45,10 @@ type Updater struct {
 	Done func()
 	Logf func(string, ...any)
 
-	mu   sync.Mutex
-	own  string // hash of Exe, once known
-	busy bool
+	mu      sync.Mutex
+	own     string // hash of Exe, once known
+	refused string // hash of an offered build that does not run here
+	busy    bool
 }
 
 // Build is the hash of the running program, or "" if it cannot be read.
@@ -56,7 +65,7 @@ func (u *Updater) Build() string {
 func (u *Updater) Offer(ctx context.Context, c Client, b model.LinkBuild) {
 	own := u.Build()
 	u.mu.Lock()
-	if own == "" || b.SHA256 == "" || b.SHA256 == own || u.busy {
+	if own == "" || b.SHA256 == "" || b.SHA256 == own || b.SHA256 == u.refused || u.busy {
 		u.mu.Unlock()
 		return
 	}
@@ -133,6 +142,20 @@ func (u *Updater) update(ctx context.Context, c Client, b model.LinkBuild) error
 	if err := os.Chmod(tmp.Name(), 0o755); err != nil {
 		return err
 	}
+	// A program that does not even start would be restarted forever by the service manager,
+	// and never connect to be offered a fixed build.
+	if err := runs(ctx, tmp.Name()); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		u.mu.Lock()
+		u.refused = b.SHA256
+		u.mu.Unlock()
+		return fmt.Errorf("%w: it does not run on this computer: %v", errBadDownload, err)
+	}
+	if err := keepPrevious(u.Exe); err != nil {
+		return fmt.Errorf("could not keep a copy of the running program: %w", err)
+	}
 	if err := os.Rename(tmp.Name(), u.Exe); err != nil {
 		return err
 	}
@@ -145,6 +168,51 @@ func (u *Updater) update(ctx context.Context, c Client, b model.LinkBuild) error
 		}
 	}
 	return nil
+}
+
+// runs checks that the program at path starts on this computer, with a command every
+// ptm-link has and that changes nothing.
+func runs(ctx context.Context, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for try := 0; ; try++ {
+		out, err := exec.CommandContext(ctx, path, "help").CombinedOutput()
+		if errors.Is(err, syscall.ETXTBSY) && try < 20 {
+			// A command started while the download was being written still holds it open.
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return errors.New(strings.TrimSpace(err.Error() + ": " + runner.TailExcerpt(string(out), 500)))
+		}
+		return nil
+	}
+}
+
+// keepPrevious saves the program at exe beside it, as exe + PreviousSuffix, replacing the
+// copy an earlier update left.
+func keepPrevious(exe string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(exe), ".ptm-link-update-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // a no-op once it is renamed
+	defer tmp.Close()
+	old, err := os.Open(exe)
+	if err != nil {
+		return err
+	}
+	defer old.Close()
+	if _, err := io.Copy(tmp, old); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), exe+PreviousSuffix)
 }
 
 func fileHash(path string) (string, error) {

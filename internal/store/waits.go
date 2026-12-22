@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -357,39 +358,77 @@ func applyFailedWaitTx(ctx context.Context, tx *Tx, c waitResolution, now, today
 	return nil
 }
 
-// completeClearedWaits completes the tasks whose cleared wait had wait_then done.
-func (s *Store) completeClearedWaits(ctx context.Context, toComplete []waitResolution) {
-	for _, c := range toComplete {
-		resolution := strings.TrimSpace(c.resolution)
-		if resolution == "" {
-			resolution = c.note
-		} else if !strings.Contains(resolution, c.note) {
-			resolution += "\n\n" + c.note + "."
-		}
-		_, cErr := s.CompleteTask(asSystem(ctx), c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait")
-		if s.afterWaitDone != nil {
-			// Done either way: just now, or already when its wait cleared (a parent whose
-			// children were all done completes with the unblock).
-			if d, err := s.GetTask(ctx, c.projectKey, c.key); err == nil && d.Task.Status == model.StatusDone {
-				s.afterWaitDone(c.projectKey, c.key)
-				continue
-			}
-		}
-		if cErr != nil {
-			_ = s.withTx(ctx, func(tx *Tx) error {
-				_, err := tx.ExecContext(ctx, `
-				INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
-				VALUES (?, 'agent', 'ptm-wait', ?, ?)
-			`, c.id, "Could not mark the task done after the wait cleared: "+cErr.Error(), nowUTC())
-				return err
-			})
+// completeClearedWaitTx completes a task whose cleared wait had wait_then done: the work is in
+// (for a gh_pr wait set by git_merge's PR mode, the merged PR is the work landing). Completion
+// runs the normal done path (parents, dependents, staleness). A task that may not be completed
+// now (an open child, unfinished dependency) stays unblocked and says why; any other error
+// undoes the clearing too, so the next evaluation tries both again (PTM-924). It reports
+// whether the task is done.
+func (s *Store) completeClearedWaitTx(ctx context.Context, tx *Tx, c waitResolution) (bool, error) {
+	var status model.Status
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, c.id).Scan(&status); err != nil {
+		return false, err
+	}
+	if status == model.StatusDone {
+		return true, nil // a parent whose children were all done completes with the unblock
+	}
+	resolution := strings.TrimSpace(c.resolution)
+	if resolution == "" {
+		resolution = c.note
+	} else if !strings.Contains(resolution, c.note) {
+		resolution += "\n\n" + c.note + "."
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT complete_wait`); err != nil {
+		return false, err
+	}
+	txCtx := context.WithValue(asSystem(ctx), sharedTxKey{}, tx)
+	_, refused := s.CompleteTask(txCtx, c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait")
+	var app *model.AppError
+	if refused != nil && !errors.As(refused, &app) {
+		return false, refused
+	}
+	if refused != nil {
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO complete_wait`); err != nil {
+			return false, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `RELEASE complete_wait`); err != nil {
+		return false, err
+	}
+	if refused == nil {
+		return true, nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO task_comments(task_id, author_role, author_name, body, created_at)
+		VALUES (?, 'agent', 'ptm-wait', ?, ?)
+	`, c.id, "Could not mark the task done after the wait cleared: "+refused.Error(), nowUTC())
+	return false, err
+}
+
+// applyWait records what became of one wait, in one transaction. It reports whether the wait
+// cleared, and whether that completed its task.
+func (s *Store) applyWait(ctx context.Context, c waitResolution) (cleared, done bool, err error) {
+	err = s.withTx(ctx, func(tx *Tx) error {
+		if c.outcome == WaitFailed {
+			return applyFailedWaitTx(ctx, tx, c, nowUTC(), Today())
+		}
+		var err error
+		if cleared, err = applyClearedWaitTx(ctx, tx, c, nowUTC()); err != nil || !cleared || c.waitThen != model.WaitThenDone {
+			return err
+		}
+		done, err = s.completeClearedWaitTx(ctx, tx, c)
+		return err
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("wait of %s: %w", c.key, err)
+	}
+	return cleared, done, nil
 }
 
 // EvaluateWaits checks active self-clearing waits in scope, unblocking any whose condition cleared
 // and surfacing any whose wait reached a terminal non-success state (e.g., closed PR, failed CI run).
 // Checker errors (e.g. offline, missing `gh`, rate limits) are skipped without failing the caller.
+// A wait that could not be recorded stays for the next evaluation and does not hold up the others.
 func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProjects bool) ([]model.ClearedWait, error) {
 	checker := s.waitChecker
 	if checker == nil {
@@ -405,53 +444,29 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 	if err != nil || len(candidates) == 0 {
 		return nil, err
 	}
-	toApply := checkWaits(ctx, checker, candidates)
-	if len(toApply) == 0 {
-		return nil, nil
-	}
-
 	var clearedOut []model.ClearedWait
-	var toComplete []waitResolution
-	err = s.withTx(ctx, func(tx *Tx) error {
-		now := nowUTC()
-		today := Today()
-		for _, c := range toApply {
-			switch c.outcome {
-			case WaitCleared:
-				cleared, err := applyClearedWaitTx(ctx, tx, c, now)
-				if err != nil {
-					return err
-				}
-				if !cleared {
-					continue
-				}
-				if c.waitThen == model.WaitThenDone {
-					toComplete = append(toComplete, c)
-				}
-				clearedOut = append(clearedOut, model.ClearedWait{
-					Key:        c.key,
-					Title:      c.title,
-					WaitKind:   c.waitKind,
-					WaitTarget: c.waitTarget,
-					Note:       c.note,
-				})
-			case WaitFailed:
-				if err := applyFailedWaitTx(ctx, tx, c, now, today); err != nil {
-					return err
-				}
-			}
+	var errs []error
+	for _, c := range checkWaits(ctx, checker, candidates) {
+		cleared, done, err := s.applyWait(ctx, c)
+		if err != nil {
+			errs = append(errs, err)
+			continue
 		}
-		return nil
-	})
-	if err != nil {
-		return clearedOut, err
+		if !cleared {
+			continue
+		}
+		clearedOut = append(clearedOut, model.ClearedWait{
+			Key:        c.key,
+			Title:      c.title,
+			WaitKind:   c.waitKind,
+			WaitTarget: c.waitTarget,
+			Note:       c.note,
+		})
+		if done && s.afterWaitDone != nil {
+			s.afterWaitDone(c.projectKey, c.key)
+		}
 	}
-	// A wait with wait_then done completes its task once it cleared: the work is in (for a
-	// gh_pr wait set by git_merge's PR mode, the merged PR is the work landing). Completion runs
-	// the normal done path (parents, dependents, staleness). A task that cannot be completed
-	// now (an open child, unfinished dependency) stays unblocked and says why.
-	s.completeClearedWaits(ctx, toComplete)
-	return clearedOut, nil
+	return clearedOut, errors.Join(errs...)
 }
 
 // AwaitPullRequest blocks a task until its pull request merges, then ptm completes it

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	linkgit "ptm/internal/link/git"
@@ -51,7 +52,8 @@ type Daemon struct {
 	// Runners launch dispatched work, by adapter (runner.AdapterT3, ...). A script runner is
 	// added when missing.
 	Runners map[string]runner.Runner
-	// NoDispatch refuses script.run and runner.* commands and reports dispatch_enabled: false
+	// NoDispatch refuses script.run and runner.* commands, except those that inspect or
+	// cancel a run, and reports dispatch_enabled: false
 	// (~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH). Messaging and hooks still work.
 	NoDispatch bool
 	// NoProviderProbe stops the OpenAI-compatible runner from checking provider keys with
@@ -87,6 +89,14 @@ type Daemon struct {
 	usage      usageTracker
 	// reportRetry is the first wait before a failed report is sent again (0: 2 seconds).
 	reportRetry time.Duration
+	// Token counts kept over a restart (waiting.go). mu guards restored (by session key: what
+	// waits for that session) and resending (stand-ins that send an earlier ptm-link's reports);
+	// waitingMu, taken before mu, guards waitingText, what the file holds.
+	waitingMu   sync.Mutex
+	waitingText []byte
+	waitingKept atomic.Bool
+	restored    map[string][]waitingCounts
+	resending   []*session
 }
 
 // session is one agent on this machine.
@@ -170,6 +180,8 @@ func (d *Daemon) Run(ctx context.Context, socket string) error {
 	}
 	defer ln.Close()
 	go func() { <-ctx.Done(); _ = ln.Close() }()
+	d.loadWaiting(ctx)
+	defer d.saveWaiting()
 	go d.follow(ctx)
 	go d.tick(ctx)
 	go d.reportCapabilitiesLoop(ctx)
@@ -241,6 +253,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 					s.target.Session = rest
 				}
 				d.sessions[a.SessionKey] = s
+				d.adoptWaitingLocked(ctx, s)
 			}
 			if a.ThreadURL != "" && s.threadURL == "" {
 				s.threadURL = a.ThreadURL
@@ -373,6 +386,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if s == nil {
 		s = &session{key: key, state: model.AgentBusy, warned: map[string]bool{}, intro: true}
 		d.sessions[key] = s
+		d.adoptWaitingLocked(ctx, s)
 	}
 	if s.root == "" || req.Event == evStart {
 		s.root = req.Root

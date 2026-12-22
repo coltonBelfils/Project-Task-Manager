@@ -28,7 +28,10 @@ type outbox struct {
 }
 
 type outEvent struct {
-	ev model.TeamEvent
+	ev    model.TeamEvent
+	since time.Time
+	// tried: the server may have recorded it, so its id and counts must stay as they are.
+	tried bool
 	// failed counts the tries the server answered with an internal error.
 	failed int
 }
@@ -39,11 +42,15 @@ func hasCounts(ev model.TeamEvent) bool { return ev.Telemetry != nil || len(ev.U
 // so an event the hook sent under a stray name that a bind has since retired still reaches the
 // agent bound to the session. It never takes d.mu, so callers may hold it.
 func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
-	if ev.SessionKey == "" {
-		ev.SessionKey = s.key
+	d.enqueue(ctx, s, &outEvent{ev: ev, since: time.Now().UTC()})
+}
+
+func (d *Daemon) enqueue(ctx context.Context, s *session, e *outEvent) {
+	if e.ev.SessionKey == "" {
+		e.ev.SessionKey = s.key
 	}
-	if hasCounts(ev) && ev.ID == "" {
-		ev.ID = rand.Text()
+	if hasCounts(e.ev) && e.ev.ID == "" {
+		e.ev.ID = rand.Text()
 	}
 	o := &s.out
 	o.mu.Lock()
@@ -51,7 +58,7 @@ func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
 	if o.kick == nil {
 		o.kick = make(chan struct{}, 1)
 	}
-	o.queue = append(o.queue, &outEvent{ev: ev})
+	o.queue = append(o.queue, e)
 	if !o.sending {
 		o.sending = true
 		go d.sendReports(ctx, s)
@@ -79,6 +86,7 @@ func (d *Daemon) sendReports(ctx context.Context, s *session) {
 			return
 		}
 		e := o.queue[0]
+		e.tried = true
 		ev := e.ev
 		o.mu.Unlock()
 
@@ -106,6 +114,9 @@ func (d *Daemon) sendReports(ctx context.Context, s *session) {
 			o.mu.Lock()
 			o.queue = o.queue[1:]
 			o.mu.Unlock()
+			if d.waitingKept.Load() {
+				d.saveWaiting()
+			}
 			tries = 0
 			continue
 		}
@@ -117,6 +128,7 @@ func (d *Daemon) sendReports(ctx context.Context, s *session) {
 			o.mu.Lock()
 			o.shed()
 			o.mu.Unlock()
+			d.saveWaiting()
 		}
 		select {
 		case <-ctx.Done():
@@ -135,17 +147,16 @@ func (d *Daemon) sendReports(ctx context.Context, s *session) {
 
 // shed gives up on everything but the token counts, which nothing else would ever report again:
 // a state is reported anew once the stream is back (handleLine). Counts that were never tried are
-// added together; the first report may have reached the server, so it keeps its id and counts.
+// added together.
 func (o *outbox) shed() {
 	var kept []*outEvent
-	for i, e := range o.queue {
+	for _, e := range o.queue {
 		if !hasCounts(e.ev) {
 			continue
 		}
-		ev := model.TeamEvent{ID: e.ev.ID, Agent: e.ev.Agent, SessionKey: e.ev.SessionKey, Model: e.ev.Model,
-			Telemetry: e.ev.Telemetry, Usage: e.ev.Usage, Quiet: true}
+		ev := countsOnly(e.ev)
 		e.ev = ev
-		if i > 0 && mergeCounts(kept, o.queue[0], ev) {
+		if !e.tried && mergeCounts(kept, ev) {
 			continue
 		}
 		kept = append(kept, e)
@@ -153,10 +164,10 @@ func (o *outbox) shed() {
 	o.queue = kept
 }
 
-// mergeCounts adds ev's counts to one of kept that is of the same kind and agent, except tried.
-func mergeCounts(kept []*outEvent, tried *outEvent, ev model.TeamEvent) bool {
+// mergeCounts adds ev's counts to one of kept that is of the same kind and agent and was not tried.
+func mergeCounts(kept []*outEvent, ev model.TeamEvent) bool {
 	for _, k := range kept {
-		if k == tried || k.ev.Agent != ev.Agent || (k.ev.Telemetry == nil) != (ev.Telemetry == nil) || (len(k.ev.Usage) == 0) != (len(ev.Usage) == 0) {
+		if k.tried || k.ev.Agent != ev.Agent || (k.ev.Telemetry == nil) != (ev.Telemetry == nil) || (len(k.ev.Usage) == 0) != (len(ev.Usage) == 0) {
 			continue
 		}
 		if ev.Telemetry != nil {
@@ -202,13 +213,10 @@ func addUsage(have, more []model.UsageDelta) []model.UsageDelta {
 func (d *Daemon) keepCounts(s *session, ev model.TeamEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s.pendingUsage = addUsage(s.pendingUsage, ev.Usage)
-	if t := ev.Telemetry; t != nil {
-		s.pendingIn += t.InputTokens
-		s.pendingOut += t.OutputTokens
-		s.pendingCached += t.CachedTokens
-		s.pendingDur += t.DurationMs
+	if own := d.sessions[s.key]; own != nil {
+		s = own // s only resends what an earlier ptm-link kept
 	}
+	s.addPending(ev)
 }
 
 // reported notes that the server has ev's state.

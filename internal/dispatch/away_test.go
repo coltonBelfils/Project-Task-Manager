@@ -44,6 +44,10 @@ func TestDispatchNeedsAMachineThatIsOnline(t *testing.T) {
 	if len(e.runs(tk.Key)) != 0 || len(e.userTasks()) != 0 {
 		t.Fatalf("runs %+v, user tasks %+v", e.runs(tk.Key), e.userTasks())
 	}
+	// The connection counts, not what the store last heard of it.
+	if err := e.st.SetMachineDisconnected(e.ctx, "pi", "2026-12-19T08:15:00Z"); err != nil {
+		t.Fatal(err)
+	}
 	e.away(since, "mac")
 	if r := e.dispatch(tk.Key); r.Machine != "pi" {
 		t.Fatalf("it runs on %s, which is offline", r.Machine)

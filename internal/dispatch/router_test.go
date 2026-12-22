@@ -404,4 +404,22 @@ func TestSelectSkipsOfflineMachines(t *testing.T) {
 	if p = Select(in); p.DeferCode != DeferNoMachine {
 		t.Fatalf("no machine has the model: %+v", p)
 	}
+	// Nor is it named beside one that could, whether the model, the script runner or the
+	// checkout is what it lacks.
+	noCheckout := machine("old", 4, t3All()...)
+	noCheckout.Repos = nil
+	for _, script := range []bool{false, true} {
+		in.Script = script
+		in.Machines = []model.MachineCapabilities{machine("mac", 4, t3All()...), machine("pi", 4, adapter(model.AdapterT3, offer("groq"))), noCheckout}
+		for i := range in.Machines {
+			in.Machines[i].DisconnectedAt = away.DisconnectedAt
+		}
+		if p = Select(in); p.DeferCode != DeferOffline || !strings.Contains(p.DeferReason, "mac (") || strings.Contains(p.DeferReason, "pi (") || strings.Contains(p.DeferReason, "old (") {
+			t.Errorf("script %v: %+v", script, p)
+		}
+		in.Machines = in.Machines[1:]
+		if p = Select(in); p.DeferCode != DeferNoMachine {
+			t.Errorf("script %v, nothing could run it: %+v", script, p)
+		}
+	}
 }

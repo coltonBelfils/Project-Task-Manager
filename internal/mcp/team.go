@@ -763,6 +763,7 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 	}
 
 	taskKey, taskTitle, taskDesc := "", "", ""
+	guessed := false // no task was named: taskKey is the one the agent holds, which need not be the branch's
 	if ref := strings.TrimSpace(in.Task); ref != "" {
 		d, err := s.store.GetTask(ctx, ag.ProjectKey, ref)
 		if err != nil {
@@ -772,7 +773,7 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 	} else if agents, err := s.store.ListAgents(ctx, ag.ProjectKey); err == nil {
 		for _, a := range agents {
 			if a.Name == ag.Name && len(a.Tasks) == 1 {
-				taskKey, taskTitle = a.Tasks[0].Key, a.Tasks[0].Title
+				taskKey, taskTitle, guessed = a.Tasks[0].Key, a.Tasks[0].Title, true
 				if d, err := s.store.GetTask(ctx, ag.ProjectKey, taskKey); err == nil {
 					taskDesc = d.Task.Description
 				}
@@ -855,6 +856,7 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			Ancestors:    chain.Ancestors,
 			BaseBranch:   chain.BaseBranch,
 			TaskKey:      taskKey,
+			TaskGuessed:  guessed,
 			Strategy:     strategy,
 			PRTitle:      prTitle,
 			PRBody:       prBody,
@@ -869,6 +871,7 @@ func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput
 			Ancestors:    chain.Ancestors,
 			BaseBranch:   chain.BaseBranch,
 			TaskKey:      taskKey,
+			TaskGuessed:  guessed,
 			Abort:        in.GaveUp,
 			Strategy:     strategy,
 			PRTitle:      prTitle,

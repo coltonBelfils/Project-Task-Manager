@@ -376,6 +376,11 @@ func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
 	}
+	if p.TaskGuessed {
+		if err := d.dropWrongGuess(ctx, p.Agent, p.WorktreeDir, p.Branch, p.Strategy == model.MergePR, &p.TaskKey, &p.Ancestors, &p.BaseBranch); err != nil {
+			return nil, err
+		}
+	}
 	res, err := d.GitMerge(ctx, p.Agent, linkgit.MergeOptions{
 		WorktreeDir:     p.WorktreeDir,
 		Branch:          p.Branch,
@@ -407,6 +412,11 @@ func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (an
 	}
 	if strings.TrimSpace(p.TaskKey) == "" {
 		p.TaskKey = strings.TrimSpace(cmd.TaskKey)
+	}
+	if p.TaskGuessed {
+		if err := d.dropWrongGuess(ctx, p.Agent, p.WorktreeDir, p.Branch, p.Strategy == model.MergePR && !p.Abort, &p.TaskKey, &p.Ancestors, &p.BaseBranch); err != nil {
+			return nil, err
+		}
 	}
 	res, err := d.GitResumeMerge(ctx, p.Agent, linkgit.ResumeMergeOptions{
 		WorktreeDir:     p.WorktreeDir,

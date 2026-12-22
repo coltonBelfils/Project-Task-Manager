@@ -1747,33 +1747,61 @@ func (d *Daemon) afterWorktreeRemoved(ctx context.Context, agent string, res *li
 	}
 }
 
+// resolveTaskKeyForMerge returns the task a merge is for: the one the caller named, else the one
+// recorded for the branch or worktree, else the only task the agent holds.
 func (d *Daemon) resolveTaskKeyForMerge(ctx context.Context, agent, worktreeDir, branch, explicit string) string {
 	if k := strings.TrimSpace(explicit); k != "" {
 		return k
 	}
+	if k := d.recordedTask(ctx, worktreeDir, branch); k != "" {
+		return k
+	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, a := range d.agents {
 		if a.Name == agent && len(a.Tasks) == 1 {
-			d.mu.Unlock()
 			return a.Tasks[0].Key
 		}
 	}
-	d.mu.Unlock()
+	return ""
+}
 
+// recordedTask returns the task that branch (or, without one, the worktree) was created for, or "".
+func (d *Daemon) recordedTask(ctx context.Context, worktreeDir, branch string) string {
 	if strings.TrimSpace(worktreeDir) == "" {
 		return ""
 	}
 	eng := d.gitEngine()
+	var rec *linkgit.BranchRecord
+	var err error
 	if strings.TrimSpace(branch) != "" {
-		if rec, err := eng.GetBranchRecord(ctx, worktreeDir, branch); err == nil && rec != nil && rec.TaskKey != "" {
-			return rec.TaskKey
-		}
+		rec, err = eng.GetBranchRecord(ctx, worktreeDir, branch)
 	} else {
-		if rec, err := eng.FindBranchRecordByWorktree(ctx, worktreeDir, worktreeDir); err == nil && rec != nil && rec.TaskKey != "" {
-			return rec.TaskKey
-		}
+		rec, err = eng.FindBranchRecordByWorktree(ctx, worktreeDir, worktreeDir)
 	}
-	return ""
+	if err != nil || rec == nil {
+		return ""
+	}
+	return rec.TaskKey
+}
+
+// dropWrongGuess replaces the task ptm guessed for a merge (the one the agent holds) when the
+// branch was recorded for another. The guessed task's branch chain goes with it. A pull request
+// already has the guessed task's text, and that task would wait on it, so opensPR refuses.
+func (d *Daemon) dropWrongGuess(ctx context.Context, agent, worktreeDir, branch string, opensPR bool, taskKey *string, ancestors *[]model.BranchAncestor, baseBranch *string) error {
+	if strings.TrimSpace(worktreeDir) == "" {
+		worktreeDir = d.sessionCheckout(agent)
+	}
+	recorded := d.recordedTask(ctx, worktreeDir, branch)
+	if recorded == "" || strings.EqualFold(recorded, *taskKey) {
+		return nil
+	}
+	if opensPR {
+		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("this branch belongs to %s, not to %s, which you hold", recorded, *taskKey),
+			fmt.Sprintf("Pass the task the pull request is for: task: %q.", recorded))
+	}
+	*taskKey, *ancestors, *baseBranch = recorded, nil, ""
+	return nil
 }
 
 func (d *Daemon) verifyForMerge(ctx context.Context, taskKey, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {

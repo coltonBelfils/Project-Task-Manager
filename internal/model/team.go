@@ -444,17 +444,20 @@ type GitCommitPayload struct {
 
 // GitMergePayload configures git.merge on ptm-link.
 type GitMergePayload struct {
-	Agent           string `json:"agent,omitempty"`
-	WorktreeDir     string `json:"worktree_dir,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	ParentBranch    string `json:"parent_branch,omitempty"`
-	Remote          string `json:"remote,omitempty"`
-	TaskKey         string `json:"task_key,omitempty"`
-	SkipVerify      bool   `json:"skip_verify,omitempty"`
-	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
-	KeepBranch      bool   `json:"keep_branch,omitempty"`
-	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
-	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	WorktreeDir  string `json:"worktree_dir,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+	Remote       string `json:"remote,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	// TaskGuessed says the caller named no task, so TaskKey is only the one the agent holds:
+	// the task recorded for the branch wins, and Ancestors and BaseBranch then don't apply.
+	TaskGuessed     bool `json:"task_guessed,omitempty"`
+	SkipVerify      bool `json:"skip_verify,omitempty"`
+	KeepWorktree    bool `json:"keep_worktree,omitempty"`
+	KeepBranch      bool `json:"keep_branch,omitempty"`
+	RemoveUnmanaged bool `json:"remove_unmanaged,omitempty"`
+	MaxPushRetries  int  `json:"max_push_retries,omitempty"`
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
@@ -472,18 +475,21 @@ type GitMergePayload struct {
 
 // GitResumePayload configures git.resume on ptm-link.
 type GitResumePayload struct {
-	Agent           string `json:"agent,omitempty"`
-	WorktreeDir     string `json:"worktree_dir,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	ParentBranch    string `json:"parent_branch,omitempty"`
-	Remote          string `json:"remote,omitempty"`
-	TaskKey         string `json:"task_key,omitempty"`
-	Abort           bool   `json:"abort,omitempty"`
-	SkipVerify      bool   `json:"skip_verify,omitempty"`
-	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
-	KeepBranch      bool   `json:"keep_branch,omitempty"`
-	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
-	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	WorktreeDir  string `json:"worktree_dir,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+	Remote       string `json:"remote,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	// TaskGuessed says the caller named no task, so TaskKey is only the one the agent holds:
+	// the task recorded for the branch wins, and Ancestors and BaseBranch then don't apply.
+	TaskGuessed     bool `json:"task_guessed,omitempty"`
+	Abort           bool `json:"abort,omitempty"`
+	SkipVerify      bool `json:"skip_verify,omitempty"`
+	KeepWorktree    bool `json:"keep_worktree,omitempty"`
+	KeepBranch      bool `json:"keep_branch,omitempty"`
+	RemoveUnmanaged bool `json:"remove_unmanaged,omitempty"`
+	MaxPushRetries  int  `json:"max_push_retries,omitempty"`
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`

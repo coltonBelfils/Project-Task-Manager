@@ -587,6 +587,12 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	if mergeResp["status"] != "queued" || !strings.Contains(mergeResp["note"].(string), "when it is your turn") {
 		t.Fatalf("queued merge resp = %+v", mergeResp)
 	}
+	// The held task is only a guess: ptm-link knows whose branch it is (PTM-962).
+	var guessed model.GitMergePayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &guessed)
+	if guessed.TaskKey != tk.Key || !guessed.TaskGuessed {
+		t.Fatalf("git.merge without a task sent %+v", guessed)
+	}
 
 	nextReply = model.LinkCommandResult{
 		OK:     true,
@@ -631,7 +637,7 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	}
 	var sentResume model.GitResumePayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentResume)
-	if !sentResume.Abort {
+	if !sentResume.Abort || !sentResume.TaskGuessed {
 		t.Fatalf("expected Abort=true on gave_up, got %+v", sentResume)
 	}
 
@@ -652,7 +658,7 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	}
 	var sentMerge model.GitMergePayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentMerge)
-	if sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
+	if sentMerge.TaskGuessed || sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
 		t.Fatalf("pr git.merge payload = %+v", sentMerge)
 	}
 	d, err := srv.store.GetTask(context.Background(), "FB", tk.Key)

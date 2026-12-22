@@ -203,6 +203,8 @@ type mergeProgress struct {
 	pushed       bool
 	pushAttempts int
 	lastVerify   *VerifyOutcome
+	// behind says that the push landed but the local parent branch could not follow it.
+	behind string
 }
 
 // result is a MergeResult with mc's repository, worktree and branches filled in.
@@ -503,10 +505,25 @@ func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *me
 	if err := e.fastForwardParent(ctx, mc.info.MainRoot, mc.parentBranch, p.mergedSHA); err != nil {
 		if !p.pushed {
 			turn.release(ctx)
+			return false, err
 		}
-		return false, err
+		// The work has landed: finish the merge, and leave the local branch to the user.
+		p.behind = fmt.Sprintf("local %s is behind %s/%s (%v); to catch up run: %s",
+			mc.parentBranch, mc.remote, mc.parentBranch, err, e.catchUpCommand(ctx, mc))
 	}
 	return false, nil
+}
+
+// catchUpCommand is the git command that brings the local parent branch up to its remote.
+func (e *Engine) catchUpCommand(ctx context.Context, mc *mergeContext) string {
+	if out, _, err := e.run(ctx, mc.info.MainRoot, 0, nil, "worktree", "list", "--porcelain"); err == nil {
+		for _, wt := range parseWorktreeList(out) {
+			if !wt.Bare && wt.Branch == mc.parentBranch {
+				return fmt.Sprintf("git -C %q merge --ff-only %s/%s", wt.Path, mc.remote, mc.parentBranch)
+			}
+		}
+	}
+	return fmt.Sprintf("git -C %q fetch %s %s:%s", mc.info.MainRoot, mc.remote, mc.parentBranch, mc.parentBranch)
 }
 
 // finishMerge runs after the merge landed: it clears the merge state, reports merge_done
@@ -528,6 +545,7 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 	res := mc.result(MergeStatusMerged)
 	res.CommitSHA, res.ShortSHA, res.Files = p.mergedSHA, p.shortSHA, p.changedFiles
 	res.Pushed, res.PushAttempts, res.ExpiredTurn, res.Verify = p.pushed, p.pushAttempts, turn.expired, p.lastVerify
+	res.CleanupWarning = p.behind
 	if !opts.KeepWorktree {
 		td, err := e.Teardown(ctx, TeardownOptions{
 			RepoDir:         mc.info.MainRoot,
@@ -537,7 +555,7 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 			RemoveUnmanaged: opts.RemoveUnmanaged,
 		})
 		if err != nil {
-			res.CleanupWarning = err.Error()
+			res.CleanupWarning = strings.TrimPrefix(res.CleanupWarning+"; "+err.Error(), "; ")
 		} else {
 			res.Teardown = td
 		}

@@ -407,6 +407,62 @@ func TestMergeDirtyParentCheckoutRefusal(t *testing.T) {
 	}
 }
 
+// Once the push landed the work is merged, even if the main checkout cannot follow: the turn
+// ends and the result says how to catch up (PTM-460).
+func TestMergePushedButLocalParentCannotFollow(t *testing.T) {
+	ctx := context.Background()
+	eng := New()
+	mainDir, bareDir := newTestRepo(t, true)
+	wt, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-31", Fetch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoFile(t, wt.WorktreePath, "work.txt", "good\n")
+	if _, err := eng.Commit(ctx, CommitOptions{WorktreeDir: wt.WorktreePath, Files: []string{"work.txt"}, TaskKey: "PTM-31", TaskTitle: "Good work"}); err != nil {
+		t.Fatal(err)
+	}
+	// The user creates work.txt in the main checkout just as the push lands.
+	hook := filepath.Join(bareDir, "hooks", "post-receive")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho mine > '"+filepath.Join(mainDir, "work.txt")+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := runGit(t, mainDir, "rev-parse", "main")
+
+	turns := &fakeTurnClient{yourTurn: true}
+	res, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", TurnClient: turns})
+	if err != nil {
+		t.Fatalf("the work is on the remote, so this is no error: %v", err)
+	}
+	if res.Status != MergeStatusMerged || !res.Pushed || runGit(t, bareDir, "rev-parse", "refs/heads/main") != res.CommitSHA {
+		t.Fatalf("result: %+v", res)
+	}
+	if len(turns.dones) != 1 || turns.dones[0].GaveUp || turns.dones[0].Commit != res.CommitSHA {
+		t.Fatalf("the merge turn was not finished: %+v", turns.dones)
+	}
+	if got := runGit(t, mainDir, "rev-parse", "main"); got != before {
+		t.Fatalf("local main moved to %s", got)
+	}
+	want := "git -C \"" + mainDir + "\" merge --ff-only origin/main"
+	if !strings.Contains(res.CleanupWarning, "behind") || !strings.Contains(res.CleanupWarning, want) {
+		t.Fatalf("warning %q lacks %q", res.CleanupWarning, want)
+	}
+	if b, _ := os.ReadFile(filepath.Join(mainDir, "work.txt")); string(b) != "mine\n" {
+		t.Fatalf("the user's file was changed: %q", b)
+	}
+
+	// The command works once the user's file is out of the way.
+	if err := os.Remove(filepath.Join(mainDir, "work.txt")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, mainDir, "merge", "--ff-only", "origin/main")
+	if got := runGit(t, mainDir, "rev-parse", "main"); got != res.CommitSHA {
+		t.Fatalf("main after catching up: %s, want %s", got, res.CommitSHA)
+	}
+}
+
 func TestMergeVerifyFailureHalt(t *testing.T) {
 	ctx := context.Background()
 	eng := New()

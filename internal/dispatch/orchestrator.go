@@ -36,6 +36,8 @@ type Store interface {
 	Run(ctx context.Context, id int64) (model.DispatchRun, error)
 	CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error)
 	UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error)
+	// LastCommand is the link command of one of kinds sent last for a run, or nil if none was.
+	LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error)
 	// Claim joins agent (no session yet) and starts task as it.
 	Claim(ctx context.Context, project, task, agent, machine string) error
 	// Join joins agent (no session yet) without claiming anything: a consult's agent, which
@@ -43,12 +45,14 @@ type Store interface {
 	Join(ctx context.Context, project, agent, machine string) error
 	// Release hands task back to todo if agent holds it, and removes agent from the team.
 	Release(ctx context.Context, project, task, agent, reason string) error
+	// Complete closes task; one that is done already stays as it is.
 	Complete(ctx context.Context, project, task, agent, resolution string) error
 	// MergeStrategy is the project's merge strategy: model.MergeDirect or model.MergePR.
 	MergeStrategy(ctx context.Context, project string) (string, error)
 	// Ancestors lists the keys of the tasks above task, nearest parent first.
 	Ancestors(ctx context.Context, project, task string) ([]string, error)
-	// AwaitPR stores resolution and blocks task until pr merges; ptm then completes it.
+	// AwaitPR stores resolution and blocks task until pr merges; ptm then completes it. A task
+	// that waits on pr already stays as it is.
 	AwaitPR(ctx context.Context, project, task, agent string, pr PullRequest, resolution string) error
 	// Ask creates a for:user decision that Blocks wait on and returns its key.
 	Ask(ctx context.Context, project string, q Question) (string, error)
@@ -1020,6 +1024,11 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 	if err != nil {
 		return run, err
 	}
+	return o.check(ctx, run, t)
+}
+
+// check commits what the worker left and verifies it.
+func (o *Orchestrator) check(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
 	if err := o.checkpoint(ctx, run, t, "checkpoint"); err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "checkpoint commit failed: " + err.Error()})
 	}
@@ -1027,6 +1036,11 @@ func (o *Orchestrator) WorkerFinished(ctx context.Context, runID int64, rep Repo
 	if err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "verification could not run: " + err.Error()})
 	}
+	return o.verified(ctx, run, t, v)
+}
+
+// verified takes the step after verification: back to the worker, to a reviewer, or the merge.
+func (o *Orchestrator) verified(ctx context.Context, run model.DispatchRun, t model.Task, v verifyResult) (model.DispatchRun, error) {
 	if !v.passed() {
 		return o.verifyFailed(ctx, run, v.text(), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
 	}
@@ -1309,14 +1323,53 @@ func (o *Orchestrator) merge(ctx context.Context, run model.DispatchRun, t model
 	if err != nil {
 		return run, err
 	}
-	var m mergeResult
+	res, m, err := o.gitMerge(ctx, run, t)
+	return o.afterMerge(ctx, run, t, res, m, err)
+}
+
+// gitMerge runs git.merge for run.
+func (o *Orchestrator) gitMerge(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m mergeResult, err error) {
 	strategy, title, body := o.mergeStrategy(ctx, t)
 	chain := o.runChain(ctx, run)
-	res, err := o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+	res, err = o.cmd(ctx, run, model.LinkCmdGitMerge, model.GitMergePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
+		RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath, Head: o.checkedHead(ctx, run),
 		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
 		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
-	return o.afterMerge(ctx, run, t, res, m, err)
+	return res, m, err
+}
+
+// gitResume runs git.resume for run.
+func (o *Orchestrator) gitResume(ctx context.Context, run model.DispatchRun, t model.Task) (res model.LinkCommandResult, m mergeResult, err error) {
+	strategy, title, body := o.mergeStrategy(ctx, t)
+	chain := o.runChain(ctx, run)
+	res, err = o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
+		RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath, Head: o.checkedHead(ctx, run),
+		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
+		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
+	return res, m, err
+}
+
+// checkedHead is the commit run's last checkpoint left its branch at ("" if unknown). When a
+// merge is repeated after its worktree was removed, it tells ptm-link what must have landed.
+func (o *Orchestrator) checkedHead(ctx context.Context, run model.DispatchRun) string {
+	for _, kinds := range [][]string{{model.LinkCmdGitStatus, model.LinkCmdGitCommit}, {model.LinkCmdGitStatus}} {
+		c, err := o.Store.LastCommand(ctx, run.ID, kinds...)
+		if err != nil || c == nil {
+			return ""
+		}
+		if c.Status != model.CommandSucceeded { // nothing to commit: the status before it says where the branch is
+			continue
+		}
+		var r struct {
+			CommitSHA  string `json:"commit_sha"`
+			HeadCommit string `json:"head_commit"`
+		}
+		_ = json.Unmarshal(c.Result, &r)
+		return orDefault(r.CommitSHA, r.HeadCommit)
+	}
+	return ""
 }
 
 // mergeStrategy is the task's project merge strategy, with the pull request's title and body
@@ -1339,13 +1392,12 @@ func (o *Orchestrator) resumeMerge(ctx context.Context, run model.DispatchRun, r
 	if err != nil {
 		return run, err
 	}
-	var m mergeResult
-	strategy, title, body := o.mergeStrategy(ctx, t)
-	chain := o.runChain(ctx, run)
-	res, err := o.cmd(ctx, run, model.LinkCmdGitResume, model.GitResumePayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
-		Branch: run.TaskBranch, ParentBranch: run.ParentBranch, TaskKey: t.Key,
-		RemoveUnmanaged: o.runnerMadeWorktree(ctx, run), Strategy: strategy, PRTitle: title, PRBody: body,
-		Ancestors: chain.Ancestors, BaseBranch: chain.BaseBranch}, &m)
+	res, m, err := o.gitResume(ctx, run, t)
+	return o.afterResume(ctx, run, t, res, m, err)
+}
+
+// afterResume is afterMerge for a resumed merge.
+func (o *Orchestrator) afterResume(ctx context.Context, run model.DispatchRun, t model.Task, res model.LinkCommandResult, m mergeResult, err error) (model.DispatchRun, error) {
 	if err == nil && res.OK && m.Status == mergeConflict {
 		// Still conflicted: the turn counts as a failed attempt, so a worker that cannot resolve
 		// it is not asked forever. The paused merge cannot be checkpointed for a successor, so
@@ -1453,10 +1505,6 @@ func (o *Orchestrator) afterMerge(ctx context.Context, run model.DispatchRun, t 
 		if m.Verify != nil {
 			ex = strings.TrimSpace(fmt.Sprintf("$ %s\n%s\n%s", m.Verify.FailedCmd, m.Verify.Excerpt, m.Verify.Summary))
 			scope = strings.Join(m.Verify.OutOfScope, ", ")
-		}
-		run, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), ExpectState: model.RunMerging})
-		if err != nil {
-			return run, err
 		}
 		return o.verifyFailed(ctx, run, "after merging "+run.ParentBranch+":\n"+ex, false, scope)
 	}

@@ -64,6 +64,10 @@ func (o Orchestration) UpdateRun(ctx context.Context, id int64, p model.Dispatch
 
 // Claim joins agent to the project's team without a session (the launched session binds to it
 // later) and starts the task as that agent.
+func (o Orchestration) LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error) {
+	return o.S.LastLinkCommand(ctx, runID, kinds...)
+}
+
 func (o Orchestration) Claim(ctx context.Context, project, task, agent, machine string) error {
 	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
 		return fmt.Errorf("join %s: %w", agent, err)
@@ -102,7 +106,12 @@ func (o Orchestration) Release(ctx context.Context, project, task, agent, reason
 	return nil
 }
 
+// Complete completes task as agent. A task that is done already is left as it is, so a run whose
+// server stopped right after completing it can go on.
 func (o Orchestration) Complete(ctx context.Context, project, task, agent, resolution string) error {
+	if t, err := o.Task(ctx, project, task); err == nil && t.Status == model.StatusDone {
+		return nil
+	}
 	_, err := o.S.CompleteTask(WithAgent(ctx, agent), project, task, resolution, false, false, true, model.OwnerAgent, agent)
 	return err
 }

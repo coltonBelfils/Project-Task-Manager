@@ -520,6 +520,10 @@ const (
 	LinkCmdRunnerProbe   = "runner.probe"
 )
 
+// RunStepCommands are the commands a verifying or merging dispatch run waits on. They outlive a
+// server that stops: ptm-link still reports their results, and the run continues from them.
+var RunStepCommands = []string{LinkCmdVerifyRun, LinkCmdGitMerge, LinkCmdGitResume, LinkCmdRunnerDeliver}
+
 // MachineRepo summarizes one local repository checkout reported by ptm-link.
 type MachineRepo struct {
 	RootPath      string `json:"root_path"`

@@ -179,6 +179,11 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 				`Check "ptm-link status" and local git/verify state on that machine.`,
 			)
 		case <-ctx.Done():
+			// The server is stopping: a dispatch run's step stays open, so ptm-link's result is
+			// still stored and the run continues from it after the restart (PTM-911).
+			if cmd.RunID != 0 && slices.Contains(model.RunStepCommands, cmd.Kind) {
+				return model.LinkCommandResult{}, ctx.Err()
+			}
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandCancelled, nil, "caller cancelled", 0)
 			return model.LinkCommandResult{}, ctx.Err()
 		}

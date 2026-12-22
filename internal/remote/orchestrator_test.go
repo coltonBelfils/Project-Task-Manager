@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,8 @@ type linkPlayer struct {
 	kinds      []string
 	inspect    map[string]string // thread id -> runner.inspect state (default running)
 	verifyFail bool
+	hold       string                    // a command kind whose results are kept, not posted
+	held       []model.LinkCommandResult // the results kept
 }
 
 // waitLimit is how long these tests wait for the orchestrator to act. It is generous because
@@ -98,15 +101,29 @@ func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
 		default:
 			ok = false
 		}
-		p.mu.Unlock()
 		raw, _ := json.Marshal(result)
-		body, _ := json.Marshal(model.LinkCommandResult{CommandID: c.ID, OK: ok, Result: raw, Error: map[bool]string{false: "unsupported"}[ok]})
-		req := httptest.NewRequest("POST", "/v1/link/command-result", strings.NewReader(string(body)))
-		for k, v := range auth(p.tok) {
-			req.Header.Set(k, v)
+		res := model.LinkCommandResult{CommandID: c.ID, OK: ok, Result: raw, Error: map[bool]string{false: "unsupported"}[ok]}
+		held := c.Kind == p.hold
+		if held {
+			p.held = append(p.held, res)
 		}
-		h.ServeHTTP(httptest.NewRecorder(), req)
+		p.mu.Unlock()
+		if !held {
+			p.post(h, res)
+		}
 	}
+}
+
+// post reports one command's result to the server behind h.
+func (p *linkPlayer) post(h http.Handler, res model.LinkCommandResult) int {
+	body, _ := json.Marshal(res)
+	req := httptest.NewRequest("POST", "/v1/link/command-result", strings.NewReader(string(body)))
+	for k, v := range auth(p.tok) {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
 }
 
 func TestServerDrivesDispatchRuns(t *testing.T) {

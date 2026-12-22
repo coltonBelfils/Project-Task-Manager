@@ -332,6 +332,8 @@ func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.merge(ctx, r, t)
 		}
+	case (r.State == model.RunVerifying || r.State == model.RunMerging) && r.ErrorCode == "":
+		err = o.resumeStep(ctx, r)
 	}
 	return err
 }

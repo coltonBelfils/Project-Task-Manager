@@ -1281,10 +1281,28 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 				return err
 			}
 		}
+		if patch.State != nil && model.RunStateTerminal(*patch.State) {
+			if err := cancelRunStepsTx(ctx, tx, id, now); err != nil {
+				return err
+			}
+		}
 		out, err = getDispatchRunTx(ctx, tx, id)
 		return err
 	})
 	return out, err
+}
+
+// cancelRunStepsTx cancels an ended run's unanswered steps, so ptm-link is not sent them again:
+// a server that stopped leaves them open for its successor, which may end the run instead.
+func cancelRunStepsTx(ctx context.Context, tx *Tx, runID int64, now string) error {
+	args := []any{now, runID, tx.userID}
+	for _, k := range model.RunStepCommands {
+		args = append(args, k)
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = 'cancelled', error = 'the run ended', finished_at = ?
+		WHERE run_id = ? AND owner_id = ? AND status IN ('queued', 'dispatched')
+		AND kind IN (?`+strings.Repeat(", ?", len(model.RunStepCommands)-1)+`)`, args...)
+	return err
 }
 
 // requireUserApprovalTx passes only when approvalKey names a for:user task completed by the
@@ -1488,6 +1506,30 @@ func scrubWorkerToken(payload json.RawMessage) json.RawMessage {
 		return payload
 	}
 	return out
+}
+
+// LastLinkCommand returns the command of one of kinds queued last for a dispatch run, or nil.
+func (s *Store) LastLinkCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error) {
+	if len(kinds) == 0 {
+		return nil, validationErr("a command kind is required")
+	}
+	var out *model.LinkCommand
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		args := []any{runID, tx.userID}
+		for _, k := range kinds {
+			args = append(args, k)
+		}
+		c, err := scanLinkCommand(tx.QueryRowContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands
+			WHERE run_id = ? AND owner_id = ? AND kind IN (?`+strings.Repeat(", ?", len(kinds)-1)+`) ORDER BY rowid DESC LIMIT 1`, args...))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err == nil {
+			out = &c
+		}
+		return err
+	})
+	return out, err
 }
 
 // GetLinkCommand returns one of the user's commands.

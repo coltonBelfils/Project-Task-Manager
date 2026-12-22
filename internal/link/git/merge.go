@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -92,6 +93,10 @@ type MergeOptions struct {
 	// is one of them, that branch and those above it first take in their own parents.
 	Ancestors  []model.BranchAncestor
 	BaseBranch string
+	// RepoDir is the main checkout and Head a commit of the task branch: a merge whose worktree
+	// is gone counts as merged if Head is in the parent branch (landedMerge).
+	RepoDir string
+	Head    string
 	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
 	// merges the parent into the task branch and verifies it, then pushes the task branch and
 	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
@@ -123,6 +128,10 @@ type ResumeMergeOptions struct {
 	// is one of them, that branch and those above it first take in their own parents.
 	Ancestors  []model.BranchAncestor
 	BaseBranch string
+	// RepoDir is the main checkout and Head a commit of the task branch: a merge whose worktree
+	// is gone counts as merged if Head is in the parent branch (landedMerge).
+	RepoDir string
+	Head    string
 	// Strategy is StrategyDirect ("" too) or StrategyPR. With StrategyPR the pipeline still
 	// merges the parent into the task branch and verifies it, then pushes the task branch and
 	// opens a pull request (PRTitle, PRBody) instead of landing on the parent branch.
@@ -242,6 +251,9 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 	}
 	mc, err := e.resolveMergeContext(ctx, opts.WorktreeDir, opts.Branch, opts.ParentBranch, opts.Remote, opts.TaskKey, opts.Agent)
 	if err != nil {
+		if res := e.landedMerge(ctx, opts); res != nil {
+			return res, nil
+		}
 		return nil, err
 	}
 	if opts.TurnClient != nil && mc.agent == "" {
@@ -291,6 +303,59 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 	}
 	return e.finishMerge(ctx, mc, opts, turn, p)
 }
+
+// landedMerge recognizes a merge that an earlier try landed and whose result was lost: that
+// try removed the worktree, and opts.Head, a commit of the task branch, is in the parent
+// branch. It returns nil when that cannot be shown.
+func (e *Engine) landedMerge(ctx context.Context, opts MergeOptions) *MergeResult {
+	head, parent := strings.TrimSpace(opts.Head), strings.TrimSpace(opts.ParentBranch)
+	if prMode, err := normalizeStrategy(opts.Strategy); err != nil || prMode {
+		return nil // opening a pull request keeps the worktree
+	}
+	if opts.RepoDir == "" || opts.WorktreeDir == "" || !commitID.MatchString(head) || parent == "" {
+		return nil
+	}
+	if _, err := os.Stat(opts.WorktreeDir); !os.IsNotExist(err) {
+		return nil
+	}
+	info, err := e.InspectRepo(ctx, opts.RepoDir)
+	if err != nil || info.Unborn {
+		return nil
+	}
+	remote := cmp.Or(strings.TrimSpace(opts.Remote), "origin")
+	hasRemote, err := e.checkRemoteConfigured(ctx, info.MainRoot, remote, opts.Remote != "")
+	if err != nil {
+		return nil
+	}
+	ref := "refs/heads/" + parent
+	if hasRemote { // landing means pushed: the local branch alone does not show that
+		if _, err := e.Fetch(ctx, info.MainRoot, FetchOptions{Remote: remote}); err != nil {
+			return nil
+		}
+		ref = "refs/remotes/" + remote + "/" + parent
+	}
+	if _, _, err := e.run(ctx, info.MainRoot, 0, nil, "merge-base", "--is-ancestor", head, ref); err != nil {
+		return nil
+	}
+	res := &MergeResult{Status: MergeStatusMerged, MainRoot: info.MainRoot, WorktreePath: opts.WorktreeDir, Branch: opts.Branch,
+		ParentBranch: parent, CommitSHA: head, ShortSHA: head[:min(len(head), 7)], Pushed: hasRemote}
+	if hasRemote {
+		res.Remote = remote
+	}
+	// The earlier try may have stopped between removing the worktree and deleting the branch.
+	if branch := strings.TrimSpace(opts.Branch); !opts.KeepBranch && branch != "" && e.refExists(ctx, info.MainRoot, "refs/heads/"+branch) {
+		td, err := e.Teardown(ctx, TeardownOptions{RepoDir: info.MainRoot, Branch: branch, WorktreePath: opts.WorktreeDir})
+		if err != nil {
+			res.CleanupWarning = err.Error()
+		} else {
+			res.Teardown = td
+		}
+	}
+	return res
+}
+
+// commitID matches a full commit hash.
+var commitID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // checkReadyToMerge refuses a worktree with a merge or rebase in progress or uncommitted changes.
 func (e *Engine) checkReadyToMerge(ctx context.Context, worktreePath string) error {
@@ -590,6 +655,12 @@ func (t *resumeTarget) result(status string) *MergeResult {
 func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*MergeResult, error) {
 	t, err := e.resolveResumeTarget(ctx, opts)
 	if err != nil {
+		if !opts.Abort {
+			if res := e.landedMerge(ctx, MergeOptions{WorktreeDir: opts.WorktreeDir, Branch: opts.Branch, ParentBranch: opts.ParentBranch,
+				Remote: opts.Remote, Strategy: opts.Strategy, KeepBranch: opts.KeepBranch, RepoDir: opts.RepoDir, Head: opts.Head}); res != nil {
+				return res, nil
+			}
+		}
 		return nil, err
 	}
 	st, err := e.Status(ctx, t.worktreePath)
@@ -655,6 +726,8 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 		PRBody:          opts.PRBody,
 		Ancestors:       opts.Ancestors,
 		BaseBranch:      opts.BaseBranch,
+		RepoDir:         opts.RepoDir,
+		Head:            opts.Head,
 	})
 }
 
@@ -938,6 +1011,8 @@ func (e *Engine) resumeSyncConflict(ctx context.Context, info *RepoInfo, ms *Mer
 		PRBody:          opts.PRBody,
 		Ancestors:       opts.Ancestors,
 		BaseBranch:      opts.BaseBranch,
+		RepoDir:         opts.RepoDir,
+		Head:            opts.Head,
 	})
 }
 

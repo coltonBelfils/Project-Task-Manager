@@ -459,6 +459,11 @@ type GitMergePayload struct {
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
 	BaseBranch string           `json:"base_branch,omitempty"`
+	// RepoDir is the repository's main checkout and Head a commit of the task branch. A merge
+	// whose worktree is gone counts as merged if Head is in the parent branch: an earlier try
+	// landed it, and its result was lost (PTM-911).
+	RepoDir string `json:"repo_dir,omitempty"`
+	Head    string `json:"head,omitempty"`
 	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
 	Strategy string `json:"strategy,omitempty"`
 	PRTitle  string `json:"pr_title,omitempty"`
@@ -483,6 +488,11 @@ type GitResumePayload struct {
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
 	BaseBranch string           `json:"base_branch,omitempty"`
+	// RepoDir is the repository's main checkout and Head a commit of the task branch. A merge
+	// whose worktree is gone counts as merged if Head is in the parent branch: an earlier try
+	// landed it, and its result was lost (PTM-911).
+	RepoDir string `json:"repo_dir,omitempty"`
+	Head    string `json:"head,omitempty"`
 	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
 	Strategy string `json:"strategy,omitempty"`
 	PRTitle  string `json:"pr_title,omitempty"`

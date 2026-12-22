@@ -381,6 +381,8 @@ func (d *Daemon) runGitMergeCmd(ctx context.Context, cmd model.LinkCommand) (any
 		PRBody:          p.PRBody,
 		Ancestors:       p.Ancestors,
 		BaseBranch:      p.BaseBranch,
+		RepoDir:         p.RepoDir,
+		Head:            p.Head,
 	})
 }
 
@@ -411,6 +413,8 @@ func (d *Daemon) runGitResumeCmd(ctx context.Context, cmd model.LinkCommand) (an
 		PRBody:          p.PRBody,
 		Ancestors:       p.Ancestors,
 		BaseBranch:      p.BaseBranch,
+		RepoDir:         p.RepoDir,
+		Head:            p.Head,
 	})
 }
 

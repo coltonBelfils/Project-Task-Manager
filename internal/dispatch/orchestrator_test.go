@@ -103,6 +103,10 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		return ok(map[string]any{"status": "passed", "passed": true})
 	case model.LinkCmdGitMerge, model.LinkCmdGitResume:
 		st := pop(&f.merge, "merged")
+		if st == "in_progress" { // git.merge on a worktree whose merge is paused on conflicts
+			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "MERGE_IN_PROGRESS",
+				Error: "a merge is already in progress in this worktree"}, nil
+		}
 		out := map[string]any{"status": st, "short_sha": "f00d", "pushed": true}
 		if st == "conflict" {
 			out["conflict"] = map[string]any{"summary": "1 file conflicts", "files": []map[string]any{{"path": "a.go"}}}

@@ -237,13 +237,18 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 		return run, err
 	}
 	if plan.Deferred {
-		if plan.DeferCode == DeferAllCooling {
-			if run.State == model.RunPausedRateLimit {
-				return run, nil // still cooling
-			}
-			until := orDefault(plan.ResumeAt, "the earliest cooldown ends")
-			return o.transition(ctx, run, Transition{To: stepPaused,
-				Set: withNote("every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + until)})
+		wait := ""
+		switch plan.DeferCode {
+		case DeferAllCooling:
+			wait = "every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + orDefault(plan.ResumeAt, "the earliest cooldown ends")
+		case DeferOffline: // its work is on that machine
+			wait = "waiting for " + run.Machine + " to reconnect before it goes on"
+		}
+		if wait != "" && run.State == model.RunPausedRateLimit {
+			return run, o.note(ctx, run, wait)
+		}
+		if wait != "" {
+			return o.transition(ctx, run, Transition{To: stepPaused, Set: withNote(wait)})
 		}
 		return o.giveUp(ctx, run, Failure{Trigger: "rate_limited", Reason: "no candidate to fail over to: " + plan.DeferReason}, o.history(ctx, t))
 	}
@@ -303,6 +308,9 @@ func (o *Orchestrator) tickRun(ctx context.Context, r model.DispatchRun) error {
 	if err != nil || model.RunStateTerminal(r.State) {
 		return err
 	}
+	if r, err = o.checkAway(ctx, r); err != nil || model.RunStateTerminal(r.State) {
+		return err
+	}
 	switch {
 	case launchLost(r) && o.online(r.Machine):
 		err = o.settleLaunch(ctx, r)
@@ -319,14 +327,14 @@ func (o *Orchestrator) tickRun(ctx context.Context, r model.DispatchRun) error {
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.launch(ctx, r, t, o.previousRun(ctx, r))
 		}
-	case r.State == model.RunPausedRateLimit:
+	case r.State == model.RunPausedRateLimit && o.online(r.Machine):
 		var t model.Task
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.failover(ctx, r, t)
 		}
-	case r.State == model.RunEscalating:
+	case r.State == model.RunEscalating && o.online(r.Machine):
 		err = o.resumeEscalation(ctx, r)
-	case r.State == model.RunFailingOver && o.stuck(r):
+	case r.State == model.RunFailingOver && o.stuck(r) && o.online(r.Machine):
 		var t model.Task
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.failover(ctx, r, t)
@@ -729,4 +737,60 @@ func (o *Orchestrator) checkOffline(ctx context.Context, run model.DispatchRun) 
 		return err
 	}
 	return nil
+}
+
+// checkAway asks the user, once per absence, whether to go on waiting for a run whose machine has
+// been away for AskAfter, and withdraws the question when the machine is back (leave does when
+// the run ends). Resolving it goes on waiting; cancelling it cancels the run.
+func (o *Orchestrator) checkAway(ctx context.Context, run model.DispatchRun) (model.DispatchRun, error) {
+	key := run.Meta.AwayTaskKey
+	online, since := o.machineOnline(run.Machine)
+	if online {
+		if key == "" {
+			return run, nil
+		}
+		if err := o.Store.Withdraw(ctx, run.ProjectKey, run.TaskKey, key, run.Machine+" is connected again"); err != nil {
+			return run, err
+		}
+		return o.transition(ctx, run, Transition{Meta: func(m *model.RunMeta) { m.AwayTaskKey = "" }})
+	}
+	if key != "" {
+		d, err := o.Store.Task(ctx, run.ProjectKey, key)
+		if err != nil || d.Status != model.StatusCancelled {
+			return run, err
+		}
+		return o.Cancel(ctx, run.ID, fmt.Sprintf("%s stays offline (%s cancelled)", run.Machine, key))
+	}
+	limit := o.AskAfter
+	if limit <= 0 {
+		limit = DefaultAskAfter
+	}
+	// A live or interrupted run first notes that its machine is away, with the command it waits
+	// for: changing the run before that would make the command look like an earlier step's.
+	waits := run.Meta.OfflineSince != "" || run.State == model.RunQueued || run.State == model.RunPausedRateLimit
+	if !waits || o.now().Sub(since) < limit {
+		return run, nil
+	}
+	gone := since.UTC().Format("2006-01-02 15:04 UTC")
+	text := fmt.Sprintf("Dispatch run %d of %s (%s) needs %s, whose ptm-link has not been connected since %s. ptm does not start the work again elsewhere, "+
+		"because commits may exist only on that machine. The run goes on by itself, and this question goes away, when the machine reconnects.\n\n"+
+		"Giving the run up returns %s to the ready tasks; if its agent is still working when the machine comes back, stop it there.",
+		run.ID, run.TaskKey, run.State, run.Machine, gone, run.TaskKey)
+	if run.TaskBranch != "" {
+		text += " Its branch is " + run.TaskBranch + "."
+	}
+	// It blocks no task: a decision the user cancels would block the task for good.
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("%s has been offline since %s: keep waiting for it to finish %s?", run.Machine, gone, run.TaskKey),
+		Context: text,
+		Options: []string{"Keep waiting: resolve this decision", "Give the run up: cancel this decision"},
+	})
+	if err != nil {
+		return run, err
+	}
+	out, err := o.transition(ctx, run, Transition{Meta: func(m *model.RunMeta) { m.AwayTaskKey = key }})
+	if err != nil {
+		_ = o.Store.Withdraw(ctx, run.ProjectKey, run.TaskKey, key, "dispatch run "+itoa(run.ID)+" has moved on")
+	}
+	return out, err
 }

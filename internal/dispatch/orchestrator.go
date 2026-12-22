@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -121,6 +120,7 @@ func (f LinkFunc) Run(ctx context.Context, machine string, cmd model.LinkCommand
 const (
 	DefaultReconnectGrace = 90 * time.Second
 	DefaultOrphanAfter    = 10 * time.Minute
+	DefaultAskAfter       = 24 * time.Hour
 	// MaxDeliverBytes caps failure excerpts and conflict packets sent back to a worker.
 	MaxDeliverBytes = 4096
 )
@@ -135,11 +135,15 @@ type Orchestrator struct {
 	// Now defaults to time.Now.
 	Now func() time.Time
 	// Online reports whether a machine's ptm-link is connected and, if not, since when it has
-	// been gone. nil means every machine is online.
+	// been gone. nil means every machine is online, except that routing goes by what the store
+	// says of it (MachineCapabilities.DisconnectedAt).
 	Online func(machine string) (online bool, since time.Time)
 	// ReconnectGrace and OrphanAfter default to DefaultReconnectGrace and DefaultOrphanAfter.
 	ReconnectGrace time.Duration
 	OrphanAfter    time.Duration
+	// AskAfter is how long a run's machine may stay away before the user is asked whether to go
+	// on waiting; it defaults to DefaultAskAfter.
+	AskAfter time.Duration
 	// Locks serializes the work on each task. Orchestrators that share a database must share it;
 	// nil gives this one its own.
 	Locks    *Locks
@@ -253,14 +257,13 @@ func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.Dispatc
 
 // routeOpts narrows a routing decision.
 type routeOpts struct {
-	script  bool
-	band    int // exact band (Select's Band)
-	minBand int
-	exclude []Exclusion
-	machine string // keep to this machine (where the committed work is)
-	explore bool   // a first dispatch: the plan may start below the starting band (PTM-407)
-	// freeOnly keeps to free models; onlineOnly to machines whose ptm-link is connected.
-	freeOnly, onlineOnly bool
+	script   bool
+	band     int // exact band (Select's Band)
+	minBand  int
+	exclude  []Exclusion
+	machine  string // keep to this machine (where the committed work is)
+	explore  bool   // a first dispatch: the plan may start below the starting band (PTM-407)
+	freeOnly bool   // keep to free models
 }
 
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
@@ -295,8 +298,14 @@ func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (P
 	if in.Machines, err = o.Store.Machines(ctx); err != nil {
 		return Plan{}, err
 	}
-	if ro.onlineOnly {
-		in.Machines = slices.DeleteFunc(in.Machines, func(m model.MachineCapabilities) bool { return !o.online(m.Machine) })
+	if o.Online != nil { // the connection itself, rather than what the store last heard of it
+		for i := range in.Machines {
+			m := &in.Machines[i]
+			m.DisconnectedAt = ""
+			if online, since := o.Online(m.Machine); !online {
+				m.DisconnectedAt = since.UTC().Format(time.RFC3339Nano)
+			}
+		}
 	}
 	if ro.machine != "" {
 		ms := in.Machines[:0:0]

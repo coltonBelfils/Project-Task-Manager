@@ -110,7 +110,7 @@ func (o *Orchestrator) autoStart(ctx context.Context, t model.Task) error {
 	if runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false); err != nil || len(runs) > 0 {
 		return err
 	}
-	plan, err := o.route(ctx, t, routeOpts{explore: true, freeOnly: true, onlineOnly: true})
+	plan, err := o.route(ctx, t, routeOpts{explore: true, freeOnly: true})
 	if err != nil || plan.Deferred {
 		return err
 	}

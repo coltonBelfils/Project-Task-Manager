@@ -210,6 +210,8 @@ type RunMeta struct {
 	ResumedOnce bool `json:"resumed_once,omitempty"`
 	// OfflineSince is when the run's machine was seen to have left, while it is away.
 	OfflineSince string `json:"offline_since,omitempty"`
+	// AwayTaskKey is the decision that asks the user about a machine that stays away.
+	AwayTaskKey string `json:"away_task_key,omitempty"`
 	// AwaitCommand is the link command whose result an interrupted step waits for.
 	AwaitCommand string `json:"await_command,omitempty"`
 	// MergePaused: a merge stopped on conflicts is still open in the run's worktree.
@@ -446,6 +448,8 @@ type MachineCapabilities struct {
 	MaxConcurrency  int             `json:"max_concurrency"`
 	DispatchEnabled bool            `json:"dispatch_enabled"`
 	UpdatedAt       string          `json:"updated_at,omitempty"`
+	// DisconnectedAt is when its ptm-link left; "" = it is connected.
+	DisconnectedAt string `json:"disconnected_at,omitempty"`
 }
 
 // DispatchRun is one dispatched attempt at a task.

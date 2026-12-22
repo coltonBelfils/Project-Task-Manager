@@ -751,7 +751,7 @@ func (s *Store) ListProviderHealth(ctx context.Context) ([]model.ProviderHealth,
 // global row nor its machine row is in an unexpired cooldown. An expired cooldown counts as
 // healthy, so routing recovers without a write.
 func (s *Store) ProviderAvailable(ctx context.Context, provider, machine string, now time.Time) (bool, string, error) {
-	ok, until := true, ""
+	ok, until, last := true, "", time.Time{}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		for _, scope := range []string{model.ProviderScopeGlobal, cleanScope(machine)} {
@@ -767,8 +767,8 @@ func (s *Store) ProviderAvailable(ctx context.Context, provider, machine string,
 				continue
 			}
 			ok = false
-			if h.CooldownUntil > until {
-				until = h.CooldownUntil
+			if until == "" || t.After(last) {
+				until, last = h.CooldownUntil, t
 			}
 		}
 		return nil
@@ -830,7 +830,7 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 	var out []model.MachineCapabilities
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT machine, os, arch, adapters_json, providers_json, repos_json, max_concurrency,
-			dispatch_enabled, updated_at FROM machine_capabilities WHERE owner_id = ? ORDER BY updated_at DESC, machine`, tx.userID)
+			dispatch_enabled, updated_at, disconnected_at FROM machine_capabilities WHERE owner_id = ? ORDER BY updated_at DESC, machine`, tx.userID)
 		if err != nil {
 			return err
 		}
@@ -839,7 +839,7 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 			var m model.MachineCapabilities
 			var a, p, r string
 			var en int
-			if err := rows.Scan(&m.Machine, &m.OS, &m.Arch, &a, &p, &r, &m.MaxConcurrency, &en, &m.UpdatedAt); err != nil {
+			if err := rows.Scan(&m.Machine, &m.OS, &m.Arch, &a, &p, &r, &m.MaxConcurrency, &en, &m.UpdatedAt, &m.DisconnectedAt); err != nil {
 				return err
 			}
 			m.Adapters, m.Providers, m.Repos, m.DispatchEnabled = json.RawMessage(a), json.RawMessage(p), json.RawMessage(r), en != 0

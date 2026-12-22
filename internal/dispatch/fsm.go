@@ -142,6 +142,9 @@ func (o *Orchestrator) leave(ctx context.Context, from Step, run model.DispatchR
 			_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("%s is moot, since %s, but ptm could not withdraw it: %s", key, why, err))
 		}
 	}
+	if model.RunStateTerminal(run.State) {
+		withdraw(run.Meta.AwayTaskKey)
+	}
 	switch from {
 	case stepApproval:
 		if run.State == model.RunCancelled {

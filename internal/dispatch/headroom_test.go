@@ -99,3 +99,19 @@ func TestExploreUsesComputedHeadroom(t *testing.T) {
 		}
 	}
 }
+
+// A project's own profile hides the global one, limits included, even when it is disabled (PTM-842).
+func TestHeadroomIgnoresOverriddenProfiles(t *testing.T) {
+	limit := model.QuotaEnvelope{RPD: 100, CooldownScope: model.CooldownPerModel}
+	own := prof(1, 1, "groq", "m", "low", 5, 1)
+	own.Enabled = false
+	global := withQuota(prof(2, 1, "groq", "m", "low", 5, 1), limit)
+	usage := []model.UsageDelta{{Provider: "groq", Model: "m", Requests: 90}}
+	if h := ComputeHeadroom([]model.ModelProfile{own, global}, usage); len(h) != 0 {
+		t.Fatalf("headroom = %v, want none", h)
+	}
+	other := withQuota(prof(3, 1, "groq", "m", "high", 5, 1), limit)
+	if h := ComputeHeadroom([]model.ModelProfile{own, global, other}, usage); len(h) != 1 {
+		t.Fatalf("headroom = %v, want that of the other effort", h)
+	}
+}

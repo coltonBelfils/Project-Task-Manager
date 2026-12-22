@@ -185,22 +185,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		if temp {
 			e.removeSyncWorktree(ctx, info.MainRoot, dir)
 		}
-		if cur, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil && cur != branchSHA {
-			var stderr string
-			var rbErr error
-			if !temp {
-				// Someone's checkout: they may have edited files while the checks ran.
-				// --keep moves the branch back but refuses rather than discard their changes.
-				_, stderr, rbErr = e.run(ctx, dir, 0, nil, "reset", "--keep", branchSHA)
-			} else {
-				_, stderr, rbErr = e.run(ctx, info.MainRoot, 0, nil, "update-ref", localRef, branchSHA, cur)
-			}
-			if rbErr != nil {
-				res.CleanupWarning = strings.TrimSpace(fmt.Sprintf(
-					"could not move %s back to %s after the failed checks, so it still has %s merged in (merge commit %s); uncommitted changes in %s were kept: %s",
-					branch, shortID(branchSHA), parent, shortID(cur), dir, strings.TrimSpace(stderr)))
-			}
-		}
+		res.CleanupWarning = e.undoLandMerge(ctx, info.MainRoot, dir, temp, branch, parent, branchSHA, res.CommitSHA)
 	case MergeStatusMerged:
 		if temp {
 			e.deleteLandedBranch(ctx, info, branch, remote, hasRemote)
@@ -213,6 +198,41 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		}
 	}
 	return res, nil
+}
+
+// undoLandMerge moves branch back from mergedSHA, the merge commit whose checks failed, to
+// branchSHA, where its children left it. Anything done while the checks ran is kept: when
+// the branch has moved on, or its checkout has changes the move would discard, the branch
+// stays where it is and the returned warning says so.
+func (e *Engine) undoLandMerge(ctx context.Context, mainRoot, dir string, temp bool, branch, parent, branchSHA, mergedSHA string) string {
+	localRef := "refs/heads/" + branch
+	cur, err := e.revParseCommit(ctx, mainRoot, localRef)
+	if err != nil || cur == branchSHA {
+		return ""
+	}
+	if cur != mergedSHA {
+		return fmt.Sprintf("%s moved to %s while the checks ran, so it was left there with %s merged in (merge commit %s)",
+			branch, shortID(cur), parent, shortID(mergedSHA))
+	}
+	// Someone's checkout: they may have edited files while the checks ran, or switched to
+	// another branch, which must not move. --keep moves the branch back but refuses rather
+	// than discard their changes.
+	head := ""
+	if !temp {
+		head, _, _ = e.run(ctx, dir, 0, nil, "symbolic-ref", "--quiet", "HEAD")
+	}
+	var stderr string
+	if strings.TrimSpace(head) == localRef {
+		_, stderr, err = e.run(ctx, dir, 0, nil, "reset", "--keep", branchSHA)
+	} else {
+		_, stderr, err = e.run(ctx, mainRoot, 0, nil, "update-ref", localRef, branchSHA, mergedSHA)
+	}
+	if err != nil {
+		return strings.TrimSpace(fmt.Sprintf(
+			"could not move %s back to %s after the failed checks, so it still has %s merged in (merge commit %s); uncommitted changes in %s were kept: %s",
+			branch, shortID(branchSHA), parent, shortID(cur), dir, strings.TrimSpace(stderr)))
+	}
+	return ""
 }
 
 // landCheckout is the worktree to land branch from: the one that has it checked out, or

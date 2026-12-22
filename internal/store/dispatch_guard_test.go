@@ -157,3 +157,26 @@ func TestARunsAgentStaysWhileItsRunIsOpen(t *testing.T) {
 		t.Fatalf("after the run ended: %v", err)
 	}
 }
+
+// ptm's own completion of a task whose pull request merged does not wait for the run that
+// opened it to be closed.
+func TestAMergedPullRequestCompletesATaskUnderItsRun(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Leaf"})
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "RV", TaskKey: tk.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AwaitPullRequest(ctx, "RV", tk.Key, "o/r", 5, "", "", agent, ""); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("anyone but the orchestrator: %v", err)
+	}
+	if _, err := s.AwaitPullRequest(AsOrchestrator(ctx), "RV", tk.Key, "o/r", 5, "", "", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.SetWaitChecker(fixedWaits{"o/r#5": WaitCleared})
+	if _, err := s.EvaluateWaits(ctx, "RV", false); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.GetTask(ctx, "", tk.Key); err != nil || d.Status != model.StatusDone {
+		t.Fatalf("%+v %v", d.Task, err)
+	}
+}

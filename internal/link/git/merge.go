@@ -167,6 +167,10 @@ type MergeResult struct {
 	PRExisting bool `json:"pr_existing,omitempty"`
 }
 
+func (r *MergeResult) warn(msg string) {
+	r.CleanupWarning = strings.TrimPrefix(r.CleanupWarning+"; "+msg, "; ")
+}
+
 type mergeContext struct {
 	info         *RepoInfo
 	worktreePath string
@@ -186,6 +190,38 @@ type mergeTurn struct {
 	branch  string
 	held    bool
 	expired string
+	stop    func() // ends renew
+}
+
+// turnRenewEvery is well below the time after which the server ends a quiet agent's turn.
+var turnRenewEvery = 5 * time.Minute
+
+// renew keeps the held turn from expiring while the merge runs. Starting a turn again that
+// one holds only shows that its agent is still there.
+func (t *mergeTurn) renew(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	t.stop = func() { cancel(); <-done }
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(turnRenewEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				_, _ = t.client.MergeStart(ctx, t.agent, t.branch)
+			}
+		}
+	}()
+}
+
+// stopRenew must come before the turn is ended, or a late renewal would start another.
+func (t *mergeTurn) stopRenew() {
+	if t.stop != nil {
+		t.stop()
+	}
 }
 
 // release gives the turn up (GaveUp) if it is held. It still reaches the server when ctx
@@ -195,6 +231,7 @@ func (t *mergeTurn) release(ctx context.Context) {
 		return
 	}
 	t.held = false
+	t.stopRenew()
 	relCtx := ctx
 	if relCtx.Err() != nil {
 		var cancel context.CancelFunc
@@ -287,6 +324,8 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 			return res, nil
 		}
 		turn.held, turn.expired = true, t.Expired
+		turn.renew(ctx)
+		defer turn.stopRenew()
 	}
 
 	maxRetries := opts.MaxPushRetries
@@ -615,7 +654,10 @@ func (e *Engine) catchUpCommand(ctx context.Context, mc *mergeContext) string {
 // (which releases the turn), and tears the worktree down unless asked to keep it.
 func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOptions, turn *mergeTurn, p *mergeProgress) (*MergeResult, error) {
 	_, _ = deleteMergeState(mc.info.GitCommonDir, mc.branch)
+	res := mc.result(MergeStatusMerged)
+	res.CleanupWarning = p.behind
 	if opts.TurnClient != nil {
+		turn.stopRenew()
 		if err := opts.TurnClient.MergeDone(ctx, MergeDoneInfo{
 			Agent:  mc.agent,
 			Branch: mc.parentBranch,
@@ -623,14 +665,14 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 			Task:   mc.taskKey,
 			Files:  p.changedFiles,
 		}); err != nil {
-			return nil, err
+			// The work has landed all the same.
+			res.warn(fmt.Sprintf("ptm could not record the merge (%v), so the other agents were not told about it", err))
+			turn.release(ctx)
 		}
 		turn.held = false
 	}
-	res := mc.result(MergeStatusMerged)
 	res.CommitSHA, res.ShortSHA, res.Files = p.mergedSHA, p.shortSHA, p.changedFiles
 	res.Pushed, res.PushAttempts, res.ExpiredTurn, res.Verify = p.pushed, p.pushAttempts, turn.expired, p.lastVerify
-	res.CleanupWarning = p.behind
 	if !opts.KeepWorktree {
 		td, err := e.Teardown(ctx, TeardownOptions{
 			RepoDir:         mc.info.MainRoot,
@@ -640,7 +682,7 @@ func (e *Engine) finishMerge(ctx context.Context, mc *mergeContext, opts MergeOp
 			RemoveUnmanaged: opts.RemoveUnmanaged,
 		})
 		if err != nil {
-			res.CleanupWarning = strings.TrimPrefix(res.CleanupWarning+"; "+err.Error(), "; ")
+			res.warn(err.Error())
 		} else {
 			res.Teardown = td
 		}

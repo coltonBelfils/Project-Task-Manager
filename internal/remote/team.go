@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -52,6 +53,28 @@ func teamJoin(ctx context.Context, st *store.Store, in model.JoinRequest) (any, 
 		a.Dispatch = d
 	}
 	return a, nil
+}
+
+// addDispatch says which run each of machine's agents works for, as teamJoin does: a session
+// that ptm-link learns from the agent list never joins (PTM-525).
+func addDispatch(ctx context.Context, st *store.Store, machine string, agents []model.Agent) error {
+	if machine == "" || !slices.ContainsFunc(agents, func(a model.Agent) bool { return a.Machine == machine }) {
+		return nil
+	}
+	runs, err := st.ListDispatchRuns(ctx, store.DispatchRunFilter{Machine: machine, ActiveOnly: true, Limit: 1000})
+	if err != nil {
+		return err
+	}
+	for i := range agents {
+		if agents[i].Machine != machine {
+			continue
+		}
+		if j := slices.IndexFunc(runs, func(r model.DispatchRun) bool { return strings.EqualFold(r.AgentName, agents[i].Name) }); j >= 0 {
+			r := runs[j]
+			agents[i].Dispatch = &model.AgentDispatch{RunID: r.ID, TaskKey: r.TaskKey, TaskBranch: r.TaskBranch, ParentBranch: r.ParentBranch}
+		}
+	}
+	return nil
 }
 
 // teamEvent records what ptm-link reports about an agent, and passes a dispatched session's
@@ -347,6 +370,9 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 
 	head, agents, unread, err := st.TeamStreamSnapshot(ctx, s.machine, s.sent, teamBatch)
 	if err != nil {
+		return nil, err
+	}
+	if err := addDispatch(ctx, st, s.machine, agents); err != nil {
 		return nil, err
 	}
 	s.head, s.agentsAt = head, now

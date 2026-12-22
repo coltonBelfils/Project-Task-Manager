@@ -257,6 +257,9 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				s.joining = make(chan struct{})
 				go d.join(ctx, s, s.joining)
 			}
+			if a.Dispatch != nil && s.name == a.Name {
+				s.dispatch = a.Dispatch // a session known from this list never joins to learn it
+			}
 			s.dropRead(a.ReadPos)
 			switch {
 			case a.State == s.state:

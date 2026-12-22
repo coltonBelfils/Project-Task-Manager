@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -16,6 +17,7 @@ import (
 type fakeRunner struct {
 	mu        sync.Mutex
 	next      string // thread id of the next launch
+	state     string // what Inspect reports; "" = running
 	launched  []runner.LaunchSpec
 	delivered []string
 	cancelled []string
@@ -37,6 +39,9 @@ func (f *fakeRunner) Launch(_ context.Context, spec runner.LaunchSpec) (runner.H
 }
 
 func (f *fakeRunner) Inspect(_ context.Context, h runner.Handle) (runner.RunStatus, error) {
+	if f.state != "" {
+		return runner.RunStatus{State: f.state}, nil
+	}
 	return runner.RunStatus{State: runner.StateRunning, ActiveRunID: "run-" + h.ExternalID}, nil
 }
 
@@ -286,5 +291,70 @@ func TestNoDispatchRefusesDispatchedWork(t *testing.T) {
 	}
 	if res := w.cmd(model.LinkCmdGitStatus, "", 0, model.GitStatusPayload{Dir: w.repo}, &st); res.ErrorCode == ErrCodeDispatchDisabled {
 		t.Fatalf("git.status refused: %+v", res)
+	}
+}
+
+// TestVerdictOfASessionKnownBeforeItsFirstHook: PTM-525. ptm-link often learns a launched
+// session from the server's agent list before the session's first hook (it also relearns every
+// session that way after a restart). Such a session never joins, so the list must say which run
+// it works for, or its final message, a reviewer's verdict, is dropped at the turn's end.
+func TestVerdictOfASessionKnownBeforeItsFirstHook(t *testing.T) {
+	const verdict = `{"verdict":"request_changes","reasons":"races","changes":"1. Lock it."}`
+	reply, err := json.Marshal("I reviewed the diff.\n" + verdict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range []string{"antigravity", "claude"} { // a stopped thread may go on with Claude
+		t.Run(provider, func(t *testing.T) {
+			fake := &fakeRunner{next: "th-review", state: runner.StateIdle}
+			w := newWorld(t, func(d *Daemon) { d.Runners = map[string]runner.Runner{runner.AdapterT3: fake} })
+			ctx := context.Background()
+			tk, err := w.st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "TM", Title: "Reviewed"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.st.JoinTeam(ctx, model.JoinRequest{Project: "TM", Name: "dune"}); err != nil {
+				t.Fatal(err)
+			}
+			worker, err := w.st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "TM", TaskKey: tk.Key, Machine: "pi",
+				Adapter: "t3", TaskBranch: "tm-1", ParentBranch: "main", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := w.st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "TM", TaskKey: tk.Key, Machine: "pi", ParentRunID: &worker.ID,
+				Adapter: "t3", TaskBranch: "tm-1", ParentBranch: "main", AgentName: "dune", Role: model.RoleConsult,
+				Purpose: model.PurposeReview, Provider: "antigravity", Model: "gemini-4-neon", Effort: "low"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res := w.cmd(model.LinkCmdRunnerLaunch, tk.Key, run.ID, model.RunnerLaunchPayload{Agent: "dune", RepoPath: w.repo,
+				ParentBranch: "main", TaskBranch: "tm-1", Prompt: "review"}, nil); !res.OK {
+				t.Fatalf("launch: %+v", res)
+			}
+			running := model.RunRunning
+			if _, err := w.st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &running}); err != nil {
+				t.Fatal(err)
+			}
+			if got := w.name("th-review"); got != "dune" { // from the list: no hook has run yet
+				t.Fatalf("listed as %q", got)
+			}
+
+			if provider == "antigravity" {
+				path := agyTranscript(t, agyUser, agyCall, agyResult, `{"source":"MODEL","type":"PLANNER_RESPONSE","content":`+string(reply)+`}`)
+				w.agy("th-review", "PreInvocation", "")
+				w.agy("th-review", "Stop", `,"terminationReason":"NO_TOOL_CALL","transcriptPath":"`+path+`"`)
+			} else {
+				w.claude("th-review", "UserPromptSubmit", "")
+				w.claude("th-review", "Stop", `,"last_assistant_message":`+string(reply))
+			}
+			var ended model.DispatchRun
+			w.until("the review ends", func() bool {
+				ended, _ = w.st.GetDispatchRun(ctx, run.ID)
+				return ended.Summary != "" || model.RunStateTerminal(ended.State)
+			})
+			if v, ok := dispatch.ParseVerdict(ended.Summary); !ok || v.Verdict != dispatch.VerdictRequestChanges {
+				t.Fatalf("the verdict was lost: %q", ended.Summary)
+			}
+		})
 	}
 }

@@ -47,7 +47,7 @@
 - **Explicit `agent` vs `user` Ownership**: Tasks labeled `for: user` (decisions, questions, manual work) are protected by guardrails so agents present them to the user and record answers with `ptm_resolve` (`by_user: true`) / `ptm resolve <id> --by-user --resolution "..."` (or the user resolves them directly in the Web UI).
 - **Workflow guardrails** (exit `5`): agents cannot act on `for: user` tasks; start/done/resolve refuse `needs_update` tasks unless `--ack-stale`; done refuses parents with open subtasks unless `--complete-children`, tasks with unfinished dependencies, and tasks blocked externally (or under a blocked ancestor). `ptm guide --topic reference` lists them all.
 - **Extensively Documented for Agents**: Built-in `ptm_guide` / `ptm guide`: a short core guide, plus topics via `--topic` (`planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `cli`, `remote`, `feedback`, `all`). Also `ptm schema`, `ptm init-agent-docs` (an AGENTS.md section or a SKILL.md), and deterministic CLI exit codes (`0`–`6`).
-- **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite.
+- **Zero-Build Local Web UI**: `ptm serve` serves an embedded pure HTML/CSS/JS interface with live SSE updates whenever the MCP server or CLI modifies SQLite. Every page and open task has its own address (`/projects/KEY/tree?task=KEY-12`), so links, Back and Forward work.
 - **Dependency Graph View**: the Web UI's graph lays out parent, dependency, and reference links per project, keeps your pan/zoom and filters across live updates, and shows tasks from other projects that a link points to as dashed "other project" nodes.
 
 ## Build & Install
@@ -55,6 +55,7 @@
 ```sh
 make build       # Builds ./bin/ptm
 make install     # Installs to ~/.local/bin/ptm
+make test        # All Go tests; make test-web and make test-e2e test the Web UI (Node 22+, Chromium)
 make deploy      # On the server: vet, test, install ptm and ptm-link, publish ptm-link builds, restart services
 make install-pi  # On the server: install the systemd units and daily backup from deploy/pi
 ```

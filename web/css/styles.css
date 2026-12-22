@@ -318,7 +318,7 @@ kbd {
 .stale-group { margin-bottom: 16px; border-left: 3px solid var(--stale-color); }
 .resolve-inline { display: flex; gap: 8px; margin-top: 10px; }
 .resolve-inline input {
-  flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border);
+  flex: 1; min-width: 0; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border);
   background: var(--bg); color: var(--text);
 }
 
@@ -463,6 +463,8 @@ dialog::backdrop {
 .feedback-promote { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 .feedback-promote input { flex: 1; min-width: 200px; }
 
+.dialog-ask { width: min(440px, 92vw); }
+.ask-message { margin: 0; white-space: pre-line; }
 .form-error { color: var(--danger-color); margin: 0; }
 .form-error:empty { display: none; }
 

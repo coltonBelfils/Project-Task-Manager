@@ -1,29 +1,16 @@
 import { api } from './api.js';
 import { clearDraft } from './drafts.js';
-import { confirmStale, el, renderMarkdownDOM, showToast } from './utils.js';
+import { confirmStale } from './ask.js';
+import { runAction, scopeBar } from './ui.js';
+import { el, renderMarkdownDOM, showToast } from './utils.js';
 
 export async function renderInboxView(container, state, cb) {
-  container.replaceChildren(el('p', { class: 'muted', text: 'Loading user tasks...' }));
   const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
-  const items = await api.getUserQueue(projScope);
+  const items = await cb.load.getUserQueue(projScope);
 
   const frag = document.createDocumentFragment();
-  if (state.activeProjectKey) {
-    const scopeBar = el('div', { class: 'filter-bar' }, [
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', {
-          type: 'checkbox',
-          checked: state.scopeAllProjects,
-          onChange: async (e) => {
-            state.scopeAllProjects = e.target.checked;
-            await renderInboxView(container, state, cb);
-          },
-        }),
-        `All projects (uncheck for ${state.activeProjectKey} only)`,
-      ]),
-    ]);
-    frag.append(scopeBar);
-  }
+  const scope = scopeBar(state, cb);
+  if (scope) frag.append(scope);
 
   if (!items.length) {
     frag.append(el('div', { class: 'card' }, [
@@ -82,16 +69,13 @@ export async function renderInboxView(container, state, cb) {
         e.preventDefault();
         const val = e.target.elements.resolution.value.trim();
         if (!val) return;
-        try {
+        await runAction(cb, async () => {
           const res = await confirmStale((ack) => api.resolveTask(item.key, val, ack));
-          if (!res) return;
+          if (!res) return; // declined: the text stays
           clearDraft(`resolve:${item.key}`);
           const unblocked = res.newly_unblocked?.length ? ` (${res.newly_unblocked.length} unblocked)` : '';
           showToast(`Resolved ${item.key}${unblocked}`);
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+        });
       },
     }, [
       el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, placeholder: 'Enter your decision or completion note...' }),

@@ -1,4 +1,7 @@
 import { api } from './api.js';
+import { askConfirm } from './ask.js';
+import { onProjectChange } from './state.js';
+import { button as anyButton, fmtDuration, runAction, safeURL, select, tier } from './ui.js';
 import { el, relTime, showToast } from './utils.js';
 
 // The dispatch tab (PTM-401, usability pass PTM-502): what is running and what waits on you first,
@@ -9,11 +12,24 @@ import { el, relTime, showToast } from './utils.js';
 // Kept outside the DOM so live re-renders keep what the user picked, typed and opened.
 const view = {
   task: '', band: '', model: '', plan: null, planFor: '', planBusy: false,
-  cancelFor: 0, cancelReason: '', redirectFor: 0, redirectBand: '',
+  cancelFor: 0, redirectFor: 0,
   open: { finished: false, settings: false, capacity: false, help: false, advanced: false, candidates: false, ladder: false },
 };
 
-const button = (text, onClick, cls = 'btn btn-xs', attrs = {}) => el('button', { type: 'button', class: cls, text, onClick, ...attrs });
+// A run's plan, picked task and open forms belong to the project they were made in.
+onProjectChange(() => {
+  pick('');
+  Object.assign(view, { band: '', model: '', cancelFor: 0, redirectFor: 0 });
+});
+
+let planSeq = 0; // a plan that was asked for before the last pick is dropped
+
+function pick(task) {
+  planSeq++;
+  Object.assign(view, { task, plan: null, planFor: '', planBusy: false });
+}
+
+const button = (text, onClick, cls = 'btn btn-xs', attrs = {}) => anyButton(text, onClick, cls, attrs);
 
 // A <details> whose open state survives re-renders.
 function section(key, summary, children, cls = 'card dispatch-section') {
@@ -45,6 +61,7 @@ const STATES = {
   failed: ['badge-blocked', 'failed', 'Stopped without finishing. Its committed work stays on the task branch.'],
   cancelled: ['badge-neutral', 'cancelled', 'Cancelled. Its committed work stays on the task branch.'],
 };
+const BANDS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 
 const MODES = {
@@ -53,21 +70,7 @@ const MODES = {
   auto: 'Ready, worker-ready tasks start by themselves on free (E0) models, up to the hard parallel cap.',
 };
 
-const tier = (t) => (t == null ? '–' : `E${t}`);
 const modelName = (r) => (r.execution_mode === 'script' ? 'script' : [r.provider, r.model].filter(Boolean).join(' / '));
-// http: is allowed only for loopback hosts (localhost, 127.0.0.1, ::1); https: is
-// always allowed; javascript: and every other scheme are rejected.
-// URL().hostname returns '::1' without brackets, but for IPv6 literals in URLs
-// the bracket form appears. Include both to be safe.
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const safeURL = (u) => {
-  if (!u) return '';
-  let url;
-  try { url = new URL(u); } catch { return ''; }
-  if ((url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_HOSTS.has(url.hostname)) return u;
-  return url.protocol === 'https:' ? u : '';
-};
-
 function stateBadge(s) {
   const [cls, text, title] = STATES[s] || ['badge-neutral', s.replace(/_/g, ' '), ''];
   return el('span', { class: `badge ${cls}`, text, title });
@@ -79,15 +82,7 @@ function riskBadge(level) {
   return el('span', { class: `badge ${r.cls}`, text: level, title: r.text });
 }
 
-function duration(fromISO, toISO) {
-  const from = Date.parse(fromISO);
-  const to = toISO ? Date.parse(toISO) : Date.now();
-  if (Number.isNaN(from) || Number.isNaN(to)) return '';
-  const s = Math.max(0, Math.round((to - from) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
+const elapsed = (fromISO, toISO) => fmtDuration((toISO ? Date.parse(toISO) : Date.now()) - Date.parse(fromISO));
 
 // target turns the Advanced band/model pickers into a request payload.
 function target() {
@@ -201,63 +196,64 @@ function startCard(project, profiles, ready, act, cb) {
   const listId = 'dispatch-ready-tasks';
   const taskInput = el('input', {
     type: 'text', list: listId, placeholder: ready.length ? 'Type a task key or pick a ready task' : `${project}-12`,
-    value: view.task, 'aria-label': 'Task to dispatch', class: 'input dispatch-task', 'data-keep': 'task', autocomplete: 'off',
+    value: view.task, 'aria-label': 'Task to dispatch', class: 'input dispatch-task', dataset: { draft: `dispatch-task:${project}` }, autocomplete: 'off',
   });
   const datalist = el('datalist', { id: listId }, ready.map((t) => el('option', {
     value: t.key, label: `${t.title}${t.worker_ready ? '' : ' (needs more detail for a small model)'}`,
   })));
 
   const preview = async () => {
-    if (!view.task) return;
+    const asked = ++planSeq;
     view.planBusy = true;
     try {
-      view.plan = await api.dispatchPlan(project, view.task, target());
-      view.planFor = view.task;
+      const plan = await api.dispatchPlan(project, view.task, target());
+      if (asked !== planSeq) return; // another task, band, model or project was picked meanwhile
+      Object.assign(view, { plan, planFor: view.task });
     } catch (err) {
+      if (asked !== planSeq) return;
       view.plan = null;
       showToast(err.message, true);
     }
     view.planBusy = false;
-    await cb.refresh();
+    await cb.redraw();
   };
   const choose = () => {
     const v = taskInput.value.trim().toUpperCase();
-    if (v === view.task && view.planFor === v) return;
-    view.task = v;
-    view.plan = null;
+    if (v === view.task && (view.planFor === v || view.planBusy)) return;
+    pick(v);
+    // The choice is saved now, so a re-render shows it rather than what was typed.
+    taskInput.defaultValue = v;
+    taskInput.value = v;
     if (v) preview();
   };
   taskInput.addEventListener('input', () => {
     const v = taskInput.value.trim().toUpperCase();
     // Picking from the list fills the whole key at once: preview it straight away.
-    if (ready.some((t) => t.key === v)) { taskInput.value = v; choose(); }
+    if (ready.some((t) => t.key === v)) choose();
   });
   taskInput.addEventListener('change', choose);
   taskInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); choose(); } });
 
-  const bandSel = el('select', { 'aria-label': 'Band' }, [
-    el('option', { value: '', text: 'Router picks the band' }),
-    ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((b) => el('option', { value: String(b), text: `Band ${b}${b === 1 ? ' (cheapest)' : b === 9 ? ' (strongest)' : ''}`, selected: view.band === String(b) })),
-  ]);
-  bandSel.addEventListener('change', () => { view.band = bandSel.value; if (view.task) preview(); });
-  const seen = new Set();
-  const modelOpts = [];
+  const override = (name) => (v) => {
+    view[name] = v;
+    if (view.task) preview();
+  };
+  const bandSel = select([['', 'Router picks the band'],
+    ...BANDS.map((b) => [String(b), `Band ${b}${b === 1 ? ' (cheapest)' : b === 9 ? ' (strongest)' : ''}`])], view.band, override('band'), { 'aria-label': 'Band' });
+  const modelOpts = new Map();
   for (const p of profiles) {
     if (!p.enabled) continue;
     const v = JSON.stringify([p.provider, p.model_slug, p.effort || '']); // see target()
-    if (seen.has(v)) continue;
-    seen.add(v);
-    modelOpts.push(el('option', { value: v, text: `${p.provider} / ${p.model_slug}${p.effort ? ` @ ${p.effort}` : ''} (band ${p.band}, ${tier(p.expense_tier)})`, selected: view.model === v }));
+    if (!modelOpts.has(v)) modelOpts.set(v, `${p.provider} / ${p.model_slug}${p.effort ? ` @ ${p.effort}` : ''} (band ${p.band}, ${tier(p.expense_tier)})`);
   }
-  const modelSel = el('select', { 'aria-label': 'Model' }, [el('option', { value: '', text: 'Router picks the model' }), ...modelOpts]);
-  modelSel.addEventListener('change', () => { view.model = modelSel.value; if (view.task) preview(); });
+  const modelSel = select([['', 'Router picks the model'], ...modelOpts], view.model, override('model'), { 'aria-label': 'Model' });
 
   const plan = view.plan && view.planFor === view.task ? view.plan : null;
   const canStart = plan && !plan.plan.deferred;
   const start = () => act(`dispatch ${view.task}`, async () => {
     await api.dispatchRuns(project, { task: view.task, ...target() });
     showToast(plan?.plan.needs_approval ? `Approval requested for ${view.task}.` : `Starting ${view.task}.`);
-    Object.assign(view, { task: '', plan: null, planFor: '' });
+    pick('');
   });
   const overridden = Boolean(view.band || view.model);
 
@@ -268,7 +264,7 @@ function startCard(project, profiles, ready, act, cb) {
       taskInput, datalist,
       canStart ? button(plan.plan.needs_approval ? 'Ask for approval' : 'Start', start, 'btn btn-xs btn-primary') : null,
       view.planBusy ? el('span', { class: 'muted', text: 'Planning…' }) : null,
-      view.task && !view.planBusy ? button('Clear', () => { Object.assign(view, { task: '', plan: null, planFor: '' }); act('', null); }) : null,
+      view.task && !view.planBusy ? button('Clear', () => { pick(''); cb.redraw(); }) : null,
     ]),
     section('advanced', overridden ? 'Advanced (overridden)' : 'Advanced: choose the band or model yourself', [
       el('div', { class: 'team-head' }, [bandSel, modelSel]),
@@ -280,39 +276,41 @@ function startCard(project, profiles, ready, act, cb) {
 
 // ---- Runs ----
 
-function runControls(r, act) {
+function runControls(r, act, cb) {
+  const show = (form) => {
+    Object.assign(view, form);
+    cb.redraw();
+  };
   const live = !TERMINAL.has(r.state);
   if (view.cancelFor === r.id) {
-    const reason = el('input', { type: 'text', class: 'input', placeholder: 'Reason (optional)', value: view.cancelReason, 'aria-label': 'Cancel reason', 'data-keep': `cancel-${r.id}` });
-    reason.addEventListener('input', () => { view.cancelReason = reason.value; });
+    const reason = el('input', { type: 'text', class: 'input', placeholder: 'Reason (optional)', 'aria-label': 'Cancel reason', dataset: { draft: `cancel-reason:${r.id}` } });
     return el('div', { class: 'dispatch-inline' }, [
       el('span', { text: `Cancel this run? Its committed work stays on ${r.task_branch || 'the task branch'}.` }), reason,
       button('Cancel run', () => act(`cancel run ${r.id}`, async () => {
-        await api.dispatchRunAction(r.id, 'cancel', { reason: view.cancelReason });
-        Object.assign(view, { cancelFor: 0, cancelReason: '' });
+        await api.dispatchRunAction(r.id, 'cancel', { reason: reason.value });
+        view.cancelFor = 0;
       }), 'btn btn-xs btn-danger'),
-      button('Keep running', () => { view.cancelFor = 0; act('', null); }),
+      button('Keep running', () => show({ cancelFor: 0 })),
     ]);
   }
   if (view.redirectFor === r.id) {
-    const sel = el('select', { 'aria-label': 'New band' }, [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((b) => b !== r.band)
-      .map((b) => el('option', { value: String(b), text: `Band ${b}${b > r.band ? ' (stronger)' : ' (cheaper)'}`, selected: (view.redirectBand || String(Math.min(9, r.band + 1))) === String(b) })));
-    sel.addEventListener('change', () => { view.redirectBand = sel.value; });
+    const sel = select(BANDS.filter((b) => b !== r.band).map((b) => [String(b), `Band ${b}${b > r.band ? ' (stronger)' : ' (cheaper)'}`]),
+      String(Math.min(9, r.band + 1)), null, { 'aria-label': 'New band', dataset: { draft: `new-band:${r.id}` } });
     return el('div', { class: 'dispatch-inline' }, [
       el('span', { text: `Move to another model band (now ${r.band}). It continues in the same worktree.` }), sel,
       button('Move', () => act(`redirect run ${r.id}`, async () => {
         await api.dispatchRunAction(r.id, 'redirect', { band: Number(sel.value) });
-        Object.assign(view, { redirectFor: 0, redirectBand: '' });
+        view.redirectFor = 0;
       }), 'btn btn-xs btn-primary'),
-      button('Back', () => { view.redirectFor = 0; act('', null); }),
+      button('Back', () => show({ redirectFor: 0 })),
     ]);
   }
   const out = [];
   if (live) {
     if (r.role !== 'consult' && r.execution_mode !== 'script') {
-      out.push(button('Change model', () => { Object.assign(view, { redirectFor: r.id, cancelFor: 0, redirectBand: '' }); act('', null); }, 'btn btn-xs', { title: 'Move the run to a stronger or cheaper band' }));
+      out.push(button('Change model', () => show({ redirectFor: r.id, cancelFor: 0 }), 'btn btn-xs', { title: 'Move the run to a stronger or cheaper band' }));
     }
-    out.push(button('Cancel', () => { Object.assign(view, { cancelFor: r.id, redirectFor: 0, cancelReason: '' }); act('', null); }));
+    out.push(button('Cancel', () => show({ cancelFor: r.id, redirectFor: 0 })));
   } else if (r.state === 'failed' || r.state === 'cancelled') {
     out.push(button('Retry', () => act(`retry run ${r.id}`, () => api.dispatchRunAction(r.id, 'retry', {}))));
   }
@@ -328,7 +326,7 @@ function runCard(r, titles, act, cb) {
   const [, , meaning] = STATES[r.state] || [];
   const facts = [
     r.state === 'awaiting_approval' ? `waiting since ${relTime(r.created_at)}`
-      : r.started_at ? `running ${duration(r.started_at)}` : `queued ${relTime(r.created_at)}`,
+      : r.started_at ? `running ${elapsed(r.started_at)}` : `queued ${relTime(r.created_at)}`,
     r.verify_attempts ? `${r.verify_attempts} verify attempt(s)` : '',
     r.attempt_num > 1 ? `attempt ${r.attempt_num}` : '',
     r.task_branch ? `branch ${r.task_branch}` : '',
@@ -347,7 +345,7 @@ function runCard(r, titles, act, cb) {
     r.status_note || r.summary ? el('div', { class: 'dispatch-note', text: r.status_note || r.summary }) : null,
     el('div', { class: 'team-head muted' }, [facts.join(' · '), url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null,
       r.approval_task_key ? button(`decision ${r.approval_task_key}`, () => cb.selectTask(r.approval_task_key), 'chip') : null]),
-    runControls(r, act),
+    runControls(r, act, cb),
   ]);
 }
 
@@ -359,10 +357,10 @@ function finishedTable(runs, titles, act, cb) {
       el('td', {}, [button(r.task_key, () => cb.selectTask(r.task_key), 'chip'), ' ', el('span', { class: 'muted', text: titles.get(r.task_key) || '' })]),
       el('td', {}, [stateBadge(r.state)]),
       el('td', { class: 'mono', text: modelName(r) }),
-      el('td', { text: r.started_at ? duration(r.started_at, r.finished_at || r.updated_at) : '–' }),
+      el('td', { text: r.started_at ? elapsed(r.started_at, r.finished_at || r.updated_at) : '–' }),
       el('td', { text: relTime(r.finished_at || r.updated_at) }),
       el('td', { class: 'dispatch-note', text: r.summary || r.status_note || '', title: r.summary || r.status_note || '' }),
-      el('td', {}, [runControls(r, act)]),
+      el('td', {}, [runControls(r, act, cb)]),
     ]))),
   ])]);
 }
@@ -386,26 +384,31 @@ function pendingRequests(reqs) {
 
 function settingsSection(project, ds, act) {
   const f = {};
+  const draft = (name) => ({ draft: `dispatch-${name}:${project}` }); // a live update keeps unsaved changes
   const num = (name, label, hint, min, max, step = '1') => {
-    f[name] = el('input', { type: 'number', min: String(min), max: String(max), step, value: String(ds[name] ?? ''), 'aria-label': label, class: 'input dispatch-num' });
+    f[name] = el('input', { type: 'number', min: String(min), max: String(max), step, value: String(ds[name] ?? ''), 'aria-label': label, class: 'input dispatch-num', dataset: draft(name) });
     return el('label', { class: 'dispatch-field' }, [el('span', { class: 'dispatch-field-label', text: label }), f[name], el('span', { class: 'muted', text: hint })]);
   };
   const check = (name, label, hint) => {
-    f[name] = el('input', { type: 'checkbox', checked: Boolean(ds[name]) });
+    f[name] = el('input', { type: 'checkbox', checked: Boolean(ds[name]), dataset: draft(name) });
     return el('label', { class: 'dispatch-check' }, [f[name], el('span', {}, [el('strong', { text: label }), el('span', { class: 'muted', text: ` ${hint}` })])]);
   };
   const modeRadios = Object.entries(MODES).map(([m, hint]) => {
-    const input = el('input', { type: 'radio', name: 'dispatch-mode', value: m, checked: ds.mode === m });
+    const input = el('input', { type: 'radio', name: 'dispatch-mode', value: m, checked: ds.mode === m, dataset: draft(`mode-${m}`) });
     return el('label', { class: 'dispatch-check' }, [input, el('span', {}, [el('strong', { text: m }), el('span', { class: 'muted', text: ` ${hint}` })])]);
   });
   const group = (title, children) => el('fieldset', { class: 'dispatch-group' }, [el('legend', { text: title }), ...children]);
-  const save = () => {
+  const save = async () => {
     const mode = modeRadios.map((l) => l.querySelector('input')).find((i) => i.checked)?.value || ds.mode;
     const patch = { mode, dispatch_paused: f.dispatch_paused.checked, allow_training_free_tiers: f.allow_training_free_tiers.checked };
     for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'review_band_offset', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
       if (f[k].value !== '') patch[k] = Number(f[k].value);
     }
-    if (patch.mode === 'auto' && ds.mode !== 'auto' && !window.confirm('Auto mode starts ready, worker-ready tasks by itself, on free (E0) models only, up to the hard parallel cap, and lets soft-gated (R2) steps go ahead without asking. Turn it on?')) return;
+    if (patch.mode === 'auto' && ds.mode !== 'auto' && !await askConfirm({
+      title: 'Turn on auto mode?',
+      message: 'It starts ready, worker-ready tasks by itself, on free (E0) models only, up to the hard parallel cap, and lets soft-gated (R2) steps go ahead without asking.',
+      ok: 'Turn it on',
+    })) return;
     act('save dispatch settings', async () => {
       await api.patchDispatchSettings(project, patch);
       showToast('Dispatch settings saved.');
@@ -492,19 +495,6 @@ function helpSection() {
   ]);
 }
 
-// Re-rendering replaces the inputs; put focus and the caret back where the user was typing.
-function keepFocus(container, render) {
-  const a = document.activeElement;
-  const key = a && container.contains(a) ? a.dataset?.keep : '';
-  const sel = key && typeof a.selectionStart === 'number' ? [a.selectionStart, a.selectionEnd] : null;
-  render();
-  if (!key) return;
-  const b = container.querySelector(`[data-keep="${key}"]`);
-  if (!b) return;
-  b.focus();
-  if (sel) try { b.setSelectionRange(...sel); } catch { /* not a text input */ }
-}
-
 export async function renderDispatchView(container, state, cb) {
   const project = state.activeProjectKey;
   if (!project) {
@@ -512,23 +502,14 @@ export async function renderDispatchView(container, state, cb) {
     return;
   }
   const [runs, reqs, ds, machines, models, next] = await Promise.all([
-    api.dispatchRunsList(project),
-    api.dispatchRequests(project),
-    api.dispatchSettings(project),
-    api.dispatchMachines(),
-    api.dispatchModels(project),
-    api.getNext(project, 100).catch(() => null),
+    cb.load.dispatchRunsList(project),
+    cb.load.dispatchRequests(project),
+    cb.load.dispatchSettings(project),
+    cb.load.dispatchMachines(),
+    cb.load.dispatchModels(project),
+    cb.load.getNext(project, 100).catch(() => null),
   ]);
-  const act = async (what, fn) => {
-    if (!fn) return cb.refresh();
-    try {
-      await fn();
-      await cb.refresh();
-    } catch (err) {
-      showToast(`${what}: ${err.message}${err.hint ? ` ${err.hint}` : ''}`, true);
-    }
-    return null;
-  };
+  const act = (what, fn) => runAction(cb, fn, what);
   const ready = (next?.ready_agent || []).filter((t) => t.kind !== 'epic');
   const titles = new Map([...ready, ...(next?.in_progress || [])].map((t) => [t.key, t.title]));
   const live = runs.filter((r) => !TERMINAL.has(r.state));
@@ -542,7 +523,7 @@ export async function renderDispatchView(container, state, cb) {
   live.sort((a, b) => (b.state === 'awaiting_approval') - (a.state === 'awaiting_approval') || b.updated_at.localeCompare(a.updated_at));
 
   // replaceChildren would print a null as the text "null".
-  keepFocus(container, () => container.replaceChildren(...[
+  container.replaceChildren(...[
     summaryStrip(ds, live, approvals.length + reviews.length, machines, cooling),
     needsYouCard(approvals, reviews, failedReqs, cb),
     el('h3', { class: 'dispatch-h', text: `Active runs (${live.length})` }),
@@ -556,5 +537,5 @@ export async function renderDispatchView(container, state, cb) {
     settingsSection(project, ds, act),
     capacitySection(machines, models, act),
     helpSection(),
-  ].filter(Boolean)));
+  ].filter(Boolean));
 }

@@ -8,7 +8,7 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-link install-link publish-link deploy test test-unit test-integration test-fuzz test-e2e test-cover vet lint install install-pi clean
+.PHONY: build build-link install-link publish-link deploy test test-unit test-integration test-fuzz test-web test-e2e test-cover vet lint install install-pi clean
 
 build:
 	go build -o $(BINARY) ./cmd/ptm
@@ -39,11 +39,15 @@ install-link: build-link
 test:
 	go test $(RACE) -v ./...
 
+# test in two halves: the packages that run whole servers, commands, git or other processes, and
+# all the rest, so a new package is always in one of them.
+INTEGRATION_PKGS := ./cmd/... ./deploy/... ./internal/api ./internal/cli ./internal/link/... ./internal/mcp
+
 test-unit:
-	go test $(RACE) ./internal/model ./internal/config ./internal/db ./internal/store
+	go test $(RACE) $$(go list ./... | grep -vxF "$$(go list $(INTEGRATION_PKGS))")
 
 test-integration:
-	go test $(RACE) ./internal/api ./internal/cli ./internal/mcp
+	go test $(RACE) $(INTEGRATION_PKGS)
 
 test-fuzz:
 	@pkgs=$$(for f in $$(grep -rl "^func Fuzz" internal/ || true); do dirname "$$f"; done | sort -u); \
@@ -55,6 +59,10 @@ test-fuzz:
 			go test -run='^$$' -fuzz=. -fuzztime=5s ./$$p || exit 1; \
 		done; \
 	fi
+
+# The parts of the Web UI that need no browser. Needs Node 22+.
+test-web:
+	node --test 'web/test/*.test.js'
 
 # Web UI in headless Chromium, against a temporary database. Needs Node 22+ and Chromium.
 test-e2e: build
@@ -90,9 +98,7 @@ install: build
 # then restart the services this machine has and fail unless they are all running.
 DEPLOY_SERVICES ?= ptm-mcp ptm-web ptm-link
 
-deploy:
-	go vet ./...
-	go test ./...
+deploy: vet test
 	$(MAKE) install install-link publish-link
 	@services=""; has_link=0; for s in $(DEPLOY_SERVICES); do \
 		systemctl --user cat $$s >/dev/null 2>&1 && { services="$$services $$s"; [ "$$s" = "ptm-link" ] && has_link=1; }; \

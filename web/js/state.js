@@ -1,11 +1,13 @@
+// Browsers have localStorage; the unit tests do not.
+const store = globalThis.localStorage;
+
 export const state = {
   projects: [],
-  activeProjectKey: localStorage.getItem('ptm.activeProject') || '',
-  activeTab: localStorage.getItem('ptm.activeTab') || 'dashboard',
+  activeProjectKey: store?.getItem('ptm.activeProject') || '',
+  activeTab: store?.getItem('ptm.activeTab') || 'dashboard',
   scopeAllProjects: true,
   selectedTaskKey: '',
   editingDescOf: '', // task whose description editor is open
-  treeNodes: [],
   collapsedKeys: new Set(),
   filters: {
     status: 'open', // open | all | todo | in_progress | blocked | done | cancelled
@@ -16,15 +18,23 @@ export const state = {
     readyOnly: false,
     query: '',
   },
-  searchResults: null,
 };
 
+// Views register what they must forget when another project is chosen: a picked task, a plan, a
+// recipient. What belongs to the user rather than the project (filters, open sections) stays.
+const resets = [];
+export const onProjectChange = (reset) => resets.push(reset);
+
 export function setActiveProject(key) {
+  if (key === state.activeProjectKey) return;
   state.activeProjectKey = key;
-  localStorage.setItem('ptm.activeProject', key);
+  store?.setItem('ptm.activeProject', key);
+  for (const reset of resets) reset();
 }
 
 export function setActiveTab(tab) {
   state.activeTab = tab;
-  localStorage.setItem('ptm.activeTab', tab);
+  store?.setItem('ptm.activeTab', tab);
 }
+
+export const routeOf = (s) => ({ tab: s.activeTab, project: s.activeProjectKey, all: s.scopeAllProjects, task: s.selectedTaskKey });

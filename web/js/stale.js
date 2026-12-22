@@ -1,28 +1,14 @@
 import { api } from './api.js';
+import { button, runAction, scopeBar } from './ui.js';
 import { el, showToast } from './utils.js';
 
 export async function renderStaleView(container, state, cb) {
-  container.replaceChildren(el('p', { class: 'muted', text: 'Loading stale tasks...' }));
   const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
-  const groups = await api.getStale(projScope);
+  const groups = await cb.load.getStale(projScope);
 
   const frag = document.createDocumentFragment();
-  if (state.activeProjectKey) {
-    const scopeBar = el('div', { class: 'filter-bar' }, [
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', {
-          type: 'checkbox',
-          checked: state.scopeAllProjects,
-          onChange: async (e) => {
-            state.scopeAllProjects = e.target.checked;
-            await renderStaleView(container, state, cb);
-          },
-        }),
-        `All projects (uncheck for ${state.activeProjectKey} only)`,
-      ]),
-    ]);
-    frag.append(scopeBar);
-  }
+  const scope = scopeBar(state, cb);
+  if (scope) frag.append(scope);
 
   if (!groups.length) {
     frag.append(el('div', { class: 'card' }, [
@@ -44,20 +30,10 @@ export async function renderStaleView(container, state, cb) {
         el('strong', { text: g.origin?.title || 'Stale Subtree' }),
         groupReason ? el('div', { class: 'muted', style: 'margin-top:4px;', text: `Reason: ${groupReason}` }) : null,
       ]),
-      originKey ? el('button', {
-        type: 'button',
-        class: 'btn',
-        text: 'Clear Subtree',
-        onClick: async () => {
-          try {
-            const res = await api.clearUpdate(originKey, { recursive: true, note: 'Cleared via Web UI' });
-            showToast(`Cleared ${res.cleared_keys?.length || 0} task(s)`);
-            await cb.refresh();
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        },
-      }) : null,
+      originKey ? button('Clear Subtree', () => runAction(cb, async () => {
+        const res = await api.clearUpdate(originKey, { recursive: true, note: 'Cleared via Web UI' });
+        showToast(`Cleared ${res.cleared_keys?.length || 0} task(s)`);
+      })) : null,
     ]);
     card.append(head);
 
@@ -70,21 +46,13 @@ export async function renderStaleView(container, state, cb) {
         el('span', { class: 'tree-key', text: t.key }),
         el('span', { class: 'tree-title', text: t.title }),
         el('span', { class: 'badge badge-stale', text: t.needs_update_source || 'direct' }),
-        el('button', {
-          type: 'button',
-          class: 'btn-xs',
-          text: 'Clear',
-          onClick: async (e) => {
-            e.stopPropagation();
-            try {
-              await api.clearUpdate(t.key, { recursive: false });
-              showToast(`Cleared ${t.key}`);
-              await cb.refresh();
-            } catch (err) {
-              showToast(err.message, true);
-            }
-          },
-        }),
+        button('Clear', (e) => {
+          e.stopPropagation();
+          runAction(cb, async () => {
+            await api.clearUpdate(t.key, { recursive: false });
+            showToast(`Cleared ${t.key}`);
+          });
+        }, 'btn-xs'),
       ]));
     }
     card.append(list);

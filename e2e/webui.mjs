@@ -57,7 +57,7 @@ async function openPage(wsURL) {
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let id = 0;
   const pending = new Map();
-  const page = { errors: [], dialogs: [], answers: [] };
+  const page = { errors: [] };
   page.send = (method, params = {}) => new Promise((resolve, reject) => {
     pending.set(++id, { resolve, reject });
     ws.send(JSON.stringify({ id, method, params }));
@@ -73,12 +73,9 @@ async function openPage(wsURL) {
       const d = m.params.exceptionDetails;
       page.errors.push(d.exception?.description || d.text);
     } else if (m.method === 'Page.javascriptDialogOpening') {
-      // Answers are queued by the test: false dismisses, a string answers a prompt.
-      const answer = page.answers.length ? page.answers.shift() : false;
-      page.dialogs.push(m.params.message);
-      page.send('Page.handleJavaScriptDialog', {
-        accept: answer !== false, promptText: typeof answer === 'string' ? answer : '',
-      });
+      // They block the page; the UI asks in its own dialogs (js/ask.js).
+      page.errors.push(`browser dialog: ${m.params.message}`);
+      page.send('Page.handleJavaScriptDialog', { accept: false });
     }
   };
   page.eval = async (expression) => {
@@ -114,6 +111,13 @@ async function openPage(wsURL) {
     await page.eval(`setTimeout(() => ${find}.click()), 0`); // a dialog would block eval
     await new Promise((r) => setTimeout(r, 30));
   };
+  // Answers the page's next question: text fills in its field, true confirms, false dismisses.
+  page.answer = async (answer) => {
+    await page.until(`document.querySelector('.dialog-ask[open]')`, 'a question');
+    if (typeof answer === 'string') await page.fill('.dialog-ask textarea', answer);
+    await page.click(`.dialog-ask ${answer === false ? '[type=button]' : '[type=submit]'}`);
+    await page.until(`!document.querySelector('.dialog-ask')`, 'the question to close');
+  };
   await page.send('Page.enable');
   await page.send('Runtime.enable');
   return page;
@@ -127,6 +131,19 @@ const tab = (name) => `[data-tab="${name}"]`;
 const CTRL = 2;
 
 let page;
+let server;
+let url;
+async function startServer() {
+  const port = url ? new URL(url).port : '0';
+  const started = start(PTM, ['serve', '--port', port], /(http:\/\/\S+)/);
+  server = children.at(-1);
+  url = await started;
+}
+async function stopServer() {
+  const stopped = new Promise((r) => server.on('exit', r));
+  server.kill();
+  await stopped;
+}
 const tests = {
   async 'creates a project and tasks'() {
     await page.click('#btn-new-project');
@@ -182,13 +199,16 @@ const tests = {
   },
 
   async 'blocks, unblocks and cancels from the inspector'() {
-    page.answers.push('vendor reply');
     await page.click('#inspector-body button', 'Block');
+    await page.answer(false);
+    assert.equal(cli('show', 'AA-1').status, 'todo', 'dismissing changes nothing');
+    await page.click('#inspector-body button', 'Block');
+    await page.answer('vendor reply');
     await page.until(`${text('.stale-banner')}.includes('vendor reply')`);
     await page.click('#inspector-body button', 'Unblock');
     await page.until(`!${$('.stale-banner')}`);
-    page.answers.push('not needed');
     await page.click('#inspector-body button', 'Cancel Task');
+    await page.answer('not needed');
     await page.until(`${text('#inspector-body')}.includes('Reopen')`);
     assert.equal(cli('show', 'AA-1').status, 'cancelled');
   },
@@ -208,13 +228,12 @@ const tests = {
     await page.click(tab('inbox'));
     await page.until(`${text('.inbox-card')}?.includes('Text changed by') && ${text('.inbox-card')}.includes('Blue or green')`);
     await page.fill(draft('resolve:AA-3'), 'Blue');
-    page.answers.push(false);
     await page.key('Enter');
-    await new Promise((r) => setTimeout(r, 300));
+    await page.answer(false);
     assert.equal(cli('show', 'AA-3').status, 'todo', 'declining keeps the task open');
     await page.eval(`${$(draft('resolve:AA-3'))}.focus()`);
-    page.answers.push(true);
     await page.key('Enter');
+    await page.answer(true);
     await page.until(`${text('#main-content')}.includes('Nothing waiting on you')`);
     assert.equal(cli('show', 'AA-3').resolution, 'Blue');
   },
@@ -341,8 +360,8 @@ const tests = {
     await page.click('.note-form button', 'Cancel');
     await page.until(`!${$('.note-form')} && !${text('#main-content')}.includes('Never mind')`);
 
-    page.answers.push(true);
     await page.click(`[aria-label="Archive note ${id}"]`);
+    await page.answer(true);
     await page.until(`!${$(`[data-note-id="${id}"]`)} || ${$(`[data-note-id="${id}"]`)}.classList.contains('hidden')`);
     assert.equal((await shown(id)).archived, true);
     await page.click('[aria-label="Show archived notes"]');
@@ -419,24 +438,173 @@ const tests = {
     }
   },
 
+  async 'links a thread on this computer from the team page'() {
+    const { agent } = await mcp('ptm_team', { action: 'join', project: 'AA' });
+    // Only ptm-link reports thread addresses, so put one into the page's copy of the reply.
+    await page.eval(`{
+      const real = window.fetch;
+      window.restoreFetch = () => { window.fetch = real; };
+      window.fetch = async (path, opts) => {
+        const resp = await real(path, opts);
+        if (!path.endsWith('/team')) return resp;
+        const json = await resp.json();
+        for (const a of json.data.status.agents) a.thread_url = a.name === ${JSON.stringify(agent)} ? 'http://localhost:3773/t/1' : 'javascript:alert(1)';
+        return new Response(JSON.stringify(json));
+      };
+    }`);
+    await page.click(tab('team'));
+    await page.until(`${$('.team-agent a')}`);
+    assert.deepEqual(await page.eval(`[...document.querySelectorAll('.team-agent a')].map((a) => a.href)`), ['http://localhost:3773/t/1']);
+    await page.eval('restoreFetch()');
+  },
+
+  async 'keeps an unsaved triage note across pages'() {
+    await mcp('ptm_feedback', { category: 'bug', summary: 'Confusing reply', tool: 'ptm_add' });
+    await page.click(tab('feedback'));
+    await page.until(`${text('.feedback-card')}.includes('Confusing reply')`);
+    const id = (await page.eval(text('.feedback-card .mono'))).slice(1);
+    const note = `[aria-label="Triage note for feedback ${id}"]`;
+    const status = `[aria-label="Status of feedback ${id}"]`;
+    await page.fill(note, 'look at the');
+    await page.eval(`${$(status)}.value = 'planned'`);
+    cli('add', 'Unrelated change', '-p', 'AA');
+    await page.click(tab('tree'));
+    await page.until(`${text('.tree-list')}.includes('Unrelated change')`);
+    await page.click(tab('feedback'));
+    await page.until(`${$(note)}?.value === 'look at the' && ${$(status)}.value === 'planned'`);
+    await page.click('.feedback-card [type=submit]');
+    await page.until(`${text('.feedback-card')}.includes('Note: look at the')`);
+    assert.equal(await page.eval(`${$(status)}.selectedOptions[0].defaultSelected`), true, 'saved, not a draft');
+  },
+
+  async 'has an address for every page, and Back and Forward follow them'() {
+    const at = (path) => page.until(`location.pathname + location.search === ${JSON.stringify(path)}`, `address ${path}`);
+    const back = () => page.eval('history.back()');
+    const closed = `${$('#inspector-drawer')}.classList.contains('hidden')`;
+    await page.click('.proj-btn', 'BB');
+    await page.click(tab('tree'));
+    await page.click('.tree-title', 'Beta parent');
+    await page.until(inspecting('BB-1'));
+    await at('/projects/BB/tree?task=BB-1');
+    await page.click('#inspector-body [title="Close inspector"]');
+    await at('/projects/BB/tree');
+    await page.click(tab('graph'));
+    await page.until(`${text('#view-title')} === 'Dependency Graph' && ${$('.graph-node')}`);
+    await page.click(tab('inbox'));
+    await at('/inbox');
+    await page.click('[aria-label="All projects"]');
+    await at('/projects/BB/inbox');
+    await page.click('.proj-btn', 'AA');
+    await at('/projects/AA/inbox');
+
+    await back();
+    await page.until(`${text('.proj-btn.active')}.includes('BB')`);
+    await back();
+    await at('/inbox');
+    await page.until(`${$('[aria-label="All projects"]')}?.checked`);
+    await back();
+    await page.until(`${text('#view-title')} === 'Dependency Graph'`);
+    await back();
+    await page.until(`${closed} && ${text('.tree-list')}.includes('Beta parent')`);
+    await back();
+    await page.until(`${inspecting('BB-1')} && !${closed}`);
+    await page.eval('history.forward()');
+    await page.until(closed);
+  },
+
+  async 'opens a page and a task from their address'() {
+    await page.open('/projects/BB/graph?task=AA-2');
+    await page.until(`${text('#view-title')} === 'Dependency Graph' && ${inspecting('AA-2')} && ${text('.proj-btn.active')}.includes('BB')`);
+    assert.equal(await page.eval(`${$('.chip a')}?.getAttribute('href')`), '/projects/BB/graph?task=AA-3');
+    await page.open('/projects/GONE/tree');
+    await page.until(`${text('#toast-container')}.includes('There is no project GONE')`);
+    await page.until(`location.pathname === '/projects/AA/tree' && ${$('.tree-row')}`);
+    // An address without a page opens the last one.
+    await page.click(tab('notes'));
+    await page.until(`${text('#view-title')} === 'Notes'`);
+    await page.open('/');
+    await page.until(`location.pathname === '/projects/AA/notes' && ${$('.note-new')}`);
+  },
+
+  async 'command palette reaches every page'() {
+    await page.key('k', CTRL);
+    await page.until(`${$('#dialog-cmd')}.open`);
+    const pages = await page.eval(`[...document.querySelectorAll('.cmd-item')].filter((n) => n.textContent.startsWith('Go to')).length`);
+    assert.equal(pages, await page.eval(`document.querySelectorAll('.nav-item').length`));
+    await page.click('.cmd-item', 'Dispatch');
+    await page.until(`${text('#view-title')} === 'Dispatch'`);
+    await page.click(tab('tree'));
+  },
+
+  async 'forgets a picked dispatch task when the project changes'() {
+    await page.click('.proj-btn', 'AA');
+    await page.click(tab('dispatch'));
+    await page.fill('[aria-label="Task to dispatch"]', 'AA-2');
+    await page.key('Enter');
+    await page.until(`${$('.dispatch-plan')}`);
+    await page.click('.proj-btn', 'BB');
+    await page.until(`${text('#view-subtitle')}.startsWith('BB') && !${$('.dispatch-plan')} && ${$('[aria-label="Task to dispatch"]')}?.value === ''`);
+    await page.click('.proj-btn', 'AA');
+  },
+
+  async 'deletes a task after asking, and Back does not return to it'() {
+    const key = cli('add', 'Short-lived', '-p', 'AA').key;
+    await page.click(tab('tree'));
+    await page.click('.tree-title', 'Short-lived');
+    await page.until(inspecting(key));
+    await page.click('#inspector-body button', 'Delete');
+    await page.until(`${$('.dialog-ask[open]')}`);
+    if (process.env.ASK_SCREENSHOT) {
+      const { data } = await page.send('Page.captureScreenshot');
+      (await import('node:fs')).writeFileSync(process.env.ASK_SCREENSHOT, Buffer.from(data, 'base64'));
+    }
+    await page.key('Enter');
+    await page.until(`!${$('.dialog-ask')}`);
+    assert.equal(cli('show', key).title, 'Short-lived', 'Enter does not confirm a deletion');
+    await page.click('#inspector-body button', 'Delete');
+    await page.answer(true);
+    await page.until(`!${text('.tree-list')}.includes('Short-lived') && !location.search`);
+  },
+
   async 'draws the graph, with cancelled tasks distinct'() {
     await page.click(tab('graph'));
     await page.until(`document.querySelectorAll('.graph-node').length >= 2`);
     assert.ok(await page.eval(`${text('.graph-node.is-cancelled')}.includes('AA-1 · agent · cancelled')`));
     assert.ok(await page.eval(`document.querySelector('.graph-node').getBoundingClientRect().width > 20`));
   },
+
+  async 'catches up after the server was away'() {
+    await page.click(tab('tree'));
+    await page.until(`${$('.tree-list')}`);
+    await stopServer();
+    await page.until(`${text('#sse-label')} === 'Reconnecting...'`);
+    cli('add', 'Added while away', '-p', 'AA');
+    await startServer();
+    await page.until(`${text('#sse-label')} === 'Live sync' && ${text('.tree-list')}.includes('Added while away')`);
+  },
+
+  async 'asks to sign in again when the session has ended'() {
+    await stopServer();
+    for (const t of cli('token', 'list')) cli('token', 'revoke', String(t.id));
+    await startServer();
+    await page.until(`${$('#dialog-login')}.open && ${text('#sse-label')} === 'Signed out'`);
+  },
 };
 
 let failed = 0;
 try {
-  const url = await start(PTM, ['serve', '--port', '0'], /(http:\/\/\S+)/);
+  await startServer();
   const devtools = await start(CHROME, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0',
     `--user-data-dir=${join(dir, 'chrome')}`, '--window-size=1400,900', 'about:blank',
   ], /DevTools listening on ws:\/\/([^/]+)\//);
   const targets = await (await fetch(`http://${devtools}/json`)).json();
   page = await openPage(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
-  await page.send('Page.navigate', { url });
+  page.open = async (path) => {
+    await page.send('Page.navigate', { url: url.replace(/\/$/, '') + path });
+    await page.until(`document.readyState === 'complete'`);
+  };
+  await page.open('/');
   // Nothing loads until you sign in with an API token.
   const signIn = (token) => page.eval(`{ const f = document.getElementById('form-login'); f.elements.token.value = ${JSON.stringify(token)}; f.requestSubmit(); }`);
   await page.until(`document.getElementById('dialog-login')?.open`);
@@ -461,7 +629,7 @@ try {
   }
 } finally {
   await Promise.all(children.map((p) => new Promise((r) => {
-    if (p.exitCode !== null) return r();
+    if (p.exitCode !== null || p.signalCode !== null) return r();
     p.removeAllListeners('exit');
     p.on('exit', r);
     p.kill();

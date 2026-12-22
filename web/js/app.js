@@ -1,5 +1,7 @@
-import { api, connectSSE, initLogin } from './api.js';
-import { state, setActiveProject, setActiveTab } from './state.js';
+import { api, connectSSE, initLogin, readsWith } from './api.js';
+import { state, routeOf, setActiveProject, setActiveTab } from './state.js';
+import { TABS, coversAllProjects, formatRoute, parseRoute } from './router.js';
+import { ALL, mergeScopes, scopeOf } from './live.js';
 import { el, showToast } from './utils.js';
 import { renderDashboard } from './dashboard.js';
 import { renderTreeView } from './tree.js';
@@ -21,50 +23,114 @@ import {
   openCommandPalette,
 } from './modals.js';
 
+const VIEWS = {
+  dashboard: renderDashboard,
+  inbox: renderInboxView,
+  tree: renderTreeView,
+  stale: renderStaleView,
+  graph: renderGraphView,
+  notes: renderNotesView,
+  team: renderTeamView,
+  dispatch: renderDispatchView,
+  feedback: renderFeedbackView,
+};
+
+const SUBTITLES = {
+  dashboard: () => `${state.projects.length} project(s)`,
+  inbox: () => 'Tasks and decisions waiting on user input',
+  stale: () => 'Stale subtrees grouped by originating root',
+  feedback: () => 'What agents say would make ptm better, grouped by tool',
+};
+
+// What the views can ask of the app. Each render also gets cb.load: the API's reads, cancelled
+// when that render is no longer wanted.
 const cb = {
-  refresh,
-  selectTask: async (key) => {
-    if (state.activeTab === 'tree') {
-      for (const row of document.querySelectorAll('.tree-row[data-task-key]')) {
-        row.classList.toggle('selected', row.dataset.taskKey === key);
-      }
-    }
-    await openInspector(key, state, cb);
-  },
-  switchProject: (key) => {
-    setActiveProject(key);
-    renderSidebar();
-  },
-  goToTask: async (key, projectKey) => {
-    if (projectKey !== state.activeProjectKey) {
-      cb.switchProject(projectKey);
-      await renderMain();
-    }
-    await cb.selectTask(key);
-  },
-  switchTab: async (tab) => {
-    setActiveTab(tab);
-    renderSidebar();
-    await renderMain();
-  },
+  go,
+  refresh: () => refresh(),
+  redraw: renderMain, // the page only, for a change of its own settings
+  selectTask: (key) => go({ task: key }),
+  closeTask: () => go({ task: '' }),
+  switchTab: (tab) => go({ tab }),
   openNewTask: (parentKey = '') => openTaskModal(state, parentKey),
   openProjectModal: () => openProjectModal(),
   openFlagUpdate: (task) => openFlagUpdateModal(task),
   openSplit: (task) => openSplitModal(task),
 };
 
-async function refresh() {
-  state.projects = await api.listProjects();
-  if (state.projects.length > 0 && !state.projects.some((p) => p.key === state.activeProjectKey)) {
-    setActiveProject(state.projects[0].key);
-  } else if (state.projects.length === 0 && state.activeProjectKey) {
-    setActiveProject('');
+// Makes the address bar match the page.
+function syncAddress(replace) {
+  const url = formatRoute(routeOf(state));
+  if (url !== location.pathname + location.search) history[replace ? 'replaceState' : 'pushState'](null, '', url);
+}
+
+// Every change of page, project or open task goes through here, so that each is a step in the
+// browser history. to holds what changes: { tab, project, all, task }. replace leaves no step
+// behind; reload also fetches the project list, for a change that was just written.
+async function go(to, { replace = false, reload = false } = {}) {
+  if (to.project !== undefined) setActiveProject(to.project);
+  if (to.tab !== undefined) setActiveTab(to.tab);
+  if (to.all !== undefined) state.scopeAllProjects = to.all;
+  if (to.task !== undefined) state.selectedTaskKey = to.task;
+  syncAddress(replace);
+  if (reload) {
+    await refresh();
+    return;
   }
   renderSidebar();
-  await renderMain();
-  if (state.selectedTaskKey) {
-    await openInspector(state.selectedTaskKey, state, cb);
+  const samePage = to.project === undefined && to.tab === undefined && to.all === undefined;
+  await Promise.all([samePage ? null : renderMain(), to.task === undefined ? null : renderTask()]);
+}
+
+// What the address asks for, as go() takes it. Parts it does not mention stay as they are.
+function routeFromAddress() {
+  const route = parseRoute(location.pathname, location.search);
+  if (!route) return { task: '' };
+  const { tab, project, all, task } = route;
+  return {
+    tab,
+    task,
+    ...(project ? { project } : {}),
+    ...(coversAllProjects(tab, true) && !coversAllProjects(tab, false) ? { all } : {}),
+  };
+}
+
+let projectsSeq = 0;
+
+async function loadProjects() {
+  const seq = ++projectsSeq;
+  const projects = await api.listProjects();
+  if (seq !== projectsSeq) return; // a newer list is on its way
+  state.projects = projects;
+  if (projects.some((p) => p.key === state.activeProjectKey)) return;
+  if (state.activeProjectKey && projects.length) showToast(`There is no project ${state.activeProjectKey}. Showing ${projects[0].key}.`, true);
+  setActiveProject(projects[0]?.key || '');
+  syncAddress(true);
+}
+
+// Fetches what scope names again. Never rejects: a failure becomes a toast.
+async function refresh(scope = ALL) {
+  try {
+    if (scope.projects) {
+      await loadProjects();
+      renderSidebar();
+    }
+    await Promise.all([scope.view ? renderMain() : null, scope.task ? renderTask() : null]);
+  } catch (err) {
+    reportLoadError(err);
   }
+}
+
+// A missing sign-in opens its own dialog.
+function reportLoadError(err) {
+  if (err.code !== 'UNAUTHORIZED') showToast(err.message, true);
+}
+
+async function renderTask() {
+  for (const row of document.querySelectorAll('.tree-row[data-task-key]')) {
+    row.classList.toggle('selected', row.dataset.taskKey === state.selectedTaskKey);
+  }
+  if (state.selectedTaskKey) await openInspector(state.selectedTaskKey, state, cb);
+  else closeInspector(state);
 }
 
 function renderSidebar() {
@@ -93,12 +159,7 @@ function renderSidebar() {
     const btn = el('button', {
       type: 'button',
       class: `proj-btn ${p.key === state.activeProjectKey ? 'active' : ''}`,
-      onClick: async () => {
-        setActiveProject(p.key);
-        if (state.activeTab === 'dashboard') setActiveTab('tree');
-        renderSidebar();
-        await renderMain();
-      },
+      onClick: () => go({ project: p.key, tab: state.activeTab === 'dashboard' ? 'tree' : state.activeTab }),
     }, [
       el('span', { class: 'proj-key', text: p.key }),
       el('span', { class: 'proj-name', text: p.name }),
@@ -111,103 +172,49 @@ function renderSidebar() {
   }
 }
 
-// The project that views and search are scoped to; '' means all projects.
-function searchScope() {
-  if (state.activeTab === 'dashboard' || state.activeTab === 'feedback') return '';
-  if ((state.activeTab === 'inbox' || state.activeTab === 'stale') && state.scopeAllProjects) return '';
-  return state.activeProjectKey || '';
-}
+let rendering = new AbortController();
 
-let mainSeq = 0;
-
-// Each render fills its own container off-screen and is shown only if no newer render has
-// started, so a slow response never replaces a newer view.
+// Each render fills its own container off-screen. A newer render cancels it, so a slow response
+// never replaces a newer page.
 async function renderMain() {
-  const seq = ++mainSeq;
+  rendering.abort();
+  rendering = new AbortController();
+  const { signal } = rendering;
+  const view = { ...cb, load: readsWith(signal) };
   const container = el('div');
-  const show = () => {
-    if (seq === mainSeq) swapKeepingDrafts(document.getElementById('main-content'), container);
-  };
-  const titleEl = document.getElementById('view-title');
-  const subEl = document.getElementById('view-subtitle');
+  const { query } = state.filters;
+  const searching = query && state.activeTab !== 'tree';
+  const scope = coversAllProjects(state.activeTab, state.scopeAllProjects) ? '' : state.activeProjectKey;
+  const project = state.projects.find((p) => p.key === state.activeProjectKey);
+  const ofProject = project ? `${project.key} · ${project.name}` : 'All Projects';
 
-  const activeProj = state.projects.find((p) => p.key === state.activeProjectKey);
-  subEl.textContent = activeProj ? `${activeProj.key} · ${activeProj.name}` : 'All Projects';
-
-  if (state.filters.query && state.activeTab !== 'tree') {
-    titleEl.textContent = `Search: "${state.filters.query}"`;
-    const scope = searchScope();
-    if (!scope) subEl.textContent = 'All Projects';
-    try {
-      const hits = await api.search(state.filters.query, scope);
-      const list = el('div', { class: 'tree-list' });
-      if (!hits.length) {
-        list.append(el('p', { class: 'muted', text: 'No matching tasks found.' }));
-      } else {
-        for (const t of hits) {
-          list.append(el('div', { class: 'tree-row', onClick: () => cb.selectTask(t.key) }, [
-            el('span', { class: `status-dot ${t.status}` }),
-            el('span', { class: 'tree-key', text: t.key }),
-            el('span', { class: 'tree-title', text: t.title }),
-            el('span', { class: 'badge badge-neutral', text: t.status }),
-          ]));
-        }
-      }
-      container.replaceChildren(list);
-      show();
-    } catch (err) {
-      if (seq === mainSeq) showToast(err.message, true);
-    }
-    return;
-  }
+  const title = searching ? `Search: "${query}"` : TABS.find((t) => t.id === state.activeTab).title;
+  document.getElementById('view-title').textContent = title;
+  document.title = `${title} · ptm`;
+  document.getElementById('view-subtitle').textContent = searching
+    ? (scope ? ofProject : 'All Projects')
+    : SUBTITLES[state.activeTab]?.() ?? ofProject;
 
   try {
-    switch (state.activeTab) {
-      case 'inbox':
-        titleEl.textContent = 'Needs You';
-        subEl.textContent = 'Tasks and decisions waiting on user input';
-        await renderInboxView(container, state, cb);
-        break;
-      case 'tree':
-        titleEl.textContent = 'Task Outline';
-        await renderTreeView(container, state, cb);
-        break;
-      case 'stale':
-        titleEl.textContent = 'Needs Update';
-        subEl.textContent = 'Stale subtrees grouped by originating root';
-        await renderStaleView(container, state, cb);
-        break;
-      case 'graph':
-        titleEl.textContent = 'Dependency Graph';
-        await renderGraphView(container, state, cb);
-        break;
-      case 'notes':
-        titleEl.textContent = 'Notes';
-        await renderNotesView(container, state, cb);
-        break;
-      case 'team':
-        titleEl.textContent = 'Agent Team';
-        await renderTeamView(container, state, cb);
-        break;
-      case 'dispatch':
-        titleEl.textContent = 'Dispatch';
-        await renderDispatchView(container, state, cb);
-        break;
-      case 'feedback':
-        titleEl.textContent = 'Agent Feedback';
-        subEl.textContent = 'What agents say would make ptm better, grouped by tool';
-        await renderFeedbackView(container, state, cb);
-        break;
-      default:
-        titleEl.textContent = 'All Projects';
-        subEl.textContent = `${state.projects.length} project(s)`;
-        await renderDashboard(container, state, cb);
-        break;
-    }
-    show();
+    if (searching) await renderSearch(container, query, scope, view);
+    else await VIEWS[state.activeTab](container, state, view);
   } catch (err) {
-    if (seq === mainSeq) showToast(err.message, true);
+    if (!signal.aborted) reportLoadError(err);
+    return;
   }
+  if (!signal.aborted) swapKeepingDrafts(document.getElementById('main-content'), container);
+}
+
+async function renderSearch(container, query, scope, { load }) {
+  const hits = await load.search(query, scope);
+  container.append(el('div', { class: 'tree-list' }, hits.length
+    ? hits.map((t) => el('div', { class: 'tree-row', onClick: () => cb.selectTask(t.key) }, [
+      el('span', { class: `status-dot ${t.status}` }),
+      el('span', { class: 'tree-key', text: t.key }),
+      el('span', { class: 'tree-title', text: t.title }),
+      el('span', { class: 'badge badge-neutral', text: t.status }),
+    ]))
+    : el('p', { class: 'muted', text: 'No matching tasks found.' })));
 }
 
 // Color-scheme toggle following modern-web-guidance dark-mode-toggle pattern
@@ -248,7 +255,7 @@ function initEvents() {
   }
   document.getElementById('btn-new-project').addEventListener('click', () => openProjectModal());
   document.getElementById('btn-quick-add').addEventListener('click', () => openTaskModal(state, ''));
-  document.getElementById('btn-cmd-palette').addEventListener('click', () => openCommandPalette(state));
+  document.getElementById('btn-cmd-palette').addEventListener('click', () => openCommandPalette());
 
   const searchInp = document.getElementById('global-search');
   let searchTimer;
@@ -264,7 +271,7 @@ function initEvents() {
     const dialogOpen = Boolean(document.querySelector('dialog[open]'));
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      if (!dialogOpen) openCommandPalette(state);
+      if (!dialogOpen) openCommandPalette();
       return;
     }
     if (dialogOpen || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -277,7 +284,7 @@ function initEvents() {
       e.preventDefault();
       searchInp.focus();
     } else if (e.key === 'Escape' && state.selectedTaskKey) {
-      closeInspector(state);
+      cb.closeTask();
     }
   });
 
@@ -286,29 +293,45 @@ function initEvents() {
   document.addEventListener('compositionstart', () => { composing = true; });
   document.addEventListener('compositionend', () => { composing = false; });
 
-  let sseTimer;
-  const liveRefresh = () => {
-    clearTimeout(sseTimer);
-    sseTimer = setTimeout(() => {
-      if (composing) liveRefresh();
-      else refresh().catch((err) => showToast(err.message, true));
+  window.addEventListener('popstate', () => go(routeFromAddress(), { replace: true }));
+
+  // Changes that come in a burst are fetched together, and one fetch at a time: a busy project
+  // must not keep cancelling the page it is trying to show.
+  let pending = null;
+  let timer = 0;
+  let running = false;
+  const refreshSoon = () => {
+    timer ||= setTimeout(async () => {
+      timer = 0;
+      if (composing || running) {
+        refreshSoon();
+        return;
+      }
+      const scope = pending;
+      pending = null;
+      running = true;
+      await refresh(scope);
+      running = false;
     }, 120);
   };
   connectSSE(
-    liveRefresh,
-    (status) => {
-      const ind = document.getElementById('sse-indicator');
-      const lbl = document.getElementById('sse-label');
-      ind.className = `sse-status ${status}`;
-      lbl.textContent = status === 'connected' ? 'Live sync' : 'Reconnecting...';
+    (event) => {
+      const scope = scopeOf(event, state);
+      if (!scope.projects && !scope.view && !scope.task) return;
+      pending = pending ? mergeScopes(pending, scope) : scope;
+      refreshSoon();
+    },
+    (status, label = status === 'connected' ? 'Live sync' : 'Reconnecting...') => {
+      document.getElementById('sse-indicator').className = `sse-status ${status}`;
+      document.getElementById('sse-label').textContent = label;
     }
   );
 }
 
+if (!VIEWS[state.activeTab]) setActiveTab('dashboard');
 initThemeToggle();
 initModals(state, cb);
 initLogin();
 initEvents();
-refresh().catch((err) => {
-  if (err.code !== 'UNAUTHORIZED') showToast(err.message, true);
-});
+// An address without a page (/) opens the last one.
+go(routeFromAddress(), { replace: true, reload: true });

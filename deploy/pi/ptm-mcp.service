@@ -1,0 +1,14 @@
+[Unit]
+Description=ptm MCP HTTP server
+
+# A user unit cannot be ordered after tailscaled or network-online (system units), so ptm itself
+# waits until this computer has the listen address.
+[Service]
+EnvironmentFile=%h/.config/ptm/server.env
+Environment=PTM_TRUST_PROXY=1
+ExecStart=%h/.local/bin/ptm mcp --http ${PTM_LISTEN_HOST}:8788
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

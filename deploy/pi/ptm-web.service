@@ -1,0 +1,12 @@
+[Unit]
+Description=ptm Web UI server
+
+# ptm waits until this computer has the listen address; see ptm-mcp.service.
+[Service]
+EnvironmentFile=%h/.config/ptm/server.env
+ExecStart=%h/.local/bin/ptm serve --host ${PTM_LISTEN_HOST} --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

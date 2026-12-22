@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"ptm/internal/feedback"
+	"ptm/internal/listen"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -119,7 +120,7 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 	StartDataVersionPoller(pollCtx, st, srv.broadcaster)
 
 	addr := net.JoinHostPort(strings.Trim(host, "[]"), fmt.Sprint(port))
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listen.TCP(ctx, addr, func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ptm serve: "+format+"\n", args...) })
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}

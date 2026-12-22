@@ -56,7 +56,18 @@
 make build       # Builds ./bin/ptm
 make install     # Installs to ~/.local/bin/ptm
 make deploy      # On the server: vet, test, install ptm and ptm-link, publish ptm-link builds, restart services
+make install-pi  # On the server: install the systemd units and daily backup from deploy/pi
 ```
+
+`make install-pi` sets up the computer that hosts ptm (a Raspberry Pi, or any Linux with systemd): `ptm-mcp` (port 8788), `ptm-web` (port 8787) and `ptm-backup.timer` as user services. The first run writes `~/.config/ptm/server.env` and stops so you can fill in the listen address and public URL; run it again after that. It restarts nothing; `make deploy` does. Services of a user start at boot only after `loginctl enable-linger`. If the computer does not have the listen address yet, as with a Tailscale address right after boot, `ptm serve` and `ptm mcp --http` wait for it instead of exiting.
+
+Every day `~/.local/bin/ptm-backup.py` copies the databases to `~/.local/share/ptm/backups`, checks each copy with SQLite's `integrity_check`, and deletes backups older than 14 days once there is a newer good one. A copy that fails the check is not kept, and `ptm-backup.service` fails (`systemctl --user status ptm-backup`). To see how old the last good backups are:
+
+```sh
+~/.local/bin/ptm-backup.py --status   # exits 1 if one is missing or older than 36 hours
+```
+
+To restore one, stop the services, move `ptm.db`, `ptm.db-wal` and `ptm.db-shm` out of `~/.local/share/ptm`, then `gunzip -c backups/ptm-<date>.db.gz > ptm.db` there and start the services. The backups are on the same disk as the database, so they do not protect against losing the disk.
 
 Checks before merging:
 

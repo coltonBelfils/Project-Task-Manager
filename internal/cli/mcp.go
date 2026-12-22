@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
+	"ptm/internal/listen"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/remote"
@@ -139,7 +140,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 			}
 			defer app.Close()
 
-			ln, err := net.Listen("tcp", httpAddr)
+			ln, err := listen.TCP(ctx, httpAddr, func(format string, args ...any) { fmt.Fprintf(a.ErrOut, "ptm mcp: "+format+"\n", args...) })
 			if err != nil {
 				return model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("listen on %s: %v", httpAddr, err), "")
 			}

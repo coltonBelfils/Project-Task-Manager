@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -531,6 +532,16 @@ func normalizeInlineRefs(refs []InlineRefInput) ([]normalizedInlineRef, error) {
 }
 
 func autoLinkDiscoveredFromTx(ctx context.Context, tx *Tx, projectID, newTaskID int64, parentTask *model.Task, now string) error {
+	current, err := currentLeafTx(ctx, tx, projectID, newTaskID)
+	if err != nil || current == 0 || (parentTask != nil && parentTask.ID == current) {
+		return err
+	}
+	return insertDiscoveredFromTx(ctx, tx, newTaskID, current, now)
+}
+
+// currentLeafTx returns the one leaf task in progress (the caller's own, when it is a named
+// agent), leaving out the task exclude, or 0 when there is none or more than one.
+func currentLeafTx(ctx context.Context, tx *Tx, projectID, exclude int64) (int64, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT t.id
 		FROM tasks t
@@ -539,35 +550,31 @@ func autoLinkDiscoveredFromTx(ctx context.Context, tx *Tx, projectID, newTaskID 
 		    SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'cancelled')
 		  )
 		  AND (? = '' OR t.id IN (SELECT c.task_id FROM task_claims c JOIN agents a ON a.id = c.agent_id WHERE LOWER(a.name) = LOWER(?) AND a.left_at IS NULL))
-	`, projectID, newTaskID, AgentFrom(ctx), AgentFrom(ctx))
+		LIMIT 2
+	`, projectID, exclude, AgentFrom(ctx), AgentFrom(ctx))
 	if err != nil {
-		return err
+		return 0, err
 	}
+	defer rows.Close()
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return err
+			return 0, err
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
+	if err := rows.Err(); err != nil || len(ids) != 1 {
+		return 0, err
 	}
-	_ = rows.Close()
+	return ids[0], nil
+}
 
-	if len(ids) != 1 {
-		return nil
-	}
-	if parentTask != nil && parentTask.ID == ids[0] {
-		return nil
-	}
-	_, err = tx.ExecContext(ctx, `
+func insertDiscoveredFromTx(ctx context.Context, tx *Tx, fromID, toID int64, now string) error {
+	_, err := tx.ExecContext(ctx, `
 		INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at)
 		VALUES (?, ?, 'discovered_from', '', ?)
-	`, newTaskID, ids[0], now)
+	`, fromID, toID, now)
 	return err
 }
 
@@ -865,6 +872,25 @@ func (b *batchCreate) wireRefsTx(ctx context.Context, tx *Tx) error {
 	return nil
 }
 
+// linkDiscoveredFromTx records that the batch was found while working on the task current (0:
+// none): on its top-level tasks only, as their subtasks follow from them, and not on one that
+// names its own origin (PTM-941).
+func (b *batchCreate) linkDiscoveredFromTx(ctx context.Context, tx *Tx, current int64) error {
+	if current == 0 {
+		return nil
+	}
+	for i, v := range b.items {
+		if strings.TrimSpace(v.item.ParentRef) != "" ||
+			slices.ContainsFunc(v.refs, func(r normalizedInlineRef) bool { return r.rt == model.RelDiscoveredFrom }) {
+			continue
+		}
+		if err := insertDiscoveredFromTx(ctx, tx, b.createdIDs[i], current, b.now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // BatchCreateTasks atomically creates multiple tasks in one transaction, resolving symbolic @tmp_id
 // references for parent, depends_on, and refs, and validating the combined graph for cycles.
 func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) (BatchCreateResult, error) {
@@ -894,6 +920,13 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 		b.now = nowUTC()
 
 		return keepUserQueueTx(ctx, tx, model.OwnerRole(actorRole), b.existingParentsTx(ctx, tx), func() error {
+			// Read before the batch can put a subtask under the task in progress.
+			current := int64(0)
+			if model.OwnerRole(actorRole) == model.OwnerAgent {
+				if current, err = currentLeafTx(ctx, tx, proj.ID, 0); err != nil {
+					return err
+				}
+			}
 			if err := b.insertTasksTx(ctx, tx); err != nil {
 				return err
 			}
@@ -905,6 +938,9 @@ func (s *Store) BatchCreateTasks(ctx context.Context, in BatchCreateTasksInput) 
 				return err
 			}
 			if err := b.wireRefsTx(ctx, tx); err != nil {
+				return err
+			}
+			if err := b.linkDiscoveredFromTx(ctx, tx, current); err != nil {
 				return err
 			}
 
@@ -1310,14 +1346,35 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 	return roots, err
 }
 
+func checkVersion(t model.Task, expected int64) error {
+	if t.Version == expected {
+		return nil
+	}
+	return model.NewAppError(
+		model.ErrCodeVersionMismatch,
+		fmt.Sprintf("version conflict on %s: expected %d, actual %d", t.Key, expected, t.Version),
+		"Fetch the latest task state and retry.",
+	)
+}
+
+// CheckTaskVersion refuses with VERSION_MISMATCH when the task is not at version expected: the
+// check of expected_version for a change made of several store calls.
+func (s *Store) CheckTaskVersion(ctx context.Context, projectKey, ref string, expected int64) error {
+	return s.withReadTx(ctx, func(tx *Tx) error {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		if err != nil {
+			return err
+		}
+		return checkVersion(t, expected)
+	})
+}
+
 // checkTaskUpdateAllowed enforces expected_version and the for:user guardrails of UpdateTask.
 func checkTaskUpdateAllowed(t model.Task, in UpdateTaskInput) error {
-	if in.ExpectedVersion != nil && t.Version != *in.ExpectedVersion {
-		return model.NewAppError(
-			model.ErrCodeVersionMismatch,
-			fmt.Sprintf("version conflict on %s: expected %d, actual %d", t.Key, *in.ExpectedVersion, t.Version),
-			"Fetch the latest task state and retry.",
-		)
+	if in.ExpectedVersion != nil {
+		if err := checkVersion(t, *in.ExpectedVersion); err != nil {
+			return err
+		}
 	}
 	if in.Resolution != nil || in.Kind != nil {
 		if err := guardUserOwned(t, in.ActorRole, "have its resolution or kind changed"); err != nil {

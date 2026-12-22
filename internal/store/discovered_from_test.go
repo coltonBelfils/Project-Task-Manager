@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"ptm/internal/model"
@@ -92,5 +93,53 @@ func TestDiscoveredFromAutoAndExplicit(t *testing.T) {
 	dei, _ := s.GetTask(ctx, "DF", explicitInline.Key)
 	if len(dei.References) != 1 || dei.References[0].RelationType != model.RelDiscoveredFrom || dei.References[0].ToKey != t1.Key || dei.References[0].Note != "Inline" {
 		t.Fatalf("expected explicit inline discovered_from, got %+v", dei.References)
+	}
+}
+
+// A batch records where it came from on its top-level tasks only (PTM-941).
+func TestDiscoveredFromInBatches(t *testing.T) {
+	s, ctx := setupProject(t)
+	other := add(t, s, ctx, CreateTaskInput{Title: "other"})
+	held := add(t, s, ctx, CreateTaskInput{Title: "held"})
+	if _, err := s.StartTask(ctx, "RV", held.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	batch := func(role model.OwnerRole, items ...BatchTaskItem) []model.Task {
+		t.Helper()
+		res, err := s.BatchCreateTasks(ctx, BatchCreateTasksInput{ProjectKey: "RV", ActorRole: role, Tasks: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Tasks
+	}
+	from := func(tk model.Task) string {
+		t.Helper()
+		var keys []string
+		for _, r := range status(t, s, ctx, tk.Key).References {
+			if r.RelationType == model.RelDiscoveredFrom {
+				keys = append(keys, r.ToKey)
+			}
+		}
+		return strings.Join(keys, ",")
+	}
+
+	got := batch(model.OwnerAgent,
+		BatchTaskItem{Title: "plan", TmpID: "p"},
+		BatchTaskItem{Title: "step", ParentRef: "@p"},
+		BatchTaskItem{Title: "single"},
+		BatchTaskItem{Title: "explicit", Refs: []InlineRefInput{{To: other.Key, RelationType: model.RelDiscoveredFrom}}},
+		BatchTaskItem{Title: "under other", ParentRef: other.Key})
+	for i, want := range []string{held.Key, "", held.Key, other.Key, ""} {
+		if g := from(got[i]); g != want {
+			t.Errorf("%s: discovered_from %q, want %q", got[i].Title, g, want)
+		}
+	}
+	if g := from(batch(model.OwnerUser, BatchTaskItem{Title: "the user's"})[0]); g != "" {
+		t.Errorf("a user's batch got discovered_from %s", g)
+	}
+	// Subtasks of the held task itself need no ref, and do not hide it from the rest of the batch.
+	got = batch(model.OwnerAgent, BatchTaskItem{Title: "subtask", ParentRef: held.Key}, BatchTaskItem{Title: "aside"})
+	if a, b := from(got[0]), from(got[1]); a != "" || b != held.Key {
+		t.Errorf("subtask %q, aside %q; want none and %s", a, b, held.Key)
 	}
 }

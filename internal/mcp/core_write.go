@@ -127,7 +127,7 @@ func (it coreUpdateItem) hasFieldEdits() bool {
 	a := it.updateArgs
 	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
 		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.VerifyCmds != nil || a.FileScopePolicy != nil || a.Tags != nil ||
-		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate || a.ExpectedVersion != nil ||
+		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate ||
 		(a.ReviewAfter != nil && it.Action != "block")
 }
 
@@ -198,6 +198,13 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 	}
 	if it.Evidence != nil && it.Action != "escalate" {
 		return "", nil, model.NewAppError(model.ErrCodeValidation, `evidence only applies to action "escalate"`, "")
+	}
+	if it.ExpectedVersion != nil {
+		// Once, before anything below bumps the version (PTM-900).
+		if err := s.store.CheckTaskVersion(ctx, projKey, key, *it.ExpectedVersion); err != nil {
+			return "", nil, err
+		}
+		it.ExpectedVersion = nil
 	}
 	did := false
 	var warnings []string

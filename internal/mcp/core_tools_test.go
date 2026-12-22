@@ -879,3 +879,57 @@ func TestVerifyCmdsAndFileScopePolicyMCP(t *testing.T) {
 		t.Fatalf("ptm://schema missing file_scope_policy enum: %s", res.Text)
 	}
 }
+
+// An action bumps the task's version, so expected_version is checked once, before it (PTM-900).
+func TestUpdateChecksExpectedVersionBeforeItsAction(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": "alice"}, nil)
+	show := func(key string) model.TaskDetail {
+		t.Helper()
+		var d model.TaskDetail
+		mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": key}, &d)
+		return d
+	}
+	update := func(key, action string, version int64, title string) map[string]any {
+		return map[string]any{"project": "FB", "task": key, "agent": "alice", "action": action, "expected_version": version, "title": title}
+	}
+	for _, c := range []struct {
+		action string
+		setup  func(key string)
+		before model.Status
+		after  model.Status
+	}{
+		{"reopen", func(key string) {
+			mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": key, "resolution": "did it"}, nil)
+		}, model.StatusDone, model.StatusTodo},
+		{"unblock", func(key string) {
+			mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": key, "action": "block", "reason": "vendor"}, nil)
+		}, model.StatusBlocked, model.StatusTodo},
+		{"release", func(key string) {
+			mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": key, "agent": "alice", "brief": true}, nil)
+		}, model.StatusInProgress, model.StatusTodo},
+	} {
+		key := addTask(t, srv, map[string]any{"title": "Task to " + c.action}).Key
+		c.setup(key)
+		was := show(key)
+		if was.Task.Status != c.before {
+			t.Fatalf("%s: set up as %s", c.action, was.Task.Status)
+		}
+		expectToolAppError(t, srv, "ptm_update", update(key, c.action, was.Task.Version-1, "from an old version"), model.ErrCodeVersionMismatch)
+		if d := show(key); d.Task.Status != c.before || d.Task.Version != was.Task.Version || d.Task.Title != was.Task.Title {
+			t.Fatalf("%s with an old version changed the task: %+v", c.action, d.Task)
+		}
+		mustToolJSON(t, srv, "ptm_update", update(key, c.action, was.Task.Version, "after "+c.action), nil)
+		if d := show(key); d.Task.Status != c.after || d.Task.Title != "after "+c.action {
+			t.Fatalf("%s with the current version: %+v", c.action, d.Task)
+		}
+	}
+
+	// It guards every kind of change, not only field edits.
+	key := addTask(t, srv, map[string]any{"title": "Commented"}).Key
+	stale := map[string]any{"project": "FB", "task": key, "comment": "late", "expected_version": 99}
+	expectToolAppError(t, srv, "ptm_update", stale, model.ErrCodeVersionMismatch)
+	if d := show(key); len(d.Comments) != 0 {
+		t.Fatalf("a refused update left its comment: %+v", d.Comments)
+	}
+}

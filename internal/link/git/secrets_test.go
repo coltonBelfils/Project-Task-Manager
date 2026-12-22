@@ -77,7 +77,7 @@ func TestCheckSecretsProviderPatterns(t *testing.T) {
 			rel := tc.name + ".txt"
 			writeRepoFile(t, dir, rel, tc.content)
 
-			findings, err := CheckSecrets(dir, []string{rel})
+			findings, _, err := CheckSecrets(dir, []string{rel})
 			if err != nil {
 				t.Fatalf("CheckSecrets(%s): %v", rel, err)
 			}
@@ -107,7 +107,7 @@ func TestCheckSecretsProviderPatterns(t *testing.T) {
 			rel := tc.name + ".txt"
 			writeRepoFile(t, dir, rel, tc.content)
 
-			findings, err := CheckSecrets(dir, []string{rel})
+			findings, _, err := CheckSecrets(dir, []string{rel})
 			if err != nil {
 				t.Fatalf("CheckSecrets(%s): %v", rel, err)
 			}
@@ -124,7 +124,7 @@ func TestCheckSecretsProvidersEnv(t *testing.T) {
 			dir := t.TempDir()
 			writeRepoFile(t, dir, rel, "GROQ_API_KEY=placeholder\n")
 
-			findings, err := CheckSecrets(dir, []string{rel})
+			findings, _, err := CheckSecrets(dir, []string{rel})
 			if err != nil {
 				t.Fatalf("CheckSecrets(%s): %v", rel, err)
 			}
@@ -258,7 +258,7 @@ func TestCheckSecretsCurrentRepoClean(t *testing.T) {
 		}
 	}
 
-	findings, err := CheckSecrets(repoRoot, paths)
+	findings, _, err := CheckSecrets(repoRoot, paths)
 	if err != nil {
 		t.Fatalf("CheckSecrets(repoRoot): %v", err)
 	}
@@ -268,5 +268,145 @@ func TestCheckSecretsCurrentRepoClean(t *testing.T) {
 			details = append(details, fmt.Sprintf("%s:%d [%s]", f.Path, f.Line, f.Rule))
 		}
 		t.Fatalf("current repository has secret scan findings:\n%s", strings.Join(details, "\n"))
+	}
+}
+
+// awsKey is a made-up key; it is put together here so that this file does not match itself.
+func awsKey(tail string) string { return "AKI" + "A" + strings.Repeat("Q", 16-len(tail)) + tail }
+
+func TestCheckSecretsScansLargeFilesFully(t *testing.T) {
+	dir := t.TempDir()
+	filler := strings.Repeat("0123456789 abcdef\n", 3<<20/18)
+	line := strings.Count(filler, "\n") + 1
+	writeRepoFile(t, dir, "large.txt", filler+"key="+awsKey("A")+"\nend\n")
+	// One very long line, with the key at every offset around the places where a reader may cut it.
+	oneLine := strings.Repeat("x ", secretScanChunk/2)
+	var names []string
+	for back := range 24 {
+		name := fmt.Sprintf("line-%02d.txt", back)
+		writeRepoFile(t, dir, name, "first\n"+oneLine[:secretScanChunk-6-back]+" "+awsKey("B")+" "+oneLine+"\n"+awsKey("C")+"\n")
+		names = append(names, name)
+	}
+	findings, unscanned, err := CheckSecrets(dir, append(names, "large.txt"))
+	if err != nil || len(unscanned) != 0 {
+		t.Fatal(unscanned, err)
+	}
+	want := []SecretFinding{{Path: "large.txt", Rule: "aws_access_key", Line: line}}
+	for _, name := range names {
+		want = append(want, SecretFinding{Path: name, Rule: "aws_access_key", Line: 2}, SecretFinding{Path: name, Rule: "aws_access_key", Line: 3})
+	}
+	if !slices.Equal(findings, want) {
+		t.Fatalf("got  %v\nwant %v", findings, want)
+	}
+}
+
+// A binary file is not searched, and the commit says so.
+func TestCommitNamesFilesItDidNotScan(t *testing.T) {
+	mainDir, _ := newTestRepo(t, false)
+	writeRepoFile(t, mainDir, "image.bin", "\x89PNG\x00\x00 "+awsKey("A"))
+	writeRepoFile(t, mainDir, "a.txt", "a\n")
+	res, err := New().Commit(t.Context(), CommitOptions{WorktreeDir: mainDir, Files: []string{"image.bin", "a.txt"}, Message: "add"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Unscanned, []string{"image.bin"}) {
+		t.Fatalf("unscanned = %v", res.Unscanned)
+	}
+}
+
+func TestAllowMarkerLetsAFixtureThrough(t *testing.T) {
+	dir := t.TempDir()
+	writeRepoFile(t, dir, "a_test.go", "x := \""+awsKey("A")+"\" // "+allowSecretMarker+"\ny := \""+awsKey("B")+"\"\n")
+	writeRepoFile(t, dir, ".env", "A=1 # "+allowSecretMarker+"\n")
+	findings, _, err := CheckSecrets(dir, []string{"a_test.go", ".env"})
+	want := []SecretFinding{{Path: ".env", Rule: "env_file"}, {Path: "a_test.go", Rule: "aws_access_key", Line: 2}}
+	if err != nil || !slices.Equal(findings, want) {
+		t.Fatalf("got %v %v, want %v", findings, err, want)
+	}
+}
+
+// privateKey is a made-up key block with the given body line.
+func privateKey(body string) string {
+	return "-----BEGIN " + "PRIVATE KEY-----\n" + body + "\n-----END " + "PRIVATE KEY-----\n"
+}
+
+// Resuming a merge refuses secrets that the resolution adds, not those a parent already has.
+func TestResumeChecksOnlyNewLinesForSecrets(t *testing.T) {
+	ctx := context.Background()
+	fixture := "top\n" + awsKey("A") + "\n" + privateKey("old") + "end\n"
+	for _, tc := range []struct {
+		name, readme, fixture string
+		extra                 map[string]string // staged by the agent besides the conflicted file
+		want                  string            // the path refused
+	}{
+		{name: "what the parent already had", readme: "both\n"},
+		{name: "a parent's secret in the conflicted file", readme: "main\nboth\n" + awsKey("M") + "\n"},
+		{name: "a new secret in the conflicted file", readme: "both\n" + awsKey("N") + "\n", want: "README.md"},
+		{name: "a new secret beside a parent's", readme: "both\n", fixture: fixture + awsKey("N") + "\n", want: "fixture_test.txt"},
+		{name: "a second copy of a parent's private key header", readme: "both\n", fixture: fixture + privateKey("new"), want: "fixture_test.txt"},
+		{name: "a parent's private key replaced", readme: "both\n", fixture: strings.Replace(fixture, "old", "new", 1), want: "fixture_test.txt"},
+		{name: "a harmless edit of a parent's file", readme: "both\n", fixture: "new top\n" + fixture},
+		{name: "a parent's env file", readme: "both\n", extra: map[string]string{".env": "A=1\n"}},
+		{name: "a new line in a parent's env file", readme: "both\n", extra: map[string]string{".env": "A=1\nB=2\n"}, want: ".env"},
+		{name: "a new env file", readme: "both\n", extra: map[string]string{"sub/.env": "A=1\n"}, want: "sub/.env"},
+	} {
+		for _, inSync := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/sync=%v", tc.name, inSync), func(t *testing.T) {
+				eng := New()
+				mainDir, _ := newTestRepo(t, false)
+				opts := PrepareWorktreeOptions{RepoDir: mainDir, TaskKey: "PTM-11"}
+				if inSync {
+					opts.Ancestors = anc("PTM-10")
+				}
+				wt, err := eng.PrepareWorktree(ctx, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				commitFile(t, eng, wt.WorktreePath, "PTM-11", "README.md", "task\n")
+				if inSync { // the conflict is then between ptm-10 and main
+					if r, err := eng.Merge(ctx, MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: opts.Ancestors, KeepWorktree: true}); err != nil || r.Status != MergeStatusMerged {
+						t.Fatalf("%+v %v", r, err)
+					}
+					commitFile(t, eng, wt.WorktreePath, "PTM-11", "x.txt", "x\n")
+				}
+				writeRepoFile(t, mainDir, "README.md", "main\n"+awsKey("M")+"\n")
+				writeRepoFile(t, mainDir, "fixture_test.txt", fixture)
+				writeRepoFile(t, mainDir, ".env", "A=1\n")
+				runGit(t, mainDir, "add", "-f", ".")
+				runGit(t, mainDir, "commit", "-m", "main")
+
+				mo := MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Ancestors: opts.Ancestors}
+				res, err := eng.Merge(ctx, mo)
+				if err != nil || res.Status != MergeStatusConflict {
+					t.Fatalf("want a conflict: %+v %v", res, err)
+				}
+				dir := res.Conflict.WorktreePath
+				writeRepoFile(t, dir, "README.md", tc.readme)
+				if tc.fixture != "" {
+					writeRepoFile(t, dir, "fixture_test.txt", tc.fixture)
+					runGit(t, dir, "add", "fixture_test.txt")
+				}
+				for name, content := range tc.extra {
+					writeRepoFile(t, dir, name, content)
+					runGit(t, dir, "add", "-f", name)
+				}
+				res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: mo})
+				if tc.want == "" {
+					if err != nil || res.Status != MergeStatusMerged {
+						t.Fatalf("want it merged: %+v %v", res, err)
+					}
+					return
+				}
+				var ge *Error
+				if !errors.As(err, &ge) || ge.Code != ErrSecretDetected || len(ge.Findings) == 0 {
+					t.Fatalf("want the secret refused: %+v %v", res, err)
+				}
+				for _, f := range ge.Findings {
+					if f.Path != tc.want {
+						t.Errorf("refused %+v, want only %s", f, tc.want)
+					}
+				}
+			})
+		}
 	}
 }

@@ -400,7 +400,15 @@ func (e *Engine) mergeAttempt(ctx context.Context, mc *mergeContext, opts MergeO
 		}
 		if sc != nil {
 			res, err := e.syncConflictResult(ctx, mc, sc, turn.held, turn.expired, opts.TaskLookup)
-			return res, false, err
+			if err != nil { // nobody was told about the conflict, so nobody would resolve it
+				if sc.Temp {
+					e.removeSyncWorktree(context.WithoutCancel(ctx), mc.info.MainRoot, sc.WorktreePath)
+				} else {
+					e.abortMerge(ctx, sc.WorktreePath)
+				}
+				return fail(err)
+			}
+			return res, false, nil
 		}
 	}
 	_, targetSHA, err := e.resolveTargetParent(ctx, mc.info.MainRoot, mc.parentBranch, mc.remote, hasRemote)
@@ -466,6 +474,9 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 	if mergeErr == nil {
 		return nil, nil
 	}
+	if ranOutOfTime(mergeErr) {
+		e.abortMerge(ctx, mc.worktreePath)
+	}
 	st, stErr := e.Status(ctx, mc.worktreePath)
 	if stErr != nil || (!st.MergeInProgress && len(st.Conflicted) == 0) {
 		turn.release(ctx)
@@ -500,6 +511,13 @@ func (e *Engine) mergeParentIn(ctx context.Context, mc *mergeContext, opts Merge
 	res := mc.result(MergeStatusConflict)
 	res.ExpiredTurn, res.Conflict = turn.expired, packet
 	return res, nil
+}
+
+// abortMerge drops a half-done merge in dir, which was clean before it, also when ctx has
+// ended. It is git merge --abort, which refuses when git was stopped before it recorded the
+// merge but after it had staged the result (a pre-merge-commit hook runs then).
+func (e *Engine) abortMerge(ctx context.Context, dir string) {
+	_, _, _ = e.run(context.WithoutCancel(ctx), dir, 0, nil, "reset", "--merge")
 }
 
 // mergeArgs are the arguments that merge commit whatever the user's merge.ff and
@@ -717,7 +735,13 @@ func (e *Engine) ResumeMerge(ctx context.Context, opts ResumeMergeOptions) (*Mer
 
 	// For a sync, this syncs the rest of the chain too.
 	mo := opts.MergeOptions
-	mo.WorktreeDir, mo.Branch, mo.ParentBranch, mo.Remote, mo.TaskKey, mo.Agent = t.worktreePath, t.branch, t.parentBranch, t.remote, t.taskKey, t.agent
+	mo.WorktreeDir, mo.Branch, mo.ParentBranch, mo.TaskKey, mo.Agent = t.worktreePath, t.branch, t.parentBranch, t.taskKey, t.agent
+	if strings.TrimSpace(mo.Remote) == "" {
+		// Merge refuses a remote that is named but missing, and t.remote may be only the default.
+		if ok, err := e.checkRemoteConfigured(ctx, t.info.MainRoot, t.remote, false); err == nil && ok {
+			mo.Remote = t.remote
+		}
+	}
 	return e.Merge(ctx, mo)
 }
 
@@ -860,7 +884,7 @@ func (e *Engine) commitResolvedMerge(ctx context.Context, worktreePath string, s
 			"stage/commit or clean unrelated changes before resuming merge",
 		)
 	}
-	findings, err := CheckSecrets(worktreePath, st.ChangedPaths())
+	findings, err := e.checkMergedSecrets(ctx, worktreePath, st.ChangedPaths())
 	if err != nil {
 		return err
 	}
@@ -868,7 +892,7 @@ func (e *Engine) commitResolvedMerge(ctx context.Context, worktreePath string, s
 		return &Error{
 			Code:     ErrSecretDetected,
 			Message:  formatSecretMessage(findings),
-			Hint:     "remove the secret before committing merge resolution",
+			Hint:     "remove the secret before committing merge resolution; if the line only holds a made-up test value, say so in a comment on it: " + allowSecretMarker,
 			Findings: findings,
 		}
 	}

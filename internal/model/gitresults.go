@@ -52,9 +52,12 @@ type CommitResult struct {
 	Author       GitAuthor `json:"author"`
 	Files        []string  `json:"files"`
 	Remaining    []string  `json:"remaining,omitempty"`
-	// FilesTotal and RemainingTotal are set when the list beside them was shortened.
+	// Unscanned are the committed binary files, whose content was not searched for secrets.
+	Unscanned []string `json:"unscanned,omitempty"`
+	// FilesTotal, RemainingTotal and UnscannedTotal are set when that list was shortened.
 	FilesTotal     int `json:"files_total,omitempty"`
 	RemainingTotal int `json:"remaining_total,omitempty"`
+	UnscannedTotal int `json:"unscanned_total,omitempty"`
 }
 
 // MergeResult.Status values returned by git.merge and git.resume.

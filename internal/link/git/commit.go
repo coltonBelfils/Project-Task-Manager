@@ -145,16 +145,17 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		return nil, newError(ErrNothingToCommit, "no changed files to commit in the specified scope", "")
 	}
 
+	var unscanned []string
 	if !opts.SkipSecretCheck {
-		findings, err := CheckSecrets(st.Root, toCommit)
-		if err != nil {
+		var findings []SecretFinding
+		if findings, unscanned, err = CheckSecrets(st.Root, toCommit); err != nil {
 			return nil, err
 		}
 		if len(findings) > 0 {
 			return nil, &Error{
 				Code:     ErrSecretDetected,
 				Message:  formatSecretMessage(findings),
-				Hint:     "remove the secret or exclude the file from commit scope",
+				Hint:     "remove the secret or exclude the file from commit scope; if the line only holds a made-up test value, say so in a comment on it: " + allowSecretMarker,
 				Findings: findings,
 			}
 		}
@@ -263,6 +264,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		Author:       author,
 		Files:        committed,
 		Remaining:    postSt.ChangedPaths(),
+		Unscanned:    unscanned,
 	}, nil
 }
 

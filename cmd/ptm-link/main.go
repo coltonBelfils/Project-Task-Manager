@@ -22,6 +22,7 @@ import (
 	"ptm/internal/config"
 	"ptm/internal/link"
 	"ptm/internal/link/agy"
+	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/runner"
 	"ptm/internal/link/t3"
 	"ptm/internal/model"
@@ -55,6 +56,10 @@ It updates itself when the server has a newer build. To stop that on this comput
 It runs work the server dispatches to this computer (scripts, agent threads in T3 Code). To
 refuse that while keeping messages and hooks, create ~/.config/ptm/link-no-dispatch or set
 $PTM_LINK_NO_DISPATCH=1.
+
+A git commit or merge is stopped after 4 minutes, most likely because of a git hook that takes
+long. To change that, write a duration such as 90s to ~/.config/ptm/link-git-hook-timeout or
+$PTM_LINK_GIT_HOOK_TIMEOUT. ptm itself waits 5 minutes for the whole operation.
 `
 
 func main() {
@@ -187,7 +192,11 @@ func run(args []string) error {
 		defer stop()
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
 			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf},
-			RunStateDir: runner.DefaultRunStateDir()}
+			RunStateDir: runner.DefaultRunStateDir(), Git: linkgit.New()}
+		d.Git.HookTimeout = cfg.GitHookTimeout
+		if cfg.Warning != "" {
+			log.Print(cfg.Warning)
+		}
 		if dir := config.Dir(); dir != "" {
 			d.UsageState = filepath.Join(dir, "link-usage.json")
 		}

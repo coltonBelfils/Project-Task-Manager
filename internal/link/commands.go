@@ -210,7 +210,7 @@ func commandTimeout(cmd model.LinkCommand) time.Duration {
 		return t
 	}
 	switch cmd.Kind {
-	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun,
+	case model.LinkCmdGitBranch, model.LinkCmdGitCommit, model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun,
 		model.LinkCmdScriptRun, model.LinkCmdRunnerLaunch:
 		return defaultLongCmdTimeout
 	default:
@@ -591,5 +591,6 @@ func trimCommit(res *linkgit.CommitResult) *linkgit.CommitResult {
 	out := *res
 	out.Files, out.FilesTotal = trimFiles(res.Files)
 	out.Remaining, out.RemainingTotal = trimFiles(res.Remaining)
+	out.Unscanned, out.UnscannedTotal = trimFiles(res.Unscanned)
 	return &out
 }

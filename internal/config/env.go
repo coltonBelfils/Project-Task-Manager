@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -26,6 +27,7 @@ const (
 	EnvLinkSocket      = "PTM_LINK_SOCKET"
 	EnvNoDispatch      = "PTM_LINK_NO_DISPATCH"
 	EnvNoUpdate        = "PTM_LINK_NO_UPDATE"
+	EnvGitHookTimeout  = "PTM_LINK_GIT_HOOK_TIMEOUT"
 	EnvProvidersEnv    = "PTM_PROVIDERS_ENV"
 	EnvAllowNewer      = "PTM_ALLOW_NEWER_SCHEMA"
 	EnvTrustProxy      = "PTM_TRUST_PROXY"
@@ -42,6 +44,7 @@ const (
 	fileServer     = "prime-remote"
 	fileNoDispatch = "link-no-dispatch"
 	fileNoUpdate   = "link-no-update"
+	fileHookLimit  = "link-git-hook-timeout"
 )
 
 // DefaultBootstrapAdmin is the bootstrap admin's handle when PTM_BOOTSTRAP_ADMIN is unset.
@@ -207,6 +210,10 @@ type LinkConfig struct {
 	// NoDispatch and NoUpdate say why this computer opted out of dispatched work and of
 	// self-updates; "" means it did not.
 	NoDispatch, NoUpdate string
+	// GitHookTimeout is how long a git command that runs hooks may take; 0 is the default.
+	GitHookTimeout time.Duration
+	// Warning is about a setting that was ignored because it makes no sense.
+	Warning string
 }
 
 // LoadLinkConfig resolves ptm-link's settings. The server is $PTM_LINK_SERVER, then
@@ -221,6 +228,17 @@ func LoadLinkConfig() LinkConfig {
 		T3Home:     env(EnvT3CodeHome),
 		NoDispatch: optedOut(EnvNoDispatch, fileNoDispatch),
 		NoUpdate:   optedOut(EnvNoUpdate, fileNoUpdate),
+	}
+	name, raw := EnvGitHookTimeout, env(EnvGitHookTimeout)
+	if raw == "" {
+		name, raw = "~/.config/ptm/"+fileHookLimit, file(fileHookLimit)
+	}
+	if raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			c.GitHookTimeout = d
+		} else {
+			c.Warning = fmt.Sprintf("%s must be a duration such as 90s or 4m, got %q; using the default", name, raw)
+		}
 	}
 	if c.Socket == "" {
 		home, _ := os.UserHomeDir()

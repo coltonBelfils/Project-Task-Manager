@@ -111,7 +111,9 @@ func (a *App) lockTask(user int64, project, task string) func() {
 // the database.
 func (a *App) stopDispatch() {
 	d := a.disp()
+	d.mu.Lock()
 	d.cancel()
+	d.mu.Unlock()
 	d.wg.Wait()
 }
 
@@ -244,10 +246,14 @@ func (a *App) loadGone(ctx context.Context) error {
 // background runs f with the user's orchestrator, logging what fails.
 func (a *App) background(user int64, what string, f func(context.Context, *dispatch.Orchestrator) error, before, after func()) {
 	d := a.disp()
+	// Under the lock stopDispatch cancels with, so nothing is added once it waits.
+	d.mu.Lock()
 	if d.ctx.Err() != nil {
+		d.mu.Unlock()
 		return
 	}
 	d.wg.Add(1)
+	d.mu.Unlock()
 	go func() {
 		defer d.wg.Done()
 		if before != nil {

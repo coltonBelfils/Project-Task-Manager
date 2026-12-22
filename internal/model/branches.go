@@ -1,6 +1,8 @@
 package model
 
-import "strings"
+import (
+	"strings"
+)
 
 // TaskBranchName derives the git branch name for a task key ("PTM-271" -> "ptm-271").
 // ptm-link's git.DefaultBranchName uses the same rule.
@@ -40,10 +42,10 @@ func TaskBranchName(taskKey string) string {
 // git.land result statuses (PTM-533): the git merge statuses, plus no_branch (the parent
 // task never had an integration branch) and nothing (it has nothing its parent lacks).
 const (
-	LandMerged       = "merged"
-	LandPROpened     = "pr_opened"
-	LandConflict     = "conflict"
-	LandVerifyFailed = "verify_failed"
+	LandMerged       = MergeStatusMerged
+	LandPROpened     = MergeStatusPROpened
+	LandConflict     = MergeStatusConflict
+	LandVerifyFailed = MergeStatusVerifyFailed
 	LandNoBranch     = "no_branch"
 	LandNothing      = "nothing"
 )

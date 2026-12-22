@@ -1,4 +1,4 @@
-package dispatch
+package calibrate
 
 import (
 	"testing"
@@ -7,13 +7,13 @@ import (
 )
 
 var (
-	slotA = SlotKey{Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}
-	slotB = SlotKey{Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "low"}
+	slotA = model.SlotKey{Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}
+	slotB = model.SlotKey{Provider: "antigravity", Model: "gemini-4-hydrogen", Effort: "low"}
 )
 
 // outcomes returns n samples of slot at band: pass first-pass ones, fail failed ones, the rest
 // done after a verify retry.
-func outcomes(slot SlotKey, band int, diff string, n, pass, fail int, first bool) []OutcomeSample {
+func outcomes(slot model.SlotKey, band int, diff string, n, pass, fail int, first bool) []OutcomeSample {
 	var out []OutcomeSample
 	for i := 0; i < n; i++ {
 		out = append(out, OutcomeSample{Slot: slot, Band: band, Difficulty: diff, StartedAt: "2026-12-11T10:00:00Z",
@@ -128,22 +128,5 @@ func TestLearnStartBands(t *testing.T) {
 		outcomes(slotA, 1, "easy", 20, 20, 0, false)...)
 	if ev := learned(LearnStartBands(s, 0), model.DifficultyEasy); ev.Learned != 2 || ev.Default != 2 {
 		t.Fatalf("easy = %+v", ev)
-	}
-}
-
-// The router starts a task at its difficulty's learned band when the settings carry one.
-func TestRouterUsesLearnedStartBand(t *testing.T) {
-	in := RouteInput{Task: model.Task{Key: "X-1", Difficulty: model.DifficultyHard},
-		Settings: model.DispatchSettings{StartBands: map[string]int{"hard": 8}}}
-	if plan := Select(in); plan.Band != 8 {
-		t.Fatalf("band = %d, reasons %v", plan.Band, plan.Reasons)
-	}
-	in.Settings.StartBands = map[string]int{"medium": 3}
-	if plan := Select(in); plan.Band != DifficultyBand(model.DifficultyHard) {
-		t.Fatalf("another difficulty's band applied: %d", plan.Band)
-	}
-	in.Task.Difficulty = "" // unset counts as medium
-	if plan := Select(in); plan.Band != 3 {
-		t.Fatalf("unset difficulty band = %d", plan.Band)
 	}
 }

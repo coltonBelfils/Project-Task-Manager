@@ -1,11 +1,11 @@
-// Package dispatch holds ptm's active-dispatch control plane: the risk-gradient autonomy
-// policy (this file), and later the router and orchestrator (PTM-296, PTM-297).
-package dispatch
+// Package risk is ptm's risk-gradient autonomy policy (PTM-296): it classifies commands and
+// other actions, and says which of them need the user. It is shared by the server (store,
+// dispatch) and ptm-link, so it imports only model.
+package risk
 
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"ptm/internal/model"
@@ -238,25 +238,16 @@ func ClassifyCommand(argv []string) (class, reason string) {
 	if len(argv) == 0 {
 		return "", ""
 	}
-	name := filepath.Base(argv[0])
-	args := argv[1:]
-	// Look through wrappers: env, sudo, nice, time, command, xargs.
-	for (name == "env" || name == "sudo" || name == "nice" || name == "time" || name == "command" || name == "nohup" || name == "xargs") && len(args) > 0 {
-		i := 0
-		for i < len(args) && (strings.HasPrefix(args[i], "-") || strings.Contains(args[i], "=")) {
-			i++
+	name, args := unwrap(argv)
+	switch name {
+	case "":
+		return "", ""
+	case "sh", "bash", "zsh", "dash", "ksh":
+		if script, ok := shellScript(args); ok {
+			return ClassifyShell(script)
 		}
-		if i >= len(args) {
-			break
-		}
-		name, args = filepath.Base(args[i]), args[i+1:]
-	}
-	if name == "sh" || name == "bash" || name == "zsh" {
-		for i, a := range args {
-			if a == "-c" && i+1 < len(args) {
-				return ClassifyShell(args[i+1])
-			}
-		}
+	case "eval":
+		return ClassifyShell(strings.Join(args, " "))
 	}
 	has := func(flags ...string) bool {
 		for _, a := range args {
@@ -339,8 +330,16 @@ func ClassifyCommand(argv []string) (class, reason string) {
 	case "rm", "rmdir", "shred", "unlink", "dd", "mkfs", "truncate":
 		return ClassDestructive, name + " deletes or overwrites data"
 	case "find":
-		if has("-delete") || has("-exec") && strings.Contains(strings.Join(args, " "), "rm") {
+		if has("-delete") {
 			return ClassDestructive, "find -delete"
+		}
+		for i, a := range args {
+			switch a {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				if c, why := ClassifyCommand(args[i+1:]); c != "" {
+					return c, "find " + a + ": " + why
+				}
+			}
 		}
 	case "sqlite3":
 		joined := strings.ToUpper(strings.Join(args, " "))
@@ -367,6 +366,20 @@ func ClassifyCommand(argv []string) (class, reason string) {
 	case "npm", "pnpm", "yarn", "cargo", "twine", "gem":
 		if len(args) > 0 && (args[0] == "publish" || args[0] == "upload" || args[0] == "push") {
 			return ClassDeploy, name + " " + args[0]
+		}
+		if len(args) > 1 && (args[0] == "run" || args[0] == "run-script") && isDeployTarget(args[1]) {
+			return ClassDeploy, name + " run " + args[1]
+		}
+	case "docker", "podman":
+		if len(args) > 0 && (args[0] == "push" || len(args) > 1 && args[1] == "push") {
+			return ClassDeploy, name + " push"
+		}
+	case "gh":
+		if len(args) > 1 && args[1] == "delete" {
+			return ClassDestructive, "gh " + args[0] + " delete"
+		}
+		if len(args) > 1 && args[0] == "release" && (args[1] == "create" || args[1] == "upload" || args[1] == "edit") {
+			return ClassDeploy, "gh release " + args[1]
 		}
 	case "systemctl":
 		for _, a := range args {
@@ -406,50 +419,18 @@ func gitSubcommand(args []string) (string, []string) {
 	return "", nil
 }
 
-// ClassifyShell classifies a sh -c string by each simple command in it, keeping the riskiest.
-// It splits on ; & | newlines and $( ` so a destructive step cannot hide behind a harmless
-// one. Unparseable quoting errs toward the riskier reading.
-func ClassifyShell(s string) (class, reason string) {
-	best, bestReason := "", ""
-	for _, part := range splitShell(s) {
-		c, why := ClassifyCommand(shellFields(part))
-		if c != "" && (best == "" || rank(defaultLevels[c]) > rank(defaultLevels[best])) {
-			best, bestReason = c, why
-		}
+// NeedsApproval reports whether a run of a model at this expense tier needs the user's
+// approval under settings. An unknown (nil) tier asks, unless the line is set to never.
+func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
+	line := settings.ApproveFromExpense
+	if line == 0 {
+		line = model.DefaultApproveFromExpense
 	}
-	return best, bestReason
+	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
 }
 
-func splitShell(s string) []string {
-	f := func(r rune) bool {
-		return r == ';' || r == '&' || r == '|' || r == '\n' || r == '`' || r == '(' || r == ')' || r == '{' || r == '}'
-	}
-	parts := strings.FieldsFunc(strings.ReplaceAll(s, "$(", "("), f)
-	out := parts[:0]
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-var shellKeywords = map[string]bool{"!": true, "if": true, "then": true, "else": true, "elif": true, "do": true,
-	"while": true, "until": true, "exec": true, "eval": true, "time": true, "fi": true, "done": true}
-
-// shellFields splits on whitespace and strips simple quotes; leading shell keywords and
-// VAR=value assignments are dropped.
-func shellFields(s string) []string {
-	var out []string
-	for _, f := range strings.Fields(s) {
-		f = strings.Trim(f, `'"`)
-		if f == "" || (len(out) == 0 && shellKeywords[f]) {
-			continue
-		}
-		if len(out) == 0 && strings.Contains(f, "=") && !strings.HasPrefix(f, "-") {
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
+// TrainingAllowed reports whether a profile with this trains_on_data flag may run a project's
+// tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
+func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {
+	return !trainsOnData || settings.AllowTrainingFreeTiers
 }

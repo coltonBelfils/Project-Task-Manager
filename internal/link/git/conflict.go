@@ -32,44 +32,7 @@ var (
 	}
 )
 
-// ConflictHunk holds one conflict block with surrounding context lines.
-type ConflictHunk struct {
-	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line"`
-	Content   string `json:"content"`
-}
-
-// ConflictFile describes one conflicted path and its extracted conflict hunks.
-type ConflictFile struct {
-	Path      string         `json:"path"`
-	Status    string         `json:"status"`
-	Hunks     []ConflictHunk `json:"hunks,omitempty"`
-	Truncated bool           `json:"truncated,omitempty"`
-}
-
-// LandedCommit summarizes a commit that landed on the parent branch since the branch base.
-type LandedCommit struct {
-	SHA        string `json:"sha"`
-	Subject    string `json:"subject"`
-	Author     string `json:"author,omitempty"`
-	TaskKey    string `json:"task_key,omitempty"`
-	TaskTitle  string `json:"task_title,omitempty"`
-	Resolution string `json:"resolution,omitempty"`
-}
-
-// ConflictPacket gives an agent compact context needed to resolve merge conflicts cleanly.
-type ConflictPacket struct {
-	Branch        string         `json:"branch"`
-	ParentBranch  string         `json:"parent_branch"`
-	WorktreePath  string         `json:"worktree_path"`
-	BaseCommit    string         `json:"base_commit,omitempty"`
-	TargetCommit  string         `json:"target_commit,omitempty"`
-	Files         []ConflictFile `json:"files"`
-	LandedCommits []LandedCommit `json:"landed_commits,omitempty"`
-	Summary       string         `json:"summary"`
-}
-
-func (p *ConflictPacket) paths() []string {
+func conflictPaths(p *ConflictPacket) []string {
 	out := make([]string, len(p.Files))
 	for i, f := range p.Files {
 		out[i] = f.Path

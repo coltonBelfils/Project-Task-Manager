@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/calibrate"
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
 )
@@ -31,7 +32,7 @@ func TestVerifyFailureThatEscalatesRecordsAnEscalatedAttempt(t *testing.T) {
 	tk := e.task("Hard bit", model.DifficultyMedium)
 	first := e.dispatch(tk.Key)
 	consult := e.exhaust(first)
-	retry := e.finished(consult, dispatch.Report{Summary: advice(dispatch.Advice{Diagnosis: "wrong API", Plan: "1. use the new API", Band: 6})})
+	retry := e.finished(consult, model.WorkerReport{Summary: advice(dispatch.Advice{Diagnosis: "wrong API", Plan: "1. use the new API", Band: 6})})
 	if retry.Move != model.MovePlanRetry {
 		t.Fatalf("plan retry: %+v", retry)
 	}
@@ -40,7 +41,7 @@ func TestVerifyFailureThatEscalatesRecordsAnEscalatedAttempt(t *testing.T) {
 		!strings.Contains(a.EscalationReason, dispatch.TriggerVerify) {
 		t.Fatalf("failed run's attempt: %+v", a)
 	}
-	if _, failed, counted := dispatch.AttemptOutcome(a); !failed || !counted {
+	if _, failed, counted := calibrate.AttemptOutcome(a); !failed || !counted {
 		t.Fatalf("AttemptOutcome(%+v) = failed %v counted %v", a, failed, counted)
 	}
 	// The plan retry fails as well, and the jump after it: giving up also records escalated.
@@ -68,7 +69,7 @@ func TestRateLimitFailoverRecordsAReleasedAttempt(t *testing.T) {
 	if a.Outcome != model.AttemptReleased || a.Escalated {
 		t.Fatalf("rate-limited run's attempt: %+v", a)
 	}
-	if _, _, counted := dispatch.AttemptOutcome(a); counted {
+	if _, _, counted := calibrate.AttemptOutcome(a); counted {
 		t.Fatalf("a failover must not count: %+v", a)
 	}
 }

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 // Router (PTM-296, spec §5.4) turns one task into an execution plan: which band it runs at and
@@ -64,7 +64,7 @@ type RouteInput struct {
 	Explore       bool
 	ExploredToday int
 	// Approval reports whether a candidate needs the user's approval. nil uses
-	// NeedsApproval(Settings, the profile's expense tier).
+	// risk.NeedsApproval(Settings, the profile's expense tier).
 	Approval func(band int, c Candidate) bool
 }
 
@@ -121,21 +121,6 @@ func (p *Plan) deferWith(code, reason string) Plan {
 	return *p
 }
 
-// DifficultyBand is the default starting band for a task difficulty (spec §5.4).
-func DifficultyBand(d model.Difficulty) int {
-	switch d {
-	case model.DifficultyTrivial:
-		return 1
-	case model.DifficultyEasy:
-		return 2
-	case model.DifficultyHard:
-		return 5
-	case model.DifficultyExpert:
-		return 6
-	}
-	return model.DefaultRunBand // medium or unset
-}
-
 // readinessBand is where a small-model band (1-2) task goes when it is not worker-ready.
 const readinessBand = 4
 
@@ -147,8 +132,8 @@ func Select(in RouteInput) Plan {
 		plan.ExecutionMode, plan.Band = model.ExecScript, model.BandScript
 		plan.Reasons = append(plan.Reasons, "script requested: band 0, no model")
 		for _, m := range in.eligibleMachines(&plan) {
-			if adapterOffers(m.adapters, runner.AdapterScript, "", "") {
-				plan.Candidates = append(plan.Candidates, Candidate{Machine: m.name, Adapter: runner.AdapterScript})
+			if adapterOffers(m.adapters, model.AdapterScript, "", "") {
+				plan.Candidates = append(plan.Candidates, Candidate{Machine: m.name, Adapter: model.AdapterScript})
 			}
 		}
 		if len(plan.Candidates) == 0 {
@@ -163,12 +148,12 @@ func Select(in RouteInput) Plan {
 		plan.Reasons = append(plan.Reasons, fmt.Sprintf("band %d requested", in.Band))
 		return in.candidates(&plan)
 	}
-	plan.Band = DifficultyBand(in.Task.Difficulty)
+	plan.Band = model.DifficultyBand(in.Task.Difficulty)
 	diff := string(in.Task.Difficulty)
 	if diff == "" {
 		diff = "unset"
 	}
-	if learned, ok := in.Settings.StartBands[difficultyOrMedium(string(in.Task.Difficulty))]; ok && model.ValidBand(learned, false) && learned != plan.Band {
+	if learned, ok := in.Settings.StartBands[model.DifficultyOrMedium(string(in.Task.Difficulty))]; ok && model.ValidBand(learned, false) && learned != plan.Band {
 		plan.Reasons = append(plan.Reasons, fmt.Sprintf("difficulty %s: learned starting band %d (default %d)", diff, learned, plan.Band))
 		plan.Band = learned
 	} else {
@@ -258,7 +243,7 @@ func (in RouteInput) candidates(plan *Plan) Plan {
 	machines := in.eligibleMachines(plan)
 	preferred := in.Settings.PreferredAdapter
 	if preferred == "" {
-		preferred = runner.AdapterT3
+		preferred = model.AdapterT3
 	}
 	// Only profiles some eligible machine can launch count: a free provider with no key on any
 	// machine must not keep a band from pausing when everything runnable is cooling.
@@ -322,7 +307,7 @@ func (in RouteInput) finish(plan *Plan) Plan {
 	approve := in.Approval
 	if approve == nil {
 		approve = func(band int, c Candidate) bool {
-			return band > model.BandScript && NeedsApproval(in.Settings, c.Profile.ExpenseTier)
+			return band > model.BandScript && risk.NeedsApproval(in.Settings, c.Profile.ExpenseTier)
 		}
 	}
 	for i := range plan.Candidates {
@@ -337,7 +322,7 @@ func (in RouteInput) finish(plan *Plan) Plan {
 func (in RouteInput) excluded(ps []model.ModelProfile) []model.ModelProfile {
 	out := ps[:0:0]
 	for _, p := range ps {
-		drop := !TrainingAllowed(in.Settings, p.TrainsOnData) || in.overflowsTPM(p) > 0 ||
+		drop := !risk.TrainingAllowed(in.Settings, p.TrainsOnData) || in.overflowsTPM(p) > 0 ||
 			in.FreeOnly && (p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree)
 		for _, e := range in.Exclude {
 			if e.matches(p) {
@@ -433,7 +418,7 @@ func (in RouteInput) poolAvailable(pool, machine string) (bool, string) {
 type machineView struct {
 	name     string
 	active   int
-	adapters []runner.Capabilities
+	adapters []model.RunnerCapabilities
 }
 
 // occupiesMachine reports whether a non-terminal run uses an execution slot of its machine: its
@@ -479,7 +464,7 @@ func (in RouteInput) eligibleMachines(plan *Plan) []machineView {
 			plan.Reasons = append(plan.Reasons, "machine "+m.Machine+": "+skip)
 			continue
 		}
-		var caps []runner.Capabilities
+		var caps []model.RunnerCapabilities
 		_ = json.Unmarshal(m.Adapters, &caps)
 		out = append(out, machineView{name: m.Machine, active: active, adapters: caps})
 	}
@@ -525,13 +510,13 @@ func machineMatches(filter, machine string) bool {
 
 // pickAdapter returns the adapter that should launch provider/model on a machine: the
 // preferred one when it offers the model, else the first other one (by name) that does.
-func pickAdapter(caps []runner.Capabilities, preferred, provider, slug string) string {
+func pickAdapter(caps []model.RunnerCapabilities, preferred, provider, slug string) string {
 	if adapterOffers(caps, preferred, provider, slug) {
 		return preferred
 	}
 	var names []string
 	for _, c := range caps {
-		if c.Adapter != preferred && c.Adapter != runner.AdapterScript && adapterOffers(caps, c.Adapter, provider, slug) {
+		if c.Adapter != preferred && c.Adapter != model.AdapterScript && adapterOffers(caps, c.Adapter, provider, slug) {
 			names = append(names, c.Adapter)
 		}
 	}
@@ -545,7 +530,7 @@ func pickAdapter(caps []runner.Capabilities, preferred, provider, slug string) s
 // adapterOffers reports whether the named adapter is available to launch here and offers
 // provider/model. With provider "" it only checks the adapter. An offering that lists no
 // models takes any model of that provider.
-func adapterOffers(caps []runner.Capabilities, adapter, provider, slug string) bool {
+func adapterOffers(caps []model.RunnerCapabilities, adapter, provider, slug string) bool {
 	for _, c := range caps {
 		if c.Adapter != adapter || !c.Available || !c.SupportsLaunch {
 			continue
@@ -575,7 +560,7 @@ func adapterOffers(caps []runner.Capabilities, adapter, provider, slug string) b
 func (in RouteInput) overlaps() []model.Overlap {
 	var refs []string
 	for _, r := range in.Task.FileRefs {
-		if p := refPath(r); p != "" {
+		if p := model.RefPath(r); p != "" {
 			refs = append(refs, p)
 		}
 	}
@@ -585,7 +570,7 @@ func (in RouteInput) overlaps() []model.Overlap {
 	hit := func(files []string) []string {
 		var out []string
 		for _, f := range files {
-			p := refPath(f)
+			p := model.RefPath(f)
 			if p == "" {
 				continue
 			}
@@ -631,16 +616,4 @@ func (in RouteInput) overlaps() []model.Overlap {
 		}
 	}
 	return out
-}
-
-// refPath reduces a file_ref ("internal/x.go:Func", "dir/") to a clean relative path, or "".
-func refPath(ref string) string {
-	p := strings.TrimSpace(ref)
-	if i := strings.Index(p, ":"); i > 0 && !strings.Contains(p, "://") {
-		p = p[:i]
-	}
-	if i := strings.Index(p, "#"); i > 0 {
-		p = p[:i]
-	}
-	return model.CleanPath(strings.TrimSuffix(p, "/"))
 }

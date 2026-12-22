@@ -79,13 +79,4 @@ func TestQuotaPoolsAndApproval(t *testing.T) {
 			t.Errorf("%s/%s = %s, want %s", c.provider, c.slug, got, c.want)
 		}
 	}
-	s := model.DefaultDispatchSettings("PTM")
-	tier := func(n int) *int { return &n }
-	if NeedsApproval(s, tier(0)) || NeedsApproval(s, tier(4)) || !NeedsApproval(s, tier(5)) || !NeedsApproval(s, nil) {
-		t.Fatal("default approval line should be expense tier 5, and an unknown tier asks")
-	}
-	s.ApproveFromExpense = 6
-	if NeedsApproval(s, tier(5)) || NeedsApproval(s, nil) {
-		t.Fatal("approve_from_expense 6 never asks")
-	}
 }

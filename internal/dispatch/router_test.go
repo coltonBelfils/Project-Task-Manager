@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -20,24 +19,24 @@ func readyTask(d model.Difficulty) model.Task {
 		FileRefs: []string{"internal/x/x.go"}, VerifyCmds: []string{"go test ./internal/x/..."}}
 }
 
-func machine(name string, maxConc int, adapters ...runner.Capabilities) model.MachineCapabilities {
+func machine(name string, maxConc int, adapters ...model.RunnerCapabilities) model.MachineCapabilities {
 	a, _ := json.Marshal(adapters)
 	r, _ := json.Marshal([]model.MachineRepo{{RootPath: "/home/u/ptm", ProjectKey: "PTM"}})
 	return model.MachineCapabilities{Machine: name, Adapters: a, Repos: r, MaxConcurrency: maxConc, DispatchEnabled: true}
 }
 
-func adapter(name string, offers ...runner.ProviderOffering) runner.Capabilities {
-	return runner.Capabilities{Adapter: name, Available: true, SupportsLaunch: true, Providers: offers}
+func adapter(name string, offers ...model.ProviderOffering) model.RunnerCapabilities {
+	return model.RunnerCapabilities{Adapter: name, Available: true, SupportsLaunch: true, Providers: offers}
 }
 
-func offer(provider string, models ...string) runner.ProviderOffering {
-	return runner.ProviderOffering{Provider: provider, Models: models}
+func offer(provider string, models ...string) model.ProviderOffering {
+	return model.ProviderOffering{Provider: provider, Models: models}
 }
 
 // t3All offers every provider/model through T3, plus the script runner.
-func t3All() []runner.Capabilities {
-	return []runner.Capabilities{adapter(runner.AdapterScript),
-		adapter(runner.AdapterT3, offer("claude"), offer("antigravity"))}
+func t3All() []model.RunnerCapabilities {
+	return []model.RunnerCapabilities{adapter(model.AdapterScript),
+		adapter(model.AdapterT3, offer("claude"), offer("antigravity"))}
 }
 
 func baseInput(task model.Task) RouteInput {
@@ -122,11 +121,11 @@ func TestSelectScriptMode(t *testing.T) {
 	if p.Deferred || p.ExecutionMode != model.ExecScript || p.Band != model.BandScript || p.NeedsApproval {
 		t.Fatalf("plan = %+v", p)
 	}
-	if len(p.Candidates) != 1 || p.Candidates[0].Adapter != runner.AdapterScript || p.Candidates[0].Profile.ModelSlug != "" {
+	if len(p.Candidates) != 1 || p.Candidates[0].Adapter != model.AdapterScript || p.Candidates[0].Profile.ModelSlug != "" {
 		t.Fatalf("candidates = %+v", p.Candidates)
 	}
 	// A machine without a script runner cannot take it.
-	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(runner.AdapterT3, offer("claude")))}
+	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("claude")))}
 	if p := Select(in); !p.Deferred || p.DeferCode != DeferNoMachine {
 		t.Fatalf("no script runner: %+v", p)
 	}
@@ -183,8 +182,8 @@ func TestSelectMachineFiltering(t *testing.T) {
 		{"dispatch disabled", []model.MachineCapabilities{disabled}, nil, "dispatch disabled"},
 		{"wrong repo", []model.MachineCapabilities{wrongRepo}, nil, "no checkout"},
 		{"full", []model.MachineCapabilities{machine("mac", 1, t3All()...)}, []ActiveRun{{RunID: 9, TaskKey: "PTM-9", Machine: "mac"}}, "full (1/1"},
-		{"model not offered", []model.MachineCapabilities{machine("mac", 4, adapter(runner.AdapterT3, offer("claude", "claude-haiku-5-5")))}, nil, ""},
-		{"adapter unavailable", []model.MachineCapabilities{machine("mac", 4, runner.Capabilities{Adapter: runner.AdapterT3, Providers: []runner.ProviderOffering{offer("claude")}})}, nil, ""},
+		{"model not offered", []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("claude", "claude-haiku-5-5")))}, nil, ""},
+		{"adapter unavailable", []model.MachineCapabilities{machine("mac", 4, model.RunnerCapabilities{Adapter: model.AdapterT3, Providers: []model.ProviderOffering{offer("claude")}})}, nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,13 +223,13 @@ func TestSelectPicksAdapterPerCandidate(t *testing.T) {
 	in := baseInput(readyTask(model.DifficultyMedium))
 	in.Profiles = append(in.Profiles, prof(20, 4, "groq", "llama-4-scout", "", 10, 0))
 	in.Machines = []model.MachineCapabilities{machine("mac", 4,
-		adapter(runner.AdapterT3, offer("claude"), offer("antigravity")),
+		adapter(model.AdapterT3, offer("claude"), offer("antigravity")),
 		adapter("openai_compat", offer("groq", "llama-4-scout"), offer("claude")))}
 	got := map[int64]string{}
 	for _, c := range Select(in).Candidates {
 		got[c.Profile.ID] = c.Adapter
 	}
-	if got[4] != runner.AdapterT3 || got[20] != "openai_compat" {
+	if got[4] != model.AdapterT3 || got[20] != "openai_compat" {
 		t.Fatalf("adapters = %v", got)
 	}
 	// With another preferred adapter that offers the model, it wins.

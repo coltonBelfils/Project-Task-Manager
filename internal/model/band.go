@@ -1,6 +1,8 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+)
 
 // Band change kinds and statuses (PTM-320).
 const (
@@ -32,7 +34,7 @@ type BandChange struct {
 type ProjectStartBands struct {
 	ProjectKey string          `json:"project_key"`
 	Target     float64         `json:"target"`
-	Evidence   json.RawMessage `json:"evidence"` // []dispatch.StartBandEvidence, easiest first
+	Evidence   json.RawMessage `json:"evidence"` // []calibrate.StartBandEvidence, easiest first
 }
 
 // BandRecalibration reports one band recalibration run.
@@ -41,4 +43,34 @@ type BandRecalibration struct {
 	Counted    int                 `json:"counted"`  // of those, with an outcome that says something about the model
 	Changes    []BandChange        `json:"changes"`  // made in this run
 	StartBands []ProjectStartBands `json:"start_bands"`
+}
+
+// DifficultyBand is the default starting band for a task difficulty (spec §5.4).
+func DifficultyBand(d Difficulty) int {
+	switch d {
+	case DifficultyTrivial:
+		return 1
+	case DifficultyEasy:
+		return 2
+	case DifficultyHard:
+		return 5
+	case DifficultyExpert:
+		return 6
+	}
+	return DefaultRunBand // medium or unset
+}
+
+// SlotKey names one provider/model/effort candidate.
+type SlotKey struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+}
+
+// DifficultyOrMedium is a task difficulty as the router treats it: unset counts as medium.
+func DifficultyOrMedium(d string) string {
+	if d == "" {
+		return string(DifficultyMedium)
+	}
+	return d
 }

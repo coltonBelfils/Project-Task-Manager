@@ -9,9 +9,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"ptm/internal/calibrate"
 	"ptm/internal/dispatch"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
 	"ptm/internal/store"
 )
 
@@ -100,7 +102,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			o := &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Packet: func(ctx context.Context, p, t string) (string, error) {
+			o := &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Packet: func(ctx context.Context, p, t string) (string, error) {
 				d, err := st.GetContext(ctx, p, t)
 				if err != nil {
 					return "", err
@@ -447,7 +449,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			learned := "none (defaults)"
 			if len(ds.StartBands) > 0 {
 				var parts []string
-				for _, d := range dispatch.Difficulties {
+				for _, d := range calibrate.Difficulties {
 					if b, ok := ds.StartBands[string(d)]; ok {
 						parts = append(parts, fmt.Sprintf("%s → %d", d, b))
 					}

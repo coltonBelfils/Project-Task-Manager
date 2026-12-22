@@ -1,4 +1,4 @@
-package dispatch
+package calibrate
 
 import (
 	"math"
@@ -10,9 +10,9 @@ import (
 func ip(i int) *int { return &i }
 
 var (
-	cheap = SlotKey{Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}     // weight 0.25, E1
-	mid   = SlotKey{Provider: "claude", Model: "claude-sonnet-5-5", Effort: "medium"} // weight 10, E3
-	dear  = SlotKey{Provider: "claude", Model: "claude-opus-5-5", Effort: "high"}     // weight 30, E5
+	cheap = model.SlotKey{Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"}     // weight 0.25, E1
+	mid   = model.SlotKey{Provider: "claude", Model: "claude-sonnet-5-5", Effort: "medium"} // weight 10, E3
+	dear  = model.SlotKey{Provider: "claude", Model: "claude-opus-5-5", Effort: "high"}     // weight 30, E5
 )
 
 func ladderSlots() []TierSlot {
@@ -23,7 +23,7 @@ func ladderSlots() []TierSlot {
 	}
 }
 
-func samples(slot SlotKey, diff string, n int, cost float64) []CostSample {
+func samples(slot model.SlotKey, diff string, n int, cost float64) []CostSample {
 	out := make([]CostSample, n)
 	for i := range out {
 		out[i] = CostSample{Slot: slot, Difficulty: diff, CostUSD: cost}
@@ -110,7 +110,7 @@ func TestProposeComparesWithinDifficulty(t *testing.T) {
 
 // A slot with an unknown tier, or no list price, gets one once it has enough samples.
 func TestProposeUnknownTier(t *testing.T) {
-	custom := SlotKey{Provider: "openai_compat", Model: "local-thing", Effort: ""}
+	custom := model.SlotKey{Provider: "openai_compat", Model: "local-thing", Effort: ""}
 	slots := append(ladderSlots(), TierSlot{Slot: custom})
 	s := append(samples(cheap, "medium", 20, 0.025), samples(dear, "", 20, 3.0)...)
 	s = append(s, samples(custom, "medium", ExpenseMinSamples, 0.5)...) // weight 5: E2

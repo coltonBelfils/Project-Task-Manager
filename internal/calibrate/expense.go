@@ -1,4 +1,4 @@
-package dispatch
+package calibrate
 
 import (
 	"math"
@@ -60,16 +60,9 @@ func tierRange(tier int) (lo, hi float64) {
 	return lo, hi
 }
 
-// SlotKey names one provider/model/effort candidate.
-type SlotKey struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Effort   string `json:"effort"`
-}
-
 // CostSample is one finished attempt's cost.
 type CostSample struct {
-	Slot       SlotKey
+	Slot       model.SlotKey
 	Difficulty string // "" counts as medium, as the router treats it
 	CostUSD    float64
 }
@@ -78,7 +71,7 @@ type CostSample struct {
 // a project's override) may share a slot; they share its observed cost.
 type TierSlot struct {
 	ID         int64 // the profile's id, carried into its TierMove
-	Slot       SlotKey
+	Slot       model.SlotKey
 	Tier       *int    // nil: unknown
 	CostWeight float64 // list-price estimate; 0 when unknown
 }
@@ -96,7 +89,7 @@ type TierEvidence struct {
 // TierMove is a slot whose observed cost puts it in another tier.
 type TierMove struct {
 	ID       int64
-	Slot     SlotKey
+	Slot     model.SlotKey
 	From     *int
 	To       int
 	Evidence TierEvidence
@@ -105,8 +98,8 @@ type TierMove struct {
 // ObservedWeights returns each slot's observed cost_weight and the evidence for it, from
 // samples in difficulties that at least ExpenseMinPeers slots with a list weight were given.
 // Slots without a list weight (CostWeight 0) still get an observed one; they do not set the scale.
-func ObservedWeights(slots []TierSlot, samples []CostSample) map[SlotKey]TierEvidence {
-	listWeight := map[SlotKey]float64{}
+func ObservedWeights(slots []TierSlot, samples []CostSample) map[model.SlotKey]TierEvidence {
+	listWeight := map[model.SlotKey]float64{}
 	for _, s := range slots {
 		listWeight[s.Slot] = math.Max(listWeight[s.Slot], s.CostWeight)
 	}
@@ -114,7 +107,7 @@ func ObservedWeights(slots []TierSlot, samples []CostSample) map[SlotKey]TierEvi
 		n   int
 		sum float64
 	}
-	cells := map[string]map[SlotKey]*acc{} // difficulty → slot → costs
+	cells := map[string]map[model.SlotKey]*acc{} // difficulty → slot → costs
 	for _, s := range samples {
 		if s.CostUSD < 0 || math.IsNaN(s.CostUSD) || math.IsInf(s.CostUSD, 0) {
 			continue
@@ -124,7 +117,7 @@ func ObservedWeights(slots []TierSlot, samples []CostSample) map[SlotKey]TierEvi
 			d = string(model.DifficultyMedium)
 		}
 		if cells[d] == nil {
-			cells[d] = map[SlotKey]*acc{}
+			cells[d] = map[model.SlotKey]*acc{}
 		}
 		a := cells[d][s.Slot]
 		if a == nil {
@@ -139,7 +132,7 @@ func ObservedWeights(slots []TierSlot, samples []CostSample) map[SlotKey]TierEvi
 		weighted float64 // Σ n × observed weight
 		cost     float64
 	}
-	totals := map[SlotKey]*total{}
+	totals := map[model.SlotKey]*total{}
 	for d, bySlot := range cells {
 		var ratios []float64
 		for k, a := range bySlot {
@@ -166,7 +159,7 @@ func ObservedWeights(slots []TierSlot, samples []CostSample) map[SlotKey]TierEvi
 			t.weighted += a.sum / scale // n × (mean / scale)
 		}
 	}
-	out := map[SlotKey]TierEvidence{}
+	out := map[model.SlotKey]TierEvidence{}
 	for k, t := range totals {
 		ev := t.ev
 		ev.MeanCostUSD = t.cost / float64(ev.Samples)

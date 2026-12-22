@@ -11,9 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/dispatch"
-	"ptm/internal/link/providerkeys"
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 // Active dispatch persistence (PTM-292, spec §5.3). Every query filters by tx.userID.
@@ -284,7 +283,7 @@ var DefaultModelProfiles = defaultLadder()
 // machine offers one only when its key is set (OpenAICompatRunner.Capabilities), so a profile
 // needs no enabled switch for that. Each carries its quota envelope in capabilities_json
 // ("quota": rpm, rpd, tpm, tpd, reset, cooldown_scope; 0 = unknown) and its provider's data
-// terms from providerkeys.Presets. Slugs are the ones verified on 2026-12-10 (PTM-303, notes 24,
+// terms from model.ProviderPresets. Slugs are the ones verified on 2026-12-10 (PTM-303, notes 24,
 // 31, 32); they churn, and the user edits them like any profile.
 //
 // Left out on purpose: retired or no-longer-free endpoints (GitHub Models, Qwen Code OAuth,
@@ -343,7 +342,7 @@ func freeLadder() []model.ModelProfile {
 	out := make([]model.ModelProfile, 0, len(slots))
 	for _, s := range slots {
 		caps, _ := json.Marshal(map[string]any{"quota": s.q})
-		pre := providerkeys.Presets[s.provider]
+		pre := model.ProviderPresets[s.provider]
 		out = append(out, model.ModelProfile{ExpenseTier: &free, Band: s.band, Provider: s.provider, ModelSlug: s.model,
 			Locality: "cloud", Priority: 5, CostWeight: 0, Capabilities: caps, Enabled: !s.disabled,
 			TrainsOnData: pre.TrainsOnData, NonCommercialOnly: pre.NonCommercialOnly, ZeroDataRetention: pre.ZeroDataRetention})
@@ -966,12 +965,12 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 			if tier, trains, err = profileTermsTx(ctx, tx, p.ID, cleanProvider(in.Provider), cleanModel(in.Model), effort); err != nil {
 				return err
 			}
-			if !dispatch.TrainingAllowed(ds, trains) {
+			if !risk.TrainingAllowed(ds, trains) {
 				return model.NewAppError(model.ErrCodeGuardrailUserTask,
 					fmt.Sprintf("%s/%s trains on the data it is sent, and project %s has not opted in", cleanProvider(in.Provider), cleanModel(in.Model), p.Key),
 					"Route to a model that does not train on data, or have the user set allow_training_free_tiers for this project (only for public or non-sensitive code).")
 			}
-			expensive = dispatch.NeedsApproval(ds, tier)
+			expensive = risk.NeedsApproval(ds, tier)
 		}
 		if expensive {
 			in.RiskLevel = model.RiskR3

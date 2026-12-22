@@ -111,22 +111,6 @@ func BandCandidates(profiles []model.ModelProfile, band int, available func(pool
 	return out
 }
 
-// NeedsApproval reports whether a run of a model at this expense tier needs the user's
-// approval under settings. An unknown (nil) tier asks, unless the line is set to never.
-func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
-	line := settings.ApproveFromExpense
-	if line == 0 {
-		line = model.DefaultApproveFromExpense
-	}
-	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
-}
-
-// TrainingAllowed reports whether a profile with this trains_on_data flag may run a project's
-// tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
-func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {
-	return !trainsOnData || settings.AllowTrainingFreeTiers
-}
-
 // Model companies, as ModelCompany reports them.
 const (
 	CompanyAnthropic = "anthropic"

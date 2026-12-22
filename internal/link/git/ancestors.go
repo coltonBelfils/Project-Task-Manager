@@ -8,15 +8,6 @@ import (
 	"ptm/internal/model"
 )
 
-// AncestorBranchResult reports one parent task's integration branch after
-// EnsureAncestorBranches (hierarchical task branches, PTM-529).
-type AncestorBranchResult struct {
-	TaskKey      string `json:"task_key,omitempty"`
-	Branch       string `json:"branch"`
-	ParentBranch string `json:"parent_branch"`
-	Created      bool   `json:"created,omitempty"`
-}
-
 // EnsureAncestorBranches makes sure every parent task's integration branch in ancestors
 // (nearest first) exists, from the outermost down. A missing branch is created (branch
 // only, no worktree) from its own parent branch: the next ancestor out, or for the

@@ -80,7 +80,7 @@ func TestRunEventsLeaveAnotherAgentsClaim(t *testing.T) {
 			return err
 		},
 		"give up": func(e *env, r model.DispatchRun) error {
-			_, err := e.o.WorkerFinished(e.ctx, r.ID, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the task is unclear: which file?"})
+			_, err := e.o.WorkerFinished(e.ctx, r.ID, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the task is unclear: which file?"})
 			return err
 		},
 		"relaunch": func(e *env, r model.DispatchRun) error {

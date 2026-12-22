@@ -58,7 +58,7 @@ func verdict(v, reasons, changes string) string {
 // reviewDefers has w's reviewer defer to the user and returns w.
 func (e *env) reviewDefers(w model.DispatchRun) model.DispatchRun {
 	e.t.Helper()
-	e.finished(e.reviewerOf(w), dispatch.Report{Summary: verdict("defer", "a wording call", "")})
+	e.finished(e.reviewerOf(w), model.WorkerReport{Summary: verdict("defer", "a wording call", "")})
 	return e.run(w.ID)
 }
 
@@ -99,7 +99,7 @@ func (e *env) noUserReview(key string) {
 func TestUnverifiedRunIsReviewedTwoBandsUp(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded the intro."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded the intro."})
 	if w.State != model.RunVerifying || w.ErrorCode != dispatch.ErrCodeReviewing || w.ApprovalTaskKey != "" {
 		t.Fatalf("worker after finish: %+v", w)
 	}
@@ -144,7 +144,7 @@ func TestReviewerGoesUpABandThenFallsBackToTheUser(t *testing.T) {
 		e := newEnv(t)
 		e.disableBands(5, 5)
 		tk := e.unverifiedTask("Reword the README")
-		w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+		w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 		if rv := e.reviewerOf(w); rv.Band != 6 {
 			t.Fatalf("reviewer band %d, want 6", rv.Band)
 		}
@@ -153,7 +153,7 @@ func TestReviewerGoesUpABandThenFallsBackToTheUser(t *testing.T) {
 		e := newEnv(t)
 		e.disableBands(5, 9)
 		tk := e.unverifiedTask("Reword the README")
-		w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+		w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 		if len(e.reviewers(tk.Key)) != 0 {
 			t.Fatalf("a reviewer started: %+v", e.reviewers(tk.Key))
 		}
@@ -165,7 +165,7 @@ func TestReviewerGoesUpABandThenFallsBackToTheUser(t *testing.T) {
 		e := newEnv(t)
 		e.settings(model.DispatchSettingsPatch{ReviewBandOffset: ptr(8)})
 		tk := e.unverifiedTask("Reword the README")
-		w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+		w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 		// 3 + 8 is capped at 9, whose only model needs launch approval: the user reviews.
 		if d := e.reviewDecision(w); !strings.Contains(d.Description, "from band 9 to 9") || !strings.Contains(d.Description, "band 9: only models that need launch approval") {
 			t.Fatalf("review decision: %s", d.Description)
@@ -186,7 +186,7 @@ func TestReviewerNeverWaitsForLaunchApproval(t *testing.T) {
 		e.tick()
 		w = e.run(w.ID)
 	}
-	w = e.finished(w, dispatch.Report{Summary: "Reworded."})
+	w = e.finished(w, model.WorkerReport{Summary: "Reworded."})
 	if len(e.reviewers(tk.Key)) != 0 {
 		t.Fatalf("a reviewer started or waits for approval: %+v", e.reviewers(tk.Key))
 	}
@@ -199,9 +199,9 @@ func TestReviewerNeverWaitsForLaunchApproval(t *testing.T) {
 func TestReviewerApprovalMerges(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded the intro."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded the intro."})
 	rv := e.reviewerOf(w)
-	e.finished(rv, dispatch.Report{Summary: verdict("approve", "reads well and meets the criteria", "")})
+	e.finished(rv, model.WorkerReport{Summary: verdict("approve", "reads well and meets the criteria", "")})
 	if w = e.run(w.ID); w.State != model.RunSucceeded {
 		t.Fatalf("worker after approval: %+v", w)
 	}
@@ -222,9 +222,9 @@ func TestReviewerApprovalMerges(t *testing.T) {
 func TestReviewerRequestedChangesGoBackToTheWorker(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 	first := e.reviewerOf(w)
-	e.finished(first, dispatch.Report{Summary: verdict("request_changes", "the intro drops the install step", "1. Put the install step back.")})
+	e.finished(first, model.WorkerReport{Summary: verdict("request_changes", "the intro drops the install step", "1. Put the install step back.")})
 	if w = e.run(w.ID); w.State != model.RunRunning || w.VerifyAttempts != 1 || w.ErrorCode != "" {
 		t.Fatalf("worker after requested changes: %+v", w)
 	}
@@ -237,12 +237,12 @@ func TestReviewerRequestedChangesGoBackToTheWorker(t *testing.T) {
 	if !strings.Contains(sent, "asked for changes") || !strings.Contains(sent, "Put the install step back.") || !strings.Contains(sent, "attempt 1 of 3") {
 		t.Fatalf("delivered to the worker: %q", sent)
 	}
-	w = e.finished(w, dispatch.Report{Summary: "Put the install step back."})
+	w = e.finished(w, model.WorkerReport{Summary: "Put the install step back."})
 	second := e.reviewerOf(w)
 	if second.ID == first.ID || w.ErrorCode != dispatch.ErrCodeReviewing {
 		t.Fatalf("not reviewed again: worker %+v reviewer %+v", w, second)
 	}
-	e.finished(second, dispatch.Report{Summary: verdict("approve", "fixed", "")})
+	e.finished(second, model.WorkerReport{Summary: verdict("approve", "fixed", "")})
 	if w = e.run(w.ID); w.State != model.RunSucceeded {
 		t.Fatalf("worker after second review: %+v", w)
 	}
@@ -253,8 +253,8 @@ func TestReviewerRequestedChangesExhaustVerifyRetries(t *testing.T) {
 	e := newEnv(t)
 	e.settings(model.DispatchSettingsPatch{MaxVerifyRetries: ptr(0)})
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
-	e.finished(e.reviewerOf(w), dispatch.Report{Summary: verdict("request_changes", "wrong", "1. Redo it.")})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
+	e.finished(e.reviewerOf(w), model.WorkerReport{Summary: verdict("request_changes", "wrong", "1. Redo it.")})
 	if w = e.run(w.ID); w.State != model.RunEscalating && w.State != model.RunFailed {
 		t.Fatalf("worker after exhausting retries: %+v", w)
 	}
@@ -269,13 +269,13 @@ var reviewerEnds = []struct {
 	want string
 }{
 	{"no verdict", func(e *env, rv model.DispatchRun) {
-		e.finished(rv, dispatch.Report{Summary: "Looks fine to me, I think."})
+		e.finished(rv, model.WorkerReport{Summary: "Looks fine to me, I think."})
 	}, "gave no verdict"},
 	{"unknown verdict", func(e *env, rv model.DispatchRun) {
-		e.finished(rv, dispatch.Report{Summary: verdict("lgtm", "", "")})
+		e.finished(rv, model.WorkerReport{Summary: verdict("lgtm", "", "")})
 	}, "gave no verdict"},
 	{"reviewer escalates", func(e *env, rv model.DispatchRun) {
-		e.finished(rv, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "cannot read the diff"})
+		e.finished(rv, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "cannot read the diff"})
 	}, "cannot read the diff"},
 	{"reviewer rate limited", func(e *env, rv model.DispatchRun) {
 		if _, err := e.o.RateLimited(e.ctx, rv.ID, "429 too many requests", ""); err != nil {
@@ -333,7 +333,7 @@ func TestReviewerWithoutVerdictGoesToAHigherReviewer(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
 			tk := e.unverifiedTask("Reword the README")
-			w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+			w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 			rv := e.reviewerOf(w)
 			c.end(e, rv)
 			e.noUserReview(tk.Key)
@@ -351,7 +351,7 @@ func TestReviewerWithoutVerdictGoesToAHigherReviewer(t *testing.T) {
 				t.Fatalf("the higher reviewer's brief lacks the first reviewer's notes (%q):\n%s", c.want, p)
 			}
 			e.noMerge()
-			e.finished(rv2, dispatch.Report{Summary: verdict("approve", "meets the criteria", "")})
+			e.finished(rv2, model.WorkerReport{Summary: verdict("approve", "meets the criteria", "")})
 			if w = e.run(w.ID); w.State != model.RunSucceeded {
 				t.Fatalf("worker after the higher reviewer's approval: %+v", w)
 			}
@@ -370,7 +370,7 @@ func TestReviewerDeferralOrCancelGoesToTheUser(t *testing.T) {
 		want    string
 	}{
 		{"defer", nil, func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Summary: verdict("defer", "the tone is a product call", "maybe shorter")})
+			e.finished(rv, model.WorkerReport{Summary: verdict("defer", "the tone is a product call", "maybe shorter")})
 		}, "deferred to you: the tone is a product call"},
 		{"reviewer cancelled", nil, func(e *env, rv model.DispatchRun) {
 			if _, err := e.o.Cancel(e.ctx, rv.ID, "not this one"); err != nil {
@@ -378,7 +378,7 @@ func TestReviewerDeferralOrCancelGoesToTheUser(t *testing.T) {
 			}
 		}, "not this one"},
 		{"no higher reviewer", func(e *env) { e.disableBands(6, 9) }, func(e *env, rv model.DispatchRun) {
-			e.finished(rv, dispatch.Report{Summary: "Looks fine to me, I think."})
+			e.finished(rv, model.WorkerReport{Summary: "Looks fine to me, I think."})
 		}, "no reviewer model was available from band 6 to 9"},
 	}
 	for _, c := range cases {
@@ -388,7 +388,7 @@ func TestReviewerDeferralOrCancelGoesToTheUser(t *testing.T) {
 				c.prepare(e)
 			}
 			tk := e.unverifiedTask("Reword the README")
-			w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+			w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 			rv := e.reviewerOf(w)
 			c.end(e, rv)
 			if n := len(e.reviewers(tk.Key)); n != 1 {
@@ -412,7 +412,7 @@ func TestReviewerDeferralOrCancelGoesToTheUser(t *testing.T) {
 func TestReviewersWithoutVerdictsStopAtTheRoundLimit(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 1), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 1), model.WorkerReport{Summary: "Reworded."})
 	var notes []string
 	for i := 1; i <= dispatch.MaxReviewersPerRound; i++ {
 		rv := e.reviewerOf(w)
@@ -421,7 +421,7 @@ func TestReviewersWithoutVerdictsStopAtTheRoundLimit(t *testing.T) {
 		}
 		note := fmt.Sprintf("unsure, take %d", i)
 		notes = append(notes, note)
-		e.finished(rv, dispatch.Report{Summary: note})
+		e.finished(rv, model.WorkerReport{Summary: note})
 	}
 	d := e.reviewDecision(e.run(w.ID))
 	for _, n := range notes {
@@ -442,7 +442,7 @@ func TestAgentCompletedReviewDecisionDoesNotMerge(t *testing.T) {
 	e := newEnv(t)
 	e.disableBands(5, 9)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 	d := e.reviewDecision(w)
 	// As the user did with PTM-517 from the web inspector: owner agent, kind task.
 	agent, kind := model.OwnerAgent, model.Kind("task")
@@ -472,7 +472,7 @@ func TestAgentCompletedReviewDecisionDoesNotMerge(t *testing.T) {
 func TestCancellingAReviewedRunWithdrawsTheReviewer(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 	rv := e.reviewerOf(w)
 	if _, err := e.o.Cancel(e.ctx, w.ID, "not now"); err != nil {
 		t.Fatal(err)
@@ -491,7 +491,7 @@ func TestCancellingAReviewedRunWithdrawsTheReviewer(t *testing.T) {
 		t.Fatalf("task after cancel: %s", got.Status)
 	}
 	// A late verdict changes nothing.
-	e.finished(rv, dispatch.Report{Summary: verdict("approve", "ok", "")})
+	e.finished(rv, model.WorkerReport{Summary: verdict("approve", "ok", "")})
 	if w = e.run(w.ID); w.State != model.RunCancelled {
 		t.Fatalf("worker after a late verdict: %+v", w)
 	}
@@ -502,7 +502,7 @@ func TestCancellingAReviewedRunWithdrawsTheReviewer(t *testing.T) {
 func TestVerifiedTaskMergesWithoutReview(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Do the thing", model.DifficultyMedium)
-	w := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Did it."})
+	w := e.finished(e.dispatch(tk.Key), model.WorkerReport{Summary: "Did it."})
 	if w.State != model.RunSucceeded || len(e.reviewers(tk.Key)) != 0 {
 		t.Fatalf("verified run: %+v, reviewers %+v", w, e.reviewers(tk.Key))
 	}
@@ -526,7 +526,7 @@ func TestReviewBandOffsetSetting(t *testing.T) {
 		t.Fatalf("offset after setting 0: %d", ds.ReviewBandOffset)
 	}
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 3), dispatch.Report{Summary: "Reworded."})
+	w := e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."})
 	if rv := e.reviewerOf(w); rv.Band != 3 {
 		t.Fatalf("reviewer band %d with offset 0, want 3", rv.Band)
 	}
@@ -565,11 +565,11 @@ func TestParseVerdict(t *testing.T) {
 func TestReviewRoundsStartAfterRequestedChanges(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	w := e.finished(e.dispatchAt(tk.Key, 1), dispatch.Report{Summary: "Reworded."})
-	e.finished(e.reviewerOf(w), dispatch.Report{Summary: verdict("request_changes", "round one notes", "1. Put the install step back.")})
-	w = e.finished(e.run(w.ID), dispatch.Report{Summary: "Put the install step back."})
+	w := e.finished(e.dispatchAt(tk.Key, 1), model.WorkerReport{Summary: "Reworded."})
+	e.finished(e.reviewerOf(w), model.WorkerReport{Summary: verdict("request_changes", "round one notes", "1. Put the install step back.")})
+	w = e.finished(e.run(w.ID), model.WorkerReport{Summary: "Put the install step back."})
 	for i := 1; i < dispatch.MaxReviewersPerRound; i++ {
-		e.finished(e.reviewerOf(w), dispatch.Report{Summary: fmt.Sprintf("unsure, take %d", i)})
+		e.finished(e.reviewerOf(w), model.WorkerReport{Summary: fmt.Sprintf("unsure, take %d", i)})
 	}
 	last := e.reviewerOf(w)
 	if model.RunStateTerminal(last.State) || len(e.reviewers(tk.Key)) != 1+dispatch.MaxReviewersPerRound {

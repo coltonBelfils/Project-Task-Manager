@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -426,20 +425,6 @@ func liveOnMachine(state string) bool {
 	return false
 }
 
-// runnerStatus mirrors internal/link/runner.RunStatus.
-type runnerStatus struct {
-	State    string `json:"state"`
-	Error    string `json:"error"`
-	ResumeAt string `json:"resume_at"`
-	ExitCode *int   `json:"exit_code"`
-	Excerpt  string `json:"excerpt"`
-	// Usage is the run's token usage so far, from runners that count it (openai_compat).
-	Usage *model.UsageDelta `json:"usage"`
-	// Interrupted marks a missing run that ptm-link saved and reloaded after a restart: a
-	// runner.deliver resumes it from its last whole turn (openai_compat, PTM-471).
-	Interrupted bool `json:"interrupted"`
-}
-
 // resumedNote marks a run the orchestrator resumed after a ptm-link restart, so an
 // interruption that comes back is relaunched instead of resumed again.
 const resumedNote = "resumed after ptm-link restarted"
@@ -450,7 +435,7 @@ const resumeText = "ptm-link restarted and your run was interrupted. Your conver
 // resumeInterrupted resumes an interrupted hookless run with runner.deliver, once per run.
 // It reports false when the run must take the relaunch path instead: it is not interrupted,
 // it was resumed before, or the delivery failed.
-func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.DispatchRun, st runnerStatus) (bool, error) {
+func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) (bool, error) {
 	if !st.Interrupted || !hookless(run) || strings.HasPrefix(run.StatusNote, resumedNote) {
 		return false, nil
 	}
@@ -473,7 +458,7 @@ func hookless(run model.DispatchRun) bool {
 	if run.ThreadID == "" {
 		return false
 	}
-	return run.Adapter == runner.AdapterScript || run.Adapter == runner.AdapterOpenAICompat
+	return run.Adapter == model.AdapterScript || run.Adapter == model.AdapterOpenAICompat
 }
 
 func (o *Orchestrator) online(machine string) bool {
@@ -486,8 +471,8 @@ func (o *Orchestrator) online(machine string) bool {
 
 // inspect asks the run's machine how its worker is doing. A handle ptm-link no longer knows
 // reports "missing".
-func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (runnerStatus, error) {
-	var st runnerStatus
+func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (model.RunnerStatus, error) {
+	var st model.RunnerStatus
 	res, err := o.cmd(ctx, run, model.LinkCmdRunnerInspect, model.RunnerInspectPayload{Handle: handle(run)}, &st)
 	if err != nil {
 		return st, err
@@ -524,15 +509,15 @@ func (o *Orchestrator) poll(ctx context.Context, run model.DispatchRun) error {
 // completes a script), failed and timed_out fail the run with the worker's output, and
 // rate_limited fails over. It reports false while the worker is still going, and for states
 // it leaves to the caller (missing, cancelled).
-func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st runnerStatus) (model.DispatchRun, bool, error) {
+func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) (model.DispatchRun, bool, error) {
 	switch st.State {
-	case runner.StateSucceeded:
-		r, err := o.WorkerFinished(ctx, run.ID, Report{Outcome: OutcomeDone, Summary: strings.TrimSpace(st.Excerpt)})
+	case model.RunnerStateSucceeded:
+		r, err := o.WorkerFinished(ctx, run.ID, model.WorkerReport{Outcome: model.OutcomeDone, Summary: strings.TrimSpace(st.Excerpt)})
 		return r, true, err
-	case runner.StateRateLimited:
+	case model.RunnerStateRateLimited:
 		r, err := o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited"), st.ResumeAt)
 		return r, true, err
-	case runner.StateFailed, runner.StateTimedOut:
+	case model.RunnerStateFailed, model.RunnerStateTimedOut:
 		reason := orDefault(st.Error, st.State)
 		if st.ExitCode != nil {
 			reason = fmt.Sprintf("exit status %d", *st.ExitCode)
@@ -599,7 +584,7 @@ func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) 
 		return err
 	}
 	if run.ThreadID == "" {
-		return o.reconcileStatus(ctx, run, runnerStatus{State: "missing", Error: "it was still launching"})
+		return o.reconcileStatus(ctx, run, model.RunnerStatus{State: model.RunnerStateMissing, Error: "it was still launching"})
 	}
 	st, err := o.inspect(ctx, run)
 	if err != nil {
@@ -608,9 +593,9 @@ func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) 
 	return o.reconcileStatus(ctx, run, st)
 }
 
-func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRun, st runnerStatus) error {
+func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) error {
 	var err error
-	if hookless(run) && st.State != "missing" && st.State != runner.StateCancelled {
+	if hookless(run) && st.State != model.RunnerStateMissing && st.State != model.RunnerStateCancelled {
 		// A script or API worker that ended while the machine was away has its result.
 		if run.State == model.RunOrphaned {
 			if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected"),

@@ -1,0 +1,40 @@
+package internal_test
+
+import (
+	"go/build"
+	"strings"
+	"testing"
+)
+
+// TestPackageBoundaries keeps the dependency graph pointing one way (PTM-858): shared contracts
+// live in model and the small leaf packages, so the server's store and MCP layers do not depend
+// on the dispatch engine, and neither side of the wire depends on the other's code.
+func TestPackageBoundaries(t *testing.T) {
+	leaf := []string{"dispatch", "store", "link", "mcp", "api", "remote", "cli", "landing", "orchstore"}
+	for pkg, banned := range map[string][]string{
+		"model":     {""}, // nothing of ptm
+		"risk":      leaf,
+		"calibrate": leaf,
+		"projpath":  leaf,
+		"store":     {"dispatch", "link", "config", "mcp", "orchstore"},
+		"dispatch":  {"link", "store", "orchstore"},
+		"link":      {"dispatch", "store"},
+		"mcp":       {"dispatch", "link", "orchstore"},
+	} {
+		p, err := build.ImportDir(pkg, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range p.Imports {
+			rel, ok := strings.CutPrefix(imp, "ptm/internal/")
+			if !ok {
+				continue
+			}
+			for _, b := range banned {
+				if b == "" || rel == b || strings.HasPrefix(rel, b+"/") {
+					t.Errorf("internal/%s imports %s", pkg, imp)
+				}
+			}
+		}
+	}
+}

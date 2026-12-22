@@ -66,7 +66,7 @@ func TestCancelStopsTheWorkerKeepsItsWorkAndFreesTheTask(t *testing.T) {
 		t.Fatal("cancelled twice")
 	}
 	// A cancelled run's late report changes nothing.
-	if after := e.finished(got, dispatch.Report{Summary: "done anyway"}); after.State != model.RunCancelled {
+	if after := e.finished(got, model.WorkerReport{Summary: "done anyway"}); after.State != model.RunCancelled {
 		t.Fatalf("late report revived the run: %+v", after)
 	}
 }
@@ -114,7 +114,7 @@ func TestRetryOfARunThatGaveUpAnswersItsQuestionAndKeepsItsModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed := e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "The spec is ambiguous about which file format to use"})
+	failed := e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "The spec is ambiguous about which file format to use"})
 	asks := e.asks()
 	if failed.State != model.RunFailed || len(asks) != 1 {
 		t.Fatalf("run did not give up: %+v, asks %+v", failed, asks)

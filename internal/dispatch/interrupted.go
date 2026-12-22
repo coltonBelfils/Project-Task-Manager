@@ -116,11 +116,11 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 			if err != nil {
 				return true, err
 			}
-			var m mergeResult
+			var m model.MergeResult
 			if mc != nil {
 				_ = json.Unmarshal(mc.Result, &m)
 			}
-			if m.Status != mergeVerifyFailed {
+			if m.Status != model.MergeStatusVerifyFailed {
 				next = model.RunResolvingConflict
 			}
 		}
@@ -128,14 +128,14 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 			StatusNote: ptr("sent back to the worker")})
 		return true, err
 	case !merging && c.Kind == model.LinkCmdVerifyRun && sentIn(run, c):
-		var v verifyResult
+		var v model.VerifyResult
 		if json.Unmarshal(c.Result, &v) != nil || v.Status == "" && !v.Passed {
 			return false, nil
 		}
 		_, err := o.verified(ctx, run, t, v)
 		return true, err
 	case merging && slices.Contains([]string{model.LinkCmdGitMerge, model.LinkCmdGitResume}, c.Kind) && sentIn(run, c):
-		var m mergeResult
+		var m model.MergeResult
 		if json.Unmarshal(c.Result, &m) != nil || strings.TrimSpace(m.Status) == "" {
 			return false, nil
 		}

@@ -680,10 +680,16 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 	}
 
 	// The orchestrator pre-claims, then creates the run.
-	o := Orchestration{S: s}
-	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-1", "pi"); err != nil {
-		t.Fatal(err)
+	claim := func(agent string) {
+		t.Helper()
+		if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "DSP", Name: agent, Machine: "pi"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.StartTask(WithAgent(ctx, agent), "DSP", task.Key, true, model.OwnerAgent, agent); err != nil {
+			t.Fatal(err)
+		}
 	}
+	claim("d-dsp-1-1")
 	run, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
 		Model: "claude-haiku-5-5", Band: ptr(2), Effort: "low", AgentName: "d-dsp-1-1"})
 	if err != nil {
@@ -710,7 +716,10 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 	}
 
 	// An approved run claims after it is created: the new attempt is stamped when it opens.
-	if err := o.Release(ctx, "DSP", task.Key, "d-dsp-1-1", "next"); err != nil {
+	if _, err := s.ReleaseTask(WithAgent(ctx, "d-dsp-1-1"), "DSP", task.Key, "next", model.OwnerAgent, "d-dsp-1-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LeaveTeam(ctx, "d-dsp-1-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
@@ -721,9 +730,7 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-2", "pi"); err != nil {
-		t.Fatal(err)
-	}
+	claim("d-dsp-1-2")
 	atts, err = s.ListTaskAttempts(ctx, "DSP", task.Key)
 	if err != nil || len(atts) != 2 {
 		t.Fatalf("attempts after retry = %+v, %v", atts, err)

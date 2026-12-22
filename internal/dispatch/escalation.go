@@ -300,7 +300,7 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 }
 
 // consultFinished takes a consult's advice and retries the failed run's band with its plan.
-func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep Report) (model.DispatchRun, error) {
+func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep model.WorkerReport) (model.DispatchRun, error) {
 	if isReview(consult) {
 		return o.reviewFinished(ctx, consult, rep)
 	}

@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -20,12 +19,12 @@ func freeProf(id int64, band int, provider, slug string, q model.QuotaEnvelope) 
 		Locality: "cloud", Capabilities: caps, Enabled: true, Source: "default"}
 }
 
-func compat(providers ...string) runner.Capabilities {
-	var offers []runner.ProviderOffering
+func compat(providers ...string) model.RunnerCapabilities {
+	var offers []model.ProviderOffering
 	for _, p := range providers {
 		offers = append(offers, offer(p))
 	}
-	return adapter(runner.AdapterOpenAICompat, offers...)
+	return adapter(model.AdapterOpenAICompat, offers...)
 }
 
 func TestFreePresetRanksFirstAndNeedsTheMachinesKey(t *testing.T) {
@@ -36,12 +35,12 @@ func TestFreePresetRanksFirstAndNeedsTheMachinesKey(t *testing.T) {
 	if p.Deferred || !slices.Equal(profileIDs(p), []int64{20, 2, 3}) {
 		t.Fatalf("free first: %v %+v", profileIDs(p), p)
 	}
-	if c := p.Candidates[0]; c.Adapter != runner.AdapterOpenAICompat || c.NeedsApproval || p.NeedsApproval {
+	if c := p.Candidates[0]; c.Adapter != model.AdapterOpenAICompat || c.NeedsApproval || p.NeedsApproval {
 		t.Fatalf("free candidate runs on openai_compat without approval: %+v", c)
 	}
 
 	// No key for groq on this machine (the adapter does not offer it): the free profile is hidden.
-	for _, caps := range [][]runner.Capabilities{t3All(), append(t3All(), compat("nvidia"))} {
+	for _, caps := range [][]model.RunnerCapabilities{t3All(), append(t3All(), compat("nvidia"))} {
 		in.Machines = []model.MachineCapabilities{machine("mac", 4, caps...)}
 		if p := Select(in); !slices.Equal(profileIDs(p), []int64{2, 3}) {
 			t.Fatalf("provider without a key offered: %v", profileIDs(p))

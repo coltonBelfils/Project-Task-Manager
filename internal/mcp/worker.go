@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -145,9 +144,9 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 		}
 	}
 	if dispatched && s.opts.WorkerFinished != nil {
-		rep := dispatch.Report{Outcome: dispatch.OutcomeDone, Summary: in.Report}
+		rep := model.WorkerReport{Outcome: model.OutcomeDone, Summary: in.Report}
 		if in.Outcome == "escalate" {
-			rep = dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: in.Report, Evidence: in.Evidence}
+			rep = model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: in.Report, Evidence: in.Evidence}
 		}
 		s.opts.WorkerFinished(runs[0].ID, rep)
 	}

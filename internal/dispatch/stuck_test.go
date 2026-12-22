@@ -9,14 +9,14 @@ import (
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
-	"ptm/internal/store"
+	"ptm/internal/orchstore"
 )
 
 // Runs that used to wait for something that never came (PTM-833).
 
 // brokenStore fails the store calls named in fail, once per entry.
 type brokenStore struct {
-	store.Orchestration
+	orchstore.Store
 	fail map[string]int
 }
 
@@ -32,7 +32,7 @@ func (b brokenStore) Ask(ctx context.Context, project string, q dispatch.Questio
 	if err := b.broken("ask"); err != nil {
 		return "", err
 	}
-	return b.Orchestration.Ask(ctx, project, q)
+	return b.Store.Ask(ctx, project, q)
 }
 
 func (b brokenStore) UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error) {
@@ -41,21 +41,21 @@ func (b brokenStore) UpdateRun(ctx context.Context, id int64, p model.DispatchRu
 			return model.DispatchRun{}, err
 		}
 	}
-	return b.Orchestration.UpdateRun(ctx, id, p)
+	return b.Store.UpdateRun(ctx, id, p)
 }
 
 func (b brokenStore) Complete(ctx context.Context, project, task, agent, resolution string) error {
 	if err := b.broken("complete"); err != nil {
 		return err
 	}
-	return b.Orchestration.Complete(ctx, project, task, agent, resolution)
+	return b.Store.Complete(ctx, project, task, agent, resolution)
 }
 
 func (b brokenStore) AwaitPR(ctx context.Context, project, task, agent string, pr dispatch.PullRequest, resolution string) error {
 	if err := b.broken("await pr"); err != nil {
 		return err
 	}
-	return b.Orchestration.AwaitPR(ctx, project, task, agent, pr, resolution)
+	return b.Store.AwaitPR(ctx, project, task, agent, pr, resolution)
 }
 
 func (e *env) breakStore(calls ...string) {
@@ -63,7 +63,7 @@ func (e *env) breakStore(calls ...string) {
 	for _, c := range calls {
 		fail[c]++
 	}
-	e.o.Store = brokenStore{store.Orchestration{S: e.st}, fail}
+	e.o.Store = brokenStore{orchstore.Store{S: e.st}, fail}
 }
 
 // parkedConsult escalates a worker run whose consult then waits for the user's approval.
@@ -72,7 +72,7 @@ func (e *env) parkedConsult() (model.Task, model.DispatchRun, model.DispatchRun)
 	tk := e.task("Hard", model.DifficultyMedium)
 	r := e.dispatch(tk.Key)
 	e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(1)})
-	e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+	e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 	c := e.latest(tk.Key)
 	if c.Role != model.RoleConsult || c.State != model.RunAwaitingApproval || c.ApprovalTaskKey == "" {
 		e.t.Fatalf("consult: %+v", c)
@@ -153,7 +153,7 @@ func TestTickResumesAStuckEscalation(t *testing.T) {
 			e := newEnv(t)
 			tk := e.task("Hard", model.DifficultyMedium)
 			r := e.dispatch(tk.Key)
-			e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
+			e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "the tests fail and I cannot see why"})
 			c := e.latest(tk.Key)
 			if _, err := e.st.UpdateDispatchRun(e.ctx, c.ID, model.DispatchRunPatch{State: &state, Summary: ptr(`{"diagnosis":"x","plan":"y"}`)}); err != nil {
 				t.Fatal(err)
@@ -204,7 +204,7 @@ func TestLandedWorkWhoseTaskCannotCloseGoesToTheUser(t *testing.T) {
 			e.link.merge = []string{merged}
 			r := e.dispatch(tk.Key)
 			e.breakStore(call)
-			got, err := e.o.WorkerFinished(e.ctx, r.ID, dispatch.Report{Summary: "done"})
+			got, err := e.o.WorkerFinished(e.ctx, r.ID, model.WorkerReport{Summary: "done"})
 			if err != nil || got.State != model.RunFailed {
 				t.Fatalf("run: %+v %v", got, err)
 			}

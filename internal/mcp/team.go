@@ -952,18 +952,7 @@ func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
 func (s *Server) formatGitActionResult(ctx context.Context, agent, action string, raw json.RawMessage) (any, error) {
 	switch action {
 	case "git_branch":
-		var wt struct {
-			WorktreePath   string `json:"worktree_path"`
-			Branch         string `json:"branch"`
-			ParentBranch   string `json:"parent_branch"`
-			BaseCommit     string `json:"base_commit"`
-			ReusedWorktree bool   `json:"reused_worktree"`
-			MainDirty      bool   `json:"main_dirty"`
-			Ancestors      []struct {
-				Branch  string `json:"branch"`
-				Created bool   `json:"created"`
-			} `json:"ancestors"`
-		}
+		var wt model.WorktreeResult
 		if err := json.Unmarshal(raw, &wt); err != nil {
 			return nil, err
 		}
@@ -992,17 +981,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		return out, nil
 
 	case "git_commit":
-		var cr struct {
-			Branch    string   `json:"branch"`
-			CommitSHA string   `json:"commit_sha"`
-			ShortSHA  string   `json:"short_sha"`
-			Message   string   `json:"message"`
-			Files     []string `json:"files"`
-			Remaining []string `json:"remaining"`
-			// Set when the list was shortened.
-			FilesTotal     int `json:"files_total"`
-			RemainingTotal int `json:"remaining_total"`
-		}
+		var cr model.CommitResult
 		if err := json.Unmarshal(raw, &cr); err != nil {
 			return nil, err
 		}
@@ -1026,39 +1005,12 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 		return out, nil
 
 	default: // git_merge, git_resume
-		var mr struct {
-			Status       string          `json:"status"`
-			WorktreePath string          `json:"worktree_path"`
-			Branch       string          `json:"branch"`
-			ParentBranch string          `json:"parent_branch"`
-			CommitSHA    string          `json:"commit_sha"`
-			ShortSHA     string          `json:"short_sha"`
-			Files        []string        `json:"files"`
-			FilesTotal   int             `json:"files_total"` // set when Files was shortened
-			Pushed       bool            `json:"pushed"`
-			AheadOfYou   []string        `json:"ahead_of_you"`
-			Conflict     json.RawMessage `json:"conflict"`
-			Verify       *struct {
-				Status  string `json:"status"`
-				Passed  bool   `json:"passed"`
-				Summary string `json:"summary"`
-				Excerpt string `json:"excerpt"`
-			} `json:"verify"`
-			Teardown *struct {
-				WorktreeRemoved bool `json:"worktree_removed"`
-				BranchDeleted   bool `json:"branch_deleted"`
-			} `json:"teardown"`
-			CleanupWarning string `json:"cleanup_warning"`
-			PRNumber       int    `json:"pr_number"`
-			PRURL          string `json:"pr_url"`
-			PRRepo         string `json:"pr_repo"`
-			PRExisting     bool   `json:"pr_existing"`
-		}
+		var mr model.MergeResult
 		if err := json.Unmarshal(raw, &mr); err != nil {
 			return nil, err
 		}
 		switch mr.Status {
-		case "merged":
+		case model.MergeStatusMerged:
 			out := map[string]any{
 				"ok":               true,
 				"status":           "merged",
@@ -1081,7 +1033,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				out["cleanup_warning"] = mr.CleanupWarning
 			}
 			return out, nil
-		case "queued":
+		case model.MergeStatusQueued:
 			_, canWake := s.callerDelivery(ctx, agent)
 			note := `Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: "read"} or call git_merge again later.`
 			if canWake {
@@ -1094,7 +1046,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				"ahead_of_you":  mr.AheadOfYou,
 				"note":          note,
 			}, nil
-		case "conflict":
+		case model.MergeStatusConflict:
 			return map[string]any{
 				"ok":            false,
 				"status":        "conflict",
@@ -1104,7 +1056,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				"conflict":      mr.Conflict,
 				"note":          `Resolve the conflicts in the worktree, then call ptm_team {action: "git_resume", agent, task} (or gave_up: true to abort).`,
 			}, nil
-		case "verify_failed":
+		case model.MergeStatusVerifyFailed:
 			return map[string]any{
 				"ok":            false,
 				"status":        "verify_failed",
@@ -1114,7 +1066,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				"verify":        mr.Verify,
 				"note":          `Fix the failing checks, commit with ptm_team {action: "git_commit"}, and call git_merge again.`,
 			}, nil
-		case "pr_opened":
+		case model.MergeStatusPROpened:
 			out := map[string]any{
 				"ok":            true,
 				"status":        "pr_opened",
@@ -1139,7 +1091,7 @@ func (s *Server) formatGitActionResult(ctx context.Context, agent, action string
 				out["verify_summary"] = mr.Verify.Summary
 			}
 			return out, nil
-		case "aborted":
+		case model.MergeStatusAborted:
 			return map[string]any{
 				"ok":            true,
 				"status":        "aborted",

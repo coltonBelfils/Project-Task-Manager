@@ -14,6 +14,7 @@ import (
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
 	"ptm/internal/store"
 )
 
@@ -123,7 +124,7 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: model.ErrCodeLinkUpdating, Error: "ptm-link is updating"}, nil
 		}
 		f.launched = append(f.launched, p)
-		if f.api != nil && p.Adapter == runner.AdapterOpenAICompat {
+		if f.api != nil && p.Adapter == model.AdapterOpenAICompat {
 			h, err := f.api.Launch(context.Background(), runner.LaunchSpec{RunID: p.RunID, WorktreePath: f.apiDir, TaskBranch: p.TaskBranch,
 				Provider: p.Provider, Model: p.Model, Effort: p.Effort, Options: p.Options, Prompt: p.Prompt, TimeoutSec: p.TimeoutSec})
 			if err != nil {
@@ -155,7 +156,7 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		if msg := f.deliverErr[p.Handle.ExternalID]; msg != "" {
 			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: msg}, nil
 		}
-		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+		if f.api != nil && p.Handle.Adapter == model.AdapterOpenAICompat {
 			if err := f.api.Deliver(context.Background(), runner.Handle(p.Handle), p.Text); err != nil {
 				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: "COMMAND_FAILED", Error: err.Error()}, nil
 			}
@@ -164,7 +165,7 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 	case model.LinkCmdRunnerInspect:
 		var p model.RunnerInspectPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
-		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+		if f.api != nil && p.Handle.Adapter == model.AdapterOpenAICompat {
 			st, err := f.api.Inspect(context.Background(), runner.Handle(p.Handle))
 			if err != nil {
 				return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, Error: err.Error()}, nil
@@ -196,7 +197,7 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.cancelled = append(f.cancelled, p.Handle.ExternalID)
 		f.cancelWhy = append(f.cancelWhy, p.Reason)
-		if f.api != nil && p.Handle.Adapter == runner.AdapterOpenAICompat {
+		if f.api != nil && p.Handle.Adapter == model.AdapterOpenAICompat {
 			_ = f.api.Cancel(context.Background(), runner.Handle(p.Handle), p.Reason)
 		}
 		return ok(model.RunnerCancelResult{Cancelled: true})
@@ -260,7 +261,7 @@ func newEnv(t *testing.T, machines ...string) *env {
 	}
 	e := &env{t: t, ctx: ctx, st: st, link: &fakeLink{launchErr: map[string]string{}, inspect: map[string]string{}, inspectOut: map[string]string{}, inspectErr: map[string]string{}, inspectUsage: map[string]*model.UsageDelta{}, inspectResume: map[string]string{}, interrupted: map[string]bool{}, deliverErr: map[string]string{}, offline: map[string]bool{}},
 		now: time.Now().UTC()}
-	e.o = &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Link: e.link, Now: func() time.Time { return e.now },
+	e.o = &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Link: e.link, Now: func() time.Time { return e.now },
 		Packet: func(_ context.Context, _, task string) (string, error) { return "PACKET " + task, nil }}
 	return e
 }
@@ -322,7 +323,7 @@ func (e *env) dispatch(key string) model.DispatchRun {
 	return r
 }
 
-func (e *env) finished(r model.DispatchRun, rep dispatch.Report) model.DispatchRun {
+func (e *env) finished(r model.DispatchRun, rep model.WorkerReport) model.DispatchRun {
 	e.t.Helper()
 	out, err := e.o.WorkerFinished(e.ctx, r.ID, rep)
 	if err != nil {
@@ -354,7 +355,7 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 		!strings.Contains(p, `ptm_update {task: "`+tk.Key+`", action: "escalate"`) {
 		t.Fatalf("T3 stop section: %s", p)
 	}
-	r = e.finished(r, dispatch.Report{Summary: "Implemented the thing in a.go."})
+	r = e.finished(r, model.WorkerReport{Summary: "Implemented the thing in a.go."})
 	if r.State != model.RunSucceeded {
 		t.Fatalf("run after finish: %+v", r)
 	}
@@ -386,7 +387,7 @@ func TestDispatchPRStrategyBlocksTaskOnItsPullRequest(t *testing.T) {
 	}
 	e.link.merge = []string{"pr_opened"}
 	tk := e.task("Protected work", model.DifficultyMedium)
-	r := e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Implemented it in a.go."})
+	r := e.finished(e.dispatch(tk.Key), model.WorkerReport{Summary: "Implemented it in a.go."})
 	if r.State != model.RunSucceeded || !strings.Contains(r.StatusNote, "pull/9") {
 		t.Fatalf("run after pr_opened: %+v", r)
 	}
@@ -412,7 +413,7 @@ func TestDispatchIntoNonMainParentBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.finished(r, dispatch.Report{Summary: "done"})
+	e.finished(r, model.WorkerReport{Summary: "done"})
 	var merge model.GitMergePayload
 	for _, c := range e.link.cmds {
 		if c.Kind == model.LinkCmdGitMerge {
@@ -463,7 +464,7 @@ func TestDispatchChildTaskUsesParentTaskBranch(t *testing.T) {
 	if p := e.link.launched[0]; p.StartPoint != epicBranch || p.ParentBranch != epicBranch {
 		t.Fatalf("launch payload: %+v", p)
 	}
-	e.finished(r, dispatch.Report{Summary: "done"})
+	e.finished(r, model.WorkerReport{Summary: "done"})
 	var mp model.GitMergePayload
 	_ = json.Unmarshal(e.link.cmds[len(e.link.cmds)-1].Payload, &mp)
 	if mp.ParentBranch != epicBranch || len(mp.Ancestors) != 1 || mp.Ancestors[0].TaskKey != epic.Key {
@@ -484,14 +485,14 @@ func TestVerifyFailureIsDeliveredThenRetried(t *testing.T) {
 	tk := e.task("Flaky", model.DifficultyMedium)
 	e.link.verify = []string{"fail", "pass"}
 	r := e.dispatch(tk.Key)
-	r = e.finished(r, dispatch.Report{Summary: "first try"})
+	r = e.finished(r, model.WorkerReport{Summary: "first try"})
 	if r.State != model.RunRunning || r.VerifyAttempts != 1 {
 		t.Fatalf("after failed verify: %+v", r)
 	}
 	if len(e.link.delivered) != 1 || !strings.Contains(e.link.delivered[0], "--- FAIL: TestThing") || !strings.Contains(e.link.delivered[0], "attempt 1 of 3") {
 		t.Fatalf("delivered: %q", e.link.delivered)
 	}
-	r = e.finished(r, dispatch.Report{Summary: "fixed"})
+	r = e.finished(r, model.WorkerReport{Summary: "fixed"})
 	if r.State != model.RunSucceeded || e.taskState(tk.Key).Status != model.StatusDone {
 		t.Fatalf("after retry: %+v", r)
 	}
@@ -551,11 +552,11 @@ func TestMergeConflictGoesBackToTheWorker(t *testing.T) {
 	tk := e.task("Conflicting", model.DifficultyMedium)
 	e.link.merge = []string{"conflict", "merged"}
 	r := e.dispatch(tk.Key)
-	r = e.finished(r, dispatch.Report{Summary: "done"})
+	r = e.finished(r, model.WorkerReport{Summary: "done"})
 	if r.State != model.RunResolvingConflict || len(e.link.delivered) != 1 || !strings.Contains(e.link.delivered[0], "a.go") {
 		t.Fatalf("conflict: %+v delivered=%q", r, e.link.delivered)
 	}
-	r = e.finished(r, dispatch.Report{Summary: "resolved"})
+	r = e.finished(r, model.WorkerReport{Summary: "resolved"})
 	if r.State != model.RunSucceeded {
 		t.Fatalf("after resume: %+v", r)
 	}
@@ -569,7 +570,7 @@ func TestQueuedMergeRetriesOnTick(t *testing.T) {
 	tk := e.task("Busy main", model.DifficultyMedium)
 	e.link.merge = []string{"queued", "merged"}
 	r := e.dispatch(tk.Key)
-	r = e.finished(r, dispatch.Report{Summary: "done"})
+	r = e.finished(r, model.WorkerReport{Summary: "done"})
 	if r.State != model.RunMerging || r.ErrorCode != dispatch.ErrCodeMergeQueued {
 		t.Fatalf("queued merge: %+v", r)
 	}
@@ -619,7 +620,7 @@ func TestScriptRunCompletesWithoutAModel(t *testing.T) {
 		strings.Join(e.link.launched[0].Command, " ") != "make generate" || e.link.launched[0].Prompt != "" {
 		t.Fatalf("script run: %+v launched=%+v", r, e.link.launched)
 	}
-	if r = e.finished(r, dispatch.Report{Summary: "exit 0"}); r.State != model.RunSucceeded || e.taskState(tk.Key).Status != model.StatusDone {
+	if r = e.finished(r, model.WorkerReport{Summary: "exit 0"}); r.State != model.RunSucceeded || e.taskState(tk.Key).Status != model.StatusDone {
 		t.Fatalf("script finished: %+v", r)
 	}
 }
@@ -657,7 +658,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 	if r.State != model.RunRunning {
 		t.Fatalf("launched run: %+v", r)
 	}
-	r = e.reviewDefers(e.finished(r, dispatch.Report{Summary: "Reworded the intro."})) // PTM-428: the reviewer model goes first
+	r = e.reviewDefers(e.finished(r, model.WorkerReport{Summary: "Reworded the intro."})) // PTM-428: the reviewer model goes first
 	if r.State != model.RunVerifying || r.ErrorCode != dispatch.ErrCodeAwaitingReview || r.ApprovalTaskKey == "" {
 		t.Fatalf("run after finish: %+v", r)
 	}
@@ -678,7 +679,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 	if err := e.o.Tick(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if r = e.finished(r, dispatch.Report{Summary: "again"}); r.State != model.RunVerifying {
+	if r = e.finished(r, model.WorkerReport{Summary: "again"}); r.State != model.RunVerifying {
 		t.Fatalf("after tick and duplicate report: %+v", r)
 	}
 	if _, err := e.st.CompleteTask(e.ctx, "DSP", r.ApprovalTaskKey, "looks good", true, false, false, model.OwnerUser, "user"); err != nil {
@@ -699,7 +700,7 @@ func TestUnverifiedRunWaitsForReviewThenMerges(t *testing.T) {
 func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."}))
+	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), model.WorkerReport{Summary: "Reworded."}))
 	if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "too terse", false, model.OwnerUser, "user"); err != nil {
 		t.Fatal(err)
 	}
@@ -732,7 +733,7 @@ func TestRejectedReviewStopsTheRunWithoutMerging(t *testing.T) {
 func TestCancellingARunInReviewWithdrawsTheReview(t *testing.T) {
 	e := newEnv(t)
 	tk := e.unverifiedTask("Reword the README")
-	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), dispatch.Report{Summary: "Reworded."}))
+	r := e.reviewDefers(e.finished(e.dispatch(tk.Key), model.WorkerReport{Summary: "Reworded."}))
 	if _, err := e.o.Cancel(e.ctx, r.ID, "not now"); err != nil {
 		t.Fatal(err)
 	}

@@ -16,18 +16,6 @@ type TeardownOptions struct {
 	RemoveUnmanaged bool
 }
 
-// TeardownResult summarizes what Engine.Teardown removed or skipped.
-type TeardownResult struct {
-	MainRoot         string `json:"main_root"`
-	WorktreePath     string `json:"worktree_path,omitempty"`
-	Branch           string `json:"branch,omitempty"`
-	ParentBranch     string `json:"parent_branch,omitempty"`
-	WorktreeRemoved  bool   `json:"worktree_removed,omitempty"`
-	BranchDeleted    bool   `json:"branch_deleted,omitempty"`
-	RecordRemoved    bool   `json:"record_removed,omitempty"`
-	UnmanagedSkipped bool   `json:"unmanaged_skipped,omitempty"`
-}
-
 // teardownTarget is the worktree and branch Teardown works on, filled in from whichever of
 // them the caller gave, the branch record, and the registered worktrees.
 type teardownTarget struct {

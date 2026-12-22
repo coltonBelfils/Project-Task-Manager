@@ -3,6 +3,8 @@ package verify
 import (
 	"path"
 	"strings"
+
+	"ptm/internal/model"
 )
 
 // Scope policies, as stored in a task's file_scope_policy. An unset policy acts as PolicyWarn.
@@ -19,27 +21,6 @@ func EffectivePolicy(p string) string {
 		return p
 	}
 	return PolicyWarn
-}
-
-// refPattern turns one file_refs entry into a repo-relative path pattern, dropping symbol
-// and line suffixes ("store.go:Func", "store.go#L12", "store.go (helpers)"). It returns ""
-// for entries that name no path.
-func refPattern(ref string) string {
-	ref = strings.TrimSpace(ref)
-	if i := strings.IndexAny(ref, " \t"); i >= 0 {
-		ref = ref[:i]
-	}
-	if i := strings.IndexAny(ref, "#:"); i >= 0 {
-		ref = ref[:i]
-	}
-	for strings.HasPrefix(ref, "./") {
-		ref = ref[2:]
-	}
-	ref = strings.TrimPrefix(ref, "/")
-	if ref == "" || ref == "." {
-		return ""
-	}
-	return ref
 }
 
 // matchRef reports whether a repo-relative path is covered by one file_refs pattern: the
@@ -102,7 +83,7 @@ func matchSegments(pat, segs []string) bool {
 func OutOfScope(paths, refs []string) []string {
 	var patterns []string
 	for _, r := range refs {
-		if p := refPattern(r); p != "" {
+		if p := model.RefPattern(r); p != "" {
 			patterns = append(patterns, p)
 		}
 	}
@@ -125,7 +106,7 @@ func OutOfScope(paths, refs []string) []string {
 // hasPathRefs reports whether any file_refs entry names a path.
 func hasPathRefs(refs []string) bool {
 	for _, r := range refs {
-		if refPattern(r) != "" {
+		if model.RefPattern(r) != "" {
 			return true
 		}
 	}

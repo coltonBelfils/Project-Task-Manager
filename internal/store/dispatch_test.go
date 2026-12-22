@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
-	"ptm/internal/link/providerkeys"
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 func dispatchFixture(t *testing.T, s *Store) (model.Project, model.Task) {
@@ -719,10 +719,10 @@ func TestDefaultFreeProfiles(t *testing.T) {
 		if p.Band < 1 || p.Band > 3 || p.Priority != 5 || p.CostWeight != 0 || p.Effort != "" || p.Locality != "cloud" {
 			t.Errorf("%s: %+v", k, p)
 		}
-		if p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree || dispatch.NeedsApproval(settings, p.ExpenseTier) {
+		if p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree || risk.NeedsApproval(settings, p.ExpenseTier) {
 			t.Errorf("%s needs approval or is not tier free", k)
 		}
-		pre, ok := providerkeys.Presets[p.Provider]
+		pre, ok := model.ProviderPresets[p.Provider]
 		if !ok || pre.TrainsOnData != p.TrainsOnData || pre.NonCommercialOnly != p.NonCommercialOnly || pre.ZeroDataRetention != p.ZeroDataRetention {
 			t.Errorf("%s terms differ from its preset %+v", k, pre)
 		}

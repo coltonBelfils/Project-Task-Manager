@@ -13,8 +13,8 @@ import (
 	"sort"
 	"strings"
 
-	"ptm/internal/config"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // ImportOptions configures ImportProject behavior.
@@ -343,7 +343,7 @@ func importTargetFor(exp model.ProjectExport, opts ImportOptions) (importTarget,
 		rootPath = strings.TrimSpace(*opts.RootPath)
 	}
 	if rootPath != "" {
-		if canon, err := config.CanonicalPath(rootPath); err == nil {
+		if canon, err := projpath.CanonicalPath(rootPath); err == nil {
 			rootPath = canon
 		}
 	}

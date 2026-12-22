@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"strings"
 
 	"ptm/internal/model"
@@ -372,7 +371,7 @@ func partitionNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRe
 	}
 	out := []model.Note{}
 	for _, n := range all {
-		match := n.Pinned || refsOverlap(n.FileRefs, fileRefs)
+		match := n.Pinned || model.RefsOverlap(n.FileRefs, fileRefs)
 		for _, t := range n.Tags {
 			if tagSet[t] {
 				match = true
@@ -385,72 +384,6 @@ func partitionNotesTx(ctx context.Context, tx *Tx, projectID int64, tags, fileRe
 		}
 	}
 	return out, other, nil
-}
-
-// NoteOverlapsTask reports whether a note shares a tag or a file path with a task, the
-// task-specific half of RelevantNotes (pinned notes match there regardless).
-func NoteOverlapsTask(n model.Note, tags, fileRefs []string) bool {
-	if refsOverlap(n.FileRefs, fileRefs) {
-		return true
-	}
-	for _, t := range tags {
-		t = strings.ToLower(strings.TrimSpace(t))
-		for _, nt := range n.Tags {
-			if nt == t {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// fileRefPath reduces a file ref ("internal/a.go:Foo", "./web/js/#L3") to a clean path, or ""
-// when it is not a path (a bare symbol, URL or glob).
-func fileRefPath(ref string) string {
-	p := strings.TrimSpace(ref)
-	if p == "" || strings.Contains(p, "://") || strings.ContainsAny(p, "*?[") {
-		return ""
-	}
-	if i := strings.Index(p, ":"); i > 0 {
-		p = p[:i]
-	}
-	if i := strings.Index(p, "#"); i > 0 {
-		p = p[:i]
-	}
-	if !strings.ContainsAny(p, "/.") {
-		return ""
-	}
-	return strings.TrimSuffix(path.Clean(strings.ReplaceAll(p, "\\", "/")), "/")
-}
-
-// refsOverlap reports whether two file-ref lists touch the same file, or one names a
-// directory that contains a file the other names.
-func refsOverlap(a, b []string) bool {
-	exact, dir := classifyRefsOverlap(a, b)
-	return exact || dir
-}
-
-// classifyRefsOverlap distinguishes exact file matches from directory-prefix matches.
-func classifyRefsOverlap(a, b []string) (exact, dir bool) {
-	for _, x := range a {
-		px := fileRefPath(x)
-		if px == "" || px == "." {
-			continue
-		}
-		for _, y := range b {
-			py := fileRefPath(y)
-			if py == "" || py == "." {
-				continue
-			}
-			if px == py {
-				return true, false
-			}
-			if strings.HasPrefix(py, px+"/") || strings.HasPrefix(px, py+"/") {
-				dir = true
-			}
-		}
-	}
-	return false, dir
 }
 
 // Hub files: a file referenced by at least hubMinTasks tasks that are also at least
@@ -466,7 +399,7 @@ const (
 func hubFilesTx(ctx context.Context, tx *Tx, projectID int64, refs []string) (map[string]bool, error) {
 	want := map[string]int{}
 	for _, r := range refs {
-		if p := fileRefPath(r); p != "" && p != "." {
+		if p := model.FileRefPath(r); p != "" && p != "." {
 			want[p] = 0
 		}
 	}
@@ -489,7 +422,7 @@ func hubFilesTx(ctx context.Context, tx *Tx, projectID int64, refs []string) (ma
 		total++
 		seen := map[string]bool{}
 		for _, r := range other {
-			p := fileRefPath(r)
+			p := model.FileRefPath(r)
 			if _, ok := want[p]; ok && !seen[p] {
 				seen[p] = true
 				want[p]++
@@ -523,7 +456,7 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []m
 	}
 	refs := make([]string, 0, len(t.FileRefs))
 	for _, r := range t.FileRefs {
-		if p := fileRefPath(r); hubs[p] {
+		if p := model.FileRefPath(r); hubs[p] {
 			skippedHubs = append(skippedHubs, p)
 			continue
 		}
@@ -572,7 +505,7 @@ func possiblyStaleTx(ctx context.Context, tx *Tx, t model.Task) (exact, dirs []m
 		}
 		var other []string
 		_ = json.Unmarshal([]byte(refsJSON), &other)
-		isExact, isDir := classifyRefsOverlap(refs, other)
+		isExact, isDir := model.ClassifyRefsOverlap(refs, other)
 		switch {
 		case isExact && len(exact) < 10:
 			exact = append(exact, r)

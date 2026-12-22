@@ -1,4 +1,4 @@
-package dispatch
+package risk
 
 import (
 	"encoding/json"
@@ -115,6 +115,40 @@ func TestClassifyCommand(t *testing.T) {
 		{[]string{"npm", "publish"}, ClassDeploy},
 		{[]string{"sqlite3", "ptm.db", "DROP TABLE tasks"}, ClassDestructive},
 		{[]string{"sh", "-c", "go vet ./... && git push --force"}, ClassDestructive},
+		// Wrappers whose options take an argument (PTM-838).
+		{[]string{"sudo", "-u", "root", "rm", "-rf", "/"}, ClassDestructive},
+		{[]string{"sudo", "-nu", "root", "rm", "x"}, ClassDestructive},
+		{[]string{"sudo", "--user", "root", "--", "rm", "x"}, ClassDestructive},
+		{[]string{"nice", "-n", "5", "rm", "-rf", "/"}, ClassDestructive},
+		{[]string{"nice", "-n5", "rm", "x"}, ClassDestructive},
+		{[]string{"env", "-C", "/tmp", "rm", "-rf", "/"}, ClassDestructive},
+		{[]string{"env", "-u", "X", "rm", "y"}, ClassDestructive},
+		{[]string{"env", "-", "rm", "y"}, ClassDestructive},
+		{[]string{"env", "-S", "rm -rf y"}, ClassDestructive},
+		{[]string{"xargs", "-n", "1", "rm", "-rf"}, ClassDestructive},
+		{[]string{"xargs", "-I{}", "rm", "{}"}, ClassDestructive},
+		{[]string{"xargs", "-0", "-P", "4", "rm"}, ClassDestructive},
+		{[]string{"timeout", "10", "rm", "-rf", "y"}, ClassDestructive},
+		{[]string{"timeout", "-s", "KILL", "10", "make", "deploy"}, ClassDeploy},
+		{[]string{"timeout", "10", "go", "test", "./..."}, ""},
+		{[]string{"sudo"}, ""},
+		// Clustered shell flags.
+		{[]string{"sh", "-ec", "rm -rf /"}, ClassDestructive},
+		{[]string{"bash", "-lc", "kubectl apply -f x"}, ClassDeploy},
+		{[]string{"bash", "-o", "pipefail", "-c", "rm x"}, ClassDestructive},
+		{[]string{"bash", "-c", "-e", "rm x"}, ClassDestructive},
+		{[]string{"bash", "check.sh", "-c", "rm x"}, ""}, // the script's own arguments
+		// find's own commands.
+		{[]string{"find", ".", "-execdir", "rm", "{}", "+"}, ClassDestructive},
+		{[]string{"find", ".", "-ok", "rm", "{}", ";"}, ClassDestructive},
+		{[]string{"find", ".", "-name", "format.go", "-exec", "echo", "{}", ";"}, ""},
+		{[]string{"docker", "push", "a/b"}, ClassDeploy},
+		{[]string{"docker", "build", "."}, ""},
+		{[]string{"npm", "run", "deploy"}, ClassDeploy},
+		{[]string{"npm", "run", "test"}, ""},
+		{[]string{"gh", "release", "create", "v1"}, ClassDeploy},
+		{[]string{"gh", "repo", "delete", "x"}, ClassDestructive},
+		{[]string{"gh", "pr", "view", "1"}, ""},
 		{nil, ""},
 	}
 	for _, c := range cases {
@@ -136,6 +170,34 @@ func TestClassifyShellFindsHiddenSteps(t *testing.T) {
 		"make deploy\ngo test":                     ClassDeploy,
 		"if true; then git clean -f; fi":           ClassDestructive,
 		"git push origin main && git push --force": ClassDestructive,
+		// Quoted text is data (PTM-858).
+		`echo "a; rm -rf b"`:                      "",
+		`grep -E 'x|rm y' f`:                      "",
+		`git commit -m "drop the rm -rf; (done)"`: ClassCheckpointCommit,
+		"go test ./... # then rm -rf out":         "",
+		"git stash apply stash@{0}":               "",
+		// ... but it still runs in a substitution, an eval or another shell.
+		`echo "$(rm -rf b)"`:         ClassDestructive,
+		"echo \"`rm -rf b`\"":        ClassDestructive,
+		`echo "$(echo ")"; rm x)"`:   ClassDestructive,
+		`diff <(rm x) y`:             ClassDestructive,
+		`eval "rm -rf b"`:            ClassDestructive,
+		`bash -c 'cd x && rm -rf b'`: ClassDestructive,
+		`bash -c "bash -c 'rm b'"`:   ClassDestructive,
+		// Spellings of the same command.
+		`r"m" x`:               ClassDestructive,
+		`\rm x`:                ClassDestructive,
+		"rm\\\n x":             ClassDestructive,
+		`>/dev/null 2>&1 rm x`: ClassDestructive,
+		`FOO="a b" rm x`:       ClassDestructive,
+		`{ rm x; }`:            ClassDestructive,
+		`{rm,-rf,x}`:           ClassDestructive,
+		`(rm x)`:               ClassDestructive,
+		`exec rm x`:            ClassDestructive,
+		`git push "--force"`:   ClassDestructive,
+		// A quote that does not close errs toward the riskier reading.
+		`echo "a; rm -rf b`: ClassDestructive,
+		`echo $(rm x`:       ClassDestructive,
 	}
 	for s, want := range cases {
 		if got, _ := ClassifyShell(s); got != want {
@@ -178,5 +240,17 @@ func TestEvaluateBatchAndBudget(t *testing.T) {
 	sup := policy(t, model.DispatchSupervised, "")
 	if d := sup.Evaluate(Action{Class: ClassDispatchLeaf, ParallelRuns: 4}); d.Gate != GateConfirm || d.Allowed() {
 		t.Fatalf("supervised batch = %+v", d)
+	}
+}
+
+func TestNeedsApprovalByExpenseTier(t *testing.T) {
+	s := model.DefaultDispatchSettings("PTM")
+	tier := func(n int) *int { return &n }
+	if NeedsApproval(s, tier(0)) || NeedsApproval(s, tier(4)) || !NeedsApproval(s, tier(5)) || !NeedsApproval(s, nil) {
+		t.Fatal("default approval line should be expense tier 5, and an unknown tier asks")
+	}
+	s.ApproveFromExpense = 6
+	if NeedsApproval(s, tier(5)) || NeedsApproval(s, nil) {
+		t.Fatal("approve_from_expense 6 never asks")
 	}
 }

@@ -41,13 +41,17 @@ func (s *Server) handleDecideExpenseTierChange(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var in struct {
-		Approve bool `json:"approve"`
+		Approve *bool `json:"approve"`
 	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
-	c, err := s.st(r).DecideExpenseTierChange(r.Context(), id, in.Approve)
+	if in.Approve == nil {
+		writeAppError(w, model.NewAppError(model.ErrCodeValidation, "approve is required", "Send {\"approve\": true} or {\"approve\": false}."))
+		return
+	}
+	c, err := s.st(r).DecideExpenseTierChange(r.Context(), id, *in.Approve)
 	if err != nil {
 		writeAppError(w, err)
 		return

@@ -245,3 +245,49 @@ func TestTaskWritesRefusedUnderActiveRun(t *testing.T) {
 	dispatchCall(t, ts, "", "POST", "/api/v1/tasks/"+tk.Key+"/done", body, 200)
 	dispatchCall(t, ts, "", "DELETE", "/api/v1/tasks/"+parent.Key+"?cascade=1", nil, 200)
 }
+
+// A missing approve is an error, not a rejection in the user's name (PTM-928).
+func TestExpenseTierDecisionNeedsAnAnswer(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "tiers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.NewLocal(conn)
+	srv := NewServer(st, nil)
+	srv.noAuth = true
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	propose := func(slug string) string {
+		t.Helper()
+		tier := 5
+		p, err := st.SaveModelProfile(context.Background(), model.ModelProfile{Band: 9, Provider: "claude", ModelSlug: slug, Locality: "cloud", Enabled: true, ExpenseTier: &tier})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := conn.Exec(`INSERT INTO expense_tier_changes(owner_id, profile_id, provider, model_slug, effort, from_tier, to_tier, status, evidence_json, created_at)
+			VALUES (1, ?, 'claude', ?, '', 5, 4, 'pending', '{}', '2026-01-01T00:00:00Z')`, p.ID, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return fmt.Sprintf("/api/v1/expense-tier-changes/%d/decision", id)
+	}
+	a, b := propose("m-a"), propose("m-b")
+	for _, body := range []map[string]any{{}, {"approve": nil}} {
+		dispatchCall(t, ts, "", "POST", a, body, http.StatusBadRequest)
+	}
+	if got, err := st.ListExpenseTierChanges(context.Background(), model.TierChangePending, 0); err != nil || len(got) != 2 {
+		t.Fatalf("pending after an empty decision: %+v %v", got, err)
+	}
+	for path, want := range map[string]struct {
+		approve bool
+		status  string
+	}{a: {true, string(model.TierChangeApproved)}, b: {false, string(model.TierChangeRejected)}} {
+		got := dispatchCall(t, ts, "", "POST", path, map[string]any{"approve": want.approve}, 200)["data"].(map[string]any)
+		if got["status"] != want.status {
+			t.Fatalf("approve=%v: %v", want.approve, got)
+		}
+	}
+}

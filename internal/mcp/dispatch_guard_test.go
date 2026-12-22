@@ -81,7 +81,7 @@ func TestDispatchedTaskGuards(t *testing.T) {
 	if _, err := full.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunFailed)}); err != nil {
 		t.Fatal(err)
 	}
-	mustToolJSON(t, full, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "finished by hand"}, nil)
+	mustToolJSON(t, full, "ptm_done", map[string]any{"project": "FB", "task": task.Key, "resolution": "finished by hand", "agent": "cedar"}, nil)
 }
 
 // PTM-424: the hidden legacy status tools are still callable and cannot identify the caller, so
@@ -120,7 +120,7 @@ func TestDispatchedTaskLegacyStatusTools(t *testing.T) {
 		tool string
 		want model.Status
 	}{{"ptm_block", model.StatusBlocked}, {"ptm_unblock", model.StatusInProgress}, {"ptm_cancel", model.StatusCancelled}, {"ptm_reopen", model.StatusTodo}} {
-		args := map[string]any{"project": "FB", "task": task.Key}
+		args := map[string]any{"project": "FB", "task": task.Key, "agent": "cedar"}
 		if c.tool == "ptm_block" {
 			args["reason"] = "r"
 		}

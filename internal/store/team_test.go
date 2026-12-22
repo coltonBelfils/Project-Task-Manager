@@ -107,7 +107,7 @@ func TestClaimsTakeoverAndRelease(t *testing.T) {
 	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "green", Edited: "app/[slug]/page.tsx"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CompleteTask(ctx, "", tk.Key, "x", false, false, false, agent, ""); err != nil {
+	if _, err := s.CompleteTask(WithAgent(ctx, "green"), "", tk.Key, "x", false, false, false, agent, ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err := s.TeamStatus(ctx, "RV")

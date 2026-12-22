@@ -603,6 +603,17 @@ func (a *App) newStartCmd() *cobra.Command {
 	return cmd
 }
 
+// withAgentFlag adds --agent to a command that ends or breaks up a task's work, which is refused
+// to anyone but the agent holding the task and the user.
+func withAgentFlag(cmd *cobra.Command) *cobra.Command {
+	var agent string
+	cmd.Flags().StringVar(&agent, "agent", "", "Your agent name, if you hold the task under one")
+	cmd.PreRun = func(cmd *cobra.Command, _ []string) {
+		cmd.SetContext(store.WithAgent(cmd.Context(), agent))
+	}
+	return cmd
+}
+
 func (a *App) newDoneCmd() *cobra.Command {
 	var resolution, title, parent string
 	var byUser, completeChildren, ackStale bool

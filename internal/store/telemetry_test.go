@@ -126,7 +126,7 @@ func TestTelemetryTakeOverBlockCancelReleaseClaimAndUserTasks(t *testing.T) {
 	}
 
 	// Block closes attempt as blocked; Unblock restores in_progress and opens a new attempt.
-	if _, err := s.BlockTaskWithOptions(ctx, "RV", tk1.Key, BlockOptions{Reason: "waiting on API"}, agent, "beta"); err != nil {
+	if _, err := s.BlockTaskWithOptions(WithAgent(ctx, "beta"), "RV", tk1.Key, BlockOptions{Reason: "waiting on API"}, agent, "beta"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UnblockTask(WithAgent(ctx, "beta"), "RV", tk1.Key, agent, "beta"); err != nil {
@@ -141,7 +141,7 @@ func TestTelemetryTakeOverBlockCancelReleaseClaimAndUserTasks(t *testing.T) {
 	}
 
 	// Cancel closes open attempt as cancelled.
-	if _, _, err := s.CancelTask(ctx, "RV", tk1.Key, "no longer needed", false, agent, "beta"); err != nil {
+	if _, _, err := s.CancelTask(WithAgent(ctx, "beta"), "RV", tk1.Key, "no longer needed", false, agent, "beta"); err != nil {
 		t.Fatal(err)
 	}
 	att1, err = s.ListTaskAttempts(ctx, "RV", tk1.Key)

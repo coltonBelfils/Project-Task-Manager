@@ -32,10 +32,10 @@ func (s *Server) addAgentParam() {
 	}
 }
 
-// takeAgent removes the agent argument from a call to a listed tool, records that the agent
+// takeAgent removes the agent argument from a call to a tool, records that the agent
 // is active, and puts it in the context.
-func (s *Server) takeAgent(ctx context.Context, tool string, raw json.RawMessage) (context.Context, json.RawMessage, error) {
-	if _, hidden := s.replacedBy[tool]; hidden || !bytes.Contains(raw, []byte(`"agent"`)) {
+func (s *Server) takeAgent(ctx context.Context, raw json.RawMessage) (context.Context, json.RawMessage, error) {
+	if !bytes.Contains(raw, []byte(`"agent"`)) {
 		return ctx, raw, nil
 	}
 	m := map[string]json.RawMessage{}

@@ -501,7 +501,10 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 		t.Fatalf("expected todo status after unblock, got %s", unblocked.Status)
 	}
 
-	var started writeReply
+	var started struct {
+		writeReply
+		Agent string `json:"agent"`
+	}
 	mustToolJSON(t, srv, "ptm_start", map[string]any{"cwd": projDir, "task": leaf1.Key}, &started)
 	if started.Status != model.StatusInProgress {
 		t.Fatalf("expected in_progress, got %s", started.Status)
@@ -514,7 +517,7 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	}
 
 	var doneRes writeReply
-	mustToolJSON(t, srv, "ptm_done", map[string]any{"cwd": projDir, "task": leaf1.Key, "resolution": "Implemented"}, &doneRes)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"cwd": projDir, "task": leaf1.Key, "resolution": "Implemented", "agent": started.Agent}, &doneRes)
 	if doneRes.Status != model.StatusDone || len(doneRes.AutoCompleted) != 1 || doneRes.AutoCompleted[0] != parent.Key || doneRes.Task != nil {
 		t.Fatalf("unexpected done result: %+v", doneRes)
 	}

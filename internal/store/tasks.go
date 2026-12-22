@@ -1639,6 +1639,23 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 	return nil
 }
 
+// guardHeldForCompletionTx is guardHeldTx for completing t, and with children its subtree. An
+// agent passing by_user finishes what the user owns or started, but not another agent's task.
+func guardHeldForCompletionTx(ctx context.Context, tx *Tx, t model.Task, byUser, completeChildren bool, callerRole model.OwnerRole) error {
+	ids := []int64{t.ID}
+	if completeChildren {
+		descIDs, err := getDescendantIDsTx(ctx, tx, t.ID, false)
+		if err != nil {
+			return err
+		}
+		ids = append(ids, descIDs...)
+	}
+	if byUser {
+		ctx = context.WithValue(ctx, byUserCtxKey{}, true)
+	}
+	return guardHeldTx(ctx, tx, ids, callerRole, "complete")
+}
+
 // completeDescendantsTx marks every open descendant of taskID done (complete_children) and
 // returns the descendant ids.
 func completeDescendantsTx(ctx context.Context, tx *Tx, taskID int64, actorRole model.OwnerRole, ackStale bool, now string) ([]int64, error) {
@@ -1772,6 +1789,7 @@ func completionPayload(key, resText, recordedBy, roleStr string, res model.Compl
 // and returns newly unblocked downstream tasks.
 func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution string, byUser, completeChildren, ackStale bool, actorRole model.OwnerRole, actorName string) (model.CompleteResult, error) {
 	recordedBy, _ := normalizeActor(actorRole, actorName)
+	callerRole := actorRole
 	if byUser {
 		actorRole = model.OwnerUser
 	}
@@ -1820,6 +1838,9 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		}
 
 		if err := checkCompletableTx(ctx, tx, t, actorRole, completeChildren, ackStale); err != nil {
+			return err
+		}
+		if err := guardHeldForCompletionTx(ctx, tx, t, byUser, completeChildren, callerRole); err != nil {
 			return err
 		}
 
@@ -1960,6 +1981,9 @@ func (s *Store) BlockTaskWithOptions(ctx context.Context, projectKey, ref string
 			return err
 		}
 		if err := guardUserOwned(t, actorRole, "blocked"); err != nil {
+			return err
+		}
+		if err := guardHeldTx(ctx, tx, []int64{t.ID}, actorRole, "block"); err != nil {
 			return err
 		}
 		if t.Status.IsTerminal() {
@@ -2204,6 +2228,9 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 			}
 		}
 		allIDs := append([]int64{t.ID}, descIDs...)
+		if err := guardHeldTx(ctx, tx, allIDs, actorRole, "cancel"); err != nil {
+			return err
+		}
 		for _, id := range allIDs {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE tasks
@@ -2401,6 +2428,9 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 
 		// Promote any surviving stale tasks whose needs_update_origin_id is being deleted so they are not orphaned.
 		deletedIDs := append([]int64{t.ID}, allDescIDs...)
+		if err := guardHeldTx(ctx, tx, deletedIDs, actorRole, "delete"); err != nil {
+			return err
+		}
 		if err := promoteOrphanedStaleOriginsTx(ctx, tx, deletedIDs); err != nil {
 			return err
 		}
@@ -2752,6 +2782,9 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 			return err
 		}
 		if err := ensureNotInCancelledTx(ctx, tx, parent, "cannot split"); err != nil {
+			return err
+		}
+		if err := guardHeldTx(ctx, tx, []int64{parent.ID}, actorRole, "split"); err != nil {
 			return err
 		}
 		proj, err := resolveProjectTx(ctx, tx, parent.ProjectKey)

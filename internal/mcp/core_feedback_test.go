@@ -268,13 +268,14 @@ func TestFeedbackEndOfSessionAsk(t *testing.T) {
 	for _, title := range []string{"one", "two"} {
 		allText(t, s, "ptm_add", map[string]any{"project": "FBT", "title": title})
 	}
-	allText(t, s, "ptm_start", map[string]any{"project": "FBT", "task": "FBT-1"})
-	allText(t, s, "ptm_start", map[string]any{"project": "FBT", "task": "FBT-2"})
+	allText(t, s, "ptm_team", map[string]any{"project": "FBT", "action": "join", "name": "cedar"})
+	allText(t, s, "ptm_start", map[string]any{"project": "FBT", "task": "FBT-1", "agent": "cedar"})
+	allText(t, s, "ptm_start", map[string]any{"project": "FBT", "task": "FBT-2", "agent": "cedar"})
 	// FBT-2 is still in progress: not the end yet.
-	if out := allText(t, s, "ptm_done", map[string]any{"task": "FBT-1", "resolution": "done"}); strings.Contains(out, "ptm_feedback") {
+	if out := allText(t, s, "ptm_done", map[string]any{"task": "FBT-1", "resolution": "done", "agent": "cedar"}); strings.Contains(out, "ptm_feedback") {
 		t.Fatalf("asked while work is in progress: %s", out)
 	}
-	out := allText(t, s, "ptm_done", map[string]any{"task": "FBT-2", "resolution": "done"})
+	out := allText(t, s, "ptm_done", map[string]any{"task": "FBT-2", "resolution": "done", "agent": "cedar"})
 	if !strings.Contains(out, "once per session") {
 		t.Fatalf("no end-of-session ask: %s", out)
 	}

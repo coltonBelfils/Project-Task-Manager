@@ -492,10 +492,11 @@ func TestPossiblyStaleSkipsTasksPlannedAfterStart(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	older := addTask(t, srv, map[string]any{"title": "older", "file_refs": []string{"std/process/process.ll"}})
 	work := addTask(t, srv, map[string]any{"title": "std/process", "file_refs": []string{"std/process/process.ll"}})
-	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": work.Key}, nil)
+	var started struct{ Agent string }
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": work.Key}, &started)
 	addTask(t, srv, map[string]any{"title": "follow-up", "file_refs": []string{"std/process/process.ll"}})
 	var reply writeReply
-	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": work.Key, "resolution": "ok"}, &reply)
+	mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": work.Key, "resolution": "ok", "agent": started.Agent}, &reply)
 	if len(reply.PossiblyStale) != 1 || reply.PossiblyStale[0].Key != older.Key {
 		t.Fatalf("only %s (planned before the work started) should be listed, got %+v", older.Key, reply.PossiblyStale)
 	}

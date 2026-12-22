@@ -1124,18 +1124,69 @@ func releasableClaimTx(ctx context.Context, tx *Tx, t model.Task, actorRole mode
 	if actorRole == model.OwnerUser {
 		return c, nil
 	}
+	return c, claimRefusal(ctx, t.Key, c, "release", "")
+}
+
+// claimRefusal refuses the calling agent an action on a task that a named agent or the user
+// holds. An unnamed claim refuses nobody.
+func claimRefusal(ctx context.Context, key string, c claimHolder, verb, more string) error {
 	me := AgentFrom(ctx)
 	switch {
 	case c.name == "user":
-		return c, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s was started by the user", t.Key), "Only the user can release it.")
+		return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s was started by the user", key), fmt.Sprintf("Only the user can %s it.", verb))
 	case c.agentID.Valid && !strings.EqualFold(c.name, me):
-		hint := fmt.Sprintf(`Only %s or the user can release it.`, c.name)
+		hint := fmt.Sprintf("Only %s or the user can %s it.", c.name, verb)
 		if me == "" {
 			hint += fmt.Sprintf(" If you are %s, pass agent: %q.", c.name, c.name)
 		}
-		return c, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is held by agent %s", t.Key, c.name), hint)
+		return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s is held by agent %s", key, c.name), hint+more)
 	}
-	return c, nil
+	return nil
+}
+
+type (
+	systemCtxKey struct{}
+	byUserCtxKey struct{}
+)
+
+// asSystem marks a change ptm makes by itself, which no agent's claim stops.
+func asSystem(ctx context.Context) context.Context {
+	return context.WithValue(ctx, systemCtxKey{}, true)
+}
+
+// guardHeldTx refuses an agent a change that would end the work on any of the tasks ids while
+// another agent, or the user, holds one of them (PTM-892). Taking a task over goes through
+// StartTask, which tells the old holder.
+func guardHeldTx(ctx context.Context, tx *Tx, ids []int64, actorRole model.OwnerRole, verb string) error {
+	if system, _ := ctx.Value(systemCtxKey{}).(bool); system || actorRole == model.OwnerUser {
+		return nil
+	}
+	byUser, _ := ctx.Value(byUserCtxKey{}).(bool) // the user said so: their own claim is no obstacle
+	// Few tasks are claimed at any time, so read them all rather than ask for each id.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id, p.key || '-' || t.task_num, c.agent_id, c.holder, c.claimed_at
+		FROM task_claims c JOIN tasks t ON t.id = c.task_id JOIN projects p ON p.id = t.project_id
+		WHERE t.status = 'in_progress' ORDER BY t.id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var key string
+		var c claimHolder
+		if err := rows.Scan(&id, &key, &c.agentID, &c.name, &c.claimedAt); err != nil {
+			return err
+		}
+		if !slices.Contains(ids, id) || (byUser && c.name == "user") {
+			continue
+		}
+		if err := claimRefusal(ctx, key, c, verb,
+			" If they are gone for 2 hours or the user told you to, take it over first with ptm_start {take_over: true}."); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // ReleaseTask hands an in_progress task back to todo for whoever started it: the agent that

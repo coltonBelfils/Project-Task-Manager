@@ -359,7 +359,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		if s.opts.ClientAddr != "" && !isLoopbackAddr(s.opts.ClientAddr) {
 			ctx = store.WithSkipFileRefCheck(ctx)
 		}
-		ctx, args, err := s.takeAgent(ctx, params.Name, params.Arguments)
+		ctx, args, err := s.takeAgent(ctx, params.Arguments)
 		var res any
 		if err == nil {
 			res, err = entry.handler(ctx, args)

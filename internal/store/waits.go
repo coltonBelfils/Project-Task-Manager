@@ -366,7 +366,7 @@ func (s *Store) completeClearedWaits(ctx context.Context, toComplete []waitResol
 		} else if !strings.Contains(resolution, c.note) {
 			resolution += "\n\n" + c.note + "."
 		}
-		_, cErr := s.CompleteTask(ctx, c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait")
+		_, cErr := s.CompleteTask(asSystem(ctx), c.projectKey, c.key, resolution, false, false, true, model.OwnerAgent, "ptm-wait")
 		if s.afterWaitDone != nil {
 			// Done either way: just now, or already when its wait cleared (a parent whose
 			// children were all done completes with the unblock).

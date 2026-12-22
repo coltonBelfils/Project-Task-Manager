@@ -383,6 +383,8 @@ const tests = {
   async 'explains dispatch, previews a ready task and saves settings'() {
     const key = cli('add', 'Dispatchable task', '-p', 'AA', '--desc', 'Do the thing.', '--accept', 'It works.',
       '--files', 'src/d.go', '--difficulty', 'easy', '--verify-cmd', 'true').key;
+    const slug = 'odd|model/v1';
+    await page.eval(`import('/js/api.js').then(({ api }) => api.saveDispatchModel({ band: 4, provider: 'testprov', model_slug: '${slug}', effort: 'low', locality: 'cloud', enabled: true }))`);
     await page.click(tab('dispatch'));
     await page.until(`${text('.dispatch-summary')}.includes('Mode') && ${text('#main-content')}.includes('Nothing is running')`);
     // The ready task is offered by key with its title.
@@ -394,6 +396,14 @@ const tests = {
     await page.key('Enter');
     await page.until(`${text('.dispatch-plan')}.includes('Dispatchable task')`);
     assert.ok(await page.eval(`${text('.dispatch-plan')}.includes("Can't start now")`), await page.eval(text('.dispatch-plan')));
+    // A model picked by hand reaches the planner as it is, whatever characters its slug has.
+    await page.click('.dispatch-sub > summary', 'Advanced');
+    await page.eval(`{ const s = ${$('[aria-label="Model"]')}; s.value = [...s.options].find((o) => o.textContent.includes('${slug}')).value; s.dispatchEvent(new Event('change')); }`);
+    const planned = `performance.getEntriesByType('resource').map((e) => new URL(e.name)).filter((u) => u.pathname.endsWith('/dispatch/plan')).at(-1)?.searchParams`;
+    await page.until(`${planned}?.get('model')`);
+    assert.deepEqual(await page.eval(`['provider', 'model', 'effort'].map((k) => ${planned}.get(k))`), ['testprov', slug, 'low']);
+    await page.until(`${$('[aria-label="Model"]')}?.selectedOptions[0].textContent.includes('${slug}')`); // still picked after the re-render
+    await page.eval(`{ const s = ${$('[aria-label="Model"]')}; s.value = ''; s.dispatchEvent(new Event('change')); }`);
     // A request the server has not carried out yet is listed in plain words.
     cli('--actor', 'user', 'dispatch', 'run', key, '-p', 'AA');
     await page.until(`${text('.dispatch-requests')}.includes('queued')`);

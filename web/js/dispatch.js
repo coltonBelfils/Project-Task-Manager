@@ -94,7 +94,7 @@ function target() {
   const out = {};
   if (view.band) out.band = Number(view.band);
   if (view.model) {
-    const [provider, model, effort] = view.model.split('|');
+    const [provider, model, effort] = JSON.parse(view.model);
     Object.assign(out, { provider, model, effort });
   }
   return out;
@@ -244,7 +244,7 @@ function startCard(project, profiles, ready, act, cb) {
   const modelOpts = [];
   for (const p of profiles) {
     if (!p.enabled) continue;
-    const v = `${p.provider}|${p.model_slug}|${p.effort || ''}`;
+    const v = JSON.stringify([p.provider, p.model_slug, p.effort || '']); // see target()
     if (seen.has(v)) continue;
     seen.add(v);
     modelOpts.push(el('option', { value: v, text: `${p.provider} / ${p.model_slug}${p.effort ? ` @ ${p.effort}` : ''} (band ${p.band}, ${tier(p.expense_tier)})`, selected: view.model === v }));

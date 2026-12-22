@@ -883,6 +883,20 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		if err != nil {
 			return err
 		}
+		// The guardrails below are the task's own project's: a full task key wins over ProjectKey.
+		p, err := resolveProjectTx(ctx, tx, t.ProjectKey)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(in.ProjectKey) != "" {
+			given, err := resolveProjectTx(ctx, tx, in.ProjectKey)
+			if err != nil {
+				return err
+			}
+			if given.ID != p.ID {
+				return validationErr(fmt.Sprintf("task %s is not in project %s", t.Key, given.Key))
+			}
+		}
 		if in.ExecutionMode == "" {
 			in.ExecutionMode = model.ExecSingleAgent
 		}
@@ -931,10 +945,6 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		}
 		// Expensive models are a high-cost action the user approves first (PTM-319): the run is
 		// R3 whatever the caller asked for. A script run uses no model.
-		p, err := resolveProjectTx(ctx, tx, in.ProjectKey)
-		if err != nil {
-			return err
-		}
 		ds, err := getDispatchSettingsTx(ctx, tx, p)
 		if err != nil {
 			return err

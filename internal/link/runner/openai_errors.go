@@ -92,6 +92,13 @@ func errorStatus(err error, now time.Time) RunStatus {
 	return st
 }
 
+var rateLimitText = regexp.MustCompile(`(?i)(rate[\s_-]*limit|too many requests|\b429\b|\b529\b|overloaded|quota|token (?:limit|budget|pool)|usage limit|hit your limit|out of (?:tokens|credits|usage)|credit balance|billing|resource[_\s-]*exhausted|capacity reached)`)
+
+// SaysRateLimited reports whether an error's text says that the account, not the request, is the
+// problem: a rate limit, a spent quota or credit, or an overloaded provider. It is for harnesses
+// that report prose; an API's status and codes say more (classifyAPIError).
+func SaysRateLimited(text string) bool { return rateLimitText.MatchString(text) }
+
 var (
 	quotaText       = regexp.MustCompile(`(?i)(quota|per day|daily|per month|monthly|tokens per day|\bTPD\b|\bRPD\b|free[- ]tier limit|spending cap|exhausted|neurons)`)
 	tooLargeText    = regexp.MustCompile(`(?i)(request too large|tokens per minute|\bTPM\b|context[_ ]length|too many tokens|maximum context)`)

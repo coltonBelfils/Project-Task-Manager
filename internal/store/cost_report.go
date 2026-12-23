@@ -4,7 +4,6 @@ import (
 	"context"
 	"sort"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 )
 
@@ -67,7 +66,7 @@ func costTotal(s model.CostRowStats) float64 {
 func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects bool) (model.CostReport, error) {
 	rep := model.CostReport{Rows: []model.CostRow{}, Note: model.CostReportNote}
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		where := "WHERE " + ownedBy
+		where := "WHERE " + ownedBy // on projects p
 		args := []any{tx.userID}
 		var projectID int64
 		if !allProjects {
@@ -76,7 +75,7 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 				return err
 			}
 			projectID = p.ID
-			where += " AND ta.project_id = ?"
+			where += " AND p.id = ?"
 			args = append(args, p.ID)
 		} else {
 			where += " AND p.archived = 0"
@@ -90,7 +89,14 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 		if err := priceAttemptsTx(ctx, tx, atts); err != nil {
 			return err
 		}
-		groups := map[dispatch.SlotKey]*model.CostRow{}
+		book, err := priceBookTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if rep.UnpricedModels, err = unpricedModelsTx(ctx, tx, book, where, args...); err != nil {
+			return err
+		}
+		groups := map[model.SlotKey]*model.CostRow{}
 		for _, a := range atts {
 			k := attemptSlot(a.Provider, a.Model, a.Effort)
 			row := groups[k]
@@ -112,8 +118,8 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 			return err
 		}
 		// A project's own profile for a slot wins over the global one.
-		tierOf := map[dispatch.SlotKey]int64{}
-		ownOf := map[dispatch.SlotKey]bool{}
+		tierOf := map[model.SlotKey]int64{}
+		ownOf := map[model.SlotKey]bool{}
 		for id, p := range profiles {
 			own := p.projectID != nil && *p.projectID == projectID && projectID != 0
 			if p.projectID != nil && !own {

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -147,7 +148,7 @@ func StartDataVersionPoller(ctx context.Context, st *store.Store, b *Broadcaster
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "streaming unsupported", "")
+		writeAppError(w, errors.New("the connection cannot stream events"))
 		return
 	}
 
@@ -178,7 +179,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-keepalive.C:
 			// A revoked token must not keep receiving events.
 			if !s.noAuth {
-				if _, err := s.authenticate(r, requestToken(r)); err != nil {
+				if _, err := s.auth.Authenticate(r); err != nil {
 					return
 				}
 			}

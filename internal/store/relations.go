@@ -29,6 +29,11 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 		if t.ID == dep.ID {
 			return model.NewAppError(model.ErrCodeCycle, fmt.Sprintf("%s cannot depend on itself", t.Key), "")
 		}
+		for _, x := range []model.Task{t, dep} {
+			if err := guardInReview(x, "used as a dependency or given one"); err != nil {
+				return err
+			}
+		}
 		if t.Status == model.StatusCancelled {
 			// Cycle checks skip cancelled nodes, so an edge added here could close a cycle on reopen (PTM-92).
 			return model.NewAppError(
@@ -65,9 +70,12 @@ func (s *Store) AddDependency(ctx context.Context, projectKey, taskRef, dependsO
 			return err
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
-		`, t.ID, dep.ID, nowUTC()); err != nil {
+		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO task_dependencies(task_id, depends_on_id, created_at) VALUES (?, ?, ?)
+			`, t.ID, dep.ID, nowUTC())
+			return err
+		}); err != nil {
 			return err
 		}
 
@@ -97,13 +105,19 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 				return err
 			}
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
-		if err != nil {
+		var affected int64
+		if err := keepUserGatesTx(ctx, tx, actorRole, func() error {
+			res, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?`, t.ID, dep.ID)
+			if err != nil {
+				return err
+			}
+			affected, _ = res.RowsAffected()
+			return nil
+		}); err != nil {
 			return err
 		}
-		affected, _ := res.RowsAffected()
 		if affected == 0 {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key), "")
+			return notFoundErr(fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key))
 		}
 		taskKey = t.Key
 		depKey = dep.Key
@@ -131,55 +145,62 @@ func (s *Store) GetDependencyTree(ctx context.Context, projectKey, ref, directio
 		if err != nil {
 			return err
 		}
-		byID, _, depsOf, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+		g, err := loadGraphTx(ctx, tx)
 		if err != nil {
 			return err
 		}
-
-		var build func(id int64, stack map[int64]bool) *model.DepTreeNode
-		build = func(id int64, stack map[int64]bool) *model.DepTreeNode {
-			lt, ok := byID[id]
-			if !ok {
-				return nil
-			}
-			node := &model.DepTreeNode{
-				TaskRef: model.TaskRef{
-					ID:         lt.id,
-					Key:        lt.key,
-					Title:      lt.title,
-					Status:     lt.status,
-					OwnerRole:  lt.ownerRole,
-					Kind:       lt.kind,
-					Priority:   lt.priority,
-					Difficulty: lt.difficulty,
-				},
-				NeedsUpdate: lt.needsUpdate,
-				Children:    []*model.DepTreeNode{},
-			}
-			if stack[id] {
-				return node
-			}
-			stack[id] = true
-			defer delete(stack, id)
-
-			var nextIDs []int64
-			if dir == "up" {
-				nextIDs = depsOf[id]
-			} else {
-				nextIDs = dependentsOf[id]
-			}
-			for _, nid := range nextIDs {
-				if child := build(nid, stack); child != nil {
-					node.Children = append(node.Children, child)
-				}
-			}
-			return node
+		next := g.depsOf
+		if dir == "down" {
+			next = g.dependentsOf
 		}
-
-		root = build(t.ID, make(map[int64]bool))
+		root = g.depTree(t.ID, next, maxDepTreeNodes)
 		return nil
 	})
 	return root, err
+}
+
+// maxDepTreeNodes bounds the reply for a very large graph.
+const maxDepTreeNodes = 500
+
+// depTree returns the tasks reachable from id over next. Each task is expanded once, where it
+// is nearest to id; elsewhere it is a repeated node with only its key and status, because a
+// graph has exponentially many paths (PTM-896). A node whose children did not fit in limit
+// says how many it omits.
+func (g *graphSnapshot) depTree(id int64, next map[int64][]int64, limit int) *model.DepTreeNode {
+	node := func(id int64) *model.DepTreeNode {
+		lt := g.byID[id]
+		return &model.DepTreeNode{
+			TaskRef: model.TaskRef{ID: lt.id, Key: lt.key, Title: lt.title, Status: lt.status, OwnerRole: lt.ownerRole,
+				Kind: lt.kind, Priority: lt.priority, Difficulty: lt.difficulty},
+			NeedsUpdate: lt.needsUpdate,
+			Children:    []*model.DepTreeNode{},
+		}
+	}
+	root := node(id)
+	seen := map[int64]bool{id: true}
+	count := 1
+	for queue := []*model.DepTreeNode{root}; len(queue) > 0; queue = queue[1:] {
+		n := queue[0]
+		for _, cid := range next[n.ID] {
+			lt, ok := g.byID[cid]
+			switch {
+			case !ok:
+				continue
+			case count >= limit:
+				n.Omitted++
+				continue
+			case seen[cid]:
+				n.Children = append(n.Children, &model.DepTreeNode{TaskRef: model.TaskRef{ID: lt.id, Key: lt.key, Status: lt.status}, Repeated: true})
+			default:
+				seen[cid] = true
+				c := node(cid)
+				n.Children = append(n.Children, c)
+				queue = append(queue, c)
+			}
+			count++
+		}
+	}
+	return root
 }
 
 // AddReference adds a typed, non-blocking reference between two tasks and returns canonical keys and normalized type.
@@ -203,7 +224,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 			return err
 		}
 		if fromTask.ID == toTask.ID {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot reference itself", fromTask.Key), "")
+			return validationErr(fmt.Sprintf("%s cannot reference itself", fromTask.Key))
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -254,7 +275,7 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 		}
 		affected, _ := res.RowsAffected()
 		if affected == 0 {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key), "")
+			return notFoundErr(fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key))
 		}
 		fromKey = fromTask.Key
 		toKey = toTask.Key

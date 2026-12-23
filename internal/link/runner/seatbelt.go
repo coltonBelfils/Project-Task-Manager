@@ -12,7 +12,9 @@ import (
 //
 //   - nothing of /Users, /Volumes, the temporary folders or the system keychains can be
 //     read, except the worktree, the temporary HOME, the sandbox's Go build cache, the
-//     repository's git directories, directories on PATH and the Go and Rust toolchains;
+//     repository's git directories, directories on PATH and the Go and Rust toolchains.
+//     Config files among these that hold credentials cannot be read either; the command
+//     gets clean copies (sandbox_secrets.go);
 //   - only the worktree, the temporary HOME (TMPDIR is inside it) and the Go build cache
 //     can be written, and never the git directories;
 //   - the network reaches only this computer, so tests can serve on localhost. Seatbelt
@@ -69,7 +71,8 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 		}
 	}
 
-	ro := s.readPaths(env, realDir)
+	priv := privatePathsOf(s.home)
+	ro := readPaths(env)
 	for _, p := range filepath.SplitList(envValues(env)["PATH"]) {
 		// A toolchain installed under the home (bin next to VERSION, as Go is) needs
 		// more than its bin directory.
@@ -81,25 +84,32 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 	}
 	var allowed []string
 	seen := map[string]bool{}
-	add := func(p string) bool {
-		if p == "" || !filepath.IsAbs(p) || s.private(filepath.Clean(p)) {
-			return false
+	add := func(list []string, p string, hidden func(string) bool) []string {
+		if p == "" || !filepath.IsAbs(p) || hidden(filepath.Clean(p)) {
+			return list
 		}
 		p = filepath.Clean(p)
-		real, err := filepath.EvalSymlinks(p)
-		if err != nil || s.private(real) { // missing, or a link into a private folder
-			return false
+		if _, err := os.Stat(p); err != nil {
+			return list
 		}
-		for _, q := range []string{p, real} {
+		for _, q := range withResolved(p) {
 			if !seen[q] {
 				seen[q] = true
-				allowed = append(allowed, q)
+				list = append(list, q)
 			}
 		}
-		return true
+		return list
 	}
 	for _, p := range ro {
-		add(p)
+		allowed = add(allowed, p, priv.hides)
+	}
+	// Refused as on Linux: a .git that is a link could be replaced by another.
+	if _, err := gitProtected(realDir); err != nil {
+		return nil, nil, err
+	}
+	var gits []string // where the worktree's git directories really are, and as git names them
+	for _, g := range gitDirs(realDir) {
+		gits = add(gits, g, priv.hidesGitDir)
 	}
 
 	rw := []string{realDir, realHome}
@@ -115,27 +125,17 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 		}
 	}
 	hidden := append([]string(nil), seatbeltHidden...)
-	var private []string
-	if s.home != "" {
-		homes := []string{s.home}
-		if real, err := filepath.EvalSymlinks(s.home); err == nil && real != s.home {
-			homes = append(homes, real)
-		}
-		for _, h := range homes {
-			hidden = append(hidden, h)
-			for _, f := range sandboxPrivateHome {
-				private = append(private, filepath.Join(h, f))
-			}
-		}
-	}
+	hidden = append(hidden, priv.homes...)
 	rule("(deny file-read*", "subpath", hidden)
 	rule("(allow file-read*", "subpath", allowed)
-	// An allowed directory may contain a private folder (~/.local holds .local/share).
-	rule("(deny file-read*", "subpath", private)
+	// Nothing allowed holds a private folder; this keeps it so for a link made since.
+	rule("(deny file-read*", "subpath", priv.dirs)
+	// After it, since a clone may live in one (~/.t3).
+	rule("(allow file-read*", "subpath", gits)
 	rule("(allow file-read* file-write*", "subpath", rw)
 	// Path lookups stat every parent directory; that shows nothing of what they hold.
 	var parents []string
-	for _, p := range append(append([]string(nil), allowed...), rw...) {
+	for _, p := range slices.Concat(allowed, gits, rw) {
 		for d := filepath.Dir(p); !seen[d] && d != filepath.Dir(d); d = filepath.Dir(d) {
 			seen[d] = true
 			parents = append(parents, d)
@@ -143,11 +143,23 @@ func (s *Sandbox) wrapSeatbelt(inner []string, dir, home string, env []string) (
 	}
 	rule("(allow file-read-metadata", "literal", parents)
 	// Hooks or config written in a git directory would run outside the sandbox.
-	denied := gitDirs(realDir)
+	var denied []string
+	for _, g := range gitDirs(realDir) {
+		denied = append(denied, withResolved(g)...)
+	}
 	if dotgit := filepath.Join(realDir, ".git"); !slices.Contains(denied, dotgit) {
 		denied = append(denied, dotgit)
 	}
 	rule("(deny file-write*", "subpath", denied)
+	var masked []string
+	files := maskedFiles(env, realDir)
+	for _, m := range files {
+		masked = append(masked, m.path)
+	}
+	rule("(deny file-read-data", "literal", masked)
+	if env, err = shadowEnv(env, realDir, realHome, files); err != nil {
+		return nil, nil, err
+	}
 	for _, p := range rw {
 		q := seatbeltString(p)
 		b.WriteString("(allow network-bind (local unix-socket (subpath " + q + ")))\n")

@@ -6,6 +6,7 @@ import (
 
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func TestPreviewRoutesWithoutStartingAnything(t *testing.T) {
@@ -66,7 +67,7 @@ func TestCancelStopsTheWorkerKeepsItsWorkAndFreesTheTask(t *testing.T) {
 		t.Fatal("cancelled twice")
 	}
 	// A cancelled run's late report changes nothing.
-	if after := e.finished(got, dispatch.Report{Summary: "done anyway"}); after.State != model.RunCancelled {
+	if after := e.finished(got, model.WorkerReport{Summary: "done anyway"}); after.State != model.RunCancelled {
 		t.Fatalf("late report revived the run: %+v", after)
 	}
 }
@@ -86,6 +87,78 @@ func TestCancelAwaitingApprovalWithdrawsTheApproval(t *testing.T) {
 	if len(e.link.cmds) != 0 {
 		t.Fatalf("commands for an unlaunched run: %v", e.link.kinds())
 	}
+}
+
+// A decision the user's own control withdrew no longer holds the task up (PTM-945).
+func TestAWithdrawnDecisionStopsBlockingTheTask(t *testing.T) {
+	parked := func(e *env) (model.Task, model.DispatchRun) {
+		e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(3)})
+		tk := e.task("Costly", model.DifficultyMedium)
+		r := e.dispatch(tk.Key)
+		if r.State != model.RunAwaitingApproval {
+			t.Fatalf("parked: %+v", r)
+		}
+		e.settings(model.DispatchSettingsPatch{ApproveFromExpense: ptr(6)})
+		return tk, r
+	}
+	t.Run("redirect a parked run", func(t *testing.T) {
+		e := newEnv(t)
+		tk, r := parked(e)
+		next, err := e.o.Redirect(e.ctx, r.ID, dispatch.Target{Band: 5}, "")
+		if err != nil || next.State != model.RunRunning || next.Band != 5 || e.taskState(tk.Key).ClaimedBy != next.AgentName {
+			t.Fatalf("redirected: %+v %v", next, err)
+		}
+	})
+	t.Run("dispatch after cancelling a parked run", func(t *testing.T) {
+		e := newEnv(t)
+		tk, r := parked(e)
+		e.cancel(r)
+		if next := e.dispatch(tk.Key); next.State != model.RunRunning {
+			t.Fatalf("dispatched again: %+v", next)
+		}
+	})
+	t.Run("redirect a run the user was to review", func(t *testing.T) {
+		e := newEnv(t)
+		tk := e.unverifiedTask("Reword the README")
+		w := e.reviewDefers(e.finished(e.dispatchAt(tk.Key, 3), model.WorkerReport{Summary: "Reworded."}))
+		e.reviewDecision(w)
+		next, err := e.o.Redirect(e.ctx, w.ID, dispatch.Target{Band: 6}, "")
+		if err != nil || next.State != model.RunRunning {
+			t.Fatalf("redirected: %+v %v", next, err)
+		}
+	})
+	t.Run("a decision the user rejected still blocks", func(t *testing.T) {
+		e := newEnv(t)
+		tk, r := parked(e)
+		if _, _, err := e.st.CancelTask(e.ctx, "DSP", r.ApprovalTaskKey, "no", false, model.OwnerUser, "me"); err != nil {
+			t.Fatal(err)
+		}
+		e.tick()
+		if got := e.run(r.ID); got.State != model.RunCancelled {
+			t.Fatalf("rejected run: %+v", got)
+		}
+		if _, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key}); err == nil {
+			t.Fatal("dispatched a task whose approval the user rejected")
+		}
+	})
+	t.Run("other cancelled decisions still block", func(t *testing.T) {
+		e := newEnv(t)
+		tk, r := parked(e)
+		other, err := e.st.CreateTask(e.ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Which colour?", Kind: model.KindDecision, OwnerRole: model.OwnerUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := e.st.AddDependency(e.ctx, "DSP", tk.Key, other.Key, model.OwnerAgent, "x"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := e.st.CancelTask(e.ctx, "DSP", other.Key, "no", false, model.OwnerUser, "me"); err != nil {
+			t.Fatal(err)
+		}
+		e.cancel(r)
+		if _, err := e.o.Dispatch(e.ctx, dispatch.Request{Project: "DSP", Task: tk.Key}); err == nil || !strings.Contains(err.Error(), other.Key) {
+			t.Fatalf("dispatch: %v", err)
+		}
+	})
 }
 
 func TestRetryStartsAFinishedRunsTaskAgain(t *testing.T) {
@@ -114,7 +187,7 @@ func TestRetryOfARunThatGaveUpAnswersItsQuestionAndKeepsItsModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed := e.finished(r, dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: "The spec is ambiguous about which file format to use"})
+	failed := e.finished(r, model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: "The spec is ambiguous about which file format to use"})
 	asks := e.asks()
 	if failed.State != model.RunFailed || len(asks) != 1 {
 		t.Fatalf("run did not give up: %+v, asks %+v", failed, asks)

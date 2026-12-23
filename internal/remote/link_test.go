@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -96,8 +97,8 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 		}
 	}
 
-	// The notice comes first, every time, for ptm prime too, until ptm-link connects or the user declines it.
-	for _, hd := range []map[string]string{from("100.64.0.1"), from("100.64.0.1"), from("100.64.0.1", "User-Agent", "ptm-prime")} {
+	// The notice comes first, every time, until ptm-link connects or the user declines it.
+	for _, hd := range []map[string]string{from("100.64.0.1"), from("100.64.0.1")} {
 		var rpc struct {
 			Result struct {
 				Content []struct {
@@ -169,9 +170,6 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 		}
 	}()
 	for _, a := range []string{"100.64.0.3", "fd7a::3", "127.0.0.1"} {
-		if _, err := app.conn.Exec(`UPDATE link_devices SET noticed_at = NULL`); err != nil {
-			t.Fatal(err)
-		}
 		if strings.Contains(next(from(a)), "install_link") {
 			t.Fatalf("notice on %s, which runs ptm-link", a)
 		}
@@ -182,10 +180,10 @@ func TestClientAddrAndPublicURL(t *testing.T) {
 	a := &App{}
 	r, _ := http.NewRequest("GET", "http://100.115.121.63:8788/mcp", nil)
 	r.RemoteAddr = "100.64.0.9:5555"
-	if got := a.clientAddr(r); got != "100.64.0.9" {
+	if got := a.proxy().ClientAddr(r); got != "100.64.0.9" {
 		t.Fatalf("clientAddr = %q", got)
 	}
-	if got := a.publicURL(r); got != "http://100.115.121.63:8788" {
+	if got := a.proxy().BaseURL(r); got != "http://100.115.121.63:8788" {
 		t.Fatalf("publicURL = %q", got)
 	}
 	// Non-loopback requests must ignore X-Forwarded-* unless TrustProxy is enabled.
@@ -193,29 +191,29 @@ func TestClientAddrAndPublicURL(t *testing.T) {
 	r.Header.Set("X-Forwarded-For", "100.64.0.7")
 	r.Header.Set("X-Forwarded-Host", "evil.example")
 	r.Header.Set("X-Forwarded-Proto", "https")
-	if gotAddr, gotURL := a.clientAddr(r), a.publicURL(r); gotAddr != "100.64.0.9" || gotURL != "http://music-pi.example.ts.net:8443" {
+	if gotAddr, gotURL := a.proxy().ClientAddr(r), a.proxy().BaseURL(r); gotAddr != "100.64.0.9" || gotURL != "http://music-pi.example.ts.net:8443" {
 		t.Fatalf("untrusted X-Forwarded-*: addr=%q url=%q", gotAddr, gotURL)
 	}
 	// Loopback proxies (IPv4 and IPv6) honor X-Forwarded-*.
 	for _, peer := range []string{"127.0.0.1:5555", "[::1]:5555"} {
 		r.RemoteAddr = peer
-		if gotAddr, gotURL := a.clientAddr(r), a.publicURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
+		if gotAddr, gotURL := a.proxy().ClientAddr(r), a.proxy().BaseURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
 			t.Fatalf("loopback proxy %s: addr=%q url=%q", peer, gotAddr, gotURL)
 		}
 	}
 	// TrustProxy allows X-Forwarded-* from non-loopback proxies too.
 	trustedApp := &App{cfg: Config{TrustProxy: true}}
 	r.RemoteAddr = "100.64.0.9:5555"
-	if gotAddr, gotURL := trustedApp.clientAddr(r), trustedApp.publicURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
+	if gotAddr, gotURL := trustedApp.proxy().ClientAddr(r), trustedApp.proxy().BaseURL(r); gotAddr != "100.64.0.7" || gotURL != "https://evil.example" {
 		t.Fatalf("TrustProxy: addr=%q url=%q", gotAddr, gotURL)
 	}
 	// Configured PublicURL overrides both direct Host and proxy headers.
 	configuredApp := &App{cfg: Config{PublicURL: "https://canonical.example:8443", TrustProxy: true}}
-	if got := configuredApp.publicURL(r); got != "https://canonical.example:8443" {
+	if got := configuredApp.proxy().BaseURL(r); got != "https://canonical.example:8443" {
 		t.Fatalf("configured PublicURL = %q", got)
 	}
 	r.RemoteAddr = "127.0.0.1:5555"
-	if got := configuredApp.publicURL(r); got != "https://canonical.example:8443" {
+	if got := configuredApp.proxy().BaseURL(r); got != "https://canonical.example:8443" {
 		t.Fatalf("configured PublicURL behind loopback = %q", got)
 	}
 }
@@ -331,9 +329,9 @@ func TestNormalizePublicURLAndEnv(t *testing.T) {
 		"https://[fd7a:115c:a1e0::1]:84": "https://[fd7a:115c:a1e0::1]:84",
 	}
 	for raw, want := range valid {
-		got, err := NormalizePublicURL(raw)
+		got, err := httpcore.NormalizePublicURL(raw)
 		if err != nil || got != want {
-			t.Errorf("NormalizePublicURL(%q) = %q, %v; want %q, nil", raw, got, err, want)
+			t.Errorf("httpcore.NormalizePublicURL(%q) = %q, %v; want %q, nil", raw, got, err, want)
 		}
 	}
 
@@ -349,30 +347,14 @@ func TestNormalizePublicURLAndEnv(t *testing.T) {
 		"https://",
 	}
 	for _, raw := range invalid {
-		if got, err := NormalizePublicURL(raw); err == nil {
-			t.Errorf("NormalizePublicURL(%q) = %q, nil; want error", raw, got)
+		if got, err := httpcore.NormalizePublicURL(raw); err == nil {
+			t.Errorf("httpcore.NormalizePublicURL(%q) = %q, nil; want error", raw, got)
 		}
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "bad.db")
 	if _, err := New(Config{DBPath: dbPath, PublicURL: "https://ptm.example.com/mcp"}); err == nil {
 		t.Fatal("New accepted PublicURL with path")
-	}
-
-	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if got := PublicURLFromEnv(env(map[string]string{"PTM_PUBLIC_URL": " https://a.example:8443/ "})); got != "https://a.example:8443/" {
-		t.Fatalf("PublicURLFromEnv = %q", got)
-	}
-	if v, err := TrustProxyFromEnv(env(nil)); err != nil || v {
-		t.Fatalf("unset TrustProxyFromEnv = %v, %v", v, err)
-	}
-	for raw, want := range map[string]bool{"1": true, "true": true, "0": false, "false": false} {
-		if v, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": " " + raw + " "})); err != nil || v != want {
-			t.Errorf("TrustProxyFromEnv(%q) = %v, %v; want %v", raw, v, err, want)
-		}
-	}
-	if _, err := TrustProxyFromEnv(env(map[string]string{"PTM_TRUST_PROXY": "maybe"})); err == nil {
-		t.Fatal("TrustProxyFromEnv accepted invalid boolean")
 	}
 }
 

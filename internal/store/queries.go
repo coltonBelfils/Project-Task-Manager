@@ -4,12 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"ptm/internal/model"
 )
@@ -18,11 +15,11 @@ import (
 type ReadyOptions struct {
 	ProjectKey       string
 	AllProjects      bool
-	OwnerRole        *model.OwnerRole
-	Difficulty       *model.Difficulty
 	UnderRef         string
 	IncludeStale     bool
 	IncludeComposite bool
+	// Filter narrows the ready tasks; its scope and IncludeRolledUp do not apply.
+	Filter ListTasksFilter
 }
 
 // GetReady returns unblocked todo leaf tasks ordered by downstream impact, priority, and sort order.
@@ -63,14 +60,13 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 		} else {
 			where = append(where, "p.archived = 0")
 		}
-		if opts.OwnerRole != nil {
-			where = append(where, "t.owner_role = ?")
-			args = append(args, string(*opts.OwnerRole))
+		filter := opts.Filter
+		filter.ProjectKey = opts.ProjectKey
+		conds, condArgs, err := filter.conditionsTx(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if opts.Difficulty != nil {
-			where = append(where, "t.difficulty = ?")
-			args = append(args, string(*opts.Difficulty))
-		}
+		where, args = append(where, conds...), append(args, condArgs...)
 
 		if underSet == nil && strings.TrimSpace(opts.UnderRef) != "" {
 			root, err := resolveTaskTx(ctx, tx, opts.ProjectKey, opts.UnderRef)
@@ -102,7 +98,7 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 			return err
 		}
 
-		for _, t := range tasks {
+		for _, t := range filter.keep(tasks) {
 			if underSet != nil && !underSet[t.ID] {
 				continue
 			}
@@ -144,11 +140,13 @@ func sortTasksForWork(tasks []model.Task) {
 	})
 }
 
-// awaitsUser reports whether an enriched user-owned task belongs in the user queue: open,
-// unblocked, and with no open subtasks. Started and needs_update tasks still wait on the user.
+// awaitsUser reports whether an enriched user-owned task belongs in the user queue: open, not
+// blocked itself, and with no unfinished prerequisites or subtasks. Started and needs_update
+// tasks still wait on the user, and so does a question under a blocked parent: an agent may
+// park the parent, but not take the question out of the user's sight (PTM-950).
 func awaitsUser(t model.Task) bool {
 	return (t.Status == model.StatusTodo || t.Status == model.StatusInProgress) &&
-		t.ChildrenOpen == 0 && len(t.BlockingDeps) == 0 && t.EffectiveState != model.EffectiveBlockedExternal
+		t.ChildrenOpen == 0 && len(t.BlockingDeps) == 0
 }
 
 // GetUserQueue returns all open, unblocked user-owned tasks sorted by how many downstream tasks they unblock.
@@ -182,10 +180,11 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 			return err
 		}
 
-		byID, childrenOf, _, dependentsOf, err := loadAllTasksLightTx(ctx, tx)
+		g, err := loadGraphTx(ctx, tx)
 		if err != nil {
 			return err
 		}
+		byID, childrenOf, dependentsOf := g.byID, g.childrenOf, g.dependentsOf
 
 		var eligible []model.Task
 		for _, t := range tasks {
@@ -197,70 +196,46 @@ func (s *Store) GetUserQueue(ctx context.Context, projectKey string, allProjects
 
 		out = make([]model.UserQueueItem, 0, len(eligible))
 		for _, t := range eligible {
-			waiting := collectWaitingTaskRefs(t.ID, byID, childrenOf, dependentsOf)
-			out = append(out, model.UserQueueItem{
-				Task:         t,
-				WaitingTasks: waiting,
-			})
+			item := model.UserQueueItem{Task: t, WaitingTasks: collectWaitingTaskRefs(t.ID, byID, childrenOf, dependentsOf)}
+			if t.EffectiveState == model.EffectiveBlockedExternal {
+				if item.UnderBlock, err = parentBlockTx(ctx, tx, g, t.ID); err != nil {
+					return err
+				}
+			}
+			out = append(out, item)
 		}
-		return nil
+		return loadUserTaskEditsTx(ctx, tx, out)
 	})
 	return out, err
 }
 
+// parentBlockTx returns the nearest externally blocked parent of a task, nil when there is none.
+func parentBlockTx(ctx context.Context, tx *Tx, g *graphSnapshot, id int64) (*model.ParentBlock, error) {
+	for p, steps := g.byID[id].parentID, 0; p != nil && steps <= len(g.byID); p, steps = g.byID[*p].parentID, steps+1 {
+		if g.byID[*p].status != model.StatusBlocked {
+			continue
+		}
+		var b model.ParentBlock
+		err := tx.QueryRowContext(ctx, `SELECT key, blocked_reason FROM tasks WHERE id = ?`, *p).Scan(&b.Key, &b.Reason)
+		return &b, err
+	}
+	return nil, nil
+}
+
 func collectWaitingTaskRefs(startID int64, byID map[int64]lightTask, childrenOf, dependentsOf map[int64][]int64) []model.TaskRef {
-	visited := make(map[int64]bool)
-	queue := []int64{}
 	var refs []model.TaskRef
-	sources := waitSources(startID, byID)
-	isSource := make(map[int64]bool, len(sources))
-	for _, src := range sources {
-		isSource[src] = true
-	}
-
-	enqueueSubtree := func(root int64) {
-		subQ := []int64{root}
-		for len(subQ) > 0 {
-			cur := subQ[0]
-			subQ = subQ[1:]
-			if visited[cur] {
-				continue
-			}
-			lt, ok := byID[cur]
-			if !ok || lt.status.IsTerminal() {
-				continue
-			}
-			visited[cur] = true
-			queue = append(queue, cur)
-			if !isSource[cur] {
-				refs = append(refs, model.TaskRef{
-					ID:         lt.id,
-					Key:        lt.key,
-					Title:      lt.title,
-					Status:     lt.status,
-					OwnerRole:  lt.ownerRole,
-					Kind:       lt.kind,
-					Priority:   lt.priority,
-					Difficulty: lt.difficulty,
-				})
-			}
-			for _, cid := range childrenOf[cur] {
-				subQ = append(subQ, cid)
-			}
-		}
-	}
-
-	for _, src := range sources {
-		for _, dep := range dependentsOf[src] {
-			enqueueSubtree(dep)
-		}
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, nxt := range dependentsOf[cur] {
-			enqueueSubtree(nxt)
-		}
+	for _, id := range transitiveWaiters(startID, byID, childrenOf, dependentsOf) {
+		lt := byID[id]
+		refs = append(refs, model.TaskRef{
+			ID:         lt.id,
+			Key:        lt.key,
+			Title:      lt.title,
+			Status:     lt.status,
+			OwnerRole:  lt.ownerRole,
+			Kind:       lt.kind,
+			Priority:   lt.priority,
+			Difficulty: lt.difficulty,
+		})
 	}
 	return refs
 }
@@ -298,7 +273,7 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 	readyAgent, err := s.GetReady(ctx, ReadyOptions{
 		ProjectKey:  projectKey,
 		AllProjects: allProjects,
-		OwnerRole:   &agentRole,
+		Filter:      ListTasksFilter{OwnerRole: &agentRole},
 	})
 	if err != nil {
 		return report, err
@@ -388,6 +363,12 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 	if len(report.DueForReview) > limit {
 		report.DueForReview = report.DueForReview[:limit]
 	}
+	if report.PendingLandings, err = s.PendingLandings(ctx, projectKey, allProjects); err != nil {
+		return report, err
+	}
+	if len(report.PendingLandings) > limit {
+		report.PendingLandings = report.PendingLandings[:limit]
+	}
 
 	if !allProjects {
 		summary, err := s.GetProject(ctx, projectKey)
@@ -430,6 +411,9 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 			return err
 		}
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
+			return err
+		}
+		if err := loadWaitChecksTx(ctx, tx, tasks); err != nil {
 			return err
 		}
 		dossier.Task = tasks[0]
@@ -566,474 +550,3 @@ const (
 	// SearchSubstring matches the query anywhere in keys, text, file refs and tags.
 	SearchSubstring = "substring"
 )
-
-// SearchOptions configures SearchWithOptions.
-type SearchOptions struct {
-	ProjectKey  string
-	AllProjects bool
-	Query       string
-	Mode        string // word (default), prefix, substring
-	// MaxResults caps the matches loaded (default 1000).
-	MaxResults int
-}
-
-// Search performs word-mode search (see SearchWithOptions) capped at 100 results.
-func (s *Store) Search(ctx context.Context, projectKey string, allProjects bool, query string) ([]model.Task, error) {
-	return s.SearchWithOptions(ctx, SearchOptions{ProjectKey: projectKey, AllProjects: allProjects, Query: query, MaxResults: 100})
-}
-
-// SearchWithOptions finds tasks by key, full text (title weighted highest), file refs and tags.
-// Results are ordered: exact key, text matches by relevance, then file-ref/tag/key matches.
-func (s *Store) SearchWithOptions(ctx context.Context, opts SearchOptions) ([]model.Task, error) {
-	// A NUL byte would end the FTS5 expression early and fail as an SQL error.
-	q := strings.TrimSpace(strings.ReplaceAll(opts.Query, "\x00", " "))
-	if q == "" {
-		return []model.Task{}, nil
-	}
-	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
-	if mode == "" {
-		mode = SearchWord
-	}
-	if mode != SearchWord && mode != SearchPrefix && mode != SearchSubstring {
-		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid search mode %q", opts.Mode), "Valid modes: word, prefix, substring.")
-	}
-	maxResults := opts.MaxResults
-	if maxResults <= 0 {
-		maxResults = 1000
-	}
-	projectKey, allProjects := opts.ProjectKey, opts.AllProjects
-
-	var out []model.Task
-	err := s.withReadTx(ctx, func(tx *Tx) error {
-		projFilter := " AND" + ownedBy
-		projArgs := []any{tx.userID}
-		if !allProjects {
-			p, err := resolveProjectTx(ctx, tx, projectKey)
-			if err != nil {
-				return err
-			}
-			projFilter += " AND t.project_id = ?"
-			projArgs = append(projArgs, p.ID)
-		} else {
-			projFilter += " AND p.archived = 0"
-		}
-
-		seen := make(map[int64]bool)
-		appendNew := func(tasks []model.Task) {
-			for _, t := range tasks {
-				if !seen[t.ID] {
-					seen[t.ID] = true
-					out = append(out, t)
-				}
-			}
-		}
-
-		// 1. Exact task key match first (bare numbers resolve within the active project).
-		keyQuery := strings.ToUpper(q)
-		if n, err := strconv.ParseInt(q, 10, 64); err == nil && n > 0 && !allProjects {
-			if p, err := resolveProjectTx(ctx, tx, projectKey); err == nil {
-				keyQuery = fmt.Sprintf("%s-%d", p.Key, n)
-			}
-		}
-		keyArgs := append([]any{keyQuery}, projArgs...)
-		keyMatches, err := queryTasksTx(ctx, tx, `
-			SELECT `+taskSelectCols+taskFromJoins+`
-			WHERE UPPER(t.key) = ?`+projFilter, keyArgs...)
-		if err != nil {
-			return err
-		}
-		appendNew(keyMatches)
-
-		likePat := "%" + escapeLike(q) + "%"
-
-		// 2. Text: FTS5 whole-word (or prefix) match, title weighted highest. Substring mode
-		// uses LIKE over the same columns instead, since FTS cannot match inside words.
-		if mode == SearchSubstring {
-			likeArgs := append([]any{likePat, likePat, likePat, likePat, likePat}, projArgs...)
-			likeMatches, err := queryTasksTx(ctx, tx, `
-				SELECT `+taskSelectCols+taskFromJoins+`
-				WHERE (
-					t.title LIKE ? ESCAPE '\'
-					OR t.description LIKE ? ESCAPE '\'
-					OR t.acceptance_criteria LIKE ? ESCAPE '\'
-					OR t.resolution LIKE ? ESCAPE '\'
-					OR t.needs_update_reason LIKE ? ESCAPE '\'
-				)`+projFilter+`
-				ORDER BY (t.title LIKE ? ESCAPE '\') DESC, t.updated_at DESC
-				LIMIT ?
-			`, append(likeArgs, likePat, maxResults)...)
-			if err != nil {
-				return err
-			}
-			appendNew(likeMatches)
-		} else if ftsExpr := buildSafeFTSQuery(q, mode == SearchPrefix); ftsExpr != "" {
-			ftsArgs := append([]any{ftsExpr}, projArgs...)
-			ftsMatches, err := queryTasksTx(ctx, tx, `
-				SELECT `+taskSelectCols+taskFromJoins+`
-				JOIN tasks_fts ON tasks_fts.rowid = t.id
-				WHERE tasks_fts MATCH ?`+projFilter+`
-				ORDER BY bm25(tasks_fts, 10.0, 2.0, 1.0, 1.0, 1.0) ASC
-				LIMIT ?
-			`, append(ftsArgs, maxResults)...)
-			if err != nil {
-				// Don't silently fall back to partial results if the FTS index is broken.
-				return fmt.Errorf("full-text search: %w", err)
-			}
-			appendNew(ftsMatches)
-		}
-
-		// 3. Keys, file refs and tags: prefilter with LIKE, then apply the mode's matching rule.
-		metaArgs := append([]any{likePat, likePat, likePat}, projArgs...)
-		candidates, err := queryTasksTx(ctx, tx, `
-			SELECT `+taskSelectCols+taskFromJoins+`
-			WHERE (
-				t.key LIKE ? ESCAPE '\'
-				OR t.file_refs LIKE ? ESCAPE '\'
-				OR EXISTS (
-					SELECT 1 FROM task_tags tt
-					JOIN tags tg ON tg.id = tt.tag_id
-					WHERE tt.task_id = t.id AND tg.name LIKE ? ESCAPE '\'
-				)
-			)`+projFilter+`
-			ORDER BY t.updated_at DESC
-		`, metaArgs...)
-		if err != nil {
-			return err
-		}
-		if err := loadTagsForTasksTx(ctx, tx, candidates); err != nil {
-			return err
-		}
-		var metaMatches []model.Task
-		for _, t := range candidates {
-			if seen[t.ID] {
-				continue
-			}
-			if metaMatch(t, q, mode) {
-				metaMatches = append(metaMatches, t)
-			}
-		}
-		appendNew(metaMatches)
-
-		if len(out) > maxResults {
-			out = out[:maxResults]
-		}
-
-		if err := loadTagsForTasksTx(ctx, tx, out); err != nil {
-			return err
-		}
-		return computeEffectiveStatesTx(ctx, tx, out)
-	})
-	if out == nil {
-		out = []model.Task{}
-	}
-	return out, err
-}
-
-// metaMatch applies the search mode to a task's key, file refs and tags.
-func metaMatch(t model.Task, q, mode string) bool {
-	lq := strings.ToLower(q)
-	punct := strings.IndexFunc(lq, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) >= 0
-	switch mode {
-	case SearchSubstring:
-		if strings.Contains(strings.ToLower(t.Key), lq) {
-			return true
-		}
-		for _, f := range t.FileRefs {
-			if strings.Contains(strings.ToLower(f), lq) {
-				return true
-			}
-		}
-		for _, tag := range t.Tags {
-			if strings.Contains(strings.ToLower(tag), lq) {
-				return true
-			}
-		}
-		return false
-	}
-	prefix := mode == SearchPrefix
-	eq := func(word string) bool {
-		word = strings.ToLower(word)
-		if prefix {
-			return strings.HasPrefix(word, lq)
-		}
-		return word == lq
-	}
-	if prefix && strings.HasPrefix(strings.ToLower(t.Key), lq) {
-		return true
-	}
-	for _, f := range t.FileRefs {
-		lf := strings.ToLower(f)
-		if punct && strings.Contains(lf, lq) {
-			return true // path-like query: substring of the path
-		}
-		if i := strings.Index(lf, ":"); i > 0 {
-			lf = lf[:i] // drop ":symbol" / ":line"
-		}
-		for _, seg := range strings.Split(lf, "/") {
-			stem := seg
-			if dot := strings.LastIndex(seg, "."); dot > 0 {
-				stem = seg[:dot]
-			}
-			if eq(seg) || eq(stem) {
-				return true
-			}
-		}
-	}
-	for _, tag := range t.Tags {
-		lt := strings.ToLower(tag)
-		if punct && strings.Contains(lt, lq) {
-			return true
-		}
-		if eq(lt) {
-			return true
-		}
-		for _, w := range strings.FieldsFunc(lt, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
-			if eq(w) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func escapeLike(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return r.Replace(s)
-}
-
-func buildSafeFTSQuery(q string, prefix bool) string {
-	fields := strings.Fields(q)
-	if len(fields) == 0 {
-		return ""
-	}
-	quoted := make([]string, 0, len(fields))
-	for _, f := range fields {
-		clean := strings.ReplaceAll(f, `"`, `""`)
-		if clean != "" {
-			tok := `"` + clean + `"`
-			if prefix {
-				tok += "*"
-			}
-			quoted = append(quoted, tok)
-		}
-	}
-	return strings.Join(quoted, " AND ")
-}
-
-// Lint audits a project (or all projects) for structural or atomicity issues.
-func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) ([]model.LintIssue, error) {
-	issues := []model.LintIssue{}
-	err := s.withReadTx(ctx, func(tx *Tx) error {
-		where := "WHERE" + ownedBy
-		args := []any{tx.userID}
-		if !allProjects {
-			p, err := resolveProjectTx(ctx, tx, projectKey)
-			if err != nil {
-				return err
-			}
-			where += " AND t.project_id = ?"
-			args = append(args, p.ID)
-		} else {
-			where += " AND p.archived = 0"
-		}
-
-		tasks, err := queryTasksTx(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+where+` ORDER BY t.task_num ASC`, args...)
-		if err != nil {
-			return err
-		}
-		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
-			return err
-		}
-
-		scope := make([]int64, 0, len(tasks))
-		for _, t := range tasks {
-			scope = append(scope, t.ID)
-		}
-		if cycle, err := findAnyCycleTx(ctx, tx, scope); err != nil {
-			return err
-		} else if cycle != nil {
-			issues = append(issues, model.LintIssue{
-				Severity: "warning",
-				Code:     "DEPENDENCY_CYCLE",
-				TaskKey:  cycle[0],
-				Message:  "Tasks wait on each other in a cycle: " + strings.Join(cycle, " -> "),
-				Hint:     "Remove one dependency in the cycle with `ptm dep rm`.",
-			})
-		}
-
-		now := time.Now().UTC()
-		type inheritedGroup struct {
-			via, viaTitle, dep string
-			leaves             []string
-		}
-		inheritedGroups := map[string]*inheritedGroup{}
-		var inheritedOrder []string
-		titleByKey := make(map[string]string, len(tasks))
-		for _, t := range tasks {
-			titleByKey[t.Key] = t.Title
-		}
-		for _, t := range tasks {
-			if t.Status.IsTerminal() {
-				continue
-			}
-
-			// 0. Leaf blocked only by dependencies it inherits from an ancestor (grouped per
-			// ancestor dependency below, so an intended epic-level dependency is one line).
-			if t.IsLeaf && len(t.BlockingDeps) > 0 {
-				onlyInherited := true
-				for _, b := range t.BlockingDeps {
-					if !b.Inherited {
-						onlyInherited = false
-						break
-					}
-				}
-				if onlyInherited {
-					for _, b := range t.BlockingDeps {
-						gk := b.ViaKey + "->" + b.Key
-						g, ok := inheritedGroups[gk]
-						if !ok {
-							g = &inheritedGroup{via: b.ViaKey, viaTitle: titleByKey[b.ViaKey], dep: b.Key}
-							inheritedGroups[gk] = g
-							inheritedOrder = append(inheritedOrder, gk)
-						}
-						g.leaves = append(g.leaves, t.Key)
-					}
-				}
-			}
-
-			// 0b. Externally blocked with no review date: easy to forget.
-			if t.Status == model.StatusBlocked && t.ReviewAfter == "" {
-				issues = append(issues, model.LintIssue{
-					Severity: "info",
-					Code:     "BLOCKED_NO_REVIEW_DATE",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  fmt.Sprintf("Blocked (%s) with no review date, so nothing will bring it back up", t.BlockedReason),
-					Hint:     fmt.Sprintf("Set one (`ptm update %s --review-after YYYY-MM-DD`), or replace the block with a dependency on the work it waits for.", t.Key),
-				})
-			}
-			if t.Status == model.StatusBlocked && t.ReviewAfter != "" && t.ReviewAfter <= Today() {
-				issues = append(issues, model.LintIssue{
-					Severity: "warning",
-					Code:     "BLOCK_DUE_FOR_REVIEW",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  fmt.Sprintf("Review date %s has passed (blocked: %s)", t.ReviewAfter, t.BlockedReason),
-					Hint:     fmt.Sprintf("Unblock it (`ptm unblock %s`), push the date (`ptm update %s --review-after ...`), or cancel it.", t.Key, t.Key),
-				})
-			}
-
-			// 1. Depending on a cancelled task.
-			for _, b := range t.BlockingDeps {
-				if !b.Inherited && b.Status == model.StatusCancelled {
-					issues = append(issues, model.LintIssue{
-						Severity: "warning",
-						Code:     "DEPENDENCY_CANCELLED",
-						TaskKey:  t.Key,
-						Title:    t.Title,
-						Message:  fmt.Sprintf("Depends on cancelled task %s (%s)", b.Key, b.Title),
-						Hint:     fmt.Sprintf("Remove dependency (`ptm dep rm %s --on %s`) or reopen %s.", t.Key, b.Key, b.Key),
-					})
-				}
-			}
-
-			// 2. Active in_progress task flagged as needs_update.
-			if t.Status == model.StatusInProgress && t.NeedsUpdate {
-				issues = append(issues, model.LintIssue{
-					Severity: "warning",
-					Code:     "IN_PROGRESS_STALE",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  fmt.Sprintf("Task is in_progress while flagged needs_update: %s", t.NeedsUpdateReason),
-					Hint:     fmt.Sprintf("Review and refresh spec (`ptm update %s --clear-update`).", t.Key),
-				})
-			}
-
-			// 3. Potentially non-atomic leaf task.
-			if t.IsLeaf && (len(t.Description) > 800 || len(t.FileRefs) > 5) {
-				issues = append(issues, model.LintIssue{
-					Severity: "info",
-					Code:     "POSSIBLE_NON_ATOMIC",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  fmt.Sprintf("Leaf task has large scope (%d description chars, %d file refs)", len(t.Description), len(t.FileRefs)),
-					Hint:     fmt.Sprintf("Consider breaking into smaller subtasks with `ptm split %s --into ...`.", t.Key),
-				})
-			}
-
-			// 3b. Small-model-eligible leaf missing worker scaffolding.
-			if gaps := model.ReadinessGaps(t); len(gaps) > 0 {
-				issues = append(issues, model.LintIssue{
-					Severity: "info",
-					Code:     "NOT_WORKER_READY",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  fmt.Sprintf("%s leaf is not ready for a small worker model: missing %s", t.Difficulty, strings.Join(gaps, ", ")),
-					Hint:     fmt.Sprintf("Add %s to %s (ptm_update), or raise its difficulty if it needs a stronger model.", model.ReadinessHint(gaps), t.Key),
-				})
-			}
-
-			// 4. User decision/question missing details.
-			if t.OwnerRole == model.OwnerUser && (t.Kind == model.KindDecision || t.Kind == model.KindQuestion) && strings.TrimSpace(t.Description) == "" {
-				issues = append(issues, model.LintIssue{
-					Severity: "info",
-					Code:     "USER_DECISION_EMPTY_DESC",
-					TaskKey:  t.Key,
-					Title:    t.Title,
-					Message:  "User decision/question has no description context or options",
-					Hint:     fmt.Sprintf("Add options or context with `ptm update %s --desc \"...\"` so the user can decide quickly.", t.Key),
-				})
-			}
-
-			// 5. Ready agent work nobody has touched in a long time: the plan may have drifted.
-			if t.EffectiveState == model.EffectiveReady && t.OwnerRole == model.OwnerAgent && t.IsLeaf {
-				if ts, err := time.Parse(time.RFC3339Nano, t.UpdatedAt); err == nil && now.Sub(ts) > StaleReadyAfter {
-					issues = append(issues, model.LintIssue{
-						Severity: "info",
-						Code:     "STALE_READY",
-						TaskKey:  t.Key,
-						Title:    t.Title,
-						Message:  fmt.Sprintf("Ready task untouched for %d days; its plan may no longer match the code", int(now.Sub(ts).Hours()/24)),
-						Hint:     "Check it against the code, then update it, flag it needs_update, or cancel it.",
-					})
-				}
-			}
-
-			// 6. Long-standing stale task (>7 days).
-			if t.NeedsUpdate && t.NeedsUpdateAt != "" {
-				if ts, err := time.Parse(time.RFC3339Nano, t.NeedsUpdateAt); err == nil {
-					if now.Sub(ts) > 7*24*time.Hour {
-						issues = append(issues, model.LintIssue{
-							Severity: "warning",
-							Code:     "STALE_OVER_7_DAYS",
-							TaskKey:  t.Key,
-							Title:    t.Title,
-							Message:  "Task has been flagged needs_update for over 7 days",
-							Hint:     fmt.Sprintf("Update or cancel %s.", t.Key),
-						})
-					}
-				}
-			}
-		}
-		for _, gk := range inheritedOrder {
-			g := inheritedGroups[gk]
-			sample := g.leaves
-			more := ""
-			if len(sample) > 8 {
-				more = fmt.Sprintf(" and %d more", len(sample)-8)
-				sample = sample[:8]
-			}
-			issues = append(issues, model.LintIssue{
-				Severity: "info",
-				Code:     "INHERITED_BLOCK",
-				TaskKey:  g.via,
-				Title:    g.viaTitle,
-				Message: fmt.Sprintf("%s depends on %s, so %d leaf task(s) under it are blocked only by where they sit: %s%s",
-					g.via, g.dep, len(g.leaves), strings.Join(sample, ", "), more),
-				Hint: fmt.Sprintf("Fine if intended. Otherwise move unrelated leaves out from under %s (`ptm move`), or put the dependency on the specific subtasks that need %s. `ptm why-blocked <id>` shows the chain.", g.via, g.dep),
-			})
-		}
-		return nil
-	})
-	return issues, err
-}

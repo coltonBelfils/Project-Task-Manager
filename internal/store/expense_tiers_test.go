@@ -6,21 +6,21 @@ import (
 	"fmt"
 	"testing"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
 // The dispatch tier boundaries reproduce every seeded tier from its list-price cost_weight.
 func TestTierForReproducesSeeds(t *testing.T) {
 	for _, p := range DefaultModelProfiles {
-		if got := dispatch.TierFor(p.CostWeight); p.ExpenseTier == nil || got != *p.ExpenseTier {
+		if got := calibrate.TierFor(p.CostWeight); p.ExpenseTier == nil || got != *p.ExpenseTier {
 			t.Errorf("%s/%s/%s weight %v: TierFor %d, seeded %v", p.Provider, p.ModelSlug, p.Effort, p.CostWeight, got, p.ExpenseTier)
 		}
 	}
 }
 
 func TestAttemptSlot(t *testing.T) {
-	for in, want := range map[[3]string]dispatch.SlotKey{
+	for in, want := range map[[3]string]model.SlotKey{
 		{"Claude", "claude-opus-5-5[1m]", "high"}:    {Provider: "claude", Model: "claude-opus-5-5", Effort: "high"},
 		{"claude", "claude-opus-5-5-20261101", ""}:   {Provider: "claude", Model: "claude-opus-5-5", Effort: ""},
 		{"antigravity", "gemini-4-neon-high", ""}:    {Provider: "antigravity", Model: "gemini-4-neon", Effort: "high"},
@@ -72,7 +72,7 @@ const (
 	opus   = "claude-opus-5-5"   // $20: weight 30 at high (E5)
 )
 
-// Finishing tasks re-runs the recalibration: tiers hold below the sample minimum, move once
+// The periodic recalibration follows finished tasks: tiers hold below the sample minimum, move once
 // there is enough evidence, and each move is logged with that evidence.
 func TestExpenseTiersFollowObservedCost(t *testing.T) {
 	s, ctx := setupProject(t)
@@ -85,11 +85,21 @@ func TestExpenseTiersFollowObservedCost(t *testing.T) {
 	// Sonnet medium costs $0.25 per attempt: weight 25, E4. The run at 20 finished attempts
 	// saw only 4 of these, below the minimum, and left it alone.
 	runAttempts(t, s, ctx, 4, sonnet, "medium", 25_000)
+	if err := s.RecalibrateIfDue(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, tier := profileTier(t, s, ctx, "claude", sonnet, "medium"); tier == nil || *tier != 3 {
 		t.Fatalf("moved below the sample minimum: %v", tier)
 	}
-	// The 25th finished attempt triggers the next run; sonnet now has 9 samples.
+	// Five more finished attempts make the next run due; sonnet now has 9 samples. Finishing the
+	// tasks does not run it (PTM-862).
 	runAttempts(t, s, ctx, 5, sonnet, "medium", 25_000)
+	if _, tier := profileTier(t, s, ctx, "claude", sonnet, "medium"); tier == nil || *tier != 3 {
+		t.Fatalf("finishing a task recalibrated: tier %v", tier)
+	}
+	if err := s.RecalibrateIfDue(ctx); err != nil {
+		t.Fatal(err)
+	}
 	id, tier := profileTier(t, s, ctx, "claude", sonnet, "medium")
 	if tier == nil || *tier != 4 {
 		t.Fatalf("sonnet medium tier %v, want 4", tier)
@@ -110,7 +120,7 @@ func TestExpenseTiersFollowObservedCost(t *testing.T) {
 		*c.FromTier != 3 || c.ToTier != 4 || c.DecidedAt == "" {
 		t.Fatalf("change %+v", c)
 	}
-	var ev dispatch.TierEvidence
+	var ev calibrate.TierEvidence
 	if err := json.Unmarshal(c.Evidence, &ev); err != nil {
 		t.Fatal(err)
 	}

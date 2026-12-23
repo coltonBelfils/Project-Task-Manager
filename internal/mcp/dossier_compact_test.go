@@ -3,6 +3,8 @@ package mcp
 import (
 	"strings"
 	"testing"
+
+	"ptm/internal/dossier"
 )
 
 // PTM-246: ptm_start {compact: true} and ptm_show {detail: "compact"} return a much smaller
@@ -45,12 +47,12 @@ func TestCompactDossier(t *testing.T) {
 	}
 
 	var shown struct {
-		Context compactDossier `json:"context"`
+		Context dossier.Compact `json:"context"`
 	}
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "compact"}, &shown)
 	d := shown.Context
 	if d.Project != "FB" || len(d.Prerequisites) != 1 || d.Prerequisites[0].Key != pre.Key ||
-		len(d.Comments) != compactMaxComments || d.OlderComments != 2 || d.Truncated == "" {
+		len(d.Comments) != dossier.MaxComments || d.OlderComments != 2 || d.Truncated == "" {
 		t.Fatalf("unexpected compact dossier: %+v", d)
 	}
 	if len(d.Notes) != 1 || d.Notes[0].Title != "Lexer gotcha" {
@@ -58,7 +60,7 @@ func TestCompactDossier(t *testing.T) {
 	}
 
 	// include_notes:false keeps every note as a title.
-	shown.Context = compactDossier{}
+	shown.Context = dossier.Compact{}
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "compact", "include_notes": false}, &shown)
 	if len(shown.Context.Notes) != 0 || len(shown.Context.NoteTitles) != 2 {
 		t.Fatalf("include_notes:false: want titles only, got %+v", shown.Context)
@@ -66,8 +68,8 @@ func TestCompactDossier(t *testing.T) {
 
 	// ptm_start {compact: true} returns the same shape.
 	var started struct {
-		Key     string         `json:"key"`
-		Context compactDossier `json:"context"`
+		Key     string          `json:"key"`
+		Context dossier.Compact `json:"context"`
 	}
 	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": work.Key, "compact": true}, &started)
 	if started.Context.Task.Key != work.Key || started.Context.Task.AcceptanceCriteria != "work-ac" || len(started.Context.Prerequisites) != 1 {
@@ -76,27 +78,14 @@ func TestCompactDossier(t *testing.T) {
 
 	// An agent that already read the matching note gets its title on the next compact read.
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": "red"}, nil)
-	shown.Context = compactDossier{}
+	shown.Context = dossier.Compact{}
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "compact", "agent": "red"}, &shown)
 	if len(shown.Context.Notes) != 1 {
 		t.Fatalf("first compact read by red: want the note in full, got %+v", shown.Context)
 	}
-	shown.Context = compactDossier{}
+	shown.Context = dossier.Compact{}
 	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": work.Key, "detail": "compact", "agent": "red"}, &shown)
 	if len(shown.Context.Notes) != 0 {
 		t.Fatalf("second compact read by red: want titles only, got %+v", shown.Context)
-	}
-}
-
-func TestClipRunes(t *testing.T) {
-	if got, cut := clipRunes("short", 10); got != "short" || cut {
-		t.Fatalf("short text is kept: %q %v", got, cut)
-	}
-	got, cut := clipRunes("alpha beta gamma delta epsilon", 14)
-	if !cut || got != "alpha beta…" {
-		t.Fatalf("cut at a word boundary: %q %v", got, cut)
-	}
-	if got, _ := clipRunes("ééééééééééé", 4); got != "éééé…" {
-		t.Fatalf("cuts runes, not bytes: %q", got)
 	}
 }

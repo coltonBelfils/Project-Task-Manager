@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"ptm/internal/dispatch"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -20,6 +22,9 @@ const (
 	defaultLongLinkCmdTimeoutSec = 300
 	maxLinkCmdTimeoutSec         = 1800
 	linkCmdFallbackPollInterval  = 150 * time.Millisecond
+	// linkCmdStopWindow is how long after a command ended a ptm-link that connects again is still
+	// told to stop it. It is longer than any command may take there.
+	linkCmdStopWindow = time.Hour
 )
 
 type linkCmdWaiter struct {
@@ -106,7 +111,7 @@ func (a *App) notifyCmdWaiter(userID int64, res model.LinkCommandResult) {
 
 func defaultLinkCommandTimeoutSec(kind string) int {
 	switch kind {
-	case model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun, model.LinkCmdGitLand, model.LinkCmdGitEnsureBranches,
+	case model.LinkCmdGitBranch, model.LinkCmdGitCommit, model.LinkCmdGitMerge, model.LinkCmdGitResume, model.LinkCmdVerifyRun, model.LinkCmdGitLand, model.LinkCmdGitEnsureBranches,
 		model.LinkCmdScriptRun, model.LinkCmdRunnerLaunch:
 		return defaultLongLinkCmdTimeoutSec
 	default:
@@ -141,19 +146,11 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		cmd.Payload = json.RawMessage("{}")
 	}
 
-	a.mu.RLock()
-	conn := a.conn
-	if conn == nil {
-		a.mu.RUnlock()
-		return model.LinkCommandResult{}, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
+	st := store.ForUser(a.conn, userID)
+	if err := checkDispatchAllowed(ctx, st, machine, cmd.Kind); err != nil {
+		return model.LinkCommandResult{}, err
 	}
-	st := store.ForUser(conn, userID)
-	err := checkDispatchAllowed(ctx, st, machine, cmd.Kind)
-	var enqueued model.LinkCommand
-	if err == nil {
-		enqueued, err = st.EnqueueLinkCommand(ctx, cmd)
-	}
-	a.mu.RUnlock()
+	enqueued, err := st.EnqueueLinkCommand(ctx, cmd)
 	if err != nil {
 		return model.LinkCommandResult{}, err
 	}
@@ -173,70 +170,117 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 		case res := <-waiter.ch:
 			return res, nil
 		case <-poll.C:
-			a.mu.RLock()
-			curConn := a.conn
-			var stored model.LinkCommand
-			var getErr error
-			if curConn != nil {
-				stored, getErr = store.ForUser(curConn, userID).GetLinkCommand(ctx, enqueued.ID)
-			}
-			a.mu.RUnlock()
-			if curConn != nil && getErr == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
-				return resultFromStoredCommand(stored), nil
+			stored, err := st.GetLinkCommand(ctx, enqueued.ID)
+			if err == nil && stored.Status != model.CommandQueued && stored.Status != model.CommandDispatched {
+				return stored.Outcome(), nil
 			}
 		case <-timer.C:
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandTimedOut, nil,
 				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
 				int64(timeout/time.Millisecond))
+			a.stopLinkCommands(userID, machine)
 			return model.LinkCommandResult{}, model.NewAppError(
 				model.ErrCodeGeneral,
 				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
 				`Check "ptm-link status" and local git/verify state on that machine.`,
 			)
 		case <-ctx.Done():
+			// The server is stopping: a dispatch run's step stays open, so ptm-link's result is
+			// still stored and the run continues from it after the restart (PTM-911).
+			if cmd.RunID != 0 && model.OutlivesServer(cmd.Kind) {
+				return model.LinkCommandResult{}, ctx.Err()
+			}
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandCancelled, nil, "caller cancelled", 0)
+			a.stopLinkCommands(userID, machine)
 			return model.LinkCommandResult{}, ctx.Err()
 		}
 	}
 }
 
+// stopLinkCommands has machine's streams look for commands that ended without their result, so
+// that ptm-link stops them (PTM-918).
+func (a *App) stopLinkCommands(userID int64, machine string) {
+	a.cmdStops.Add(1)
+	a.wakeLinkStreams(userID, machine)
+}
+
+// lateResultText says on the task how a command ended whose caller had stopped waiting.
+func lateResultText(cmd model.LinkCommand, res model.LinkCommandResult) string {
+	head := fmt.Sprintf("%s on %s ended after its caller had stopped waiting: ", cmd.Kind, cmd.Machine)
+	if !res.OK {
+		return head + "it failed: " + orDefault(res.Error, "no reason given")
+	}
+	switch cmd.Kind {
+	case model.LinkCmdGitBranch:
+		var r model.WorktreeResult
+		_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+		return head + fmt.Sprintf("the worktree %s on %s is ready.", r.WorktreePath, r.Branch)
+	case model.LinkCmdGitCommit:
+		var r model.CommitResult
+		_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+		return head + fmt.Sprintf("committed %s on %s.", r.ShortSHA, r.Branch)
+	}
+	var r model.MergeResult
+	_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+	switch r.Status {
+	case model.MergeStatusMerged:
+		where := "not pushed: there is no remote"
+		if r.Pushed {
+			where = "pushed"
+		}
+		text := head + fmt.Sprintf("%s is merged, %s at %s (%s).", r.Branch, r.ParentBranch, r.ShortSHA, where)
+		if r.CleanupWarning != "" {
+			text += " Warning: " + r.CleanupWarning
+		}
+		return text
+	case model.MergeStatusPROpened:
+		return head + fmt.Sprintf("the pull request %s is open. Call git_merge again so that the task waits on it.", r.PRURL)
+	case model.MergeStatusConflict:
+		return head + fmt.Sprintf("merging %s into %s stopped at a conflict. Call git_resume to see it.", r.ParentBranch, r.Branch)
+	case model.MergeStatusVerifyFailed:
+		text := head + r.Branch + " was not merged, its checks failed."
+		if r.Verify != nil {
+			text += "\n\n" + r.Verify.Summary
+		}
+		return text
+	case model.MergeStatusQueued:
+		return head + r.Branch + " was not merged, another agent has the merge turn."
+	}
+	return head + orDefault(r.Status, "done") + "."
+}
+
 func (a *App) completeCommandBestEffort(userID int64, cmdID, status string, result json.RawMessage, errText string, durationMs int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a.mu.RLock()
-	conn := a.conn
-	if conn != nil {
-		_, _ = store.ForUser(conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
-	}
-	a.mu.RUnlock()
+	_, _ = store.ForUser(a.conn, userID).CompleteLinkCommand(ctx, cmdID, status, result, errText, durationMs)
 }
 
-func resultFromStoredCommand(c model.LinkCommand) model.LinkCommandResult {
-	res := model.LinkCommandResult{
-		CommandID:  c.ID,
-		OK:         c.Status == model.CommandSucceeded,
-		Status:     c.Status,
-		Result:     c.Result,
-		Error:      c.Error,
-		DurationMs: c.DurationMS,
+// stopStrayWorker stops the worker of a launch nobody waits for any more: ptm-link reported its
+// success after the command had timed out, or after its run ended.
+func (a *App) stopStrayWorker(user int64, cmd model.LinkCommand, res model.LinkCommandResult) {
+	var p model.RunnerLaunchPayload
+	var h model.RunnerHandle
+	if json.Unmarshal(payloadOrEmpty(cmd.Payload), &p) != nil || json.Unmarshal(payloadOrEmpty(res.Result), &h) != nil || h.ExternalID == "" {
+		return
 	}
-	if !res.OK && len(bytes.TrimSpace(c.Result)) > 0 {
-		var meta struct {
-			ErrorCode string `json:"error_code"`
-			Hint      string `json:"hint"`
-		}
-		if json.Unmarshal(c.Result, &meta) == nil {
-			res.ErrorCode = meta.ErrorCode
-			res.Hint = meta.Hint
-		}
+	h.Adapter = orDefault(h.Adapter, p.Adapter)
+	payload, err := json.Marshal(model.RunnerCancelPayload{Handle: h, Reason: model.StopUser})
+	if err != nil {
+		return
 	}
-	return res
+	a.background(user, "stop a worker launched too late", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+		out, err := a.RunLinkCommand(ctx, user, cmd.Machine, model.LinkCommand{Kind: model.LinkCmdRunnerCancel, ProjectKey: cmd.ProjectKey, TaskKey: cmd.TaskKey, RunID: cmd.RunID, Payload: payload})
+		if err == nil && !out.OK {
+			err = fmt.Errorf("%s on %s: %s", h.ExternalID, cmd.Machine, out.Error)
+		}
+		return err
+	}, nil, nil)
 }
 
 // serveLinkCommandResult records a finished LinkCommand result from ptm-link (POST /v1/link/command-result).
 func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 	var in model.LinkCommandResult
-	if err := decodeBody(w, r, &in); err != nil {
+	if err := decodeLinkBody(w, r, &in); err != nil {
 		a.writeErr(w, err)
 		return
 	}
@@ -272,9 +316,17 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
+	if stored.Kind == model.LinkCmdRunnerLaunch && in.OK && stored.Status != model.CommandSucceeded {
+		a.stopStrayWorker(user.ID, stored, in)
+	} else if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
 		a.logf("%v", err)
 	}
+	if unheard := stored.Status == model.CommandTimedOut || stored.Status == model.CommandCancelled; unheard && model.FinishesAlone(stored.Kind) &&
+		(in.Status == model.CommandSucceeded || in.Status == model.CommandFailed) {
+		if err := st.RecordLateLinkResult(r.Context(), stored.ID, in.OK, storedResult, lateResultText(stored, in)); err != nil {
+			a.logf("late result of %s %s: %v", stored.Kind, stored.ID, err)
+		}
+	}
 	a.notifyCmdWaiter(user.ID, in)
-	writeData(w, http.StatusOK, map[string]any{"ok": true})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"ok": true})
 }

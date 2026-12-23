@@ -5,7 +5,9 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -100,7 +102,8 @@ func TestSelfClearingWaitsDateAndGH(t *testing.T) {
 		t.Fatalf("expected cleared wait state + comment on %s, got %+v (comments=%+v)", pastTask.Key, dPast.Task, dPast.Comments)
 	}
 
-	// Now merge PR and pass CI run -> next GetNext clears both.
+	// Now merge PR and pass CI run -> GetNext clears both when the checks are due again.
+	aMinuteLater(t, s)
 	prMerged = true
 	runPassed = true
 	next2, err := s.GetNext(ctx, "WT", false, 10)
@@ -331,6 +334,7 @@ func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var ghMu sync.Mutex // waits are checked a few at a time
 	ghCalls := map[string]int{}
 	s.SetWaitChecker(LocalWaitChecker{
 		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
@@ -338,7 +342,9 @@ func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
 				return nil, errors.New("unexpected gh args")
 			}
 			id := args[2]
+			ghMu.Lock()
 			ghCalls[id]++
+			ghMu.Unlock()
 			switch args[0] {
 			case "pr":
 				switch id {
@@ -526,5 +532,102 @@ func TestWaitRestoreKeepsAgentClaim(t *testing.T) {
 	}
 	if d.Status != model.StatusInProgress || d.ClaimedBy != "falcon" {
 		t.Fatalf("want in_progress claimed by falcon, got status=%s claimed_by=%q", d.Status, d.ClaimedBy)
+	}
+}
+
+func TestDateUTCIgnoresServerZone(t *testing.T) {
+	// 23:30 on Jan 14 in New York is already Jan 15 in UTC; 00:30 on Jan 15 in Tokyo is
+	// still Jan 14 in UTC.
+	ny := time.FixedZone("EST", -5*3600)
+	tokyo := time.FixedZone("JST", 9*3600)
+	if got := dateUTC(time.Date(2027, 1, 14, 23, 30, 0, 0, ny)); got != "2027-01-15" {
+		t.Fatalf("New York evening: got %s", got)
+	}
+	if got := dateUTC(time.Date(2027, 1, 15, 0, 30, 0, 0, tokyo)); got != "2027-01-14" {
+		t.Fatalf("Tokyo morning: got %s", got)
+	}
+}
+
+// PTM-849: a task that leaves its wait by hand keeps nothing of it, or a later wait would
+// complete the task when it was only meant to unblock it.
+func TestLeavingAWaitByHandClearsAllOfIt(t *testing.T) {
+	for name, leave := range map[string]func(s *Store, parent, key string) error{
+		"complete": func(s *Store, parent, key string) error {
+			_, err := s.db.Exec(`UPDATE tasks SET status = 'todo' WHERE key = ?`, key) // left by an old version
+			if err == nil {
+				_, err = s.CompleteTask(t.Context(), "", key, "x", false, false, false, agent, "")
+			}
+			return err
+		},
+		"complete_children": func(s *Store, parent, key string) error {
+			_, err := s.db.Exec(`UPDATE tasks SET status = 'todo' WHERE key = ?`, key)
+			if err == nil {
+				_, err = s.CompleteTask(t.Context(), "", parent, "x", false, true, false, agent, "")
+			}
+			return err
+		},
+		"unblock": func(s *Store, parent, key string) error {
+			_, err := s.UnblockTask(t.Context(), "", key, agent, "")
+			return err
+		},
+		"cancel": func(s *Store, parent, key string) error {
+			_, _, err := s.CancelTask(t.Context(), "", key, "x", false, agent, "")
+			return err
+		},
+		"cancel the parent": func(s *Store, parent, key string) error {
+			_, _, err := s.CancelTask(t.Context(), "", parent, "x", false, agent, "")
+			return err
+		},
+		"reopen": func(s *Store, parent, key string) error {
+			_, err := s.db.Exec(`UPDATE tasks SET status = 'done' WHERE key = ?`, key)
+			if err == nil {
+				_, err = s.ReopenTask(t.Context(), "", key, agent, "")
+			}
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := setupProject(t)
+			parent := add(t, s, ctx, CreateTaskInput{Title: "Parent"})
+			tk := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+			if _, err := s.AwaitPullRequest(ctx, "", tk.Key, "o/r", 1, "", "x", agent, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := leave(s, parent.Key, tk.Key); err != nil {
+				t.Fatal(err)
+			}
+			var kind, target, then string
+			if err := s.db.QueryRow(`SELECT wait_kind, wait_target, wait_then FROM tasks WHERE key = ?`, tk.Key).Scan(&kind, &target, &then); err != nil {
+				t.Fatal(err)
+			}
+			if kind != "" || target != "" || then != "" {
+				t.Fatalf("left behind: kind %q target %q then %q", kind, target, then)
+			}
+		})
+	}
+}
+
+// PTM-850: a pull request the task cannot wait for leaves the task as it was.
+func TestAwaitPullRequestChangesNothingWhenItIsRefused(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "One"})
+	completeWith(t, s, tk.Key, "Shipped")
+	if _, err := s.AwaitPullRequest(ctx, "", tk.Key, "o/r", 1, "", "Something else", agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("err = %v", err)
+	}
+	if got := status(t, s, ctx, tk.Key); got.Resolution != "Shipped" {
+		t.Fatalf("resolution = %q", got.Resolution)
+	}
+}
+
+// PTM-851: a block says why.
+func TestBlockNeedsAReason(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "One"})
+	if _, err := s.BlockTaskWithOptions(ctx, "", tk.Key, BlockOptions{Reason: "  "}, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("err = %v", err)
+	}
+	if got := status(t, s, ctx, tk.Key); got.Status != model.StatusTodo {
+		t.Fatalf("status = %s", got.Status)
 	}
 }

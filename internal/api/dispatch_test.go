@@ -245,3 +245,210 @@ func TestTaskWritesRefusedUnderActiveRun(t *testing.T) {
 	dispatchCall(t, ts, "", "POST", "/api/v1/tasks/"+tk.Key+"/done", body, 200)
 	dispatchCall(t, ts, "", "DELETE", "/api/v1/tasks/"+parent.Key+"?cascade=1", nil, 200)
 }
+
+// PTM-499: removing a run's agent from the team page would free its task under the live run.
+func TestTeamRemoveRefusedForARunsAgent(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := context.Background()
+	tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.JoinTeam(ctx, model.JoinRequest{Project: "DSP", Name: "d-run"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartTask(store.WithAgent(ctx, "d-run"), "DSP", tk.Key, true, model.OwnerAgent, "d-run"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: tk.Key, AgentName: "d-run", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove := func(want int) map[string]any {
+		return dispatchCall(t, ts, "", "POST", "/api/v1/projects/DSP/team/remove", map[string]any{"agent": "d-run"}, want)
+	}
+	if out := fmt.Sprint(remove(409)); !strings.Contains(out, fmt.Sprintf("dispatch run %d", run.ID)) {
+		t.Fatalf("refusal does not name the run: %s", out)
+	}
+	if d, err := st.GetTask(ctx, "DSP", tk.Key); err != nil || d.Status != model.StatusInProgress || d.ClaimedBy != "d-run" {
+		t.Fatalf("task after the refusal: %+v %v", d.Task, err)
+	}
+	ended := model.RunFailed
+	if _, err := st.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &ended}); err != nil {
+		t.Fatal(err)
+	}
+	remove(200)
+}
+
+// A missing approve is an error, not a rejection in the user's name (PTM-928).
+func TestExpenseTierDecisionNeedsAnAnswer(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "tiers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.NewLocal(conn)
+	srv := NewServer(st, nil)
+	srv.noAuth = true
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	propose := func(slug string) string {
+		t.Helper()
+		tier := 5
+		p, err := st.SaveModelProfile(context.Background(), model.ModelProfile{Band: 9, Provider: "claude", ModelSlug: slug, Locality: "cloud", Enabled: true, ExpenseTier: &tier})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := conn.Exec(`INSERT INTO expense_tier_changes(owner_id, profile_id, provider, model_slug, effort, from_tier, to_tier, status, evidence_json, created_at)
+			VALUES (1, ?, 'claude', ?, '', 5, 4, 'pending', '{}', '2026-01-01T00:00:00Z')`, p.ID, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return fmt.Sprintf("/api/v1/expense-tier-changes/%d/decision", id)
+	}
+	a, b := propose("m-a"), propose("m-b")
+	for _, body := range []map[string]any{{}, {"approve": nil}} {
+		dispatchCall(t, ts, "", "POST", a, body, http.StatusBadRequest)
+	}
+	if got, err := st.ListExpenseTierChanges(context.Background(), model.TierChangePending, 0); err != nil || len(got) != 2 {
+		t.Fatalf("pending after an empty decision: %+v %v", got, err)
+	}
+	for path, want := range map[string]struct {
+		approve bool
+		status  string
+	}{a: {true, string(model.TierChangeApproved)}, b: {false, string(model.TierChangeRejected)}} {
+		got := dispatchCall(t, ts, "", "POST", path, map[string]any{"approve": want.approve}, 200)["data"].(map[string]any)
+		if got["status"] != want.status {
+			t.Fatalf("approve=%v: %v", want.approve, got)
+		}
+	}
+}
+
+// PTM-851: when no task could be dispatched, the caller gets the reason's own status and code.
+func TestDispatchRunsKeepTheErrorWhenAllFail(t *testing.T) {
+	ts, _, _ := newDispatchAPI(t)
+	for _, tasks := range [][]string{{"DSP-98"}, {"DSP-98", "DSP-99"}} {
+		out := dispatchCall(t, ts, "", "POST", "/api/v1/projects/DSP/dispatch/runs", map[string]any{"tasks": tasks}, http.StatusNotFound)
+		if code := out["error"].(map[string]any)["code"]; code != string(model.ErrCodeNotFound) {
+			t.Errorf("%v: code = %v", tasks, code)
+		}
+	}
+}
+
+// PTM-851: the plan names every blocker: inherited ones, and cancelled prerequisites, which
+// still block.
+func TestDispatchPlanNamesAllBlockers(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := t.Context()
+	mk := func(title, parent string, deps ...string) string {
+		tk, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: title, ParentRef: parent, DependsOn: deps})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk.Key
+	}
+	inherited, cancelled, finished := mk("inherited", ""), mk("cancelled", ""), mk("finished", "")
+	leaf := mk("leaf", mk("parent", "", inherited), cancelled, finished)
+	if _, _, err := st.CancelTask(ctx, "", cancelled, "", false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CompleteTask(ctx, "", finished, "x", false, false, false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	out := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+leaf, nil, 200)
+	got := fmt.Sprint(out["data"].(map[string]any)["task"].(map[string]any)["blocked_by"])
+	if want := fmt.Sprint([]string{cancelled, inherited}); got != want {
+		t.Fatalf("blocked_by = %s, want %s", got, want)
+	}
+}
+
+func TestDispatchModelsRefusesABadBand(t *testing.T) {
+	ts, _, _ := newDispatchAPI(t)
+	for _, band := range []string{"x", "-1", "0", "10"} {
+		dispatchCall(t, ts, "", "GET", "/api/v1/dispatch/models?band="+band, nil, http.StatusBadRequest)
+	}
+	out := dispatchCall(t, ts, "", "GET", "/api/v1/dispatch/models?band=2", nil, 200)
+	for _, p := range out["data"].(map[string]any)["profiles"].([]any) {
+		if p.(map[string]any)["band"].(float64) != 2 {
+			t.Fatalf("profile = %v", p)
+		}
+	}
+}
+
+// PTM-851: open pages hear about price, band and expense tier changes.
+func TestModelSettingChangesArePublished(t *testing.T) {
+	conn, err := db.Open(filepath.Join(t.TempDir(), "changes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	st := store.NewLocal(conn)
+	srv := NewServer(st, nil)
+	srv.noAuth = true
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	p, err := st.SaveModelProfile(t.Context(), model.ModelProfile{Band: 5, Provider: "claude", ModelSlug: "m-a", Locality: "cloud", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := conn.Exec(`INSERT INTO expense_tier_changes(owner_id, profile_id, provider, model_slug, effort, from_tier, to_tier, status, evidence_json, created_at)
+		VALUES (1, ?, 'claude', 'm-a', '', 5, 4, 'pending', '{}', '2026-01-01T00:00:00Z')`, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	ch := srv.Broadcaster().Subscribe(store.LocalUserID)
+	defer srv.Broadcaster().Unsubscribe(ch)
+	for _, c := range []struct {
+		method, path string
+		body         any
+		action       string
+	}{
+		{"PUT", "/api/v1/model-prices", map[string]any{"model": "m", "input": 1}, "model_price"},
+		{"DELETE", "/api/v1/model-prices?model=m", nil, "model_price"},
+		{"POST", fmt.Sprintf("/api/v1/expense-tier-changes/%d/decision", id), map[string]any{"approve": false}, "expense_tier"},
+		{"POST", "/api/v1/expense-tier-changes/recalibrate", nil, "expense_tier"},
+		{"POST", "/api/v1/band-changes/recalibrate", nil, "model_band"},
+	} {
+		dispatchCall(t, ts, "", c.method, c.path, c.body, 200)
+		select {
+		case raw := <-ch:
+			var ev ChangeEvent
+			_ = json.Unmarshal(raw, &ev)
+			if ev.Action != c.action {
+				t.Errorf("%s %s: event = %+v", c.method, c.path, ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s %s: no event", c.method, c.path)
+		}
+	}
+}
+
+// PTM-897: reopening through the API returns the tasks built on the old outcome.
+func TestReopenReturnsDependents(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := t.Context()
+	a, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "b", DependsOn: []string{a.Key}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []bool{false, true} {
+		if _, err := st.CompleteTask(ctx, "", a.Key, "x", false, false, false, model.OwnerUser, ""); err != nil {
+			t.Fatal(err)
+		}
+		data := dispatchCall(t, ts, "", "POST", "/api/v1/tasks/"+a.Key+"/reopen", map[string]any{"flag_dependents": flag}, 200)["data"].(map[string]any)
+		deps, _ := data["dependents"].([]any)
+		if data["key"] != a.Key || len(deps) != 1 || deps[0].(map[string]any)["key"] != b.Key {
+			t.Fatalf("data = %v", data)
+		}
+		if got, err := st.GetTask(ctx, "", b.Key); err != nil || got.NeedsUpdate != flag {
+			t.Fatalf("flag_dependents %v: needs_update = %v, %v", flag, got.NeedsUpdate, err)
+		}
+	}
+}

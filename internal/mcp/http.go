@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"ptm/internal/httpcore"
 )
 
 // MaxHTTPBodyBytes caps the size of one MCP HTTP request body.
@@ -20,7 +22,7 @@ const MaxHTTPBodyBytes = 4 << 20
 // each POST carries one JSON-RPC message (or a batch) and gets a single application/json
 // reply. ptm never sends server-initiated messages, so there is no SSE stream (GET returns
 // 405, as the spec allows) and no session to DELETE. Authentication and Origin checks are
-// the caller's job: wrap this handler (see internal/remote).
+// the caller's job: wrap this handler (internal/httpcore).
 func (s *Server) HTTPHandler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
@@ -92,7 +94,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		writeJSON(w, http.StatusOK, resps)
+		httpcore.WriteJSON(w, http.StatusOK, resps)
 		return
 	}
 
@@ -106,7 +108,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.Error != nil && (resp.Error.Code == codeParseError || resp.Error.Code == codeInvalidRequest) {
 		status = http.StatusBadRequest
 	}
-	writeJSON(w, status, resp)
+	httpcore.WriteJSON(w, status, resp)
 }
 
 // processHTTPMessage handles one JSON-RPC message. It returns nil for notifications and for
@@ -123,17 +125,6 @@ func (s *Server) processHTTPMessage(ctx context.Context, msg json.RawMessage) *j
 	return s.processLine(ctx, msg)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(payload)
-}
-
 func writeHTTPError(w http.ResponseWriter, status, code int, msg string) {
-	writeJSON(w, status, errorResponse(json.RawMessage("null"), code, msg, nil))
+	httpcore.WriteJSON(w, status, errorResponse(json.RawMessage("null"), code, msg, nil))
 }

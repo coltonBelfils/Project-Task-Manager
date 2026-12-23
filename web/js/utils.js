@@ -16,98 +16,11 @@ export function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-// Pure DOM Markdown renderer — zero innerHTML usage so untrusted task text cannot cause XSS.
-export function renderMarkdownDOM(text) {
-  const frag = document.createDocumentFragment();
-  if (!text || !text.trim()) {
-    frag.append(el('p', { class: 'muted', text: '(empty)' }));
-    return frag;
-  }
-
-  const lines = text.split('\n');
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (line.startsWith('```')) {
-      const codeLines = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      frag.append(el('pre', {}, el('code', { text: codeLines.join('\n') })));
-      i++;
-      continue;
-    }
-    if (/^#{1,4}\s+/.test(line)) {
-      const level = line.match(/^(#+)/)[1].length;
-      const h = document.createElement(`h${Math.min(level + 2, 6)}`);
-      appendInlineMarkdown(h, line.replace(/^#+\s+/, ''));
-      frag.append(h);
-      i++;
-      continue;
-    }
-    if (/^[-*]\s+/.test(line)) {
-      const ul = el('ul');
-      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-        const li = el('li');
-        appendInlineMarkdown(li, lines[i].replace(/^[-*]\s+/, ''));
-        ul.append(li);
-        i++;
-      }
-      frag.append(ul);
-      continue;
-    }
-    if (line.trim() === '') {
-      i++;
-      continue;
-    }
-    const p = el('p');
-    appendInlineMarkdown(p, line);
-    frag.append(p);
-    i++;
-  }
-  return frag;
-}
-
-function appendInlineMarkdown(parent, text) {
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let last = 0;
-  let match;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > last) {
-      parent.append(document.createTextNode(text.slice(last, match.index)));
-    }
-    const tok = match[0];
-    if (tok.startsWith('`')) {
-      parent.append(el('code', { text: tok.slice(1, -1) }));
-    } else if (tok.startsWith('**')) {
-      parent.append(el('strong', { text: tok.slice(2, -2) }));
-    }
-    last = tokenRe.lastIndex;
-  }
-  if (last < text.length) {
-    parent.append(document.createTextNode(text.slice(last)));
-  }
-}
-
 export function showToast(message, isError = false) {
   const container = document.getElementById('toast-container');
   const t = el('div', { class: `toast ${isError ? 'error' : ''}`, text: message });
   container.append(t);
   setTimeout(() => t.remove(), 3800);
-}
-
-// Runs fn(ackStale). If the server refuses because a task needs an update, asks whether to
-// go ahead and retries with the acknowledgement. Returns null when the user declines.
-export async function confirmStale(fn) {
-  try {
-    return await fn(false);
-  } catch (err) {
-    if (err.code !== 'GUARDRAIL_NEEDS_UPDATE') throw err;
-    if (!confirm(`${err.message}\n\nContinue anyway?`)) return null;
-    return fn(true);
-  }
 }
 
 export function relTime(iso) {
@@ -148,6 +61,7 @@ export function makeTaskBadges(task) {
   if (task.difficulty) {
     badges.push(el('span', { class: `badge badge-diff-${task.difficulty}`, text: task.difficulty }));
   }
+  if (task.review) badges.push(el('span', { class: 'badge badge-user', text: 'In review' }));
   if (task.needs_update) {
     badges.push(el('span', {
       class: 'badge badge-stale',

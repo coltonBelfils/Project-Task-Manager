@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -28,6 +28,8 @@ type linkPlayer struct {
 	kinds      []string
 	inspect    map[string]string // thread id -> runner.inspect state (default running)
 	verifyFail bool
+	hold       string                    // a command kind whose results are kept, not posted
+	held       []model.LinkCommandResult // the results kept
 }
 
 // waitLimit is how long these tests wait for the orchestrator to act. It is generous because
@@ -43,7 +45,9 @@ func (p *linkPlayer) seen() string {
 
 // serve answers the commands on lines until the stream ends.
 func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
-	h := p.app.Handler()
+	p.mu.Lock()
+	h := p.app.Handler() // a restart gives p the next server
+	p.mu.Unlock()
 	for l := range lines {
 		if l.Type != "command" || l.Command == nil {
 			continue
@@ -99,21 +103,34 @@ func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
 		default:
 			ok = false
 		}
-		p.mu.Unlock()
 		raw, _ := json.Marshal(result)
-		body, _ := json.Marshal(model.LinkCommandResult{CommandID: c.ID, OK: ok, Result: raw, Error: map[bool]string{false: "unsupported"}[ok]})
-		req := httptest.NewRequest("POST", "/v1/link/command-result", strings.NewReader(string(body)))
-		for k, v := range auth(p.tok) {
-			req.Header.Set(k, v)
+		res := model.LinkCommandResult{CommandID: c.ID, OK: ok, Result: raw, Error: map[bool]string{false: "unsupported"}[ok]}
+		held := c.Kind == p.hold
+		if held {
+			p.held = append(p.held, res)
 		}
-		h.ServeHTTP(httptest.NewRecorder(), req)
+		p.mu.Unlock()
+		if !held {
+			p.post(h, res)
+		}
 	}
+}
+
+// post reports one command's result to the server behind h.
+func (p *linkPlayer) post(h http.Handler, res model.LinkCommandResult) int {
+	body, _ := json.Marshal(res)
+	req := httptest.NewRequest("POST", "/v1/link/command-result", strings.NewReader(string(body)))
+	for k, v := range auth(p.tok) {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
 }
 
 func TestServerDrivesDispatchRuns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = 50 * time.Millisecond
 		c.DispatchRequestPoll = 20 * time.Millisecond
 	})
@@ -377,7 +394,6 @@ func TestBindLaunchedSessionIgnoresAMainCheckoutHandle(t *testing.T) {
 func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = 50 * time.Millisecond
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -427,13 +443,11 @@ func TestServerAutoDispatchesWithNoActiveRun(t *testing.T) {
 	}
 }
 
-// PTM-448: finishedTurn is dropped when a run reaches a terminal state (cancel, redirect,
-// succeed) without waiting for AgentIdle, and tickOnce sweeps any entry whose run ended outside
-// the orchestrator.
+// PTM-448: a finished turn is dropped when a run reaches a terminal state (cancel, redirect,
+// succeed, or ended outside the orchestrator) without waiting for AgentIdle.
 func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
 	app := newApp(t, path, func(c *Config) {
-		c.JournalMode = db.JournalWAL
 		c.DispatchTick = time.Hour
 		c.DispatchRequestPoll = 20 * time.Millisecond
 	})
@@ -503,10 +517,11 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 		return r
 	}
 	hasFinishedTurn := func(runID int64) bool {
-		d := app.disp()
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		return d.finishedTurn[runID]
+		var at string
+		if err := app.conn.QueryRow(`SELECT turn_finished_at FROM dispatch_runs WHERE id = ?`, runID).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at != ""
 	}
 	callFinish := func(taskKey, agent string) {
 		t.Helper()
@@ -543,18 +558,18 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 		return g.VerifyAttempts == 1 && g.State == model.RunRunning
 	})
 	if !hasFinishedTurn(r1.ID) {
-		t.Fatalf("expected finishedTurn[%d] to remain set while run is active", r1.ID)
+		t.Fatalf("expected the finished turn of run %d to remain set while run is active", r1.ID)
 	}
 	app.tickOnce(ctx)
 	if !hasFinishedTurn(r1.ID) {
-		t.Fatalf("tickOnce dropped finishedTurn[%d] while run is still active", r1.ID)
+		t.Fatalf("tickOnce dropped the finished turn of run %d while run is still active", r1.ID)
 	}
 	q := request(model.NewDispatchRequest{RunID: r1.ID, Action: model.RequestCancel, Payload: model.DispatchRequestPayload{Reason: "stop"}})
 	if q.State != model.RequestDone || run(r1.ID).State != model.RunCancelled {
 		t.Fatalf("cancel r1: %+v run=%+v", q, run(r1.ID))
 	}
 	if hasFinishedTurn(r1.ID) {
-		t.Fatalf("finishedTurn[%d] still present after cancel without AgentIdle", r1.ID)
+		t.Fatalf("the finished turn of run %d still present after cancel without AgentIdle", r1.ID)
 	}
 
 	// Subcase B: Redirect after ptm_finish with no AgentIdle.
@@ -570,14 +585,14 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 		return g.VerifyAttempts == 1 && g.State == model.RunRunning
 	})
 	if !hasFinishedTurn(r2.ID) {
-		t.Fatalf("expected finishedTurn[%d] to be set", r2.ID)
+		t.Fatalf("expected the finished turn of run %d to be set", r2.ID)
 	}
 	q = request(model.NewDispatchRequest{RunID: r2.ID, Action: model.RequestRedirect, Payload: model.DispatchRequestPayload{Band: 3}})
 	if q.State != model.RequestDone || q.ResultRunID == nil || *q.ResultRunID == r2.ID || run(r2.ID).State != model.RunCancelled {
 		t.Fatalf("redirect r2: %+v run=%+v", q, run(r2.ID))
 	}
 	if hasFinishedTurn(r2.ID) {
-		t.Fatalf("finishedTurn[%d] still present after redirect without AgentIdle", r2.ID)
+		t.Fatalf("the finished turn of run %d still present after redirect without AgentIdle", r2.ID)
 	}
 	q = request(model.NewDispatchRequest{RunID: *q.ResultRunID, Action: model.RequestCancel, Payload: model.DispatchRequestPayload{Reason: "cleanup"}})
 	if q.State != model.RequestDone {
@@ -594,10 +609,10 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 	callFinish(tk3.Key, r3.AgentName)
 	eventually("r3 to succeed", func() bool { return run(r3.ID).State == model.RunSucceeded })
 	if hasFinishedTurn(r3.ID) {
-		t.Fatalf("finishedTurn[%d] still present after succeeding without AgentIdle", r3.ID)
+		t.Fatalf("the finished turn of run %d still present after succeeding without AgentIdle", r3.ID)
 	}
 
-	// Subcase D: tickOnce sweeps a run ended outside Orchestrator even with zero active runs remaining.
+	// Subcase D: Run ended outside the orchestrator.
 	setVerifyFail(true)
 	tk4 := newTask("Ended outside orchestrator")
 	r4, err := app.Dispatch(ctx, me.ID, dispatch.Request{Project: "DSP", Task: tk4.Key})
@@ -610,17 +625,13 @@ func TestFinishedTurnDroppedWhenRunEnds(t *testing.T) {
 		return g.VerifyAttempts == 1 && g.State == model.RunRunning
 	})
 	if !hasFinishedTurn(r4.ID) {
-		t.Fatalf("expected finishedTurn[%d] to be set", r4.ID)
+		t.Fatalf("expected the finished turn of run %d to be set", r4.ID)
 	}
 	cancelled := model.RunCancelled
 	if _, err := st.UpdateDispatchRun(ctx, r4.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
 		t.Fatalf("direct cancel r4: %v", err)
 	}
-	if !hasFinishedTurn(r4.ID) {
-		t.Fatalf("expected finishedTurn[%d] before tickOnce", r4.ID)
-	}
-	app.tickOnce(ctx)
 	if hasFinishedTurn(r4.ID) {
-		t.Fatalf("tickOnce did not drop finishedTurn[%d] after run ended outside orchestrator", r4.ID)
+		t.Fatalf("the finished turn of run %d still present after the run ended outside the orchestrator", r4.ID)
 	}
 }

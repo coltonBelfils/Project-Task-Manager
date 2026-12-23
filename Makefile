@@ -8,8 +8,7 @@ else
 RACE ?= -race
 endif
 
-.PHONY: build build-link install-link publish-link deploy build-lambda test test-unit test-integration test-fuzz test-e2e test-cover vet install clean \
-	aws-deploy aws-restore aws-backup aws-info aws-user aws-token aws-destroy
+.PHONY: build build-link install-link publish-link deploy test test-unit test-integration test-fuzz test-web test-e2e test-cover vet lint install install-pi clean
 
 build:
 	go build -o $(BINARY) ./cmd/ptm
@@ -37,18 +36,18 @@ install-link: build-link
 	install -m 755 bin/ptm-link $(INSTALL_DIR)/ptm-link
 	@echo "Installed ptm-link to $(INSTALL_DIR)/ptm-link. Set it up with: ptm-link setup --server URL"
 
-# Lambda binary (linux/arm64, provided.al2023). deploy/aws/ptm-aws.sh builds this itself.
-build-lambda:
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid=" -o bin/lambda/bootstrap ./cmd/ptm-lambda
-
 test:
 	go test $(RACE) -v ./...
 
+# test in two halves: the packages that run whole servers, commands, git or other processes, and
+# all the rest, so a new package is always in one of them.
+INTEGRATION_PKGS := ./cmd/... ./deploy/... ./internal/api ./internal/cli ./internal/link/... ./internal/mcp
+
 test-unit:
-	go test $(RACE) ./internal/model ./internal/config ./internal/db ./internal/store
+	go test $(RACE) $$(go list ./... | grep -vxF "$$(go list $(INTEGRATION_PKGS))")
 
 test-integration:
-	go test $(RACE) ./internal/api ./internal/cli ./internal/mcp
+	go test $(RACE) $(INTEGRATION_PKGS)
 
 test-fuzz:
 	@pkgs=$$(for f in $$(grep -rl "^func Fuzz" internal/ || true); do dirname "$$f"; done | sort -u); \
@@ -61,6 +60,10 @@ test-fuzz:
 		done; \
 	fi
 
+# The parts of the Web UI that need no browser. Needs Node 22+.
+test-web:
+	node --test 'web/test/*.test.js'
+
 # Web UI in headless Chromium, against a temporary database. Needs Node 22+ and Chromium.
 test-e2e: build
 	node e2e/webui.mjs
@@ -70,8 +73,19 @@ test-cover:
 	go tool cover -func=coverage.out
 
 vet:
-	@unformatted="$$(gofmt -l ./cmd ./internal)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
+	@unformatted="$$(gofmt -l ./cmd ./internal ./deploy ./docs ./web)"; if [ -n "$$unformatted" ]; then echo "gofmt needed (run gofmt -w on these):"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
+
+# Static analysis beyond go vet: staticcheck, and deadcode for functions nothing (tests
+# included) reaches. Separate from vet because the first run downloads the pinned tools.
+# deadcode needs GOROOT to match the toolchain go.mod selects, or it cannot type-check std.
+STATICCHECK_VERSION ?= v0.8.2
+DEADCODE_VERSION ?= v0.54.0
+
+lint:
+	go run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
+	@out="$$(GOROOT=$$(go env GOROOT) go run golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION) -test ./...)" || exit 1; \
+	if [ -n "$$out" ]; then echo "Unreachable functions (delete them or use them):"; echo "$$out"; exit 1; fi
 
 install: build
 	mkdir -p $(INSTALL_DIR)
@@ -84,9 +98,7 @@ install: build
 # then restart the services this machine has and fail unless they are all running.
 DEPLOY_SERVICES ?= ptm-mcp ptm-web ptm-link
 
-deploy:
-	go vet ./...
-	go test ./...
+deploy: vet test
 	$(MAKE) install install-link publish-link
 	@services=""; has_link=0; for s in $(DEPLOY_SERVICES); do \
 		systemctl --user cat $$s >/dev/null 2>&1 && { services="$$services $$s"; [ "$$s" = "ptm-link" ] && has_link=1; }; \
@@ -100,31 +112,10 @@ deploy:
 	if [ -n "$$failed" ]; then echo "Not running:$$failed (see journalctl --user -u <service>)" >&2; exit 1; fi; \
 	echo "Deployed. Running:$$services. Every ptm-link updates itself to the new build within a minute."
 
+# The systemd user units and daily backup of the machine that hosts the ptm server. Asks for the
+# listen address and public URL in ~/.config/ptm/server.env the first time; restarts nothing.
+install-pi:
+	deploy/pi/install.sh
+
 clean:
-	rm -rf bin/ coverage.out deploy/aws/.build
-
-# Hosted MCP server on AWS (Lambda + Function URL + EFS). Uses your AWS CLI credentials;
-# pick them with AWS_PROFILE=... and pass extra flags with ARGS="--region us-east-1".
-# See deploy/aws/README.md.
-aws-deploy:
-	deploy/aws/ptm-aws.sh deploy $(ARGS)
-
-aws-restore:
-	deploy/aws/ptm-aws.sh restore $(ARGS)
-
-aws-backup:
-	deploy/aws/ptm-aws.sh backup $(ARGS)
-
-aws-info:
-	deploy/aws/ptm-aws.sh info $(ARGS)
-
-# Manage hosted users and tokens as the deployment's admin, e.g.
-#   make aws-user ARGS="add alice"   make aws-token ARGS="create --user alice --name laptop"
-aws-user:
-	deploy/aws/ptm-aws.sh user $(ARGS)
-
-aws-token:
-	deploy/aws/ptm-aws.sh token $(ARGS)
-
-aws-destroy:
-	deploy/aws/ptm-aws.sh destroy $(ARGS)
+	rm -rf bin/ coverage.out

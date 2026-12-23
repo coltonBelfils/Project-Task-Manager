@@ -540,14 +540,15 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		Result: json.RawMessage(`{
 			"main_root":"/repo","worktree_path":"/repo/.ptm-worktrees/fb-1",
 			"branch":"fb-1","parent_branch":"release/v1","base_commit":"abc1234",
-			"reused_worktree":true
+			"reused_worktree":true,"reused_branch":true,"reused_remote":"origin/fb-1","warning":"look here"
 		}`),
 	}
 	var branchResp map[string]any
 	mustToolJSON(t, srv, "ptm_team", map[string]any{
 		"action": "git_branch", "agent": ag.Name, "parent_branch": "release/v1",
 	}, &branchResp)
-	if branchResp["branch"] != "fb-1" || branchResp["parent_branch"] != "release/v1" || branchResp["reused_worktree"] != true {
+	if branchResp["branch"] != "fb-1" || branchResp["parent_branch"] != "release/v1" || branchResp["reused_worktree"] != true ||
+		branchResp["reused_remote"] != "origin/fb-1" || branchResp["warning"] != "look here" {
 		t.Fatalf("git_branch resp = %+v", branchResp)
 	}
 	var sentBranch model.GitBranchPayload
@@ -561,7 +562,7 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		OK: true,
 		Result: json.RawMessage(`{
 			"branch":"fb-1","commit_sha":"deadbeefcafebabe","short_sha":"deadbee",
-			"message":"FB-1: Implement feature X","files":["a.go"],"remaining":["b.txt"]
+			"message":"FB-1: Implement feature X","files":["a.go"],"remaining":["b.txt"],"unscanned":["logo.png"]
 		}`),
 	}
 	var commitResp map[string]any
@@ -571,6 +572,16 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	if commitResp["commit"] != "deadbee" || commitResp["commit_sha"] != "deadbeefcafebabe" {
 		t.Fatalf("git_commit resp = %+v", commitResp)
 	}
+	if !reflect.DeepEqual(commitResp["not_scanned_for_secrets"], []any{"logo.png"}) {
+		t.Errorf("git_commit does not name the file it did not scan: %+v", commitResp)
+	}
+	// A failed commit's hint reaches the agent once: ptm-link repeats it in the error text (PTM-901).
+	nextReply = model.LinkCommandResult{ErrorCode: "VALIDATION_ERROR", Hint: `pass files: ["a.go"]`, Error: `no files named (hint: pass files: ["a.go"])`}
+	failed := expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_commit", "agent": ag.Name}, model.ErrCodeValidation)
+	if failed.Hint != `pass files: ["a.go"]` || failed.Message != "VALIDATION_ERROR: no files named" {
+		t.Errorf("git_commit without files = %+v", failed)
+	}
+	seenCmds = seenCmds[:len(seenCmds)-1]
 	var sentCommit model.GitCommitPayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentCommit)
 	if sentCommit.TaskKey != tk.Key || sentCommit.TaskTitle != tk.Title {
@@ -586,6 +597,12 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name}, &mergeResp)
 	if mergeResp["status"] != "queued" || !strings.Contains(mergeResp["note"].(string), "when it is your turn") {
 		t.Fatalf("queued merge resp = %+v", mergeResp)
+	}
+	// The held task is only a guess: ptm-link knows whose branch it is (PTM-962).
+	var guessed model.GitMergePayload
+	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &guessed)
+	if guessed.TaskKey != tk.Key || !guessed.TaskGuessed {
+		t.Fatalf("git.merge without a task sent %+v", guessed)
 	}
 
 	nextReply = model.LinkCommandResult{
@@ -631,7 +648,7 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	}
 	var sentResume model.GitResumePayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentResume)
-	if !sentResume.Abort {
+	if !sentResume.Abort || !sentResume.TaskGuessed {
 		t.Fatalf("expected Abort=true on gave_up, got %+v", sentResume)
 	}
 
@@ -646,13 +663,27 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 		Result: json.RawMessage(`{"status":"pr_opened","branch":"fb-1","parent_branch":"release/v1","commit_sha":"5566","short_sha":"556",
 			"pushed":true,"files":["a.go"],"pr_number":12,"pr_url":"https://github.com/acme/w/pull/12","pr_repo":"acme/w"}`),
 	}
+	// Not while a dispatch run works the task: ptm opens the pull request itself then (PTM-848).
+	run, err := srv.store.CreateDispatchRun(context.Background(), model.NewDispatchRun{ProjectKey: "FB", TaskKey: tk.Key,
+		Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := len(seenCmds)
+	expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, model.ErrCodeConflict)
+	if len(seenCmds) != sent {
+		t.Fatalf("a refused merge was sent: %+v", seenCmds[sent:])
+	}
+	if _, err := srv.store.UpdateDispatchRun(context.Background(), run.ID, model.DispatchRunPatch{State: ptrTo(model.RunFailed)}); err != nil {
+		t.Fatal(err)
+	}
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_merge", "agent": ag.Name, "task": tk.Key}, &mergeResp)
 	if mergeResp["status"] != "pr_opened" || mergeResp["task_status"] != "blocked" || !strings.Contains(mergeResp["note"].(string), "Do not call ptm_done") {
 		t.Fatalf("pr_opened resp = %+v", mergeResp)
 	}
 	var sentMerge model.GitMergePayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentMerge)
-	if sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
+	if sentMerge.TaskGuessed || sentMerge.Strategy != model.MergePR || sentMerge.PRTitle != tk.Key+": "+tk.Title || !strings.Contains(sentMerge.PRBody, tk.Key) {
 		t.Fatalf("pr git.merge payload = %+v", sentMerge)
 	}
 	d, err := srv.store.GetTask(context.Background(), "FB", tk.Key)
@@ -778,13 +809,20 @@ func TestGitActionsSendAncestorBranchChain(t *testing.T) {
 		}
 		return p
 	}
+	created := func(key string) string {
+		tk, err := srv.store.GetTask(context.Background(), "FB", key)
+		if err != nil || tk.CreatedAt == "" {
+			t.Fatalf("task %s: created %q, err %v", key, tk.CreatedAt, err)
+		}
+		return tk.CreatedAt
+	}
 	want := []model.BranchAncestor{
-		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key)},
-		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key)},
+		{TaskKey: mid.Key, Branch: model.TaskBranchName(mid.Key), TaskCreatedAt: created(mid.Key)},
+		{TaskKey: epic.Key, Branch: model.TaskBranchName(epic.Key), TaskCreatedAt: created(epic.Key)},
 	}
 
 	mustToolJSON(t, srv, "ptm_team", map[string]any{"action": "git_branch", "agent": ag.Name, "task": leaf.Key}, nil)
-	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" {
+	if p := lastBranch(); !reflect.DeepEqual(p.Ancestors, want) || p.ParentBranch != want[0].Branch || p.BaseBranch != "" || p.TaskCreatedAt != created(leaf.Key) {
 		t.Fatalf("leaf git.branch payload = %+v", p)
 	}
 

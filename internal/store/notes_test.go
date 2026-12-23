@@ -252,7 +252,17 @@ func TestNoteWritesRefuseAStaleCopy(t *testing.T) {
 	if got, _ := s.GetNote(ctx, "RV", n.ID); got.Body != "two" || got.Archived {
 		t.Fatalf("a refused write changed the note: %+v", got)
 	}
-	if got, err := s.ArchiveNoteAt(ctx, "RV", n.ID, newer.UpdatedAt, agent, ""); err != nil || !got.Archived {
-		t.Fatalf("archive from the current copy: %+v %v", got, err)
+	archived, err := s.ArchiveNoteAt(ctx, "RV", n.ID, newer.UpdatedAt, agent, "")
+	if err != nil || !archived.Archived {
+		t.Fatalf("archive from the current copy: %+v %v", archived, err)
+	}
+	if _, err := s.RestoreNoteAt(ctx, "RV", n.ID, n.UpdatedAt, agent, ""); appCode(err) != model.ErrCodeVersionMismatch {
+		t.Fatalf("stale restore: want version mismatch, got %v", err)
+	}
+	if got, err := s.RestoreNoteAt(ctx, "RV", n.ID, archived.UpdatedAt, agent, ""); err != nil || got.Archived || got.Body != "two" {
+		t.Fatalf("restore: %+v %v", got, err)
+	}
+	if list, _ := s.ListNotes(ctx, NoteFilter{ProjectKey: "RV"}); len(list) != 1 {
+		t.Fatalf("a restored note is not listed: %+v", list)
 	}
 }

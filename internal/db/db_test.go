@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 35 {
-		t.Fatalf("expected 35 migrations applied, got %d", count)
+	if count != 46 {
+		t.Fatalf("expected 46 migrations applied, got %d", count)
 	}
 }
 
@@ -291,7 +291,7 @@ func TestEnsureDBDirEdgeCasesAndSandboxSimulation(t *testing.T) {
 
 	// Also verify openDB succeeds when DB file is actually openable despite stat(dir) returning EPERM.
 	realDBPath := filepath.Join(t.TempDir(), "openable.db")
-	connFallback, err := openDB(realDBPath, JournalWAL, mainMigrations, func(string, os.FileMode) (error, error) {
+	connFallback, err := openDB(realDBPath, func(string, os.FileMode) (error, error) {
 		return &os.PathError{Op: "stat", Path: filepath.Dir(realDBPath), Err: syscall.EPERM}, nil
 	})
 	if err != nil {
@@ -408,81 +408,67 @@ func TestOpenPermissionDeniedRealFS(t *testing.T) {
 	}
 }
 
-func TestOpenWithJournalModes(t *testing.T) {
-	cases := map[string]struct {
-		mode        string
-		wantJournal string
-		wantSync    int // 1 = NORMAL, 2 = FULL
-	}{
-		"default":  {"", "wal", 1},
-		"wal":      {"WAL", "wal", 1},
-		"delete":   {"delete", "delete", 2},
-		"truncate": {" Truncate ", "truncate", 2},
-		"persist":  {"persist", "persist", 2},
+func TestOpenUsesWAL(t *testing.T) {
+	conn, err := Open(filepath.Join(t.TempDir(), "jm.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			conn, err := OpenWithOptions(filepath.Join(t.TempDir(), "jm.db"), Options{JournalMode: tc.mode})
-			if err != nil {
-				t.Fatalf("OpenWithOptions: %v", err)
-			}
-			defer conn.Close()
-			var jm string
-			if err := conn.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
-				t.Fatal(err)
-			}
-			if jm != tc.wantJournal {
-				t.Fatalf("journal_mode = %q, want %q", jm, tc.wantJournal)
-			}
-			var sync int
-			if err := conn.QueryRow(`PRAGMA synchronous;`).Scan(&sync); err != nil {
-				t.Fatal(err)
-			}
-			if sync != tc.wantSync {
-				t.Fatalf("synchronous = %d, want %d", sync, tc.wantSync)
-			}
-		})
+	defer conn.Close()
+	var jm string
+	if err := conn.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
+		t.Fatal(err)
+	}
+	if jm != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", jm)
+	}
+	var sync int
+	if err := conn.QueryRow(`PRAGMA synchronous;`).Scan(&sync); err != nil {
+		t.Fatal(err)
+	}
+	if sync != 1 { // NORMAL
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", sync)
 	}
 }
 
-func TestOpenWithInvalidJournalMode(t *testing.T) {
-	_, err := OpenWithOptions(filepath.Join(t.TempDir(), "bad.db"), Options{JournalMode: "memory"})
-	if err == nil || !strings.Contains(err.Error(), "invalid journal mode") {
-		t.Fatalf("expected invalid journal mode error, got %v", err)
-	}
+// deleteModeDSN opens a database in the rollback-journal mode older ptm builds could use
+// (PTM_JOURNAL_MODE=delete), to check that Open moves such a file to WAL.
+func deleteModeDSN(path string) string {
+	return path + "?_pragma=journal_mode(DELETE)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
 }
 
-func TestOpenSwitchesExistingWALDatabaseToDelete(t *testing.T) {
+func TestOpenSwitchesExistingDeleteModeDatabaseToWAL(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "switch.db")
+	raw, err := sql.Open("sqlite", deleteModeDSN(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateTo(raw, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'SW', 'sw', 'Switch', 'now', 'now')`); err != nil {
+		t.Fatal(err)
+	}
+	var before string
+	if err := raw.QueryRow(`PRAGMA journal_mode;`).Scan(&before); err != nil || before != "delete" {
+		t.Fatalf("setup journal_mode = %q (%v), want delete", before, err)
+	}
+	_ = raw.Close()
+
 	conn, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(`INSERT INTO projects(owner_id, key, slug, name, created_at, updated_at) VALUES (1, 'SW', 'sw', 'Switch', 'now', 'now')`); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Close()
-
-	conn2, err := OpenWithOptions(dbPath, Options{JournalMode: JournalDelete})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn2.Close()
+	defer conn.Close()
 	var jm string
-	if err := conn2.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
+	if err := conn.QueryRow(`PRAGMA journal_mode;`).Scan(&jm); err != nil {
 		t.Fatal(err)
 	}
-	if jm != "delete" {
-		t.Fatalf("journal_mode = %q, want delete", jm)
+	if jm != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", jm)
 	}
 	var n int
-	if err := conn2.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&n); err != nil || n != 1 {
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("projects = %d (%v), want 1", n, err)
-	}
-	if _, err := os.Stat(dbPath + "-wal"); err == nil {
-		if info, _ := os.Stat(dbPath + "-wal"); info.Size() > 0 {
-			t.Fatalf("expected no leftover WAL content after switching to delete mode")
-		}
 	}
 }
 
@@ -505,26 +491,23 @@ func TestFutureSchemaVersionRejectedAndOverridable(t *testing.T) {
 		t.Fatalf("unexpected error message: %v", err)
 	}
 
-	t.Setenv("PTM_ALLOW_NEWER_SCHEMA", "1")
-	conn2, err := Open(dbPath)
+	conn2, err := Open(dbPath, AllowNewerSchema(true))
 	if err != nil {
-		t.Fatalf("expected Open with PTM_ALLOW_NEWER_SCHEMA=1 to succeed, got: %v", err)
+		t.Fatalf("expected Open with AllowNewerSchema to succeed, got: %v", err)
 	}
 	_ = conn2.Close()
 }
 
 func TestMigrationBackupWALAndDeleteMode(t *testing.T) {
-	for _, mode := range []string{JournalWAL, JournalDelete} {
+	// The existing file may be in WAL or, from older builds, in delete mode.
+	for mode, dsn := range map[string]func(string) string{"wal": buildDSN, "delete": deleteModeDSN} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			dbPath := filepath.Join(dir, "ptm.db")
 
-			rawConn, err := sql.Open("sqlite", buildDSN(dbPath, mode))
+			rawConn, err := sql.Open("sqlite", dsn(dbPath))
 			if err != nil {
 				t.Fatalf("sql.Open: %v", err)
-			}
-			if err := applyPragmas(rawConn, mode); err != nil {
-				t.Fatalf("applyPragmas: %v", err)
 			}
 			if err := migrateTo(rawConn, 5); err != nil {
 				t.Fatalf("migrateTo(5): %v", err)
@@ -541,9 +524,9 @@ func TestMigrationBackupWALAndDeleteMode(t *testing.T) {
 			}
 
 			// Reopen with full migrations; should back up v5 before applying 6+.
-			conn, err := OpenWithOptions(dbPath, Options{JournalMode: mode})
+			conn, err := Open(dbPath)
 			if err != nil {
-				t.Fatalf("OpenWithOptions: %v", err)
+				t.Fatalf("Open: %v", err)
 			}
 			_ = conn.Close()
 
@@ -624,11 +607,11 @@ func TestMigration013RebuildsAgentsSafely(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "m13.db")
 
-	rawConn, err := sql.Open("sqlite", buildDSN(dbPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(dbPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 12); err != nil {
@@ -734,11 +717,11 @@ func TestVerifyScopeColumnsFreshAndUpgrade(t *testing.T) {
 
 	// 2. Upgraded DB: migrate to v13, insert a task, then upgrade to v14 via Open.
 	upgPath := filepath.Join(t.TempDir(), "upgrade.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 13); err != nil {
@@ -876,11 +859,11 @@ func TestMigration015TaskTelemetry(t *testing.T) {
 
 	// 2. Upgrade DB from v14 to v15 with existing project, task, and agent rows.
 	upgPath := filepath.Join(t.TempDir(), "upgrade15.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 14); err != nil {
@@ -938,11 +921,11 @@ func TestMigration015TaskTelemetry(t *testing.T) {
 func TestMigration016Dispatch(t *testing.T) {
 	now := "2026-12-10T00:00:00Z"
 	upgPath := filepath.Join(t.TempDir(), "upgrade16.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 15); err != nil {
@@ -961,12 +944,12 @@ func TestMigration016Dispatch(t *testing.T) {
 	}
 
 	// Stop at 16: migration 17 reshapes model_profiles and dispatch_runs (TestMigration017ModelLadder).
-	conn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	conn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
 	defer conn.Close()
-	if err := applyPragmas(conn, JournalWAL); err != nil {
+	if err := applyPragmas(conn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(conn, 16); err != nil {
@@ -1035,11 +1018,11 @@ func TestMigration016Dispatch(t *testing.T) {
 func TestMigration017ModelLadder(t *testing.T) {
 	now := "2026-12-10T00:00:00Z"
 	upgPath := filepath.Join(t.TempDir(), "upgrade17.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 16); err != nil {
@@ -1121,11 +1104,11 @@ func TestMigration017ModelLadder(t *testing.T) {
 func TestMigration020ExpenseTier(t *testing.T) {
 	now := "2026-12-10T00:00:00Z"
 	upgPath := filepath.Join(t.TempDir(), "upgrade20.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 19); err != nil {
@@ -1180,11 +1163,11 @@ func TestMigration020ExpenseTier(t *testing.T) {
 func TestMigration018ModelUsage(t *testing.T) {
 	now := "2026-12-10T00:00:00Z"
 	upgPath := filepath.Join(t.TempDir(), "upgrade18.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 17); err != nil {
@@ -1263,11 +1246,11 @@ func TestMigration018ModelUsage(t *testing.T) {
 func TestMigration022AllowTraining(t *testing.T) {
 	now := "2026-12-10T00:00:00Z"
 	upgPath := filepath.Join(t.TempDir(), "upgrade22.db")
-	rawConn, err := sql.Open("sqlite", buildDSN(upgPath, JournalWAL))
+	rawConn, err := sql.Open("sqlite", buildDSN(upgPath))
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	if err := applyPragmas(rawConn, JournalWAL); err != nil {
+	if err := applyPragmas(rawConn); err != nil {
 		t.Fatalf("applyPragmas: %v", err)
 	}
 	if err := migrateTo(rawConn, 21); err != nil {
@@ -1295,5 +1278,75 @@ func TestMigration022AllowTraining(t *testing.T) {
 	defer conn.Close()
 	if err := conn.QueryRow(`SELECT allow_training_free_tiers FROM dispatch_settings`).Scan(&allow); err != nil || allow != 1 {
 		t.Fatalf("after: %d %v", allow, err)
+	}
+}
+
+// TestMigration044UsageLedger upgrades a v43 database: open runs are linked to their live agent,
+// usage to the run of its attempt, and totals that were only stated enter the ledger once.
+func TestMigration044UsageLedger(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	path := filepath.Join(t.TempDir(), "upgrade44.db")
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyPragmas(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateTo(raw, 43); err != nil {
+		t.Fatal(err)
+	}
+	at := `'` + now + `'`
+	task := func(id string) string {
+		return `INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (` + id + `, 1, ` + id + `, 'UPG-` + id + `', 't', ` + at + `, ` + at + `)`
+	}
+	attempt := func(id, taskID, run, out string) string {
+		return `INSERT INTO task_attempts(id, task_id, project_id, attempt_num, agent_name, provider, model, output_tokens, dispatch_run_id, started_at, ended_at, created_at, updated_at)
+			VALUES (` + id + `, ` + taskID + `, 1, ` + id + `, 'heron', 'claude', 'm', ` + out + `, ` + run + `, '2026-12-08T23:00:00Z', '2026-12-09T01:00:00Z', ` + at + `, ` + at + `)`
+	}
+	usage := func(taskID, attemptID, out string) string {
+		return `INSERT INTO model_usage(project_id, task_id, attempt_id, day, output_tokens, updated_at) VALUES (1, ` + taskID + `, ` + attemptID + `, '2026-12-10', ` + out + `, ` + at + `)`
+	}
+	run := func(id, taskID, state, agent string) string {
+		return `INSERT INTO dispatch_runs(id, owner_id, project_id, task_id, state, agent_name, created_at, updated_at) VALUES (` + id + `, 1, 1, ` + taskID + `, '` + state + `', '` + agent + `', ` + at + `, ` + at + `)`
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', ` + at + `, ` + at + `)`,
+		`INSERT INTO agents(id, owner_id, project_id, name, joined_at, last_active_at, left_at) VALUES (1, 1, 1, 'd-1', ` + at + `, ` + at + `, ` + at + `)`,
+		`INSERT INTO agents(id, owner_id, project_id, name, joined_at, last_active_at) VALUES (2, 1, 1, 'd-1', ` + at + `, ` + at + `)`,
+		task("1"), task("2"), task("3"),
+		run("1", "1", "running", "D-1"), run("2", "2", "succeeded", "d-1"),
+		attempt("1", "1", "1", "42"), usage("1", "1", "42"), // measured
+		attempt("2", "2", "2", "7"),                             // stated only
+		attempt("3", "3", "NULL", "9"), usage("3", "NULL", "9"), // counted before usage named its attempt
+		attempt("4", "2", "NULL", "0"),
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, q := range []string{
+		`SELECT COUNT(*) = 0 FROM pragma_foreign_key_check`,
+		`SELECT agent_id = 2 FROM dispatch_runs WHERE id = 1`,
+		`SELECT agent_id IS NULL FROM dispatch_runs WHERE id = 2`,
+		`SELECT COUNT(*) = 3 AND SUM(output_tokens) = 58 FROM model_usage`,
+		`SELECT dispatch_run_id = 1 AND reported = 0 FROM model_usage WHERE attempt_id = 1`,
+		`SELECT dispatch_run_id = 2 AND reported = 1 AND output_tokens = 7 AND day = '2026-12-09' AND agent_name = 'heron' FROM model_usage WHERE attempt_id = 2`,
+	} {
+		var ok bool
+		if err := conn.QueryRow(q).Scan(&ok); err != nil || !ok {
+			t.Errorf("%s: %v %v", q, ok, err)
+		}
+	}
+	if _, err := conn.Exec(`INSERT INTO model_usage(project_id, day, attempt_id, reported, updated_at) VALUES (1, 'd', 2, 1, ` + at + `)`); err == nil {
+		t.Error("an attempt has two reported rows")
 	}
 }

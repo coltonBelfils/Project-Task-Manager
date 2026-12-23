@@ -5,19 +5,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 )
 
 // Band recalibration (PTM-320, spec §5.4 "Recalibration"). Profiles move one band to follow
-// the outcomes of dispatched attempts (dispatch.ProposeBandMoves), and each project learns a
-// starting band per difficulty (dispatch.LearnStartBands) that the router uses through
+// the outcomes of dispatched attempts (calibrate.ProposeBandMoves), and each project learns a
+// starting band per difficulty (calibrate.LearnStartBands) that the router uses through
 // DispatchSettings.StartBands. Bands do not gate approval (PTM-327), so changes apply at once
 // and are logged in band_changes with their evidence. A user-made profile is never moved: its
 // move is logged as 'suggested'.
 
-// BandRecalibrateEvery is how many newly finished dispatched attempts make finishing a task
+// BandRecalibrateEvery is how many newly finished dispatched attempts make RecalibrateIfDue
 // re-run the band recalibration.
 const BandRecalibrateEvery = 5
 
@@ -27,7 +28,7 @@ const finishedDispatchedAttemptsWhere = `FROM task_attempts ta JOIN projects p O
 
 // outcomeSamplesTx returns the user's finished dispatched attempts as outcome samples. A task's
 // first dispatched attempt (lowest attempt number) is marked First.
-func outcomeSamplesTx(ctx context.Context, tx *Tx) (attempts int, out []dispatch.OutcomeSample, err error) {
+func outcomeSamplesTx(ctx context.Context, tx *Tx) (attempts int, out []calibrate.OutcomeSample, err error) {
 	atts, err := queryTaskAttemptsTx(ctx, tx, `SELECT `+taskAttemptSelectCols+` `+finishedDispatchedAttemptsWhere+
 		` ORDER BY ta.task_id, ta.attempt_num`, tx.userID)
 	if err != nil {
@@ -37,18 +38,18 @@ func outcomeSamplesTx(ctx context.Context, tx *Tx) (attempts int, out []dispatch
 	for _, a := range atts {
 		first := !firstSeen[a.TaskID]
 		firstSeen[a.TaskID] = true
-		firstPass, failed, counted := dispatch.AttemptOutcome(a)
+		firstPass, failed, counted := calibrate.AttemptOutcome(a)
 		if !counted || a.Band == nil {
 			continue
 		}
-		out = append(out, dispatch.OutcomeSample{Slot: attemptSlot(a.Provider, a.Model, a.Effort), Band: *a.Band,
+		out = append(out, calibrate.OutcomeSample{Slot: attemptSlot(a.Provider, a.Model, a.Effort), Band: *a.Band,
 			Difficulty: string(a.TaskDifficulty), StartedAt: a.StartedAt, First: first, FirstPass: firstPass, Failed: failed})
 	}
 	return len(atts), out, nil
 }
 
 type placementProfile struct {
-	slot      dispatch.PlacementSlot
+	slot      calibrate.PlacementSlot
 	projectID *int64
 	userMade  bool
 }
@@ -84,7 +85,7 @@ func placementProfilesTx(ctx context.Context, tx *Tx) ([]placementProfile, error
 // suggestedBeforeTx returns the id of the open suggestion of this same move for a user-made
 // profile, if it is the profile's latest placement entry, so a re-run refreshes it instead of
 // logging it again.
-func suggestedBeforeTx(ctx context.Context, tx *Tx, mv dispatch.BandMove) (int64, error) {
+func suggestedBeforeTx(ctx context.Context, tx *Tx, mv calibrate.BandMove) (int64, error) {
 	var id int64
 	var status string
 	var from, to int
@@ -116,19 +117,19 @@ func insertBandChangeTx(ctx context.Context, tx *Tx, c model.BandChange, profile
 
 // recalibratePlacementsTx moves (or, for user-made profiles, suggests moving) every profile
 // whose outcomes at its band put it on another band.
-func recalibratePlacementsTx(ctx context.Context, tx *Tx, samples []dispatch.OutcomeSample, now string) ([]int64, error) {
+func recalibratePlacementsTx(ctx context.Context, tx *Tx, samples []calibrate.OutcomeSample, now string) ([]int64, error) {
 	profiles, err := placementProfilesTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 	byID := map[int64]placementProfile{}
-	slots := make([]dispatch.PlacementSlot, 0, len(profiles))
+	slots := make([]calibrate.PlacementSlot, 0, len(profiles))
 	for _, p := range profiles {
 		byID[p.slot.ID] = p
 		slots = append(slots, p.slot)
 	}
 	var ids []int64
-	for _, mv := range dispatch.ProposeBandMoves(slots, samples) {
+	for _, mv := range calibrate.ProposeBandMoves(slots, samples) {
 		p := byID[mv.ID]
 		evidence, err := json.Marshal(mv.Evidence)
 		if err != nil {
@@ -165,7 +166,7 @@ func recalibratePlacementsTx(ctx context.Context, tx *Tx, samples []dispatch.Out
 
 // learnStartBandsTx sets every active project's learned starting bands from the pooled
 // samples and its own target, logging each change.
-func learnStartBandsTx(ctx context.Context, tx *Tx, samples []dispatch.OutcomeSample, now string) ([]int64, []model.ProjectStartBands, error) {
+func learnStartBandsTx(ctx context.Context, tx *Tx, samples []calibrate.OutcomeSample, now string) ([]int64, []model.ProjectStartBands, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.key, COALESCE(ds.start_band_target, ?)
 		FROM projects p LEFT JOIN dispatch_settings ds ON ds.project_id = p.id
 		WHERE `+ownedBy+` AND p.archived = 0 ORDER BY p.key`, model.DefaultStartBandTarget, tx.userID)
@@ -197,7 +198,7 @@ func learnStartBandsTx(ctx context.Context, tx *Tx, samples []dispatch.OutcomeSa
 		if err != nil {
 			return nil, nil, err
 		}
-		evs := dispatch.LearnStartBands(samples, p.target)
+		evs := calibrate.LearnStartBands(samples, p.target)
 		for _, ev := range evs {
 			from, ok := current[ev.Difficulty]
 			if !ok {
@@ -291,28 +292,42 @@ func recalibrateBandsTx(ctx context.Context, tx *Tx) (model.BandRecalibration, e
 	return rep, nil
 }
 
-// maybeRecalibrateBandsTx re-runs the band recalibration once BandRecalibrateEvery new
-// dispatched attempts have finished since the last run. Best effort: a failure rolls back only
-// its own writes, never the caller's.
-func maybeRecalibrateBandsTx(ctx context.Context, tx *Tx) {
+// bandRecalibrationDueTx reports whether BandRecalibrateEvery new dispatched attempts have
+// finished since the last band recalibration.
+func bandRecalibrationDueTx(ctx context.Context, tx *Tx) (bool, error) {
 	var finished, seen int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+finishedDispatchedAttemptsWhere, tx.userID).Scan(&finished); err != nil {
-		return
+	err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) `+finishedDispatchedAttemptsWhere+`),
+		COALESCE((SELECT attempts_seen FROM band_recalibrations WHERE owner_id = ?), 0)`, tx.userID, tx.userID).Scan(&finished, &seen)
+	return finished-seen >= BandRecalibrateEvery, err
+}
+
+// RecalibrateIfDue re-runs the expense tier and band recalibrations that have enough new
+// evidence (ExpenseRecalibrateEvery, BandRecalibrateEvery). The server calls it periodically;
+// finishing a task only records the evidence, so it never waits for a scan of the user's whole
+// history (PTM-862).
+func (s *Store) RecalibrateIfDue(ctx context.Context) error {
+	var tiers, bands bool
+	if err := s.withReadTx(ctx, func(tx *Tx) (err error) {
+		if tiers, err = expenseRecalibrationDueTx(ctx, tx); err != nil {
+			return err
+		}
+		bands, err = bandRecalibrationDueTx(ctx, tx)
+		return err
+	}); err != nil {
+		return err
 	}
-	err := tx.QueryRowContext(ctx, `SELECT attempts_seen FROM band_recalibrations WHERE owner_id = ?`, tx.userID).Scan(&seen)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return
+	var errs []error
+	if tiers {
+		if _, err := s.RecalibrateExpenseTiers(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("recalibrate expense tiers: %w", err))
+		}
 	}
-	if finished-seen < BandRecalibrateEvery {
-		return
+	if bands {
+		if _, err := s.RecalibrateBands(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("recalibrate bands: %w", err))
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT band_recalibration`); err != nil {
-		return
-	}
-	if _, err := recalibrateBandsTx(ctx, tx); err != nil {
-		_, _ = tx.ExecContext(ctx, `ROLLBACK TO band_recalibration`)
-	}
-	_, _ = tx.ExecContext(ctx, `RELEASE band_recalibration`)
+	return errors.Join(errs...)
 }
 
 // RecalibrateBands moves band placements and learned starting bands to follow dispatch
@@ -320,7 +335,7 @@ func maybeRecalibrateBandsTx(ctx context.Context, tx *Tx) {
 func (s *Store) RecalibrateBands(ctx context.Context) (model.BandRecalibration, error) {
 	var rep model.BandRecalibration
 	err := s.withTx(ctx, func(tx *Tx) error {
-		if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
+		if err := ensureModelLadderTx(ctx, tx); err != nil {
 			return err
 		}
 		var err error

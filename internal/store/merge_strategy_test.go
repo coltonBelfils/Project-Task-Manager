@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"ptm/internal/model"
@@ -123,5 +124,66 @@ func TestWaitThenDoneCompletesTaskWhenPRMerges(t *testing.T) {
 	}
 	if g := get(dependent); g.EffectiveState != model.EffectiveReady {
 		t.Fatalf("dependent of the merged task should be ready, got %s", g.EffectiveState)
+	}
+}
+
+// Clearing a wait and completing its task are one step: if the completion fails, the wait stays
+// and the next evaluation does both (PTM-924).
+func TestClearedWaitCompletesInTheSameStep(t *testing.T) {
+	s, ctx := setupProject(t)
+	landed := []string{}
+	s.SetAfterWaitDone(func(_, task string) { landed = append(landed, task) })
+	wait := func(title, target string) model.Task {
+		t.Helper()
+		tk := add(t, s, ctx, CreateTaskInput{Title: title})
+		if _, err := s.BlockTaskWithOptions(ctx, "RV", tk.Key, BlockOptions{WaitKind: model.WaitGHPR, WaitTarget: target, WaitThen: model.WaitThenDone}, model.OwnerAgent, ""); err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	a, open := wait("work", "o/r#1"), wait("with an open child", "o/r#2")
+	add(t, s, ctx, CreateTaskInput{Title: "child", ParentRef: open.Key})
+	s.SetWaitChecker(fixedWaits{"o/r#1": WaitCleared, "o/r#2": WaitCleared})
+
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER no_done BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'done'
+		BEGIN SELECT RAISE(ABORT, 'disk trouble'); END`); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := s.EvaluateWaits(ctx, "RV", false)
+	if err == nil || !strings.Contains(err.Error(), "disk trouble") {
+		t.Fatalf("the failure was not reported: %v", err)
+	}
+	d := status(t, s, ctx, a.Key)
+	if d.Task.Status != model.StatusBlocked || d.Task.WaitKind != model.WaitGHPR || len(d.Comments) != 0 {
+		t.Fatalf("the wait went without the completion: %+v comments %+v", d.Task, d.Comments)
+	}
+	// The other task's wait is not held up, and one that cannot be completed yet is unblocked
+	// and says why.
+	if len(cleared) != 1 || cleared[0].Key != open.Key {
+		t.Fatalf("cleared %+v, want only %s", cleared, open.Key)
+	}
+	d = status(t, s, ctx, open.Key)
+	if d.Task.Status != model.StatusTodo || d.Task.WaitKind != "" || len(d.Comments) != 2 || !strings.Contains(d.Comments[1].Body, "Could not mark the task done") {
+		t.Fatalf("task with an open child: %+v comments %+v", d.Task, d.Comments)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER no_done`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := s.EvaluateWaits(ctx, "RV", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d = status(t, s, ctx, a.Key)
+	if d.Task.Status != model.StatusDone || len(d.Comments) != 1 {
+		t.Fatalf("after the next evaluation: %+v comments %+v", d.Task, d.Comments)
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_log WHERE task_id = ? AND action = 'task_completed'`, a.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("completed %d times, %v", n, err)
+	}
+	if strings.Join(landed, ",") != a.Key {
+		t.Fatalf("landed %v, want %s once", landed, a.Key)
 	}
 }

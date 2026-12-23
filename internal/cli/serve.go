@@ -22,11 +22,11 @@ func (a *App) newServeCmd() *cobra.Command {
 			if a.ServeFn == nil {
 				return model.NewAppError(model.ErrCodeGeneral, "web server handler is not wired", "")
 			}
-			st, err := a.ensureStore()
+			st, err := a.serverStore(cmd.Context())
 			if err != nil {
 				return err
 			}
-			return a.ServeFn(cmd.Context(), st, a.ensureFeedback, host, port, webDir, openBrowser)
+			return a.ServeFn(cmd.Context(), st, host, port, webDir, openBrowser)
 		},
 	}
 

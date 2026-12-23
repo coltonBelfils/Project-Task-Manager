@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,13 +11,9 @@ import (
 	"sort"
 	"strings"
 	"unicode"
-)
 
-// Author represents a validated git commit author/committer identity.
-type Author struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
+	"ptm/internal/projpath"
+)
 
 // CommitOptions configures Engine.Commit.
 type CommitOptions struct {
@@ -28,18 +25,6 @@ type CommitOptions struct {
 	TaskTitle       string
 	Author          Author
 	SkipSecretCheck bool
-}
-
-// CommitResult reports the created checkpoint commit and any remaining dirty files.
-type CommitResult struct {
-	WorktreePath string   `json:"worktree_path"`
-	Branch       string   `json:"branch,omitempty"`
-	CommitSHA    string   `json:"commit_sha"`
-	ShortSHA     string   `json:"short_sha"`
-	Message      string   `json:"message"`
-	Author       Author   `json:"author"`
-	Files        []string `json:"files"`
-	Remaining    []string `json:"remaining,omitempty"`
 }
 
 // DefaultCommitMessage builds the default "<KEY>: <title>" checkpoint commit message,
@@ -117,6 +102,11 @@ func (e *Engine) ResolveAuthor(ctx context.Context, dir string, explicit Author)
 
 // Commit performs a safe, scoped checkpoint commit in WorktreeDir.
 func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.WorktreeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, err := e.Status(ctx, opts.WorktreeDir)
 	if err != nil {
 		return nil, err
@@ -145,7 +135,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 	rawPaths := opts.Files
 	if !explicitMode {
 		if len(opts.AgentFiles) == 0 {
-			return nil, newError(ErrValidation, "files or agent_files is required (blind git add -A is not permitted)", "")
+			return nil, noFilesError(st)
 		}
 		rawPaths = opts.AgentFiles
 	}
@@ -158,51 +148,33 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		return nil, newError(ErrNothingToCommit, "no changed files to commit in the specified scope", "")
 	}
 
+	var unscanned []string
 	if !opts.SkipSecretCheck {
-		findings, err := CheckSecrets(st.Root, toCommit)
-		if err != nil {
+		var findings []SecretFinding
+		if findings, unscanned, err = CheckSecrets(st.Root, toCommit); err != nil {
 			return nil, err
 		}
 		if len(findings) > 0 {
 			return nil, &Error{
 				Code:     ErrSecretDetected,
 				Message:  formatSecretMessage(findings),
-				Hint:     "remove the secret or exclude the file from commit scope",
+				Hint:     "remove the secret or exclude the file from commit scope; if the line only holds a made-up test value, say so in a comment on it: " + allowSecretMarker,
 				Findings: findings,
 			}
 		}
 	}
 
 	var toAdd []string
-	var untrackedToAdd []string
 	for _, p := range toCommit {
 		_, isUnstaged := unstagedMap[p]
 		isUntracked := untrackedSet[p]
 		if isUnstaged || isUntracked {
 			toAdd = append(toAdd, p)
-			if isUntracked {
-				untrackedToAdd = append(untrackedToAdd, p)
-			}
-		}
-	}
-
-	if len(untrackedToAdd) > 0 {
-		args := append([]string{"check-ignore", "-z", "--"}, untrackedToAdd...)
-		if ignOut, _, ignErr := e.run(ctx, st.Root, 0, nil, args...); ignErr == nil {
-			var ignored []string
-			for _, tok := range strings.Split(ignOut, "\x00") {
-				if tok != "" {
-					ignored = append(ignored, tok)
-				}
-			}
-			if len(ignored) > 0 {
-				return nil, newError(ErrInvalidPath, fmt.Sprintf("refusing to stage gitignored file(s): %s", strings.Join(ignored, ", ")), "")
-			}
 		}
 	}
 
 	if len(toAdd) > 0 {
-		args := append([]string{"add", "--"}, toAdd...)
+		args := append([]string{"add", "--"}, literalPaths(toAdd...)...)
 		if _, stderr, err := e.run(ctx, st.Root, 0, nil, args...); err != nil {
 			return nil, &Error{
 				Code:    ErrGitCommand,
@@ -225,12 +197,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		}
 	}
 
-	commitEnv := []string{
-		"GIT_AUTHOR_NAME=" + author.Name,
-		"GIT_AUTHOR_EMAIL=" + author.Email,
-		"GIT_COMMITTER_NAME=" + author.Name,
-		"GIT_COMMITTER_EMAIL=" + author.Email,
-	}
+	commitEnv := authorEnv(author)
 
 	if !hasOtherStaged {
 		if _, stderr, err := e.run(ctx, st.Root, 0, commitEnv, "commit", "-m", msg); err != nil {
@@ -255,7 +222,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 			}
 		}
 		sort.Strings(pathspecs)
-		args := append([]string{"commit", "--only", "-m", msg, "--"}, pathspecs...)
+		args := append([]string{"commit", "--only", "-m", msg, "--"}, literalPaths(pathspecs...)...)
 		if _, stderr, err := e.run(ctx, st.Root, 0, commitEnv, args...); err != nil {
 			return nil, &Error{
 				Code:    ErrGitCommand,
@@ -300,7 +267,31 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		Author:       author,
 		Files:        committed,
 		Remaining:    postSt.ChangedPaths(),
+		Unscanned:    unscanned,
 	}, nil
+}
+
+// maxNamedFiles is how many changed files a commit without any files is told about.
+const maxNamedFiles = 20
+
+// noFilesError refuses a commit whose files nobody named, with the list to choose from. ptm-link
+// knows only the files an agent changed with its edit tools: a file written by a shell command is
+// not on that list (PTM-901), and committing everything could take in another agent's work.
+func noFilesError(st *TreeStatus) error {
+	changed := st.ChangedPaths()
+	if len(changed) == 0 {
+		return newError(ErrNothingToCommit, "the worktree has no changes to commit", "")
+	}
+	hint := "pass the ones that are yours: files: "
+	if len(changed) > maxNamedFiles {
+		hint = fmt.Sprintf("pass the ones that are yours (%d of %d changed files shown; a directory works too): files: ", maxNamedFiles, len(changed))
+		changed = changed[:maxNamedFiles]
+	}
+	list, err := json.Marshal(changed)
+	if err != nil {
+		return err
+	}
+	return newError(ErrValidation, "no files named, and ptm-link saw no edits of yours here (it sees edit tools, not shell commands)", hint+string(list))
 }
 
 func (e *Engine) resolveScopedCommitFiles(
@@ -375,13 +366,14 @@ func (e *Engine) resolveScopedCommitFiles(
 			if errors.Is(statErr, os.ErrNotExist) {
 				existsOnDisk = false
 			}
-			_, _, lsErr := e.run(ctx, st.Root, 0, nil, "ls-files", "--error-unmatch", "--", p)
+			_, _, lsErr := e.run(ctx, st.Root, 0, nil, "ls-files", "--error-unmatch", "--", literalPaths(p)[0])
 			if !existsOnDisk {
 				if lsErr != nil {
 					return nil, nil, nil, nil, newError(ErrInvalidPath, fmt.Sprintf("path %q does not exist in working tree or git index", p), "")
 				}
 			} else if lsErr != nil {
-				if _, _, ignErr := e.run(ctx, st.Root, 0, nil, "check-ignore", "-q", "--", p); ignErr == nil {
+				// check-ignore takes no ":(literal)"; "./" keeps a leading ":" from being magic.
+				if _, _, ignErr := e.run(ctx, st.Root, 0, nil, "check-ignore", "-q", "--", "./"+p); ignErr == nil {
 					return nil, nil, nil, nil, newError(ErrInvalidPath, fmt.Sprintf("refusing to stage gitignored file %q", p), "")
 				}
 			}
@@ -409,8 +401,8 @@ func cleanRepoRelPath(root, raw string) (string, error) {
 		return "", newError(ErrInvalidPath, fmt.Sprintf("glob patterns are not permitted in commit scope: %q", raw), "")
 	}
 	if filepath.IsAbs(p) {
-		cp := canonicalPath(p)
-		cRoot := canonicalPath(root)
+		cp := projpath.Resolve(p)
+		cRoot := projpath.Resolve(root)
 		rel, err := filepath.Rel(cRoot, cp)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return "", newError(ErrInvalidPath, fmt.Sprintf("path %q is outside repository root %s", raw, root), "")

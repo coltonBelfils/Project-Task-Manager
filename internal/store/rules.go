@@ -70,11 +70,11 @@ func (s *Store) AddInvalidationRule(ctx context.Context, projectKey, targetRef s
 			return err
 		}
 		if when.ID == target.ID {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot make itself stale", target.Key), "")
+			return validationErr(fmt.Sprintf("%s cannot make itself stale", target.Key))
 		}
 		if when.Status.IsTerminal() {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already %s, so the rule would not fire", when.Key, when.Status),
-				fmt.Sprintf("Flag %s now with `ptm flag-update %s --reason \"...\"` if its plan is out of date.", target.Key, target.Key))
+				fmt.Sprintf("Flag %s now with ptm_update {task: %q, flag_stale: \"what changed\"} if its plan is out of date.", target.Key, target.Key))
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO task_invalidation_rules(when_task_id, target_task_id, reason, include_done, cascade_dependents, created_at)
@@ -113,7 +113,7 @@ func (s *Store) RemoveInvalidationRule(ctx context.Context, projectKey, targetRe
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("no rule flags %s when %s is done", target.Key, when.Key), "")
+			return notFoundErr(fmt.Sprintf("no rule flags %s when %s is done", target.Key, when.Key))
 		}
 		targetKey, whenKey = target.Key, when.Key
 		return logActivityTx(ctx, tx, target.ProjectID, &target.ID, roleStr, nameStr, "stale_rule_removed", map[string]any{

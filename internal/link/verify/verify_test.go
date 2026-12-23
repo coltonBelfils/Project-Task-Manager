@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/link/git"
 	"ptm/internal/link/runner"
 )
 
@@ -63,11 +62,8 @@ type fakeDiffer struct {
 	err   error
 }
 
-func (f fakeDiffer) ChangedSince(context.Context, string, string) (*git.ChangedFiles, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return &git.ChangedFiles{Base: "abc", Paths: f.paths}, nil
+func (f fakeDiffer) ChangedPaths(context.Context, string, string) (string, []string, error) {
+	return "abc", f.paths, f.err
 }
 
 // fakeExec passes commands starting with "ok", fails "fail", times out "slow".

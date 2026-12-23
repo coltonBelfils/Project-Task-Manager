@@ -1,13 +1,17 @@
 package git
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // Hierarchical task branches (PTM-532): before a child task lands in its parent task's
@@ -25,9 +29,11 @@ type syncConflict struct {
 	TargetCommit string
 }
 
-// syncWorktreePath is where a temporary sync worktree for branch lives.
+// syncWorktreePath is where a temporary sync worktree for branch lives. The hash keeps apart
+// branches whose names look the same as a folder name.
 func (e *Engine) syncWorktreePath(info *RepoInfo, branch string) string {
-	return filepath.Join(e.worktreeBaseDir(info.MainRoot, ""), "sync-"+sanitizePrefix(branch))
+	sum := sha256.Sum256([]byte(branch))
+	return filepath.Join(e.worktreeBaseDir(info.MainRoot, ""), "sync-"+sanitizePrefix(branch)+"-"+hex.EncodeToString(sum[:6]))
 }
 
 // syncAncestorChain brings each ancestor branch (outermost first) up to date with its
@@ -87,7 +93,11 @@ func (e *Engine) syncBranch(ctx context.Context, info *RepoInfo, branch, parent,
 		baseSHA = strings.TrimSpace(out)
 	}
 	msg := fmt.Sprintf("Merge branch '%s' into %s", parent, branch)
-	if _, stderr, mErr := e.run(ctx, dir, 0, env, "merge", "--no-edit", "-m", msg, parentSHA); mErr != nil {
+	if _, stderr, mErr := e.run(ctx, dir, 0, env, mergeArgs(msg, parentSHA)...); mErr != nil {
+		if ranOutOfTime(mErr) {
+			e.abortMerge(ctx, dir)
+			ctx = context.WithoutCancel(ctx) // to clean up below
+		}
 		if st, stErr := e.Status(ctx, dir); stErr == nil && (st.MergeInProgress || len(st.Conflicted) > 0) {
 			return &syncConflict{Branch: branch, ParentBranch: parent, WorktreePath: dir, Temp: temp, BaseCommit: baseSHA, TargetCommit: parentSHA}, nil
 		}
@@ -105,12 +115,17 @@ func (e *Engine) syncBranch(ctx context.Context, info *RepoInfo, branch, parent,
 // syncCheckout returns a clean checkout of branch to merge in: its own worktree if one
 // has it, else a new temporary worktree.
 func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string) (dir string, temp bool, err error) {
-	wtOut, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "list", "--porcelain")
+	worktrees, err := e.listWorktrees(ctx, info.MainRoot)
 	if err != nil {
-		return "", false, &Error{Code: ErrGitCommand, Message: "failed to list git worktrees", Stderr: stderr, Err: err}
+		return "", false, err
 	}
-	for _, wt := range parseWorktreeList(wtOut) {
+	for _, wt := range worktrees {
 		if wt.Bare || wt.Branch != branch {
+			continue
+		}
+		if cleared, err := e.clearMissing(ctx, info.MainRoot, wt); err != nil {
+			return "", false, err
+		} else if cleared {
 			continue
 		}
 		if err := e.ensureParentCheckoutClean(ctx, info.MainRoot, branch); err != nil {
@@ -120,6 +135,9 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 	}
 	dir = e.syncWorktreePath(info, branch)
 	if pathExists(dir) {
+		if err := e.checkSyncPathFree(ctx, worktrees, dir); err != nil {
+			return "", false, err
+		}
 		e.removeSyncWorktree(ctx, info.MainRoot, dir)
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -128,13 +146,35 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "add", "--", dir, branch); err != nil {
 		return "", false, &Error{Code: ErrGitCommand, Message: fmt.Sprintf("failed to create a sync worktree for %q", branch), Stderr: stderr, Err: err}
 	}
-	return canonicalPath(dir), true, nil
+	return projpath.Resolve(dir), true, nil
+}
+
+// checkSyncPathFree refuses to replace what is at dir if somebody may be using it: a worktree
+// of this repository (one of the branch to sync would have been used instead), or another
+// checkout with a merge in progress.
+func (e *Engine) checkSyncPathFree(ctx context.Context, worktrees []WorktreeInfo, dir string) error {
+	hint := "finish the work there, then remove it with git worktree remove"
+	canon := projpath.Resolve(dir)
+	for _, wt := range worktrees {
+		if wt.Path == canon {
+			return newError(ErrWorktreeMismatch, fmt.Sprintf("%s, where the branch would be synced, is a worktree of %s", dir, cmp.Or(wt.Branch, "a detached commit")), hint)
+		}
+	}
+	if st, err := e.Status(ctx, dir); err == nil && st.Root == canon && st.MergeInProgress {
+		return newError(ErrMergeInProgress, fmt.Sprintf("a merge is in progress in %s, where the branch would be synced", dir), hint)
+	}
+	return nil
 }
 
 func (e *Engine) removeSyncWorktree(ctx context.Context, mainRoot, dir string) {
-	if _, _, err := e.run(ctx, mainRoot, 0, nil, "worktree", "remove", "--force", "--", dir); err != nil {
+	if _, stderr, err := e.run(ctx, mainRoot, 0, nil, "worktree", "remove", "--force", "--", dir); err != nil {
+		if strings.Contains(stderr, "locked") {
+			return // somebody asked git to keep it
+		}
 		_ = os.RemoveAll(dir)
-		_, _, _ = e.run(ctx, mainRoot, 0, nil, "worktree", "prune")
+		if common, err := e.commonDir(ctx, mainRoot); err == nil {
+			_ = forgetWorktree(common, projpath.Resolve(dir))
+		}
 	}
 }
 
@@ -158,62 +198,20 @@ func (e *Engine) isAncestor(ctx context.Context, dir, ancestor, descendant strin
 	return err == nil
 }
 
-// finishSyncConflict commits the resolved sync merge in ms.SyncWorktree, pushes the
-// ancestor branch and removes a temporary sync worktree.
-func (e *Engine) finishSyncConflict(ctx context.Context, info *RepoInfo, ms *MergeState, author Author, lookup TaskContextClient) (*ConflictPacket, error) {
-	dir := ms.SyncWorktree
-	st, err := e.Status(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	if len(st.Conflicted) > 0 {
-		var marked []string
-		for _, rel := range st.Conflicted {
-			has, mErr := hasConflictMarkers(dir, rel)
-			if mErr != nil {
-				return nil, mErr
-			}
-			if has {
-				marked = append(marked, rel)
-			}
-		}
-		if len(marked) > 0 {
-			packet, pErr := e.buildConflictPacket(ctx, dir, ms.SyncBranch, ms.SyncParent, ms.BaseCommit, ms.TargetCommit, lookup)
-			if pErr != nil {
-				return nil, pErr
-			}
-			packet.Summary = fmt.Sprintf("Unresolved conflict markers remain in %s (sync of %s with %s in %s); resolve all markers before calling resume",
-				strings.Join(marked, ", "), ms.SyncBranch, ms.SyncParent, dir)
-			return packet, nil
-		}
-	}
-	if st.MergeInProgress {
-		if err := e.stageResolved(ctx, dir, st.Conflicted); err != nil {
-			return nil, err
-		}
-		findings, secErr := CheckSecrets(dir, st.ChangedPaths())
-		if secErr != nil {
-			return nil, secErr
-		}
-		if len(findings) > 0 {
-			return nil, &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge", Findings: findings}
-		}
-		env := []string{"GIT_AUTHOR_NAME=" + author.Name, "GIT_AUTHOR_EMAIL=" + author.Email, "GIT_COMMITTER_NAME=" + author.Name, "GIT_COMMITTER_EMAIL=" + author.Email}
-		if _, stderr, cErr := e.run(ctx, dir, 0, env, "commit", "--no-edit"); cErr != nil {
-			return nil, &Error{Code: ErrGitCommand, Message: "failed to commit resolved sync merge of " + ms.SyncBranch, Stderr: stderr, Err: cErr}
-		}
-	}
+// publishSync pushes the ancestor branch whose sync in ms.SyncWorktree is now committed, and
+// removes that worktree if it was temporary.
+func (e *Engine) publishSync(ctx context.Context, info *RepoInfo, ms *MergeState) error {
 	hasRemote, err := e.checkRemoteConfigured(ctx, info.MainRoot, ms.Remote, false)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := e.pushSyncedBranch(ctx, info.MainRoot, ms.SyncBranch, ms.Remote, hasRemote); err != nil {
-		return nil, err
+		return err
 	}
 	if ms.SyncTemp {
-		e.removeSyncWorktree(ctx, info.MainRoot, dir)
+		e.removeSyncWorktree(ctx, info.MainRoot, ms.SyncWorktree)
 	}
-	return nil, nil
+	return nil
 }
 
 // abortSyncConflict abandons a paused sync merge.
@@ -234,7 +232,7 @@ func (e *Engine) stageResolved(ctx context.Context, dir string, conflicted []str
 	var toAdd, toRemove []string
 	for _, rel := range conflicted {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if _, err := os.Stat(full); err == nil {
+		if _, err := os.Lstat(full); err == nil { // a link may point nowhere
 			toAdd = append(toAdd, rel)
 		} else if os.IsNotExist(err) {
 			toRemove = append(toRemove, rel)
@@ -243,19 +241,19 @@ func (e *Engine) stageResolved(ctx context.Context, dir string, conflicted []str
 		}
 	}
 	if len(toAdd) > 0 {
-		findings, err := CheckSecrets(dir, toAdd)
+		findings, err := e.checkMergedSecrets(ctx, dir, toAdd)
 		if err != nil {
 			return err
 		}
 		if len(findings) > 0 {
-			return &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge", Findings: findings}
+			return &Error{Code: ErrSecretDetected, Message: formatSecretMessage(findings), Hint: "remove the secret before resuming merge; if the line only holds a made-up test value, say so in a comment on it: " + allowSecretMarker, Findings: findings}
 		}
-		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"add", "--"}, toAdd...)...); err != nil {
+		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"add", "--"}, literalPaths(toAdd...)...)...); err != nil {
 			return &Error{Code: ErrGitCommand, Message: "failed to stage resolved conflict files", Stderr: stderr, Err: err}
 		}
 	}
 	if len(toRemove) > 0 {
-		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"rm", "--"}, toRemove...)...); err != nil {
+		if _, stderr, err := e.run(ctx, dir, 0, nil, append([]string{"rm", "--"}, literalPaths(toRemove...)...)...); err != nil {
 			return &Error{Code: ErrGitCommand, Message: "failed to stage deleted conflict files", Stderr: stderr, Err: err}
 		}
 	}

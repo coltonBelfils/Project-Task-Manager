@@ -1,0 +1,51 @@
+name: ci
+
+# Runs on every push to main and on pull requests; run it on a task branch by hand with
+# gh workflow run ci --ref <branch>.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make vet
+      - run: make lint
+
+  # The race detector cannot run on the Pi that hosts ptm (16K pages, 47-bit addresses), so
+  # this is where the concurrent code (dispatch, ptm-link, landing, team) is race-tested.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: git config --global user.name ci && git config --global user.email ci@example.com
+      - run: make test RACE=-race
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: make test-web
+      - run: make test-e2e

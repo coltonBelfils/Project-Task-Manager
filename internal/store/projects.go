@@ -5,9 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
-	"ptm/internal/config"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // CreateProjectInput defines inputs for creating a new project.
@@ -31,6 +32,7 @@ type UpdateProjectInput struct {
 	Description *string         `json:"description,omitempty"`
 	RootPath    *string         `json:"root_path,omitempty"`
 	Archived    *bool           `json:"archived,omitempty"`
+	ByUser      bool            `json:"by_user,omitempty"` // the user told the agent to archive it
 	ActorRole   model.OwnerRole `json:"-"`
 	ActorName   string          `json:"-"`
 }
@@ -57,9 +59,9 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 	var rootPath any
 	canonRoot := ""
 	if strings.TrimSpace(in.RootPath) != "" {
-		canonRoot, err = config.CanonicalPath(in.RootPath)
+		canonRoot, err = projpath.CanonicalPath(in.RootPath)
 		if err != nil {
-			return model.Project{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
+			return model.Project{}, validationErr(fmt.Sprintf("invalid root_path: %v", err))
 		}
 		rootPath = canonRoot
 	}
@@ -194,10 +196,18 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 		Project:    p,
 		TotalTasks: len(tasks),
 	}
+	abandoned, err := abandonedClaimsTx(ctx, tx, tasks, time.Now())
+	if err != nil {
+		return model.ProjectSummary{}, err
+	}
+	sum.AbandonedClaims = len(abandoned)
 	today := Today()
 	for _, t := range tasks {
 		if !t.Status.IsTerminal() {
 			sum.OpenTasks++
+		}
+		if t.Review != "" {
+			sum.InReview++
 		}
 		if t.Status == model.StatusBlocked && t.ReviewAfter != "" && t.ReviewAfter <= today {
 			sum.DueForReview++
@@ -239,8 +249,8 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 }
 
 // UpdateProject updates mutable metadata on a project.
-func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdateProjectInput) (model.Project, error) {
-	var out model.Project
+func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdateProjectInput) (model.ProjectUpdate, error) {
+	var out model.ProjectUpdate
 	err := s.withTx(ctx, func(tx *Tx) error {
 		p, err := resolveProjectTx(ctx, tx, keyOrSlug)
 		if err != nil {
@@ -249,7 +259,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 		if in.Name != nil {
 			name := strings.TrimSpace(*in.Name)
 			if name == "" {
-				return model.NewAppError(model.ErrCodeValidation, "project name cannot be empty", "")
+				return validationErr("project name cannot be empty")
 			}
 			p.Name = name
 		}
@@ -272,9 +282,9 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 				p.RootPath = ""
 				rootVal = nil
 			} else {
-				canon, err := config.CanonicalPath(*in.RootPath)
+				canon, err := projpath.CanonicalPath(*in.RootPath)
 				if err != nil {
-					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
+					return validationErr(fmt.Sprintf("invalid root_path: %v", err))
 				}
 				p.RootPath = canon
 				rootVal = canon
@@ -283,6 +293,11 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			rootVal = p.RootPath
 		}
 		if in.Archived != nil {
+			if *in.Archived && !p.Archived {
+				if out.Warnings, err = guardArchiveTx(ctx, tx, p, in); err != nil {
+					return err
+				}
+			}
 			p.Archived = *in.Archived
 		}
 		p.UpdatedAt = nowUTC()
@@ -300,7 +315,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			}
 			return err
 		}
-		out = p
+		out.Project = p
 		actorRole, actorName := "user", ""
 		if in.ActorRole != "" || strings.TrimSpace(in.ActorName) != "" {
 			actorRole, actorName = normalizeActor(in.ActorRole, in.ActorName)
@@ -344,7 +359,7 @@ func (s *Store) DetectProject(ctx context.Context, cwd string) (*model.Project, 
 	if err != nil {
 		return nil, err
 	}
-	return config.DetectProjectFromCWD(cwd, projects), nil
+	return projpath.DetectProjectFromCWD(cwd, projects), nil
 }
 
 // ListProjectsRaw returns non-archived projects without summary counts (fast path for CWD detection).
@@ -404,14 +419,14 @@ func projectConflictError(ctx context.Context, tx *Tx, excludeID int64, key, slu
 		}
 	}
 	if field == "" {
-		return model.NewAppError(model.ErrCodeConflict, "a project with that key, slug or root_path already exists", "Choose a distinct --key, --slug, or --path.")
+		return model.NewAppError(model.ErrCodeConflict, "a project with that key, slug or root_path already exists", "Choose a distinct key, slug or root_path.")
 	}
-	hint := "Choose a distinct --key, --slug, or --path."
+	hint := "Choose a distinct key, slug or root_path."
 	state := ""
 	if archived != 0 {
 		state = " (archived)"
 		if field == "root_path" {
-			hint = fmt.Sprintf("Clear its path with `ptm project update %s --path \"\"` or unarchive it.", otherKey)
+			hint = fmt.Sprintf("Clear its path with ptm_project {action: \"update\", project: %q, root_path: \"\"} or unarchive it.", otherKey)
 		}
 	}
 	return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("project %s%s already uses this %s", otherKey, state, field), hint)

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"strings"
 
 	"ptm/internal/model"
 )
@@ -16,16 +15,16 @@ const maxUsageEntries = 64
 
 func validateUsage(usage []model.UsageDelta) error {
 	if len(usage) > maxUsageEntries {
-		return model.NewAppError(model.ErrCodeValidation, "too many usage entries", "")
+		return validationErr("too many usage entries")
 	}
 	for _, u := range usage {
 		for _, v := range []int64{u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests} {
 			if v < 0 {
-				return model.NewAppError(model.ErrCodeValidation, "usage counts cannot be negative", "")
+				return validationErr("usage counts cannot be negative")
 			}
 		}
 		if c := u.CostUSD; c != nil && (*c < 0 || math.IsNaN(*c) || math.IsInf(*c, 0)) {
-			return model.NewAppError(model.ErrCodeValidation, "usage cost cannot be negative", "")
+			return validationErr("usage cost cannot be negative")
 		}
 	}
 	return nil
@@ -42,6 +41,10 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 	var claims int
 	var taskID int64
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(task_id), 0) FROM task_claims WHERE agent_id = ?`, a.ID).Scan(&claims, &taskID); err != nil {
+		return nil, err
+	}
+	run, err := agentRunTx(ctx, tx, a.ID)
+	if err != nil {
 		return nil, err
 	}
 	var task, attempt any
@@ -63,7 +66,7 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 			prov = cleanProvider(a.Provider)
 		}
 		mod, effort := cleanModel(u.Model), cleanEffort(u.Effort)
-		if err := addModelUsageTx(ctx, tx, projectID, task, attempt, a.Name, day, prov, mod, effort, u, now); err != nil {
+		if err := addModelUsageTx(ctx, tx, projectID, task, attempt, run, a.Name, day, prov, mod, effort, u, now); err != nil {
 			return nil, err
 		}
 		if sum.Model == "" {
@@ -77,15 +80,15 @@ func recordUsageTx(ctx context.Context, tx *Tx, a model.Agent, usage []model.Usa
 	return sum, nil
 }
 
-// addModelUsageTx adds u's counts to its model_usage slot, creating the slot if needed.
-func addModelUsageTx(ctx context.Context, tx *Tx, projectID int64, task, attempt any, agentName, day, prov, mod, effort string,
+// addModelUsageTx adds u's measured counts to its model_usage slot, creating the slot if needed.
+func addModelUsageTx(ctx context.Context, tx *Tx, projectID int64, task, attempt, run any, agentName, day, prov, mod, effort string,
 	u model.UsageDelta, now string) error {
 	res, err := tx.ExecContext(ctx, `UPDATE model_usage SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
 		cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?, requests = requests + ?, charge_usd = charge_usd + ?, updated_at = ?
 		WHERE project_id = ? AND task_id IS ? AND agent_name = ? AND day = ? AND provider = ? AND model = ? AND effort = ?
-		AND attempt_id IS ? AND (charge_usd IS NULL) = ?`,
+		AND attempt_id IS ? AND dispatch_run_id IS ? AND reported = 0 AND (charge_usd IS NULL) = ?`,
 		u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, now,
-		projectID, task, agentName, day, prov, mod, effort, attempt, u.CostUSD == nil)
+		projectID, task, agentName, day, prov, mod, effort, attempt, run, u.CostUSD == nil)
 	if err != nil {
 		return err
 	}
@@ -93,9 +96,47 @@ func addModelUsageTx(ctx context.Context, tx *Tx, projectID int64, task, attempt
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO model_usage(project_id, task_id, agent_name, day, provider, model, effort,
-		input_tokens, output_tokens, cached_tokens, cache_write_tokens, requests, charge_usd, attempt_id, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		input_tokens, output_tokens, cached_tokens, cache_write_tokens, requests, charge_usd, attempt_id, dispatch_run_id, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		projectID, task, agentName, day, prov, mod, effort,
-		u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, attempt, now)
+		u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests, u.CostUSD, attempt, run, now)
+	return err
+}
+
+// measuredUsageTx is what the records of an attempt's model calls add up to.
+func measuredUsageTx(ctx context.Context, tx *Tx, attemptID int64) (u model.UsageDelta, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
+		FROM model_usage WHERE attempt_id = ? AND reported = 0`, attemptID).
+		Scan(&u.InputTokens, &u.OutputTokens, &u.CachedTokens, &u.CacheWriteTokens)
+	return u, err
+}
+
+// balanceReportedUsageTx makes model_usage add up to an attempt's token totals after someone
+// stated them (PTM-864): what the measured usage does not cover becomes the attempt's one
+// reported row, under the attempt's own model. A total below what was measured is raised to it.
+func balanceReportedUsageTx(ctx context.Context, tx *Tx, attemptID int64, now string) error {
+	m, err := measuredUsageTx(ctx, tx, attemptID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE task_attempts SET input_tokens = MAX(input_tokens, ?), output_tokens = MAX(output_tokens, ?),
+		cached_tokens = MAX(cached_tokens, ?), cache_write_tokens = MAX(cache_write_tokens, ?) WHERE id = ?`,
+		m.InputTokens, m.OutputTokens, m.CachedTokens, m.CacheWriteTokens, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO model_usage(project_id, task_id, agent_name, day, provider, model, effort,
+			input_tokens, output_tokens, cached_tokens, cache_write_tokens, attempt_id, dispatch_run_id, reported, updated_at)
+		SELECT project_id, task_id, agent_name, ?, provider, model, effort,
+			input_tokens - ?, output_tokens - ?, cached_tokens - ?, cache_write_tokens - ?, id, dispatch_run_id, 1, ?
+		FROM task_attempts WHERE id = ?
+		ON CONFLICT(attempt_id) WHERE reported = 1 DO UPDATE SET provider = excluded.provider, model = excluded.model,
+			effort = excluded.effort, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+			cached_tokens = excluded.cached_tokens, cache_write_tokens = excluded.cache_write_tokens, updated_at = excluded.updated_at`,
+		now[:len("2006-01-02")], m.InputTokens, m.OutputTokens, m.CachedTokens, m.CacheWriteTokens, now, attemptID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM model_usage WHERE attempt_id = ? AND reported = 1
+		AND input_tokens + output_tokens + cached_tokens + cache_write_tokens = 0`, attemptID)
 	return err
 }
 
@@ -162,11 +203,6 @@ func modelUsageTx(ctx context.Context, tx *Tx, projectID int64) ([]model.UsageDe
 	return out, nil
 }
 
-// cleanEffort normalizes a reasoning-effort label (low, medium, high, xhigh, ...).
-func cleanEffort(s string) string {
-	return clipRunes(strings.ToLower(cleanStatusNote(s)), 16)
-}
-
 // RecordDispatchRunUsage records the token usage a hookless run's worker reported through
 // runner.inspect (PTM-438): an OpenAI-compatible API worker has no agent hooks to report it.
 // usage is the run's running total; only its growth since the last snapshot stored on the run
@@ -226,17 +262,13 @@ func (s *Store) RecordDispatchRunUsage(ctx context.Context, runID int64, usage m
 			return err
 		}
 
-		prov := cleanProvider(orStr(usage.Provider, run.Provider))
-		mod := cleanModel(orStr(usage.Model, run.Model))
-		effort := cleanEffort(orStr(usage.Effort, run.Effort))
-		// The run's attempt: the one stamped with the run, else the run agent's open one.
+		prov := cleanProvider(nonEmptyOr(usage.Provider, run.Provider))
+		mod := cleanModel(nonEmptyOr(usage.Model, run.Model))
+		effort := cleanEffort(nonEmptyOr(usage.Effort, run.Effort))
+		// The run's attempt is the one its claim opened.
 		var attempt any
 		var attemptID int64
 		err = tx.QueryRowContext(ctx, `SELECT id FROM task_attempts WHERE dispatch_run_id = ? ORDER BY id DESC LIMIT 1`, runID).Scan(&attemptID)
-		if errors.Is(err, sql.ErrNoRows) && run.AgentName != "" {
-			err = tx.QueryRowContext(ctx, `SELECT id FROM task_attempts WHERE task_id = ? AND agent_name = ? COLLATE NOCASE
-				AND ended_at IS NULL ORDER BY id DESC LIMIT 1`, run.TaskID, run.AgentName).Scan(&attemptID)
-		}
 		switch {
 		case err == nil:
 			attempt = attemptID
@@ -244,27 +276,19 @@ func (s *Store) RecordDispatchRunUsage(ctx context.Context, runID int64, usage m
 				SET provider = CASE WHEN ? != '' THEN ? ELSE provider END,
 				    model = CASE WHEN ? != '' THEN ? ELSE model END,
 				    effort = CASE WHEN ? != '' THEN ? ELSE effort END,
-				    band = ?, dispatch_run_id = ?,
 				    input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
 				    cached_tokens = cached_tokens + ?, cache_write_tokens = cache_write_tokens + ?,
 				    updated_at = ?
 				WHERE id = ?`,
-				prov, prov, mod, mod, effort, effort, run.Band, runID,
+				prov, prov, mod, mod, effort, effort,
 				delta.InputTokens, delta.OutputTokens, delta.CachedTokens, delta.CacheWriteTokens, now, attemptID); err != nil {
 				return err
 			}
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		return addModelUsageTx(ctx, tx, projectID, run.TaskID, attempt, run.AgentName, now[:len("2006-01-02")], prov, mod, effort, delta, now)
+		return addModelUsageTx(ctx, tx, projectID, run.TaskID, attempt, runID, run.AgentName, now[:len("2006-01-02")], prov, mod, effort, delta, now)
 	})
-}
-
-func orStr(s, def string) string {
-	if strings.TrimSpace(s) == "" {
-		return def
-	}
-	return s
 }
 
 // UsageOn totals the user's model usage on day (YYYY-MM-DD, UTC) per provider and model,

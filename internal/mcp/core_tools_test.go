@@ -157,6 +157,56 @@ func TestAuditAndProject(t *testing.T) {
 	}
 }
 
+// A padded action must run the action it names: these used to fall through to delete (PTM-827).
+func TestProjectLifecycleTrimsAction(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	projectKeys := func() []string {
+		var list []model.ProjectSummary
+		mustToolJSON(t, srv, "ptm_project", map[string]any{"include_archived": true}, &list)
+		var keys []string
+		for _, p := range list {
+			keys = append(keys, p.Key)
+		}
+		slices.Sort(keys)
+		return keys
+	}
+	expectKeys := func(after string, want ...string) {
+		t.Helper()
+		if got := projectKeys(); !slices.Equal(got, want) {
+			t.Fatalf("projects after %s: %v, want %v", after, got, want)
+		}
+	}
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "TMP", "name": "Tmp"}, nil)
+	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "TMP", "title": "One"}, nil)
+
+	var r model.ProjectRemoval
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " reset ", "project": "TMP", "confirm": "TMP", "by_user": true}, &r)
+	if r.DryRun || r.Counts.Tasks != 1 {
+		t.Fatalf("padded reset: %+v", r)
+	}
+	expectKeys("reset", "FB", "TMP")
+
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " rename ", "project": "TMP", "key": "NEW"}, nil)
+	expectKeys("rename", "FB", "NEW")
+
+	mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "NEW", "title": "Two"}, nil)
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " merge ", "project": "NEW", "into": "FB"}, nil)
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"task": "FB-1"}, nil)
+
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": " delete ", "project": "NEW", "confirm": "NEW", "by_user": true}, nil)
+	expectKeys("delete", "FB")
+
+	// Nothing but "delete" may delete, even if the dispatch above it changes.
+	for _, action := range []string{"", "bogus", " delete "} {
+		_, err := srv.projectLifecycle(context.Background(), projectLifecycleArgs{Action: action, Project: "FB", Confirm: "FB", ByUser: true})
+		var appErr *model.AppError
+		if !errors.As(err, &appErr) || appErr.Code != model.ErrCodeValidation {
+			t.Fatalf("projectLifecycle(%q): %v, want a validation error", action, err)
+		}
+	}
+	expectKeys("unknown actions", "FB")
+}
+
 func TestAddSingleBatchAndSplit(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	one := addTask(t, srv, map[string]any{"title": "Single"})
@@ -820,12 +870,144 @@ func TestVerifyCmdsAndFileScopePolicyMCP(t *testing.T) {
 		t.Fatalf("ptm_find did not include %s", splitReply.Tasks[1].Key)
 	}
 
-	// 4. ptm://schema resource includes file_scope_policy enum.
+	// 4. ptm://schema has every enum.
 	res, rpcErr := srv.readResource(t.Context(), "ptm://schema")
 	if rpcErr != nil {
 		t.Fatalf("readResource ptm://schema: %v", rpcErr)
 	}
-	if !strings.Contains(res.Text, `"file_scope_policy"`) {
-		t.Fatalf("ptm://schema missing file_scope_policy enum: %s", res.Text)
+	for _, enum := range []string{"file_scope_policy", "effective_state", "wait_kind"} {
+		if !strings.Contains(res.Text, `"`+enum+`"`) {
+			t.Errorf("ptm://schema has no %s enum: %s", enum, res.Text)
+		}
+	}
+}
+
+// An action bumps the task's version, so expected_version is checked once, before it (PTM-900).
+func TestUpdateChecksExpectedVersionBeforeItsAction(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": "alice"}, nil)
+	show := func(key string) model.TaskDetail {
+		t.Helper()
+		var d model.TaskDetail
+		mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": key}, &d)
+		return d
+	}
+	update := func(key, action string, version int64, title string) map[string]any {
+		return map[string]any{"project": "FB", "task": key, "agent": "alice", "action": action, "expected_version": version, "title": title}
+	}
+	for _, c := range []struct {
+		action string
+		setup  func(key string)
+		before model.Status
+		after  model.Status
+	}{
+		{"reopen", func(key string) {
+			mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": key, "resolution": "did it"}, nil)
+		}, model.StatusDone, model.StatusTodo},
+		{"unblock", func(key string) {
+			mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": key, "action": "block", "reason": "vendor"}, nil)
+		}, model.StatusBlocked, model.StatusTodo},
+		{"release", func(key string) {
+			mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": key, "agent": "alice", "brief": true}, nil)
+		}, model.StatusInProgress, model.StatusTodo},
+	} {
+		key := addTask(t, srv, map[string]any{"title": "Task to " + c.action}).Key
+		c.setup(key)
+		was := show(key)
+		if was.Task.Status != c.before {
+			t.Fatalf("%s: set up as %s", c.action, was.Task.Status)
+		}
+		expectToolAppError(t, srv, "ptm_update", update(key, c.action, was.Task.Version-1, "from an old version"), model.ErrCodeVersionMismatch)
+		if d := show(key); d.Task.Status != c.before || d.Task.Version != was.Task.Version || d.Task.Title != was.Task.Title {
+			t.Fatalf("%s with an old version changed the task: %+v", c.action, d.Task)
+		}
+		mustToolJSON(t, srv, "ptm_update", update(key, c.action, was.Task.Version, "after "+c.action), nil)
+		if d := show(key); d.Task.Status != c.after || d.Task.Title != "after "+c.action {
+			t.Fatalf("%s with the current version: %+v", c.action, d.Task)
+		}
+	}
+
+	// It guards every kind of change, not only field edits.
+	key := addTask(t, srv, map[string]any{"title": "Commented"}).Key
+	stale := map[string]any{"project": "FB", "task": key, "comment": "late", "expected_version": 99}
+	expectToolAppError(t, srv, "ptm_update", stale, model.ErrCodeVersionMismatch)
+	if d := show(key); len(d.Comments) != 0 {
+		t.Fatalf("a refused update left its comment: %+v", d.Comments)
+	}
+}
+
+// PTM-897: reopening says which tasks were built on the old outcome, and can flag them.
+func TestReopenNamesOrFlagsDependents(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	a := addTask(t, srv, map[string]any{"title": "A"})
+	b := addTask(t, srv, map[string]any{"title": "B", "depends_on": []string{a.Key}})
+	c := addTask(t, srv, map[string]any{"title": "C", "depends_on": []string{a.Key}})
+	done := func(key string) {
+		mustToolJSON(t, srv, "ptm_done", map[string]any{"project": "FB", "task": key, "resolution": "port 80"}, nil)
+	}
+	done(a.Key)
+	done(b.Key)
+	type reply struct {
+		Warnings     []string `json:"warnings"`
+		FlaggedStale []string `json:"flagged_stale"`
+	}
+	for _, tool := range []string{"ptm_update", "ptm_reopen"} {
+		args := map[string]any{"project": "FB", "task": a.Key}
+		if tool == "ptm_update" {
+			args["action"] = "reopen"
+		}
+		var got reply
+		mustToolJSON(t, srv, tool, args, &got)
+		if w := strings.Join(got.Warnings, " "); !strings.Contains(w, "old outcome: "+b.Key) || !strings.Contains(w, "again: "+c.Key) || len(got.FlaggedStale) != 0 {
+			t.Errorf("%s: %+v", tool, got)
+		}
+		done(a.Key)
+	}
+	var got reply
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": a.Key, "action": "reopen", "flag_dependents": true}, &got)
+	slices.Sort(got.FlaggedStale)
+	if !slices.Equal(got.FlaggedStale, []string{b.Key, c.Key}) || strings.Contains(strings.Join(got.Warnings, " "), "outcome") {
+		t.Errorf("flag_dependents: %+v", got)
+	}
+	var detail model.TaskDetail
+	mustToolJSON(t, srv, "ptm_show", map[string]any{"project": "FB", "task": a.Key}, &detail)
+	if len(detail.Comments) == 0 || !strings.Contains(detail.Comments[len(detail.Comments)-1].Body, "port 80") {
+		t.Errorf("the old resolution is not shown: %+v", detail.Comments)
+	}
+}
+
+// PTM-950: ptm_next keeps a decision below a blocked epic and says what blocks the epic.
+func TestNextShowsADecisionUnderABlockedEpic(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	epic := addTask(t, srv, map[string]any{"title": "Epic"})
+	d := addTask(t, srv, map[string]any{"title": "Which one?", "description": "1 or 2", "kind": "decision", "owner_role": "user", "parent": epic.Key})
+	addTask(t, srv, map[string]any{"title": "Work", "parent": epic.Key, "depends_on": []string{d.Key}})
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": epic.Key, "action": "block", "reason": "vendor"}, nil)
+	var next struct {
+		BlockingUser []struct {
+			Key        string             `json:"key"`
+			UnderBlock *model.ParentBlock `json:"under_block"`
+		} `json:"blocking_user"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, &next)
+	if len(next.BlockingUser) != 1 || next.BlockingUser[0].Key != d.Key || next.BlockingUser[0].UnderBlock == nil ||
+		*next.BlockingUser[0].UnderBlock != (model.ParentBlock{Key: epic.Key, Reason: "vendor"}) {
+		t.Fatalf("blocking_user = %+v", next.BlockingUser)
+	}
+}
+
+// PTM-903: ptm_show and the audit say why a wait stays blocked, in every detail level.
+func TestShowSaysWhyAWaitIsNotChecked(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	task := addTask(t, srv, map[string]any{"title": "Waits on a PR"})
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": "block", "wait_kind": "gh_pr", "wait_target": "o/r#9"}, nil)
+	srv.store.SetWaitChecker(store.LocalWaitChecker{RunGH: func(context.Context, ...string) ([]byte, error) {
+		return nil, errors.New("gh is signed out")
+	}})
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, nil)
+	for _, detail := range []string{"brief", "full", "compact"} {
+		if got := rawTool(t, srv, "ptm_show", map[string]any{"project": "FB", "task": task.Key, "detail": detail}); !strings.Contains(got, "gh is signed out") {
+			t.Errorf("detail %s: %s", detail, got)
+		}
 	}
 }

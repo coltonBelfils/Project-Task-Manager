@@ -46,7 +46,7 @@ func ComputeHeadroom(profiles []model.ModelProfile, usage []model.UsageDelta) He
 		return min(max(1-float64(n)/float64(limit), 0), 1)
 	}
 	out := Headroom{}
-	for _, p := range profiles {
+	for _, p := range effective(profiles) {
 		q, ok := model.QuotaOf(p.Capabilities)
 		if !ok || !p.Enabled || (q.RPD <= 0 && q.TPD <= 0) {
 			continue
@@ -72,6 +72,22 @@ func ComputeHeadroom(profiles []model.ModelProfile, usage []model.UsageDelta) He
 	return out
 }
 
+// effective drops each global profile that a project's own for the same provider, model and effort
+// overrides, even if that one is disabled. profiles must be in ListModelProfiles order.
+func effective(profiles []model.ModelProfile) []model.ModelProfile {
+	type key struct{ provider, model, effort string }
+	seen := map[key]bool{}
+	out := make([]model.ModelProfile, 0, len(profiles))
+	for _, p := range profiles {
+		k := key{p.Provider, p.ModelSlug, p.Effort}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // BandCandidates returns the enabled profiles in band, in the order the router should try
 // them (PTM-319). Candidates in a band are equal choices across providers: they are ordered
 // by priority, then by quota headroom (more first), then cost_weight, so Claude and Gemini
@@ -80,15 +96,8 @@ func ComputeHeadroom(profiles []model.ModelProfile, usage []model.UsageDelta) He
 // order, where a project's profile comes before the global one for the same
 // provider/model/effort; that global duplicate is dropped.
 func BandCandidates(profiles []model.ModelProfile, band int, available func(pool string) bool, headroom Headroom) []model.ModelProfile {
-	type key struct{ provider, model, effort string }
-	seen := map[key]bool{}
 	var out []model.ModelProfile
-	for _, p := range profiles {
-		k := key{p.Provider, p.ModelSlug, p.Effort}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true // a disabled project override still hides the global profile
+	for _, p := range effective(profiles) {
 		if p.Band != band || !p.Enabled {
 			continue
 		}
@@ -109,22 +118,6 @@ func BandCandidates(profiles []model.ModelProfile, band int, available func(pool
 		return a.CostWeight < b.CostWeight
 	})
 	return out
-}
-
-// NeedsApproval reports whether a run of a model at this expense tier needs the user's
-// approval under settings. An unknown (nil) tier asks, unless the line is set to never.
-func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
-	line := settings.ApproveFromExpense
-	if line == 0 {
-		line = model.DefaultApproveFromExpense
-	}
-	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
-}
-
-// TrainingAllowed reports whether a profile with this trains_on_data flag may run a project's
-// tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
-func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {
-	return !trainsOnData || settings.AllowTrainingFreeTiers
 }
 
 // Model companies, as ModelCompany reports them.

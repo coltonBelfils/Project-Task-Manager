@@ -1,13 +1,10 @@
 package remote
 
 import (
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
 
 	"ptm/internal/accounts"
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -15,21 +12,22 @@ import (
 // maxAPIBodyBytes caps /v1 JSON request bodies.
 const maxAPIBodyBytes = 64 << 10
 
+// maxLinkBodyBytes caps what ptm-link sends: command results, capabilities and team calls,
+// which may name every file of a large merge.
+const maxLinkBodyBytes = model.MaxLinkResultBytes + 1<<20
+
 // decodeBody reads a JSON object from the request into v, rejecting unknown fields.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIBodyBytes))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
-		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid JSON body: %v", err), "")
-	}
-	if dec.More() {
-		return model.NewAppError(model.ErrCodeValidation, "invalid JSON body: trailing data", "")
-	}
-	return nil
+	return httpcore.DecodeJSON(w, r, v, maxAPIBodyBytes, true)
+}
+
+// decodeLinkBody is decodeBody for the endpoints ptm-link calls.
+func decodeLinkBody(w http.ResponseWriter, r *http.Request, v any) error {
+	return httpcore.DecodeJSON(w, r, v, maxLinkBodyBytes, true)
 }
 
 func (a *App) serveMe(w http.ResponseWriter, r *http.Request) {
-	writeData(w, http.StatusOK, principal(r.Context()))
+	httpcore.WriteData(w, http.StatusOK, principal(r.Context()))
 }
 
 func (a *App) serveListUsers(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +36,7 @@ func (a *App) serveListUsers(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, users)
+	httpcore.WriteData(w, http.StatusOK, users)
 }
 
 func (a *App) serveCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +51,7 @@ func (a *App) serveCreateUser(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusCreated, u)
+	httpcore.WriteData(w, http.StatusCreated, u)
 }
 
 func (a *App) serveGetUser(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +60,7 @@ func (a *App) serveGetUser(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, u)
+	httpcore.WriteData(w, http.StatusOK, u)
 }
 
 func (a *App) serveUpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +75,7 @@ func (a *App) serveUpdateUser(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, u)
+	httpcore.WriteData(w, http.StatusOK, u)
 }
 
 func (a *App) serveListTokens(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +84,7 @@ func (a *App) serveListTokens(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, tokens)
+	httpcore.WriteData(w, http.StatusOK, tokens)
 }
 
 func (a *App) serveCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +104,7 @@ func (a *App) serveCreateToken(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusCreated, tok)
+	httpcore.WriteData(w, http.StatusCreated, tok)
 }
 
 func (a *App) serveRevokeToken(w http.ResponseWriter, r *http.Request) {
@@ -115,5 +113,5 @@ func (a *App) serveRevokeToken(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, tok)
+	httpcore.WriteData(w, http.StatusOK, tok)
 }

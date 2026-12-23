@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"context"
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,9 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"ptm/internal/calibrate"
 	"ptm/internal/dispatch"
-	"ptm/internal/mcp"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
 	"ptm/internal/store"
 )
 
@@ -100,13 +101,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			o := &dispatch.Orchestrator{Store: store.Orchestration{S: st}, Packet: func(ctx context.Context, p, t string) (string, error) {
-				d, err := st.GetContext(ctx, p, t)
-				if err != nil {
-					return "", err
-				}
-				return mcp.WorkerBrief(d), nil
-			}}
+			o := &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Dossier: st.GetContext}
 			plan, err := o.Preview(cmd.Context(), project, args[0], tf.target(), script)
 			if err != nil {
 				return err
@@ -192,26 +187,30 @@ func (a *App) newDispatchRunCmd() *cobra.Command {
 			p.ParentBranch, p.Script = parentBranch, script
 			var made []model.DispatchRequest
 			var errs []string
+			var refused error
 			for _, t := range args {
 				q, err := st.EnqueueDispatchRequest(cmd.Context(), model.NewDispatchRequest{ProjectKey: project, TaskKey: t,
 					Action: model.RequestDispatch, Payload: p, RequestedBy: by})
 				if err != nil {
-					if len(args) == 1 {
-						return err
-					}
+					refused = cmp.Or(refused, err)
 					errs = append(errs, t+": "+err.Error())
 					continue
 				}
 				made = append(made, q)
 			}
-			if a.JSONOutput {
+			if a.JSONOutput && len(made) > 0 {
 				return a.printJSON(map[string]any{"requests": made, "errors": errs})
 			}
 			for _, q := range made {
 				a.printRequest(q)
 			}
-			for _, e := range errs {
-				fmt.Fprintln(a.ErrOut, "Not dispatched: "+e)
+			if len(args) > 1 && !a.JSONOutput {
+				for _, e := range errs {
+					fmt.Fprintln(a.ErrOut, "Not dispatched: "+e)
+				}
+			}
+			if len(made) == 0 {
+				return refused
 			}
 			return nil
 		},
@@ -447,7 +446,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			learned := "none (defaults)"
 			if len(ds.StartBands) > 0 {
 				var parts []string
-				for _, d := range dispatch.Difficulties {
+				for _, d := range calibrate.Difficulties {
 					if b, ok := ds.StartBands[string(d)]; ok {
 						parts = append(parts, fmt.Sprintf("%s → %d", d, b))
 					}

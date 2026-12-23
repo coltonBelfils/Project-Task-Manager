@@ -4,25 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
-
-// legacyProps returns a copy of a legacy tool's schema properties.
-func (s *Server) legacyProps(name string, drop ...string) map[string]any {
-	props, _ := s.legacy[name].def.InputSchema["properties"].(map[string]any)
-	out := make(map[string]any, len(props))
-	for k, v := range props {
-		out[k] = v
-	}
-	for _, d := range drop {
-		delete(out, d)
-	}
-	return out
-}
 
 func mergeProps(dst map[string]any, src map[string]any) map[string]any {
 	for k, v := range src {
@@ -31,67 +19,19 @@ func mergeProps(dst map[string]any, src map[string]any) map[string]any {
 	return dst
 }
 
-// toMap re-encodes a reply so fields can be added to it.
-func toMap(v any) (map[string]any, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]any{}
-	return out, json.Unmarshal(b, &out)
-}
-
-// batchDecisionWarnings checks each decision or question in a ptm_add tasks list, naming it by
-// the key the reply gave it (the reply lists tasks in input order).
-func batchDecisionWarnings(raw json.RawMessage, reply any) []string {
-	var keys []string
-	if out, err := toMap(reply); err == nil {
-		tasks, _ := out["tasks"].([]any)
-		for _, t := range tasks {
-			tm, _ := t.(map[string]any)
-			k, _ := tm["key"].(string)
-			keys = append(keys, k)
-		}
-	}
-	var items []struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
-		Kind        string `json:"kind"`
-	}
-	if json.Unmarshal(raw, &items) != nil {
-		return nil
-	}
+// batchDecisionWarnings checks each decision or question of a batch, naming it by its key in
+// created (the tasks, in input order).
+func batchDecisionWarnings(items []batchAddTask, created []itemSummary) []string {
 	var out []string
 	for i, it := range items {
 		if !isUserDecisionKind(it.Kind) {
 			continue
 		}
-		ref := fmt.Sprintf("%q", strings.TrimSpace(it.Title))
-		if i < len(keys) && keys[i] != "" {
-			ref = keys[i]
-		}
-		if w := bundledDecisionWarning(ref, it.Title, it.Description); w != "" {
+		if w := bundledDecisionWarning(created[i].Key, it.Title, it.Description); w != "" {
 			out = append(out, w)
 		}
 	}
 	return out
-}
-
-// withBundledDecisionWarnings appends warnings to a write reply's warnings list.
-func withBundledDecisionWarnings(res any, warnings []string) (any, error) {
-	if len(warnings) == 0 {
-		return res, nil
-	}
-	out, err := toMap(res)
-	if err != nil {
-		return nil, err
-	}
-	existing, _ := out["warnings"].([]any)
-	for _, w := range warnings {
-		existing = append(existing, w)
-	}
-	out["warnings"] = existing
-	return out, nil
 }
 
 type refRemoval struct {
@@ -140,15 +80,18 @@ func (it coreUpdateItem) hasFieldEdits() bool {
 	a := it.updateArgs
 	return a.Title != nil || a.Description != nil || a.AcceptanceCriteria != nil || a.Kind != nil ||
 		a.OwnerRole != nil || a.Priority != nil || a.Difficulty != nil || a.FileRefs != nil || a.VerifyCmds != nil || a.FileScopePolicy != nil || a.Tags != nil ||
-		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate || a.ExpectedVersion != nil ||
+		len(a.Refs) > 0 || (a.Resolution != nil && it.Action != "rollup") || a.ClearUpdate ||
 		(a.ReviewAfter != nil && it.Action != "block")
 }
 
-func coreUpdateItemProps(s *Server) map[string]any {
-	props := s.legacyProps("ptm_update", "project", "cwd", "verbose")
+func coreUpdateItemProps() map[string]any {
+	props := updateToolProps()
+	for _, f := range []string{"project", "cwd", "verbose"} {
+		delete(props, f)
+	}
 	return mergeProps(props, map[string]any{
 		"parent":      strProp("Move the task under this parent; \"none\" makes it top-level."),
-		"to_project":  strProp("Move the task and its subtasks to this project (they get new keys; links are kept). parent then names a task there."),
+		"to_project":  strProp("Move the task and its subtasks to this project (new keys; links are kept). parent then names a task there."),
 		"add_deps":    strArrayProp("Add prerequisites: this task waits until each of these is done."),
 		"remove_deps": strArrayProp("Remove prerequisites."),
 		"remove_refs": map[string]any{
@@ -159,7 +102,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 				"relation_type": strProp("Reference type.", "related", "see_also", "supersedes", "informed_by", "duplicates", "discovered_from"),
 			}, "to"),
 		},
-		"action": strProp("block (needs reason or wait_kind+wait_target), unblock, cancel, reopen, release (give back a task you started), escalate (a stronger model is needed; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
+		"action": strProp("block (needs reason or wait_kind+wait_target), release (give back a task you started), escalate (needs a stronger model; give reason, evidence, difficulty), rollup (fold a done parent's subtasks into its resolution).", "block", "unblock", "cancel", "reopen", "release", "escalate", "rollup"),
 		"reason": strProp("Reason for block, cancel, release or escalate."),
 		"evidence": objSchema(map[string]any{
 			"command": strProp("The failing command."),
@@ -167,8 +110,8 @@ func coreUpdateItemProps(s *Server) map[string]any {
 			"files":   strArrayProp("Files outside file_refs that the task needs."),
 		}),
 		"wait_kind":          strProp("With action:\"block\": self-clearing wait type.", "date", "gh_pr", "gh_run"),
-		"wait_target":        strProp("With wait_kind: YYYY-MM-DD for date, PR number (or owner/repo#num) for gh_pr, workflow run id (or owner/repo#id) for gh_run."),
-		"flag_dependents":    boolProp("On cancel: flag dependents needs_update."),
+		"wait_target":        strProp("With wait_kind: YYYY-MM-DD, or a PR number or workflow run id (or owner/repo#number)."),
+		"flag_dependents":    boolProp("On cancel, reopen: flag dependents."),
 		"flag_stale":         strProp("Flag this task and its open subtasks needs_update, with this reason (what changed)."),
 		"include_done":       boolProp("With flag_stale: also flag done subtasks."),
 		"cascade_dependents": boolProp("With flag_stale: also flag tasks that depend on this subtree."),
@@ -178,7 +121,7 @@ func coreUpdateItemProps(s *Server) map[string]any {
 		"comment":            strProp("Add a comment."),
 		"stale_when": map[string]any{
 			"type":        "array",
-			"description": "Rules: flag this task needs_update when another task is done ({task, reason?}; remove:true deletes the rule).",
+			"description": "Flag this task needs_update when another task is done; remove:true deletes the rule.",
 			"items": objSchema(map[string]any{
 				"task":               strProp("Task whose completion triggers the flag."),
 				"reason":             strProp("Why this plan will be out of date."),
@@ -209,13 +152,24 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 	if it.Evidence != nil && it.Action != "escalate" {
 		return "", nil, model.NewAppError(model.ErrCodeValidation, `evidence only applies to action "escalate"`, "")
 	}
+	if it.ExpectedVersion != nil {
+		// Once, before anything below bumps the version (PTM-900).
+		if err := s.store.CheckTaskVersion(ctx, projKey, key, *it.ExpectedVersion); err != nil {
+			return "", nil, err
+		}
+		it.ExpectedVersion = nil
+	}
 	did := false
 	var warnings []string
 
 	switch it.Action {
 	case "reopen":
-		if _, err := s.store.ReopenTask(ctx, projKey, key, role, name); err != nil {
+		_, dependents, err := s.store.ReopenTaskWithOptions(ctx, projKey, key, store.ReopenOptions{FlagDependents: it.FlagDependents}, role, name)
+		if err != nil {
 			return "", nil, err
+		}
+		if w := store.ReopenWarning(key, dependents); w != "" && !it.FlagDependents {
+			warnings = append(warnings, w+" Check them, or flag them with ptm_update {flag_stale, include_done: true}.")
 		}
 		did = true
 	case "unblock":
@@ -394,10 +348,22 @@ func (s *Server) applyUpdateItem(ctx context.Context, projKey string, it coreUpd
 	return key, warnings, nil
 }
 
-func (s *Server) registerCoreWriteTools() {
+func (c *toolCatalog) addCoreWriteTools() {
+	c.addAddTool()
+	c.addAskTool()
+	c.addStartTool()
+	c.addDoneTool()
+	c.addUpdateTool()
+	c.addNoteTool()
+	c.addResolveTool()
+	c.addDeleteTool()
+}
+
+// addAddTool adds ptm_add.
+func (c *toolCatalog) addAddTool() {
 	// ptm_add: one task, a batch with @tmp_id wiring, or a split of an existing task.
-	addProps := s.legacyProps("ptm_add")
-	addProps["tasks"] = s.legacyProps("ptm_batch_add")["tasks"]
+	addProps := addToolProps()
+	addProps["tasks"] = batchTasksProp()
 	addProps["split"] = strProp("Break this existing task into the given tasks (they become its subtasks).")
 	addProps["chain"] = boolProp("With split: make each subtask depend on the previous one.")
 	addDef := Tool{
@@ -406,56 +372,72 @@ func (s *Server) registerCoreWriteTools() {
 		InputSchema: objSchema(addProps),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(addDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(addDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		m, err := argMap(raw, addDef)
 		if err != nil {
 			return nil, err
 		}
+		var in struct {
+			addArgs
+			Tasks json.RawMessage `json:"tasks"`
+			Split string          `json:"split"`
+			Chain bool            `json:"chain"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
 		_, hasTasks := m["tasks"]
 		switch {
-		case rawString(m, "split") != "":
+		case strings.TrimSpace(in.Split) != "":
 			if !hasTasks {
-				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [\"Step A\", \"Step B\"] or rich objects.")
+				return nil, model.NewAppError(model.ErrCodeValidation, "split needs tasks", "Pass tasks: [{\"title\": \"Step A\"}, {\"title\": \"Step B\"}].")
 			}
-			return s.forward(ctx, "ptm_split", m, "split>task", "tasks>subtasks", "chain", "owner_role", "project", "cwd", "verbose")
+			args := splitArgs{Task: in.Split, Chain: in.Chain, Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if _, ok := m["owner_role"]; ok {
+				args.OwnerRole = &in.OwnerRole
+			}
+			if err := decodeArgs(in.Tasks, &args.Subtasks); err != nil {
+				return nil, err
+			}
+			return s.splitTask(ctx, args)
 		case hasTasks:
 			if _, ok := m["title"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "pass either title (one task) or tasks (several), not both", "")
 			}
-			res, err := s.forward(ctx, "ptm_batch_add", m, "tasks", "project", "cwd", "verbose")
+			args := batchAddArgs{Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if err := decodeArgs(in.Tasks, &args.Tasks); err != nil {
+				return nil, err
+			}
+			res, err := s.batchAdd(ctx, args)
 			if err != nil {
 				return nil, err
 			}
-			return withBundledDecisionWarnings(res, append(batchDecisionWarnings(m["tasks"], res), batchReadinessWarnings(m["tasks"], res)...))
+			res.Warnings = slices.Concat(res.Warnings, batchDecisionWarnings(args.Tasks, res.Tasks), batchReadinessWarnings(args.Tasks, res.Tasks))
+			return res, nil
 		default:
 			if _, ok := m["chain"]; ok {
 				return nil, model.NewAppError(model.ErrCodeValidation, "chain only applies with split", "")
 			}
-			res, err := s.forward(ctx, "ptm_add", m, "title", "description", "acceptance_criteria", "kind", "owner_role", "priority",
-				"difficulty", "file_refs", "verify_cmds", "file_scope_policy", "tags", "depends_on", "refs", "parent", "project", "cwd", "verbose")
-			if err != nil {
-				return res, err
-			}
-			out, err := toMap(res)
+			res, err := s.addTask(ctx, in.addArgs)
 			if err != nil {
 				return nil, err
 			}
-			key, _ := out["key"].(string)
-			var warnings []string
-			if isUserDecisionKind(rawString(m, "kind")) {
-				if w := bundledDecisionWarning(key, rawString(m, "title"), rawString(m, "description")); w != "" {
-					warnings = append(warnings, w)
-				}
+			warning := ""
+			if isUserDecisionKind(in.Kind) {
+				warning = bundledDecisionWarning(res.Key, in.Title, in.Description)
 			} else {
-				warnings = singleReadinessWarnings(m, key)
+				warning = readinessWarning(res.Key, in.readinessInput())
 			}
-			if len(warnings) == 0 {
-				return res, nil
+			if warning != "" {
+				res.Warnings = append(res.Warnings, warning)
 			}
-			return withBundledDecisionWarnings(out, warnings)
+			return res, nil
 		}
 	})
+}
 
+// addAskTool adds ptm_ask.
+func (c *toolCatalog) addAskTool() {
 	// ptm_ask: a decision or question for the user, wired to the work that waits on it.
 	askDef := Tool{
 		Name:        "ptm_ask",
@@ -474,7 +456,7 @@ func (s *Server) registerCoreWriteTools() {
 		}, "question"),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(askDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(askDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Question string   `json:"question"`
 			Context  string   `json:"context"`
@@ -553,12 +535,15 @@ func (s *Server) registerCoreWriteTools() {
 			return writeOutcome{task: t, warnings: warnings}, nil
 		})
 	})
+}
 
+// addStartTool adds ptm_start.
+func (c *toolCatalog) addStartTool() {
 	// ptm_start: claim a task and get everything needed to work on it.
-	startProps := s.legacyProps("ptm_start")
-	startProps["brief"] = boolProp("Skip the context dossier in the reply.")
-	startProps["compact"] = boolProp("Return a compact, token-budgeted dossier: the task's own text and file refs in full, prerequisite resolutions and the last comments trimmed, notes in full only when they share a file or tag with the task (other notes as note_titles), pointers as \"KEY title\" strings.")
-	startProps["include_notes"] = boolProp("Include full bodies of relevant/pinned project notes (default true). Pass false once you have read them in this session to return only note_titles.")
+	startProps := startToolProps()
+	startProps["brief"] = boolProp("Reply without the context.")
+	startProps["compact"] = boolProp("A shorter dossier: the task in full, resolutions and comments trimmed, only the notes that share a file or tag with it.")
+	startProps["include_notes"] = boolProp("Notes in full (default true). Pass false, for titles only, once you have read them.")
 	startProps["take_over"] = boolProp("Take a task another agent holds: only if that agent is gone (the refusal says so) or the user told you to.")
 	startDef := Tool{
 		Name:        "ptm_start",
@@ -566,75 +551,65 @@ func (s *Server) registerCoreWriteTools() {
 		InputSchema: objSchema(startProps, "task"),
 		Annotations: writeHints(true),
 	}
-	s.registerTool(startDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		m, err := argMap(raw, startDef)
-		if err != nil {
+	c.add(startDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			startArgs
+			Brief        bool  `json:"brief"`
+			Compact      bool  `json:"compact"`
+			IncludeNotes *bool `json:"include_notes"`
+			TakeOver     bool  `json:"take_over"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		if rawBool(m, "take_over") {
+		if in.TakeOver {
 			ctx = store.WithTakeOver(ctx)
 		}
-		ctx, joined := s.joinForStart(ctx, m)
-		res, err := s.forward(ctx, "ptm_start", m, "task", "ack_stale", "project", "cwd", "verbose")
-		if err != nil && joined != "" {
-			_ = s.store.LeaveTeam(ctx, joined) // the name was only for this claim
-		}
-		brief := rawBool(m, "brief")
-		if err == nil {
-			res = s.addTeamToStart(ctx, res, brief)
-			res = withJoinedAgent(res, joined)
-		}
-		if err != nil || brief {
-			return res, err
-		}
-		out, err := toMap(res)
+		ctx, joined := s.joinForStart(ctx, in.startArgs)
+		started, err := s.startTask(ctx, in.startArgs)
 		if err != nil {
-			return nil, err
-		}
-		ctxArgs := map[string]json.RawMessage{"task": m["task"]}
-		if k, ok := out["key"].(string); ok && k != "" {
-			ctxArgs["task"], _ = json.Marshal(k)
-		}
-		for _, f := range []string{"project", "cwd"} {
-			if v, ok := m[f]; ok {
-				ctxArgs[f] = v
+			if joined != "" {
+				_ = s.store.LeaveTeam(ctx, joined) // the name was only for this claim
 			}
+			return nil, err
 		}
-		dossier, err := s.forward(ctx, "ptm_context", ctxArgs, "task", "project", "cwd")
+		out := &startReply{writeReply: *started, startTeam: s.teamForStart(ctx, started.Key, in.Brief)}
+		out.nameAgent(joined)
+		if in.Brief {
+			return out, nil
+		}
+		d, err := s.taskContext(ctx, taskArgs{Task: started.Key, Project: in.Project, CWD: in.CWD})
 		if err != nil {
 			return nil, err
 		}
-		includeNotes := true
-		if _, ok := m["include_notes"]; ok {
-			includeNotes = rawBool(m, "include_notes")
-		}
-		d, ok := dossier.(model.ContextDossier)
+		includeNotes := in.IncludeNotes == nil || *in.IncludeNotes
 		switch {
-		case !ok:
-			out["context"] = dossier
-		case rawBool(m, "compact"):
-			out["context"] = shapeCompactContext(d, includeNotes, s.noteSeer(ctx))
+		case in.Compact:
+			out.Context = compactContext(d, includeNotes, s.noteSeer(ctx))
 		default:
-			out["context"] = shapeContext(d, includeNotes, s.noteSeer(ctx))
+			out.Context = shapeContext(d, includeNotes, s.noteSeer(ctx))
 		}
 		return out, nil
 	})
+}
 
+// addDoneTool adds ptm_done.
+func (c *toolCatalog) addDoneTool() {
 	// ptm_done: complete one or many tasks, or log ad-hoc work in one call.
-	doneProps := s.legacyProps("ptm_done")
-	doneProps["items"] = s.legacyProps("ptm_batch_done")["items"]
-	doneProps["title"] = strProp("Record work already finished without a task: creates it already done (needs resolution; no task).")
+	doneProps := doneToolProps()
+	doneProps["items"] = batchDoneItemsProp()
+	doneProps["title"] = strProp("Instead of task: log work already finished (needs resolution).")
 	doneProps["parent"] = strProp("With title: parent task for the logged work.")
 	doneProps["kind"] = strProp("With title: task kind (default task).", "task", "bug", "chore")
 	doneProps["tags"] = strArrayProp("With title: tags.")
 	doneProps["description"] = strProp("With title: optional longer description.")
 	doneDef := Tool{
 		Name:        "ptm_done",
-		Description: "Finish work: task (one), items (several, atomically) or title (work already done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass file_refs you changed; the reply lists possibly_stale tasks to check.",
+		Description: "Finish work: task, items (several, atomically) or title (done but never logged). The resolution is what later sessions rely on: what changed, where, how verified. Pass the file_refs you changed.",
 		InputSchema: objSchema(doneProps),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(doneDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(doneDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		m, err := argMap(raw, doneDef)
 		if err != nil {
 			return nil, err
@@ -646,10 +621,27 @@ func (s *Server) registerCoreWriteTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass exactly one of task, items or title", "")
 		}
 		switch {
-		case hasItems:
-			return s.forward(ctx, "ptm_batch_done", m, "items", "project", "cwd", "verbose")
-		case hasTask:
-			return s.forward(ctx, "ptm_done", m, "task", "resolution", "by_user", "complete_children", "ack_stale", "file_refs", "telemetry", "project", "cwd", "verbose")
+		case hasItems, hasTask:
+			var in struct {
+				doneArgs
+				Items json.RawMessage `json:"items"`
+				// Fields that apply only with title; ignored here, as before.
+				Parent      json.RawMessage `json:"parent"`
+				Kind        json.RawMessage `json:"kind"`
+				Tags        json.RawMessage `json:"tags"`
+				Description json.RawMessage `json:"description"`
+			}
+			if err := decodeArgs(raw, &in); err != nil {
+				return nil, err
+			}
+			if !hasItems {
+				return s.doneTask(ctx, in.doneArgs, s.opts.ActorName)
+			}
+			args := batchDoneArgs{Project: in.Project, CWD: in.CWD, Verbose: in.Verbose}
+			if err := decodeArgs(in.Items, &args.Items); err != nil {
+				return nil, err
+			}
+			return s.batchDone(ctx, args)
 		case hasTitle:
 			var in struct {
 				Title       string                `json:"title"`
@@ -664,8 +656,20 @@ func (s *Server) registerCoreWriteTools() {
 				CWD         string                `json:"cwd"`
 				Verbose     bool                  `json:"verbose"`
 			}
-			if err := decodeArgs(raw, &in); err != nil {
-				return nil, model.NewAppError(model.ErrCodeValidation, "with title, only resolution, parent, kind, tags, description, file_refs, telemetry, project, cwd and verbose apply", "")
+			for _, k := range []string{"by_user", "complete_children", "ack_stale"} {
+				if _, ok := m[k]; ok {
+					return nil, model.NewAppError(model.ErrCodeValidation, k+" does not apply with title",
+						"With title, only resolution, parent, kind, tags, description, file_refs, telemetry, project, cwd and verbose apply.")
+				}
+			}
+			// An empty task beside title means task was not used.
+			delete(m, "task")
+			args, err := json.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			if err := decodeArgs(args, &in); err != nil {
+				return nil, err
 			}
 			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {
@@ -706,13 +710,16 @@ func (s *Server) registerCoreWriteTools() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass task, items or title", "task completes planned work; title records work already finished without a task.")
 		}
 	})
+}
 
+// addUpdateTool adds ptm_update.
+func (c *toolCatalog) addUpdateTool() {
 	// ptm_update: every change to existing tasks.
-	itemProps := coreUpdateItemProps(s)
+	itemProps := coreUpdateItemProps()
 	updProps := mergeProps(map[string]any{}, itemProps)
 	updProps["items"] = map[string]any{
 		"type":        "array",
-		"description": "Several change sets (same fields as above, each with task), applied in order in one transaction.",
+		"description": "Several change sets, atomically and in order. Their fields are this tool's parameters.",
 		"items":       objSchema(itemProps, "task"),
 		"minItems":    1,
 	}
@@ -721,102 +728,119 @@ func (s *Server) registerCoreWriteTools() {
 	updProps["verbose"] = verboseProp()
 	updDef := Tool{
 		Name:        "ptm_update",
-		Description: "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan) and clear_stale (after refreshing it). Atomic; use items:[…] for many tasks.",
+		Description: "Change tasks: fields, parent, dependencies, refs, action, comment, flag_stale (code changed under a plan), clear_stale (after refreshing it). items: many, atomically.",
 		InputSchema: objSchema(updProps),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(updDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(updDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			coreUpdateItem
-			Items   []coreUpdateItem `json:"items"`
-			Project string           `json:"project"`
-			CWD     string           `json:"cwd"`
-			Verbose bool             `json:"verbose"`
+			updateScope
+			Items []coreUpdateItem `json:"items"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		if len(in.Items) == 0 {
-			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
-				var key string
-				var warnings []string
-				var run *model.DispatchRun
-				err := s.store.RunInTx(ctx, func(ctx context.Context) error {
-					var err error
-					if run, err = s.dispatchedUpdate(ctx, projKey, in.coreUpdateItem); err != nil {
-						return err
-					}
-					key, warnings, err = s.applyUpdateItem(ctx, projKey, in.coreUpdateItem)
-					return err
-				})
-				if err != nil {
-					return writeOutcome{}, err
-				}
-				s.reportEscalations([]*model.DispatchRun{run}, []coreUpdateItem{in.coreUpdateItem})
-				d, err := s.store.GetTask(ctx, projKey, key)
-				return writeOutcome{task: d.Task, warnings: warnings}, err
-			})
+			return s.updateOne(ctx, in.updateScope, in.coreUpdateItem)
 		}
 		if strings.TrimSpace(in.Task) != "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "pass either task (one change set) or items, not both", "")
 		}
-		ctx, rec := store.WithEffects(ctx)
-		var keys, warnings []string
-		runs := make([]*model.DispatchRun, len(in.Items))
-		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
-			for i, it := range in.Items {
-				run, err := s.dispatchedUpdate(ctx, projKey, it)
-				if err != nil {
-					return itemError(i, it.Task, err)
-				}
-				runs[i] = run
-				k, w, err := s.applyUpdateItem(ctx, projKey, it)
-				if err != nil {
-					return itemError(i, it.Task, err)
-				}
-				keys = append(keys, k)
-				warnings = append(warnings, w...)
-			}
-			return nil
-		})
+		return s.updateMany(ctx, in.updateScope, in.Items)
+	})
+}
+
+// updateScope is what a ptm_update call says beside its change sets.
+type updateScope struct {
+	Project string `json:"project"`
+	CWD     string `json:"cwd"`
+	Verbose bool   `json:"verbose"`
+}
+
+// updateOne applies one change set.
+func (s *Server) updateOne(ctx context.Context, scope updateScope, it coreUpdateItem) (*writeReply, error) {
+	projKey := s.resolveProjectOptional(ctx, scope.Project, scope.CWD)
+	return s.runWrite(ctx, scope.Verbose, func(ctx context.Context) (writeOutcome, error) {
+		keys, warnings, err := s.applyUpdates(ctx, projKey, []coreUpdateItem{it}, func(_ int, err error) error { return err })
+		if err != nil {
+			return writeOutcome{}, err
+		}
+		d, err := s.store.GetTask(ctx, projKey, keys[0])
+		return writeOutcome{task: d.Task, warnings: warnings}, err
+	})
+}
+
+// updateMany applies several change sets, all or none.
+func (s *Server) updateMany(ctx context.Context, scope updateScope, items []coreUpdateItem) (*multiWriteReply, error) {
+	projKey := s.resolveProjectOptional(ctx, scope.Project, scope.CWD)
+	ctx, rec := store.WithEffects(ctx)
+	keys, warnings, err := s.applyUpdates(ctx, projKey, items, func(i int, err error) error { return itemError(i, items[i].Task, err) })
+	if err != nil {
+		return nil, err
+	}
+	reply := &multiWriteReply{Tasks: make([]itemSummary, 0, len(keys)), Warnings: warnings}
+	seen := map[string]bool{}
+	for _, k := range keys {
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		d, err := s.store.GetTask(ctx, projKey, k)
 		if err != nil {
 			return nil, err
 		}
-		s.reportEscalations(runs, in.Items)
-		reply := multiWriteReply{Tasks: make([]itemSummary, 0, len(keys)), Warnings: warnings}
-		seen := map[string]bool{}
-		for _, k := range keys {
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			d, err := s.store.GetTask(ctx, projKey, k)
-			if err != nil {
-				return nil, err
-			}
-			reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(d.Task)})
-			if in.Verbose {
-				reply.Full = append(reply.Full, d.Task)
-			}
+		reply.Tasks = append(reply.Tasks, itemSummary{taskSummary: summarizeTask(d.Task)})
+		if scope.Verbose {
+			reply.Full = append(reply.Full, d.Task)
 		}
-		reply.WriteEffects = rec.Effects(keys...)
-		return reply, nil
-	})
+	}
+	reply.WriteEffects = rec.Effects(keys...)
+	return reply, nil
+}
 
+// applyUpdates applies change sets in one transaction and returns the key each task now has.
+// failed words the error of item i.
+func (s *Server) applyUpdates(ctx context.Context, projKey string, items []coreUpdateItem, failed func(i int, err error) error) (keys, warnings []string, err error) {
+	runs := make([]*model.DispatchRun, len(items))
+	err = s.store.RunInTx(ctx, func(ctx context.Context) error {
+		keys, warnings = nil, nil
+		for i, it := range items {
+			var err error
+			if runs[i], err = s.escalatedRun(ctx, projKey, it); err != nil {
+				return failed(i, err)
+			}
+			k, w, err := s.applyUpdateItem(ctx, projKey, it)
+			if err != nil {
+				return failed(i, err)
+			}
+			keys = append(keys, k)
+			warnings = append(warnings, w...)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	s.reportEscalations(runs, items)
+	return keys, warnings, nil
+}
+
+// addNoteTool adds ptm_note.
+func (c *toolCatalog) addNoteTool() {
 	// ptm_note: project memory that is not tied to a task.
 	noteDef := Tool{
 		Name:        "ptm_note",
 		Description: "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("add, update, archive, list (default) or show.", "add", "update", "archive", "list", "show"),
+			"action":           strProp("Default list.", "add", "update", "archive", "list", "show"),
 			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),
 			"title":            strProp("Short, searchable title."),
 			"summary":          strProp("One line, ≤160 chars. Workers see only this (or the title) for notes off their task."),
 			"body":             strProp("The note (Markdown)."),
 			"tags":             strArrayProp("Tags (match task tags to surface the note on those tasks)."),
 			"file_refs":        strArrayProp("Files or directories the note is about."),
-			"pinned":           boolProp("Show the note in every ptm_next."),
+			"pinned":           boolProp("Show it in every ptm_next."),
 			"query":            strProp("list: text to look for in title, summary, body or tags."),
 			"tag":              strProp("list: only notes with this tag."),
 			"pinned_only":      boolProp("list: only pinned notes."),
@@ -827,7 +851,7 @@ func (s *Server) registerCoreWriteTools() {
 		}),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(noteDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(noteDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Action          string    `json:"action"`
 			ID              int64     `json:"id"`
@@ -908,4 +932,136 @@ func (s *Server) ghWaitWarning(key string, kind model.WaitKind) string {
 		return ""
 	}
 	return fmt.Sprintf("This server checks %s waits only through a connected ptm-link on a machine with gh installed and signed in, and none of your machines has ptm-link connected now. %s stays blocked until one connects, or until you unblock it.", k, key)
+}
+
+// addResolveTool adds ptm_resolve.
+func (c *toolCatalog) addResolveTool() {
+	c.add(Tool{
+		Name:        "ptm_resolve",
+		Description: "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With approve: their answer on an in_review task or a tier_change.",
+		InputSchema: objSchema(map[string]any{
+			"task":        strProp("Task key to resolve."),
+			"resolution":  strProp("The answer or outcome (required, except to accept). On an answered task: the amendment only."),
+			"by_user":     boolProp("The answer came from the human user (required for for:user tasks, reviews and tier changes)."),
+			"tier_change": intProp("Instead of task: id from pending_tier_changes.", intPtr(1), nil),
+			"approve":     boolProp("in_review task or tier_change: true accepts, false rejects. Only what the user said."),
+			"ack_stale":   boolProp("Allow resolving even if marked needs_update."),
+			"project":     projectProp(),
+			"cwd":         cwdProp(),
+			"verbose":     verboseProp(),
+		}),
+		Annotations: writeHints(false),
+	}, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Task       string `json:"task"`
+			Resolution string `json:"resolution"`
+			ByUser     bool   `json:"by_user"`
+			TierChange int64  `json:"tier_change"`
+			Approve    *bool  `json:"approve"`
+			AckStale   bool   `json:"ack_stale"`
+			Project    string `json:"project"`
+			CWD        string `json:"cwd"`
+			Verbose    bool   `json:"verbose"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		if in.TierChange != 0 {
+			if strings.TrimSpace(in.Task) != "" {
+				return nil, model.NewAppError(model.ErrCodeValidation, "pass task or tier_change, not both", "")
+			}
+			return s.resolveTierChange(ctx, in.TierChange, in.Approve, in.ByUser)
+		}
+		if strings.TrimSpace(in.Task) == "" {
+			return nil, model.NewAppError(model.ErrCodeValidation, "task is required", "Pass task, or tier_change with approve for a pending expense tier change.")
+		}
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		if in.Approve != nil {
+			role := s.opts.ActorRole
+			if in.ByUser {
+				role = model.OwnerUser
+			}
+			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+				t, err := s.store.ReviewTask(ctx, projKey, in.Task, *in.Approve, in.Resolution, role, s.opts.ActorName)
+				return writeOutcome{task: t}, err
+			})
+		}
+		if strings.TrimSpace(in.Resolution) == "" {
+			return nil, model.NewAppError(model.ErrCodeValidation, "resolution is required", "Pass resolution with the user's decision or outcome.")
+		}
+		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
+			return writeOutcome{task: res.Task}, err
+		})
+	})
+}
+
+// resolveTierChange records the user's approve/reject of a pending expense tier change
+// (PTM-368). A pending move would stop a model needing the user's approval, so an agent acting
+// alone may not decide it: it needs by_user, or a server whose actor is the user.
+func (s *Server) resolveTierChange(ctx context.Context, id int64, approve *bool, byUser bool) (any, error) {
+	if !byUser && s.opts.ActorRole != model.OwnerUser {
+		return nil, model.NewAppError(model.ErrCodeForbidden, "only the user can approve or reject an expense tier change",
+			"Show the user the change from ptm_next pending_tier_changes; once they answer, call ptm_resolve {tier_change, approve, by_user: true}.")
+	}
+	if approve == nil {
+		return nil, model.NewAppError(model.ErrCodeValidation, "approve is required with tier_change", "Pass approve: true to apply the move or false to reject it.")
+	}
+	c, err := s.store.DecideExpenseTierChange(ctx, id, *approve)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"tier_change": c}, nil
+}
+
+// addDeleteTool adds ptm_delete.
+func (c *toolCatalog) addDeleteTool() {
+	c.add(Tool{
+		Name:        "ptm_delete",
+		Description: "Permanently delete a task (cascade: with its subtree).",
+		InputSchema: objSchema(map[string]any{
+			"task":    strProp("Task key to delete."),
+			"cascade": boolProp("Delete task along with all child subtasks."),
+			"force":   boolProp("Delete even if open tasks depend on it (they lose the dependency). Prefer action cancel."),
+			"project": projectProp(),
+			"cwd":     cwdProp(),
+		}, "task"),
+		Annotations: destructiveHints(false),
+	}, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Task    string `json:"task"`
+			Cascade bool   `json:"cascade"`
+			Force   bool   `json:"force"`
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		ctx, rec := store.WithEffects(ctx)
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		res, err := s.store.DeleteTask(ctx, projKey, in.Task, in.Cascade, in.Force, s.opts.ActorRole, s.opts.ActorName)
+		if err != nil {
+			return nil, err
+		}
+		var warnings []string
+		if len(res.ImpactedDependents) > 0 {
+			keys := make([]string, 0, len(res.ImpactedDependents))
+			for _, imp := range res.ImpactedDependents {
+				keys = append(keys, imp.Key)
+			}
+			warnings = append(warnings, fmt.Sprintf("These tasks depended on %s and lost that dependency (they may now be ready): %s", res.Deleted, strings.Join(keys, ", ")))
+		}
+		return struct {
+			Deleted         string   `json:"deleted"`
+			RemovedSubtasks []string `json:"removed_subtasks,omitempty"`
+			model.WriteEffects
+			Warnings []string `json:"warnings,omitempty"`
+		}{
+			Deleted:         res.Deleted,
+			RemovedSubtasks: res.RemovedSubtasks,
+			WriteEffects:    rec.Effects(res.Deleted),
+			Warnings:        warnings,
+		}, nil
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"ptm/internal/dossier"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -89,13 +90,13 @@ type writeOutcome struct {
 }
 
 // runWrite executes fn with side-effect recording and builds the short (or verbose) reply.
-func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context.Context) (writeOutcome, error)) (any, error) {
+func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context.Context) (writeOutcome, error)) (*writeReply, error) {
 	ctx, rec := store.WithEffects(ctx)
 	out, err := fn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	reply := writeReply{
+	reply := &writeReply{
 		taskSummary:  summarizeTask(out.task),
 		WriteEffects: rec.Effects(out.task.Key),
 		Warnings:     out.warnings,
@@ -127,7 +128,7 @@ func placementWarnings(t model.Task, eff model.WriteEffects) []string {
 	if own > 0 {
 		return nil
 	}
-	return []string{fmt.Sprintf("%s is blocked only by dependencies inherited from its ancestors: %s. Run ptm_why_blocked for the full chain.", t.Key, strings.Join(inherited, ", "))}
+	return []string{fmt.Sprintf("%s is blocked only by dependencies inherited from its ancestors: %s. ptm_show {detail: \"full\"} has the full chain.", t.Key, strings.Join(inherited, ", "))}
 }
 
 // multiWriteReply is used by tools that create or change several named tasks at once.
@@ -242,13 +243,13 @@ func validateFields(fields []string) error {
 func fieldsProp() map[string]any {
 	return map[string]any{
 		"type":        "array",
-		"description": "Return only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
+		"description": "Only these task fields (plus key), e.g. [\"title\",\"status\",\"description\"]. Overrides compact.",
 		"items":       map[string]any{"type": "string"},
 	}
 }
 
 func compactProp() map[string]any {
-	return boolProp("Return compact tasks (key, title, kind, status, effective_state, owner_role, priority, difficulty, parent_key, blocked_by, needs_update). Default true; pass false for full tasks.")
+	return boolProp("Compact tasks, without descriptions (default true).")
 }
 
 // shapeTasks renders a task list as compact summaries (default), selected fields, or full tasks.
@@ -288,9 +289,7 @@ type pagedList struct {
 
 func pageTasks(tasks []model.Task, offset, limit int) ([]model.Task, int, bool) {
 	total := len(tasks)
-	if offset > total {
-		offset = total
-	}
+	offset = min(max(offset, 0), total)
 	end := total
 	if limit > 0 && offset+limit < total {
 		end = offset + limit
@@ -299,11 +298,11 @@ func pageTasks(tasks []model.Task, offset, limit int) ([]model.Task, int, bool) 
 }
 
 func limitProp(def, max int) map[string]any {
-	return intProp(fmt.Sprintf("Maximum tasks to return (default %d, max %d). The reply reports total and truncated.", def, max), intPtr(1), intPtr(max))
+	return intProp(fmt.Sprintf("Maximum tasks to return (default %d).", def), intPtr(1), intPtr(max))
 }
 
 func offsetProp() map[string]any {
-	return intProp("Skip this many tasks before returning results (for paging).", intPtr(0), nil)
+	return intProp("Skip this many tasks.", intPtr(0), nil)
 }
 
 func clampLimit(limit, def, max int) int {
@@ -317,6 +316,9 @@ func clampLimit(limit, def, max int) int {
 }
 
 func shapedPage(tasks []model.Task, offset, limit int, compact *bool, fields []string) (any, error) {
+	if offset < 0 {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid offset %d", offset), "Use 0 or more.")
+	}
 	page, total, truncated := pageTasks(tasks, offset, limit)
 	items, err := shapeTasks(page, compact, fields)
 	if err != nil {
@@ -329,6 +331,9 @@ type compactUserItem struct {
 	model.CompactTask
 	WaitingTasks []string `json:"waiting_tasks,omitempty"`
 	WaitingCount int      `json:"waiting_count,omitempty"`
+	EditedBy     string   `json:"edited_by,omitempty"`
+	// UnderBlock is the blocked parent of a question that waits on the user all the same.
+	UnderBlock *model.ParentBlock `json:"under_block,omitempty"`
 }
 
 type compactStaleTask struct {
@@ -343,17 +348,38 @@ type compactBlockedTask struct {
 
 type compactNext struct {
 	ProjectKey   string               `json:"project_key,omitempty"`
-	ReadyAgent   []model.CompactTask  `json:"ready_agent"`
+	ReadyAgent   []compactReadyTask   `json:"ready_agent"`
 	BlockingUser []compactUserItem    `json:"blocking_user"`
 	OtherUser    []compactUserItem    `json:"other_user"`
 	NeedsUpdate  []compactStaleTask   `json:"needs_update"`
 	InProgress   []model.CompactTask  `json:"in_progress"`
 	DueForReview []compactBlockedTask `json:"due_for_review"`
+	// PendingLandings land by themselves; a note says what one waits for.
+	PendingLandings []model.PendingLanding `json:"pending_landings,omitempty"`
 	// PendingTierChanges wait for the user: ptm_resolve {tier_change, approve, by_user}.
 	PendingTierChanges     []model.ExpenseTierChange `json:"pending_tier_changes,omitempty"`
 	PendingTierChangesHint string                    `json:"pending_tier_changes_hint,omitempty"`
 	Summary                *model.ProjectSummary     `json:"summary,omitempty"`
 	Notes                  []model.Note              `json:"notes,omitempty"`
+	Team                   *nextTeam                 `json:"team,omitempty"`
+}
+
+// fullNext is ptm_next with compact: false.
+type fullNext struct {
+	model.NextReport
+	ReadyAgent []fullReadyTask `json:"ready_agent"`
+	Team       *nextTeam       `json:"team,omitempty"`
+}
+
+// A ready task names the agents working in its files (nextTeam.overlaps).
+type compactReadyTask struct {
+	model.CompactTask
+	OverlapsAgents []string `json:"overlaps_agents,omitempty"`
+}
+
+type fullReadyTask struct {
+	model.Task
+	OverlapsAgents []string `json:"overlaps_agents,omitempty"`
 }
 
 const maxWaitingKeys = 5
@@ -361,7 +387,7 @@ const maxWaitingKeys = 5
 func compactUserItems(items []model.UserQueueItem) []compactUserItem {
 	out := make([]compactUserItem, 0, len(items))
 	for _, it := range items {
-		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks)}
+		c := compactUserItem{CompactTask: model.CompactTaskOf(it.Task), WaitingCount: len(it.WaitingTasks), EditedBy: it.EditedBy, UnderBlock: it.UnderBlock}
 		for i, w := range it.WaitingTasks {
 			if i == maxWaitingKeys {
 				break
@@ -394,6 +420,14 @@ type shapedContext struct {
 	Notes           []model.Note                `json:"notes,omitempty"`
 	NoteTitles      []string                    `json:"note_titles,omitempty"`
 	Telemetry       *model.TaskTelemetrySummary `json:"telemetry,omitempty"`
+}
+
+// compactContext is the compact dossier for the calling agent: a note it was already shown this
+// session is only named.
+func compactContext(d model.ContextDossier, includeNotes bool, seer noteSeer) dossier.Compact {
+	out, shown := dossier.Shape(d, includeNotes, seer.seen)
+	seer.markShown(shown)
+	return out
 }
 
 // shapeContext trims a dossier for the reply. Notes come in full when includeNotes, except
@@ -432,30 +466,6 @@ func shapeContext(d model.ContextDossier, includeNotes bool, seer noteSeer) shap
 	return out
 }
 
-// nextNotes returns the pinned notes in a ptm_next reply.
-func nextNotes(v any) []model.Note {
-	switch r := v.(type) {
-	case compactNext:
-		return r.Notes
-	case model.NextReport:
-		return r.Notes
-	}
-	return nil
-}
-
-func stripNextNotes(v any) any {
-	switch r := v.(type) {
-	case compactNext:
-		r.Notes = nil
-		return r
-	case model.NextReport:
-		r.Notes = nil
-		return r
-	default:
-		return v
-	}
-}
-
 func compactTasks(tasks []model.Task) []model.CompactTask {
 	out := make([]model.CompactTask, 0, len(tasks))
 	for _, t := range tasks {
@@ -464,19 +474,36 @@ func compactTasks(tasks []model.Task) []model.CompactTask {
 	return out
 }
 
-func compactNextReport(r model.NextReport) compactNext {
+// shapeNext is the ptm_next reply for a report and the project's team, if it has one.
+func shapeNext(r model.NextReport, team *nextTeam, compact bool) any {
+	if compact {
+		return compactNextReport(r, team)
+	}
+	out := fullNext{NextReport: r, ReadyAgent: make([]fullReadyTask, 0, len(r.ReadyAgent)), Team: team}
+	for _, t := range r.ReadyAgent {
+		out.ReadyAgent = append(out.ReadyAgent, fullReadyTask{Task: t, OverlapsAgents: team.overlapping(t.Key)})
+	}
+	return out
+}
+
+func compactNextReport(r model.NextReport, team *nextTeam) compactNext {
 	out := compactNext{
 		ProjectKey:             r.ProjectKey,
-		ReadyAgent:             compactTasks(r.ReadyAgent),
+		ReadyAgent:             make([]compactReadyTask, 0, len(r.ReadyAgent)),
 		BlockingUser:           compactUserItems(r.BlockingUser),
 		OtherUser:              compactUserItems(r.OtherUser),
 		NeedsUpdate:            make([]compactStaleTask, 0, len(r.NeedsUpdate)),
 		InProgress:             compactTasks(r.InProgress),
 		DueForReview:           make([]compactBlockedTask, 0, len(r.DueForReview)),
+		PendingLandings:        r.PendingLandings,
 		PendingTierChanges:     r.PendingTierChanges,
 		PendingTierChangesHint: r.PendingTierChangesHint,
 		Summary:                r.Summary,
 		Notes:                  r.Notes,
+		Team:                   team,
+	}
+	for _, t := range r.ReadyAgent {
+		out.ReadyAgent = append(out.ReadyAgent, compactReadyTask{CompactTask: model.CompactTaskOf(t), OverlapsAgents: team.overlapping(t.Key)})
 	}
 	for _, t := range r.NeedsUpdate {
 		out.NeedsUpdate = append(out.NeedsUpdate, compactStaleTask{CompactTask: model.CompactTaskOf(t), NeedsUpdateReason: t.NeedsUpdateReason})

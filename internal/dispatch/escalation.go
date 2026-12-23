@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -112,7 +113,7 @@ func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failur
 		return run, err
 	}
 	if f.Trigger != TriggerLaunch {
-		_ = o.checkpoint(ctx, run, t, "WIP before escalating")
+		run, _ = o.saveWork(ctx, run, t, "WIP before escalating")
 	}
 	switch f.Trigger {
 	case TriggerLaunch, TriggerMerge, TriggerLost: // infrastructure, not the model's capability
@@ -122,8 +123,7 @@ func (o *Orchestrator) fail(ctx context.Context, run model.DispatchRun, f Failur
 	if f.Evidence != "" {
 		summary += "\n\nEvidence:\n" + f.Evidence
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunEscalating), Summary: &summary,
-		StatusNote: ptr(f.Trigger + ": " + f.Reason), ExpectState: run.State})
+	run, err = o.transition(ctx, run, Transition{To: stepEscalating, Set: model.DispatchRunPatch{Summary: &summary, StatusNote: ptr(f.Trigger + ": " + f.Reason)}})
 	if err != nil {
 		return run, err
 	}
@@ -175,8 +175,8 @@ func (o *Orchestrator) stage(ctx context.Context, run model.DispatchRun) string 
 // finishFailed ends a failed worker run that escalation continues past, and returns it as it
 // now is. It fails (moved) when something else moved the run first: the caller stops there
 // rather than continue past a run it no longer owns.
-func (o *Orchestrator) finishFailed(ctx context.Context, run model.DispatchRun, note string) (model.DispatchRun, error) {
-	return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed), StatusNote: &note, ExpectState: run.State})
+func (o *Orchestrator) finishFailed(ctx context.Context, run model.DispatchRun, why string) (model.DispatchRun, error) {
+	return o.transition(ctx, run, Transition{To: stepFailed, Set: withNote(why)})
 }
 
 // retry starts the failed run's successor on its band and machine: the same model unless
@@ -229,16 +229,46 @@ func (o *Orchestrator) successor(ctx context.Context, failed model.DispatchRun, 
 	return next, nil
 }
 
-// holder is the dispatch agent holding the task: the failed run's, or the current claimant.
+// holder is the dispatch agent holding the task: the current claimant when it is the agent of
+// one of the task's worker runs, else run's. An agent that took the task over outside dispatch
+// is never named: it keeps the task, and the next run's claim fails.
 func (o *Orchestrator) holder(ctx context.Context, t model.Task, run model.DispatchRun) string {
 	if cur, err := o.Store.Task(ctx, t.ProjectKey, t.Key); err == nil && cur.Status == model.StatusInProgress && cur.ClaimedBy != "" {
-		return cur.ClaimedBy
+		if runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false); err == nil {
+			for _, r := range runs {
+				if r.Role == model.RoleWorker && strings.EqualFold(r.AgentName, cur.ClaimedBy) {
+					return cur.ClaimedBy
+				}
+			}
+		}
 	}
 	return run.AgentName
 }
 
-// consult starts the read-only diagnosis run at consult_band, preferring another company.
+// consult starts the read-only diagnosis run at consult_band, preferring another company. It
+// skips models that already broke on this task, and after MaxConsultTries consults for the
+// failed run it makes the move without advice. It does nothing once the failed run no longer
+// waits for its escalation (the user cancelled it, say).
 func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t model.Task, settings model.DispatchSettings, f Failure) (model.DispatchRun, error) {
+	failed, err := o.Store.Run(ctx, failed.ID)
+	if err != nil || failed.State != model.RunEscalating {
+		return failed, err
+	}
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return failed, err
+	}
+	runs = sinceDispatched(runs)
+	tries := 0
+	for _, r := range runs {
+		if r.Role == model.RoleConsult && !isReview(r) && r.ParentRunID != nil && *r.ParentRunID == failed.ID {
+			tries++
+		}
+	}
+	if tries >= MaxConsultTries {
+		return o.move(ctx, failed, t, f, settings)
+	}
+	broken := brokenModels(runs)
 	band := settings.ConsultBand
 	if !model.ValidBand(band, false) {
 		band = model.DefaultConsultBand
@@ -247,12 +277,13 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 	if err != nil {
 		return failed, err
 	}
-	plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine, exclude: CompanyExclusions(profiles, ModelCompany(failed.Model))})
+	plan, err := o.route(ctx, t, routeOpts{band: band, machine: failed.Machine,
+		exclude: append(CompanyExclusions(profiles, ModelCompany(failed.Model)), broken...)})
 	if err != nil {
 		return failed, err
 	}
 	if plan.Deferred {
-		if plan, err = o.route(ctx, t, routeOpts{band: band, machine: failed.Machine}); err != nil {
+		if plan, err = o.route(ctx, t, routeOpts{band: band, machine: failed.Machine, exclude: broken}); err != nil {
 			return failed, err
 		}
 	}
@@ -263,13 +294,12 @@ func (o *Orchestrator) consult(ctx context.Context, failed model.DispatchRun, t 
 	if err != nil {
 		return o.move(ctx, failed, t, f, settings)
 	}
-	_, _ = o.Store.UpdateRun(ctx, failed.ID, model.DispatchRunPatch{StatusNote: ptr(fmt.Sprintf("%s; consulting in run %d", f.Trigger, consult.ID)),
-		ExpectState: failed.State})
+	_ = o.note(ctx, failed, fmt.Sprintf("%s; consulting in run %d", f.Trigger, consult.ID))
 	return consult, nil
 }
 
 // consultFinished takes a consult's advice and retries the failed run's band with its plan.
-func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep Report) (model.DispatchRun, error) {
+func (o *Orchestrator) consultFinished(ctx context.Context, consult model.DispatchRun, rep model.WorkerReport) (model.DispatchRun, error) {
 	if isReview(consult) {
 		return o.reviewFinished(ctx, consult, rep)
 	}
@@ -278,9 +308,8 @@ func (o *Orchestrator) consultFinished(ctx context.Context, consult model.Dispat
 		advice = Advice{Diagnosis: "the consult gave no structured advice", Plan: strings.TrimSpace(rep.Summary)}
 	}
 	raw, _ := json.Marshal(advice)
-	consult, err := o.Store.UpdateRun(ctx, consult.ID, model.DispatchRunPatch{State: ptr(model.RunSucceeded), Summary: ptr(string(raw)),
-		StatusNote:  ptr(fmt.Sprintf("advice: band %d, lateral %v, model-specific %v", advice.Band, advice.Lateral, advice.ModelSpecific)),
-		ExpectState: consult.State})
+	consult, err := o.transition(ctx, consult, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{Summary: ptr(string(raw)),
+		StatusNote: ptr(fmt.Sprintf("advice: band %d, lateral %v, model-specific %v", advice.Band, advice.Lateral, advice.ModelSpecific))}})
 	if err != nil {
 		return consult, err
 	}
@@ -289,8 +318,8 @@ func (o *Orchestrator) consultFinished(ctx context.Context, consult model.Dispat
 		return consult, nil
 	}
 	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
-	if err != nil {
-		return consult, err
+	if err != nil || failed.State != model.RunEscalating {
+		return consult, err // the failed worker moved on (cancelled, say): the advice is moot
 	}
 	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
 	if err != nil {
@@ -307,9 +336,11 @@ func (o *Orchestrator) leaveConsult(ctx context.Context, consult model.DispatchR
 // consultFailed continues escalation without the consult's advice.
 func (o *Orchestrator) consultFailed(ctx context.Context, consult model.DispatchRun, f Failure) (model.DispatchRun, error) {
 	if isReview(consult) {
-		run, err := o.reviewEnded(ctx, consult, "failed ("+f.Trigger+"): "+f.Reason, true)
-		_, _ = o.finishFailed(ctx, consult, "review failed: "+f.Reason) // the worker has moved on either way
-		return run, err
+		consult, err := o.finishFailed(ctx, consult, "review failed: "+f.Reason)
+		if err != nil {
+			return consult, err
+		}
+		return o.reviewEnded(ctx, consult, "failed ("+f.Trigger+"): "+f.Reason, true)
 	}
 	consult, err := o.finishFailed(ctx, consult, "consult failed: "+f.Reason)
 	if err != nil {
@@ -328,7 +359,7 @@ func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.Dispatch
 		return consult, nil
 	}
 	failed, err := o.Store.Run(ctx, *consult.ParentRunID)
-	if err != nil {
+	if err != nil || failed.State != model.RunEscalating {
 		return consult, err
 	}
 	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
@@ -342,6 +373,56 @@ func (o *Orchestrator) withoutAdvice(ctx context.Context, consult model.Dispatch
 	return o.move(ctx, failed, t, f, settings)
 }
 
+// resumeEscalation takes the next step of a run that stayed escalating for StuckAfter while no
+// consult of it was going (the server stopped between two steps, or a step failed): the retry
+// its last consult advised, the move when that consult gave no advice, else what fail would do.
+func (o *Orchestrator) resumeEscalation(ctx context.Context, failed model.DispatchRun) error {
+	if !o.stuck(failed) {
+		return nil
+	}
+	t, err := o.Store.Task(ctx, failed.ProjectKey, failed.TaskKey)
+	if err != nil {
+		return err
+	}
+	settings, err := o.Store.Settings(ctx, t.ProjectKey)
+	if err != nil {
+		return err
+	}
+	runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false)
+	if err != nil {
+		return err
+	}
+	f := Failure{Trigger: TriggerVerify, Reason: orDefault(failed.StatusNote, "the escalation was interrupted")}
+	for _, r := range runs { // newest first
+		if r.Role != model.RoleConsult || isReview(r) || r.ParentRunID == nil || *r.ParentRunID != failed.ID {
+			continue
+		}
+		switch {
+		case !model.RunStateTerminal(r.State) || !o.stuck(r):
+			return nil // still going, or whoever ended it is taking the next step
+		case r.State == model.RunSucceeded:
+			var a Advice
+			_ = json.Unmarshal([]byte(r.Summary), &a)
+			_, err = o.retry(ctx, failed, t, model.MovePlanRetry, a.ModelSpecific, "")
+			return err
+		}
+		_, err = o.move(ctx, failed, t, f, settings)
+		return err
+	}
+	if s := o.stage(ctx, failed); s == model.MovePlanRetry || s == model.MoveJump || s == model.MoveLateral {
+		_, err = o.move(ctx, failed, t, f, settings)
+		return err
+	}
+	_, err = o.consult(ctx, failed, t, settings, f)
+	return err
+}
+
+// stuck reports whether nothing has changed run for StuckAfter.
+func (o *Orchestrator) stuck(run model.DispatchRun) bool {
+	at, err := time.Parse(time.RFC3339Nano, run.UpdatedAt)
+	return err == nil && o.now().Sub(at) >= StuckAfter
+}
+
 // move makes the one escalation move: lateral if the consult said so, else a jump to the
 // recommended band. With no moves left, the user decides.
 func (o *Orchestrator) move(ctx context.Context, failed model.DispatchRun, t model.Task, f Failure, settings model.DispatchSettings) (model.DispatchRun, error) {
@@ -349,6 +430,7 @@ func (o *Orchestrator) move(ctx context.Context, failed model.DispatchRun, t mod
 	if err != nil {
 		return failed, err
 	}
+	runs = sinceDispatched(runs)
 	moves := 0
 	for _, r := range runs {
 		if model.IsEscalationMove(r.Move) {
@@ -418,6 +500,17 @@ func (o *Orchestrator) lateral(ctx context.Context, failed model.DispatchRun, t 
 	}
 	run, err := o.successor(ctx, failed, t, plan, plan.Candidates[0], model.MoveLateral, "")
 	return run, true, err
+}
+
+// sinceDispatched is the part of a task's runs (newest first) that belongs to its latest attempt:
+// back to the run that a dispatch or the user's retry started, which follows no other run.
+func sinceDispatched(runs []model.DispatchRun) []model.DispatchRun {
+	for i, r := range runs {
+		if r.ParentRunID == nil && r.FailoverFromRunID == nil {
+			return runs[:i+1]
+		}
+	}
+	return runs
 }
 
 // latestAdvice is the newest consult advice among a task's runs (newest first).
@@ -509,11 +602,72 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 		if err != nil {
 			return "", err
 		}
-		if a, ok := latestAdvice(runs); ok {
+		if a, ok := latestAdvice(sinceDispatched(runs)); ok {
 			fmt.Fprintf(&b, "\nA consult's diagnosis: %s\n\nPlan:\n%s\n", a.Diagnosis, a.Plan)
 		}
 	case model.MoveFailover, model.MoveResume:
 		return o.handoff(ctx, run, prev), nil
 	}
 	return strings.TrimSpace(b.String()), nil
+}
+
+// Failure triggers (spec §5.6 capability escalation).
+const (
+	TriggerWorker = "worker_escalated"
+	TriggerVerify = "verify_exhausted"
+	TriggerScope  = "scope_rejected"
+	TriggerLaunch = "launch_failed"
+	TriggerMerge  = "merge_failed"
+	TriggerLost   = "run_lost"
+	TriggerScript = "script_failed"
+	TriggerReview = "review_rejected"
+)
+
+// Failure is why a run could not finish.
+type Failure struct {
+	Trigger  string
+	Reason   string
+	Evidence string
+}
+
+// giveUp stops automated work on the task: the run fails, the task goes back to todo, and the
+// user decides what happens next.
+func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Failure, history string) (model.DispatchRun, error) {
+	summary := fmt.Sprintf("%s: %s", f.Trigger, f.Reason)
+	run, err := o.transition(ctx, run, Transition{To: stepFailed, Set: model.DispatchRunPatch{ErrorCode: ptr(strings.ToUpper(f.Trigger)), StatusNote: &summary}})
+	if err != nil {
+		return run, err
+	}
+	if t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey); err == nil {
+		holder := o.holder(ctx, t, run)
+		_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch stopped: "+f.Trigger)
+		if run.AgentName != holder {
+			_ = o.Store.Release(ctx, run.ProjectKey, "", run.AgentName, "")
+		}
+	}
+	ctxText := fmt.Sprintf("Automated work on %s stopped. Run %d (%s/%s %s, band %d on %s) ended with %s.\n\nReason: %s",
+		run.TaskKey, run.ID, run.Provider, run.Model, run.Effort, run.Band, run.Machine, f.Trigger, f.Reason)
+	if f.Evidence != "" {
+		ev := f.Evidence
+		if len(ev) > 2000 {
+			ev = ev[:2000] + "\n…[truncated]"
+		}
+		ctxText += "\n\nEvidence:\n" + ev
+	}
+	if history != "" {
+		ctxText += "\n\nWhat was tried:\n" + history
+	}
+	if run.WorktreePath != "" {
+		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
+	}
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
+		Context: ctxText,
+		Options: []string{"Refine or split the task, then dispatch it again", "Dispatch it at a stronger band", "Take it over by hand", "Drop it"},
+		Blocks:  []string{run.TaskKey},
+	})
+	if err != nil {
+		return run, err
+	}
+	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{GiveUpTaskKey: &key}})
 }

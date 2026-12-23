@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -263,11 +264,12 @@ const (
 	EffectiveComposite       EffectiveState = "composite"
 	EffectiveDone            EffectiveState = "done"
 	EffectiveCancelled       EffectiveState = "cancelled"
+	EffectiveInReview        EffectiveState = "in_review" // waits for the user to accept or reject it
 )
 
 var ValidEffectiveStates = []EffectiveState{
 	EffectiveReady, EffectiveBlockedByDeps, EffectiveBlockedExternal, EffectiveInProgress,
-	EffectiveNeedsUpdate, EffectiveComposite, EffectiveDone, EffectiveCancelled,
+	EffectiveNeedsUpdate, EffectiveComposite, EffectiveDone, EffectiveCancelled, EffectiveInReview,
 }
 
 var ProjectKeyRegex = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
@@ -325,6 +327,14 @@ type Project struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// WaitCheck is how the last check of a task's external wait went (gh_pr, gh_run).
+type WaitCheck struct {
+	LastCheckedAt string `json:"last_checked_at"`
+	LastError     string `json:"last_error,omitempty"`
+	Failures      int    `json:"failures,omitempty"` // checks in a row that failed
+	FailingSince  string `json:"failing_since,omitempty"`
+}
+
 // ProjectSummary pairs a project with live task health counters.
 type ProjectSummary struct {
 	Project
@@ -345,6 +355,10 @@ type ProjectSummary struct {
 	DoneLeaves       int `json:"done_leaves"`
 	CompositeTasks   int `json:"composite_tasks"`
 	DueForReview     int `json:"due_for_review"`
+	// AbandonedClaims counts started tasks that nobody works on (lint's ABANDONED_CLAIM).
+	AbandonedClaims int `json:"abandoned_claims,omitempty"`
+	// InReview counts tasks that wait for the user to accept or reject them. They are not open work.
+	InReview int `json:"in_review,omitempty"`
 }
 
 // Task is the core atomic or composite work item.
@@ -361,6 +375,7 @@ type Task struct {
 	AcceptanceCriteria   string          `json:"acceptance_criteria"`
 	Kind                 Kind            `json:"kind"`
 	Status               Status          `json:"status"`
+	Review               string          `json:"review,omitempty"` // ReviewPending, with status cancelled
 	OwnerRole            OwnerRole       `json:"owner_role"`
 	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`
@@ -372,6 +387,8 @@ type Task struct {
 	ReviewAfter          string          `json:"review_after,omitempty"`
 	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
 	WaitTarget           string          `json:"wait_target,omitempty"`
+	WaitThen             string          `json:"wait_then,omitempty"` // WaitThenDone: the cleared wait completes the task
+	WaitCheck            *WaitCheck      `json:"wait_check,omitempty"`
 	NeedsUpdate          bool            `json:"needs_update"`
 	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64          `json:"needs_update_origin_id,omitempty"`
@@ -395,6 +412,7 @@ type Task struct {
 	EffectiveState    EffectiveState `json:"effective_state"`
 	ClaimedBy         string         `json:"claimed_by,omitempty"`
 	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
+	ClaimLive         bool           `json:"-"` // the holder is an agent that is on the team
 	BlockingDeps      []TaskRef      `json:"blocking_deps,omitempty"`
 	UnblocksCount     int            `json:"unblocks_count"`
 }
@@ -593,7 +611,7 @@ type TaskDetail struct {
 	Telemetry  *TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
-// ContextDossier is the single-call rich context returned to AI agents via `ptm context`.
+// ContextDossier is the single-call rich context returned to AI agents by ptm_show.
 type ContextDossier struct {
 	Project         Project     `json:"project"`
 	Task            Task        `json:"task"`
@@ -628,6 +646,8 @@ type NextReport struct {
 	// DueForReview lists blocked tasks whose review_after date has arrived: unblock them,
 	// push the date, or cancel them.
 	DueForReview []Task `json:"due_for_review"`
+	// PendingLandings are done parents whose integration branch has not landed yet.
+	PendingLandings []PendingLanding `json:"pending_landings,omitempty"`
 	// PendingTierChanges are expense tier moves waiting for the user's approve/reject
 	// (PTM-368): moving a model to a cheaper tier would stop it needing approval.
 	PendingTierChanges     []ExpenseTierChange `json:"pending_tier_changes,omitempty"`
@@ -642,6 +662,19 @@ type NextReport struct {
 type UserQueueItem struct {
 	Task
 	WaitingTasks []TaskRef `json:"waiting_tasks"`
+	// EditedBy is the agent that last changed the text of the question; a comment on the task
+	// holds the text from before.
+	EditedBy string `json:"edited_by,omitempty"`
+	EditedAt string `json:"edited_at,omitempty"`
+	// UnderBlock is the blocked parent the question sits under, if any: work there is parked,
+	// but the user can still answer.
+	UnderBlock *ParentBlock `json:"under_block,omitempty"`
+}
+
+// ParentBlock names an externally blocked parent and why it is blocked.
+type ParentBlock struct {
+	Key    string `json:"key"`
+	Reason string `json:"reason"`
 }
 
 // StaleGroup groups needs_update tasks under their originating root task.
@@ -775,6 +808,23 @@ type DepTreeNode struct {
 	TaskRef
 	NeedsUpdate bool           `json:"needs_update"`
 	Children    []*DepTreeNode `json:"children"`
+	// Repeated marks a task shown in full elsewhere in the tree: only its key and status are set.
+	Repeated bool `json:"repeated,omitempty"`
+	// Omitted counts the children left out because the tree is too large.
+	Omitted int `json:"omitted,omitempty"`
+}
+
+// MarshalJSON writes a repeated node as just its key and status.
+func (n *DepTreeNode) MarshalJSON() ([]byte, error) {
+	if n.Repeated {
+		return json.Marshal(struct {
+			Key      string `json:"key"`
+			Status   Status `json:"status"`
+			Repeated bool   `json:"repeated"`
+		}{n.Key, n.Status, true})
+	}
+	type plain DepTreeNode
+	return json.Marshal((*plain)(n))
 }
 
 // GraphNode and GraphEdge power the Web UI dependency DAG view.
@@ -870,6 +920,22 @@ var ErrorCodes = []string{
 	ErrCodeGeneral, ErrCodeValidation, ErrCodeNotFound, ErrCodeUnauthorized, ErrCodeAccessDenied, ErrCodeForbidden,
 	ErrCodeConflict, ErrCodeCycle, ErrCodeVersionMismatch, ErrCodeGuardrailUserTask, ErrCodeGuardrailStaleTask,
 	ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived, ErrCodeRateLimited,
+}
+
+// SchemaEnums are the values that ptm's fields accept, for ptm://schema.
+func SchemaEnums() map[string]any {
+	return map[string]any{
+		"kind":              ValidKinds,
+		"status":            ValidStatuses,
+		"effective_state":   ValidEffectiveStates,
+		"owner_role":        []OwnerRole{OwnerAgent, OwnerUser},
+		"priority":          []int{0, 1, 2, 3},
+		"difficulty":        ValidDifficulties,
+		"file_scope_policy": ValidFileScopePolicies,
+		"relation_type":     ValidRelationTypes,
+		"stale_source":      []StaleSource{StaleDirect, StalePropagated},
+		"wait_kind":         ValidWaitKinds,
+	}
 }
 
 func NewAppError(code, message, hint string) *AppError {

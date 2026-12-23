@@ -21,16 +21,18 @@ const LocalUserID int64 = 1
 // principal: every project and task it resolves, lists or creates belongs to that user. There
 // is no unscoped Store; account administration lives in Accounts.
 type Store struct {
-	db          *sql.DB
+	core
 	userID      int64
 	waitChecker WaitChecker
+	// waitDeadline bounds one EvaluateWaits; waitRecheck is how long a check is not repeated.
+	waitDeadline, waitRecheck time.Duration
 	// afterWaitDone, when set, is told of each task a cleared wait completed (PTM-534).
 	afterWaitDone func(project, task string)
 }
 
 // NewLocal returns a Store acting as the built-in local user.
 func NewLocal(db *sql.DB) *Store {
-	return &Store{db: db, userID: LocalUserID, waitChecker: LocalWaitChecker{}}
+	return ForUser(db, LocalUserID)
 }
 
 // ForUser returns a Store acting as (and scoped to) the given user.
@@ -38,62 +40,13 @@ func ForUser(db *sql.DB, userID int64) *Store {
 	if userID <= 0 {
 		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
 	}
-	return &Store{db: db, userID: userID, waitChecker: LocalWaitChecker{}}
+	return &Store{core: newCore(db), userID: userID, waitChecker: LocalWaitChecker{},
+		waitDeadline: 8 * time.Second, waitRecheck: time.Minute}
 }
 
 // UserID returns the principal this Store acts as.
 func (s *Store) UserID() int64 {
 	return s.userID
-}
-
-// Tx is a store transaction bound to the principal. Every resolver, listing and write inside
-// the store package receives a *Tx, so ownership scoping and attribution travel with the
-// transaction and cannot be skipped by a caller.
-type Tx struct {
-	*sql.Tx
-	userID int64
-	// ruleFlagged collects the tasks flagged by completion rules in this transaction.
-	ruleFlagged []string
-	// graph caches loadAllTasksLightTx until the next write.
-	graph *lightGraph
-}
-
-// ExecContext runs a write, which makes the cached task graph out of date.
-func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	tx.graph = nil
-	return tx.Tx.ExecContext(ctx, query, args...)
-}
-
-// jsonList encodes values for "IN (SELECT value FROM json_each(?))", which takes a list of any
-// length as one parameter instead of hitting SQLite's variable limit.
-func jsonList[T any](values []T) string {
-	if len(values) == 0 {
-		return "[]"
-	}
-	b, _ := json.Marshal(values) // ids and keys always encode
-	return string(b)
-}
-
-func idList(ids []int64) string { return jsonList(ids) }
-
-// UserID returns the principal the transaction acts as.
-func (tx *Tx) UserID() int64 {
-	return tx.userID
-}
-
-// DB returns the underlying *sql.DB handle.
-func (s *Store) DB() *sql.DB {
-	return s.db
-}
-
-// DataVersion returns SQLite's PRAGMA data_version, which increments whenever
-// another connection commits changes to the database.
-func (s *Store) DataVersion(ctx context.Context) (int64, error) {
-	var v int64
-	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version;`).Scan(&v); err != nil {
-		return 0, err
-	}
-	return v, nil
 }
 
 func nowUTC() string {
@@ -106,77 +59,6 @@ func normalizeActor(role model.OwnerRole, name string) (string, string) {
 		r = string(model.OwnerAgent)
 	}
 	return r, strings.TrimSpace(name)
-}
-
-// withTx runs fn in a write transaction. The DSN sets _txlock=immediate, so the write lock
-// is taken at BEGIN and concurrent writers in other processes wait out busy_timeout instead
-// of failing with SQLITE_BUSY when a deferred read lock cannot be upgraded.
-func (s *Store) withTx(ctx context.Context, fn func(*Tx) error) error {
-	return s.runTx(ctx, nil, fn)
-}
-
-// withReadTx runs fn in a deferred (read) transaction for a consistent snapshot without
-// taking the write lock.
-func (s *Store) withReadTx(ctx context.Context, fn func(*Tx) error) error {
-	return s.runTx(ctx, &sql.TxOptions{ReadOnly: true}, fn)
-}
-
-// sharedTxKey carries an outer write transaction in a context so that store calls made
-// with that context join it instead of opening their own (see RunInTx).
-type sharedTxKey struct{}
-
-func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*Tx) error) error {
-	if tx, ok := ctx.Value(sharedTxKey{}).(*Tx); ok && tx != nil {
-		// Join the caller's transaction; it owns commit and rollback.
-		if tx.userID != s.userID {
-			return fmt.Errorf("store: cannot join a transaction of user %d as user %d", tx.userID, s.userID)
-		}
-		return fn(tx)
-	}
-	sqlTx, err := s.db.BeginTx(ctx, opts)
-	if err != nil {
-		return err
-	}
-	tx := &Tx{Tx: sqlTx, userID: s.userID}
-	rec := effectsRecorderFrom(ctx)
-	var before effectsSnapshot
-	if rec != nil && opts == nil {
-		if before, err = snapshotForEffectsTx(ctx, tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	var after effectsSnapshot
-	if rec != nil && opts == nil {
-		if after, err = snapshotForEffectsTx(ctx, tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if rec != nil && opts == nil {
-		rec.add(diffEffects(before, after))
-	}
-	return nil
-}
-
-// RunInTx runs fn inside a single write transaction. Store methods called with the context
-// passed to fn join that transaction, so a sequence of ordinary store calls (each with its own
-// guardrails) commits or rolls back as one unit.
-func (s *Store) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return s.withTx(ctx, func(tx *Tx) error {
-		return fn(context.WithValue(ctx, sharedTxKey{}, tx))
-	})
-}
-
-type rowScanner interface {
-	Scan(dest ...any) error
 }
 
 func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Project, error) {
@@ -205,7 +87,7 @@ func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Proj
 		return model.Project{}, model.NewAppError(
 			model.ErrCodeNotFound,
 			fmt.Sprintf("project %q not found", keyOrSlug),
-			"Run `ptm project list` to see available projects or `ptm project create` to register one.",
+			`List the projects with ptm_project {action: "list"}, or register one with ptm_project {action: "create", key, name}.`,
 		)
 	}
 	if err != nil {
@@ -225,7 +107,7 @@ func ensureWritableProject(p model.Project) error {
 	return model.NewAppError(
 		model.ErrCodeProjectArchived,
 		fmt.Sprintf("project %s is archived and read-only", p.Key),
-		fmt.Sprintf("Unarchive it first: `ptm project archive %s --unarchive` (MCP: ptm_project {action: \"update\", project: %q, archived: false}).", p.Key, p.Key),
+		fmt.Sprintf("Unarchive it first: ptm_project {action: \"update\", project: %q, archived: false}.", p.Key),
 	)
 }
 
@@ -306,7 +188,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 		return model.Task{}, model.NewAppError(
 			model.ErrCodeNotFound,
 			fmt.Sprintf("task %q not found", ref),
-			"Run `ptm list` or `ptm search` to find valid task keys.",
+			"Find valid task keys with ptm_find.",
 		)
 	}
 	if err != nil {
@@ -317,14 +199,15 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 
 const taskSelectCols = `
 	t.id, t.project_id, p.key, t.task_num, t.key, t.parent_id, COALESCE(par.key, ''),
-	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.owner_role, t.priority, t.difficulty,
-	t.file_refs, t.verify_cmds, t.file_scope_policy, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target,
+	t.title, t.description, t.acceptance_criteria, t.kind, t.status, t.review, t.owner_role, t.priority, t.difficulty,
+	t.file_refs, t.verify_cmds, t.file_scope_policy, t.resolution, t.blocked_reason, t.review_after, t.wait_kind, t.wait_target, t.wait_then,
 	t.needs_update, COALESCE(t.needs_update_source, ''), t.needs_update_origin_id,
 	COALESCE(orig.key, ''), t.needs_update_reason, COALESCE(t.needs_update_at, ''),
 	t.rolled_up_into_id, COALESCE(roll.key, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, ''),
 	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.name, NULLIF(tc.holder, ''), '') ELSE '' END,
-	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.last_active_at, NULLIF(tc.claimed_at, ''), '') ELSE '' END
+	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.last_active_at, NULLIF(tc.claimed_at, ''), '') ELSE '' END,
+	ca.id IS NOT NULL
 `
 
 // ownedBy is the SQL predicate restricting projects (alias p) to the transaction's principal;
@@ -353,13 +236,13 @@ func scanTask(sc rowScanner) (model.Task, error) {
 
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.ProjectKey, &t.TaskNum, &t.Key, &parentID, &t.ParentKey,
-		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &ownerStr, &prio, &diffStr,
-		&fileRefsJSON, &verifyCmdsJSON, &fileScopeStr, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget,
+		&t.Title, &t.Description, &t.AcceptanceCriteria, &kindStr, &statusStr, &t.Review, &ownerStr, &prio, &diffStr,
+		&fileRefsJSON, &verifyCmdsJSON, &fileScopeStr, &t.Resolution, &t.BlockedReason, &t.ReviewAfter, &waitKindStr, &t.WaitTarget, &t.WaitThen,
 		&needsUpdate, &staleSrc, &originID,
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&rolledUpIntoID, &t.RolledUpIntoKey,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
-		&t.ClaimedBy, &t.ClaimedLastActive,
+		&t.ClaimedBy, &t.ClaimedLastActive, &t.ClaimLive,
 	)
 	if err != nil {
 		return model.Task{}, err
@@ -550,4 +433,12 @@ func marshalStringList(items []string) string {
 	}
 	b, _ := json.Marshal(clean)
 	return string(b)
+}
+
+func validationErr(msg string) error {
+	return model.NewAppError(model.ErrCodeValidation, msg, "")
+}
+
+func notFoundErr(msg string) error {
+	return model.NewAppError(model.ErrCodeNotFound, msg, "")
 }

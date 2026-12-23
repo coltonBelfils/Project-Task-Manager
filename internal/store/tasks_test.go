@@ -237,7 +237,7 @@ func TestTaskDifficultyLifecycleAndFilters(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Key != t2.Key {
 		t.Fatalf("ListTasks difficulty filter failed: err=%v list=%+v", err, list)
 	}
-	ready, err := s.GetReady(ctx, ReadyOptions{ProjectKey: "LOW", Difficulty: &dExpert})
+	ready, err := s.GetReady(ctx, ReadyOptions{ProjectKey: "LOW", Filter: ListTasksFilter{Difficulty: &dExpert}})
 	if err != nil || len(ready) != 1 || ready[0].Key != t2.Key {
 		t.Fatalf("GetReady difficulty filter failed: err=%v ready=%+v", err, ready)
 	}

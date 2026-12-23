@@ -15,6 +15,8 @@ import (
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
+	"ptm/internal/projpath"
 	"ptm/internal/store"
 )
 
@@ -103,7 +105,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 	git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
 	git(w.repo, "fetch", "origin")
 
-	root := canonicalRoot(w.repo)
+	root := projpath.Resolve(w.repo)
 	if _, err := w.st.UpdateProject(ctx, "TM", store.UpdateProjectInput{RootPath: &root}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,11 +121,11 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 	}
 
 	o := &dispatch.Orchestrator{
-		Store: store.Orchestration{S: w.st},
+		Store: orchstore.Store{S: w.st},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return w.app.RunLinkCommand(ctx, w.userID, machine, cmd)
 		}),
-		Packet: func(_ context.Context, _, task string) (string, error) { return "work on " + task, nil },
+		Dossier: w.st.GetContext,
 	}
 
 	for _, parent := range []string{"main", "release"} {
@@ -140,7 +142,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 		if run.State != model.RunRunning || run.ParentBranch != parent || run.WorktreePath == "" || run.WorktreePath == root {
 			t.Fatalf("launched run: %+v", run)
 		}
-		run, err = o.WorkerFinished(ctx, run.ID, dispatch.Report{Summary: "Wrote the file."})
+		run, err = o.WorkerFinished(ctx, run.ID, model.WorkerReport{Summary: "Wrote the file."})
 		if err != nil {
 			t.Fatal(err)
 		}

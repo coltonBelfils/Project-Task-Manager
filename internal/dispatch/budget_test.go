@@ -43,7 +43,7 @@ func TestDailyBudgetGatesPaidRuns(t *testing.T) {
 				t.Fatalf("estimate = %v %v %v, want $0.10", usd, priced, err)
 			}
 			e.spend(c.spent)
-			if got, err := e.st.SpentUSD(e.ctx, e.now.Format("2006-01-02")); err != nil || got < c.spent-1e-9 || got > c.spent+1e-9 {
+			if got, err := e.st.SpendOn(e.ctx, e.now.Format("2006-01-02")); err != nil || got.USD < c.spent-1e-9 || got.USD > c.spent+1e-9 {
 				t.Fatalf("spent = %v %v, want %v", got, err, c.spent)
 			}
 			tk := e.task("Paid work", model.DifficultyMedium)
@@ -77,6 +77,50 @@ func TestDailyBudgetLetsFreeModelsRun(t *testing.T) {
 	r := e.dispatch(tk.Key)
 	if !isFree(r) || r.State != model.RunRunning || r.ApprovalTaskKey != "" {
 		t.Fatalf("a free model still starts over budget: %+v", r)
+	}
+}
+
+// PTM-904: usage today on a model with no price is not free. Within the budget as far as ptm can
+// tell, a paid run still asks the user, naming the model and its tokens; usage of a free model
+// (expense tier 0) needs no price.
+func TestDailyBudgetAsksWhenUsageHasNoPrice(t *testing.T) {
+	for _, c := range []struct {
+		name, provider, slug string
+		budget               float64
+		wantGated            bool
+	}{
+		{"unpriced", "antigravity", "gemini-pro-orchestrator-neon", 100, true},
+		{"unpriced without a budget", "antigravity", "gemini-pro-orchestrator-neon", 0, false},
+		{"free tier", "nvidia", "z-ai/glm-5.3-flash", 100, false},
+		{"priced", "antigravity", "gemini-4-neon", 100, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.settings(model.DispatchSettingsPatch{ExploreRate: ptr(0.0), DailyBudgetUSD: ptr(c.budget)})
+			if err := e.st.EnsureDefaultModelProfiles(e.ctx); err != nil {
+				t.Fatal(err)
+			}
+			e.use(c.provider, c.slug, 1)
+			r := e.dispatch(e.task("Paid work", model.DifficultyMedium).Key)
+			if isFree(r) {
+				t.Fatalf("test needs a paid run: %+v", r)
+			}
+			if gated := r.State == model.RunAwaitingApproval; gated != c.wantGated {
+				t.Fatalf("gated = %v, want %v: %+v", gated, c.wantGated, r)
+			}
+			if !c.wantGated {
+				return
+			}
+			d, err := e.st.GetTask(e.ctx, "DSP", r.ApprovalTaskKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"daily budget", c.provider + "/" + c.slug, "10 tokens", "price"} {
+				if !strings.Contains(d.Task.Description+d.Task.Title, want) {
+					t.Errorf("approval should say %q: %s\n%s", want, d.Task.Title, d.Task.Description)
+				}
+			}
+		})
 	}
 }
 

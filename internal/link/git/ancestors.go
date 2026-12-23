@@ -8,15 +8,6 @@ import (
 	"ptm/internal/model"
 )
 
-// AncestorBranchResult reports one parent task's integration branch after
-// EnsureAncestorBranches (hierarchical task branches, PTM-529).
-type AncestorBranchResult struct {
-	TaskKey      string `json:"task_key,omitempty"`
-	Branch       string `json:"branch"`
-	ParentBranch string `json:"parent_branch"`
-	Created      bool   `json:"created,omitempty"`
-}
-
 // EnsureAncestorBranches makes sure every parent task's integration branch in ancestors
 // (nearest first) exists, from the outermost down. A missing branch is created (branch
 // only, no worktree) from its own parent branch: the next ancestor out, or for the
@@ -27,6 +18,11 @@ func (e *Engine) EnsureAncestorBranches(ctx context.Context, repoDir string, anc
 	if len(ancestors) == 0 {
 		return nil, nil
 	}
+	ctx, unlock, err := e.lockRepo(ctx, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, repoDir)
 	if err != nil {
 		return nil, err
@@ -52,6 +48,7 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 		if err != nil {
 			return nil, err
 		}
+		rec = recordForTask(rec, a.TaskKey, a.TaskCreatedAt)
 
 		parent := ""
 		if i+1 < len(ancestors) {
@@ -73,6 +70,10 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 		}
 		if parent == branch {
 			return nil, newError(ErrInvalidRef, fmt.Sprintf("task branch %q cannot equal its parent branch", branch), "")
+		}
+
+		if err := e.clearLeftover(ctx, info, branch, a.TaskKey, a.TaskCreatedAt, parent, remote, false); err != nil {
+			return nil, err
 		}
 
 		res := AncestorBranchResult{TaskKey: a.TaskKey, Branch: branch, ParentBranch: parent}
@@ -97,12 +98,15 @@ func (e *Engine) ensureAncestorBranches(ctx context.Context, info *RepoInfo, anc
 			res.Created = true
 		}
 
-		if rec == nil || rec.ParentBranch != parent {
-			nr := BranchRecord{TaskKey: a.TaskKey, Branch: branch, ParentBranch: parent, Remote: remote}
+		if rec == nil || rec.ParentBranch != parent || (rec.TaskCreatedAt == "" && a.TaskCreatedAt != "") {
+			nr := BranchRecord{TaskKey: a.TaskKey, TaskCreatedAt: a.TaskCreatedAt, Branch: branch, ParentBranch: parent, Remote: remote}
 			if rec != nil {
 				nr.CreatedAt, nr.WorktreePath, nr.ManagedWorktree = rec.CreatedAt, rec.WorktreePath, rec.ManagedWorktree
 				if nr.TaskKey == "" {
 					nr.TaskKey = rec.TaskKey
+				}
+				if nr.TaskCreatedAt == "" {
+					nr.TaskCreatedAt = rec.TaskCreatedAt
 				}
 			}
 			if tip, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil {

@@ -23,13 +23,6 @@ const autoLaunchCooldown = 10 * time.Minute
 // errNeedsUser says an unattended start would have had to wait for the user, so nothing was made.
 var errNeedsUser = errors.New("the run would need the user's approval")
 
-func (o *Orchestrator) lockTask(project, task string) (unlock func()) {
-	if o.LockTask == nil {
-		return func() {}
-	}
-	return o.LockTask(project, task)
-}
-
 func (o *Orchestrator) autoDispatch(ctx context.Context) error {
 	projects, err := o.Store.AutoProjects(ctx)
 	if err != nil {
@@ -72,7 +65,7 @@ func (o *Orchestrator) autoDispatchProject(ctx context.Context, project string) 
 		if err != nil || full {
 			return err
 		}
-		if err := o.autoStart(ctx, project, t.Key); err != nil {
+		if err := o.autoStart(ctx, t); err != nil {
 			return errors.New(t.Key + ": " + err.Error())
 		}
 	}
@@ -102,9 +95,13 @@ func (o *Orchestrator) autoFull(ctx context.Context, project string, settings mo
 }
 
 // autoStart starts one ready task unattended, if it can start now.
-func (o *Orchestrator) autoStart(ctx context.Context, project, key string) error {
-	defer o.lockTask(project, key)()
-	t, err := o.Store.Task(ctx, project, key)
+func (o *Orchestrator) autoStart(ctx context.Context, t model.Task) error {
+	ctx, release, ok := o.tryHold(ctx, t.ID)
+	if !ok {
+		return nil // it is being started, or its last run is still ending
+	}
+	defer release()
+	t, err := o.Store.Task(ctx, t.ProjectKey, t.Key)
 	if err != nil || t.Status != model.StatusTodo {
 		return err
 	}
@@ -113,7 +110,7 @@ func (o *Orchestrator) autoStart(ctx context.Context, project, key string) error
 	if runs, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, false); err != nil || len(runs) > 0 {
 		return err
 	}
-	plan, err := o.route(ctx, t, routeOpts{explore: true, freeOnly: true, onlineOnly: true})
+	plan, err := o.route(ctx, t, routeOpts{explore: true, freeOnly: true})
 	if err != nil || plan.Deferred {
 		return err
 	}

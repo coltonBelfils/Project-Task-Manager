@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"ptm/internal/accounts"
+	"ptm/internal/config"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -28,11 +29,8 @@ func (f *remoteFlags) register(cmd *cobra.Command) {
 
 // accountsService returns the Service the flags select.
 func (a *App) accountsService(f *remoteFlags) (accounts.Service, error) {
-	url := strings.TrimSpace(f.url)
-	if url == "" {
-		url = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
-	}
-	if url == "" {
+	c := config.LoadRemoteClientConfig(f.url, f.tokenFile)
+	if c.URL == "" {
 		if f.tokenFile != "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "--token-file requires --remote (or $PTM_REMOTE_URL)", "")
 		}
@@ -41,26 +39,23 @@ func (a *App) accountsService(f *remoteFlags) (accounts.Service, error) {
 		}
 		return accounts.NewLocal(a.conn, store.LocalUserID), nil
 	}
-	token, err := remoteToken(f.tokenFile)
+	token, err := remoteToken(c)
 	if err != nil {
 		return nil, err
 	}
-	return accounts.NewClient(url, token, nil)
+	return accounts.NewClient(c.URL, token, nil)
 }
 
-func remoteToken(tokenFile string) (string, error) {
-	path := strings.TrimSpace(tokenFile)
-	if path == "" {
-		if tok := strings.TrimSpace(os.Getenv("PTM_REMOTE_TOKEN")); tok != "" {
-			return tok, nil
-		}
-		path = strings.TrimSpace(os.Getenv("PTM_REMOTE_TOKEN_FILE"))
+// remoteToken returns the API token c names.
+func remoteToken(c config.RemoteClientConfig) (string, error) {
+	if c.Token != "" {
+		return c.Token, nil
 	}
-	if path == "" {
+	if c.TokenFile == "" {
 		return "", model.NewAppError(model.ErrCodeValidation, "no API token for the remote server",
 			"set $PTM_REMOTE_TOKEN or $PTM_REMOTE_TOKEN_FILE, or pass --token-file")
 	}
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(c.TokenFile)
 	if err != nil {
 		return "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("read token file: %v", err), "")
 	}
@@ -81,12 +76,12 @@ func (a *App) newUserCmd() *cobra.Command {
 		Use:   "user",
 		Short: "Manage user accounts (for hosted, multi-user servers)",
 		Long: `Each user owns their projects and can see only those. Users authenticate to a hosted server
-(ptm mcp --http, AWS Lambda) with API tokens; see ` + "`ptm token`" + `.
+(ptm mcp --http) with API tokens; see ` + "`ptm token`" + `.
 
 ` + accountsLong,
 		Example: `  ptm user me
   ptm user add alice --name "Alice Doe"
-  ptm --json user list --remote https://abc.lambda-url.us-east-1.on.aws
+  ptm --json user list --remote https://ptm.example.com
   ptm user update alice --disable`,
 	}
 	rf.register(cmd)
@@ -395,9 +390,7 @@ func dash(s string) string {
 // workerMCPURL is the worker-mode MCP URL for task on the server at base (the --remote URL or
 // $PTM_REMOTE_URL); a bare path when there is none.
 func workerMCPURL(base, task, agent string) string {
-	if strings.TrimSpace(base) == "" {
-		base = os.Getenv("PTM_REMOTE_URL")
-	}
+	base = config.LoadRemoteClientConfig(base, "").URL
 	base = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(base), "/"), "/mcp")
 	return base + "/mcp?worker=" + url.QueryEscape(task) + "&agent=" + url.QueryEscape(agent)
 }

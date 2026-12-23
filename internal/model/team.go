@@ -154,6 +154,8 @@ type TeamStatus struct {
 	GitFlow    bool    `json:"git_flow"`
 	// MergeStrategy is how git_merge lands a task branch: MergeDirect or MergePR.
 	MergeStrategy string `json:"merge_strategy"`
+	// PendingLandings are done parents whose integration branch has not landed yet.
+	PendingLandings []PendingLanding `json:"pending_landings,omitempty"`
 }
 
 // Merge strategies for a project's git_merge (PTM-472).
@@ -239,6 +241,9 @@ type BindSessionRequest struct {
 // TeamEvent is what ptm-link reports about an agent: activity, and optionally its new state,
 // a file it edited, the messages it has now read, or a runtime wake failure.
 type TeamEvent struct {
+	// ID marks a report that carries token counts (Telemetry, Usage), so that the server adds
+	// them once when ptm-link repeats a report whose reply was lost.
+	ID        string `json:"id,omitempty"`
 	Agent     string `json:"agent"`
 	State     string `json:"state,omitempty"`
 	Model     string `json:"model,omitempty"`
@@ -278,12 +283,12 @@ type WakeReply struct {
 
 // StreamLine is one line of the team stream.
 type StreamLine struct {
-	Type    string       `json:"type"` // agents, message, ping, update, command
+	Type    string       `json:"type"` // agents, message, ping, update, command, command_stop
 	Update  *LinkBuild   `json:"update,omitempty"`
 	Agents  []Agent      `json:"agents,omitempty"`
 	Agent   string       `json:"agent,omitempty"`
 	Message *TeamMessage `json:"message,omitempty"`
-	Command *LinkCommand `json:"command,omitempty"`
+	Command *LinkCommand `json:"command,omitempty"` // of command_stop: only its id
 }
 
 // LinkBuild is the ptm-link program the server hands out for one OS and architecture.
@@ -391,15 +396,18 @@ const (
 
 // GitBranchPayload configures git.branch on ptm-link.
 type GitBranchPayload struct {
-	Agent        string `json:"agent,omitempty"`
-	RepoDir      string `json:"repo_dir,omitempty"`
-	TaskKey      string `json:"task_key,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	ParentBranch string `json:"parent_branch,omitempty"`
-	Remote       string `json:"remote,omitempty"`
-	WorktreeDir  string `json:"worktree_dir,omitempty"`
-	Fetch        bool   `json:"fetch,omitempty"`
-	BindExisting bool   `json:"bind_existing,omitempty"`
+	Agent   string `json:"agent,omitempty"`
+	RepoDir string `json:"repo_dir,omitempty"`
+	TaskKey string `json:"task_key,omitempty"`
+	// TaskCreatedAt tells the task from an earlier one with the same key, whose branch of the
+	// same name may still be around.
+	TaskCreatedAt string `json:"task_created_at,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	ParentBranch  string `json:"parent_branch,omitempty"`
+	Remote        string `json:"remote,omitempty"`
+	WorktreeDir   string `json:"worktree_dir,omitempty"`
+	Fetch         bool   `json:"fetch,omitempty"`
+	BindExisting  bool   `json:"bind_existing,omitempty"`
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
@@ -419,17 +427,18 @@ type GitEnsureBranchesPayload struct {
 // GitLandPayload configures git.land on ptm-link: TaskKey is the parent task whose
 // integration branch lands; Ancestors are its own parent tasks' branches.
 type GitLandPayload struct {
-	Agent      string           `json:"agent,omitempty"`
-	RepoDir    string           `json:"repo_dir,omitempty"`
-	TaskKey    string           `json:"task_key"`
-	Branch     string           `json:"branch,omitempty"`
-	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
-	BaseBranch string           `json:"base_branch,omitempty"`
-	Remote     string           `json:"remote,omitempty"`
-	SkipVerify bool             `json:"skip_verify,omitempty"`
-	Strategy   string           `json:"strategy,omitempty"`
-	PRTitle    string           `json:"pr_title,omitempty"`
-	PRBody     string           `json:"pr_body,omitempty"`
+	Agent         string           `json:"agent,omitempty"`
+	RepoDir       string           `json:"repo_dir,omitempty"`
+	TaskKey       string           `json:"task_key"`
+	TaskCreatedAt string           `json:"task_created_at,omitempty"` // as in GitBranchPayload
+	Branch        string           `json:"branch,omitempty"`
+	Ancestors     []BranchAncestor `json:"ancestors,omitempty"`
+	BaseBranch    string           `json:"base_branch,omitempty"`
+	Remote        string           `json:"remote,omitempty"`
+	SkipVerify    bool             `json:"skip_verify,omitempty"`
+	Strategy      string           `json:"strategy,omitempty"`
+	PRTitle       string           `json:"pr_title,omitempty"`
+	PRBody        string           `json:"pr_body,omitempty"`
 }
 
 // GitCommitPayload configures git.commit on ptm-link.
@@ -444,21 +453,29 @@ type GitCommitPayload struct {
 
 // GitMergePayload configures git.merge on ptm-link.
 type GitMergePayload struct {
-	Agent           string `json:"agent,omitempty"`
-	WorktreeDir     string `json:"worktree_dir,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	ParentBranch    string `json:"parent_branch,omitempty"`
-	Remote          string `json:"remote,omitempty"`
-	TaskKey         string `json:"task_key,omitempty"`
-	SkipVerify      bool   `json:"skip_verify,omitempty"`
-	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
-	KeepBranch      bool   `json:"keep_branch,omitempty"`
-	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
-	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
+	Agent        string `json:"agent,omitempty"`
+	WorktreeDir  string `json:"worktree_dir,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	ParentBranch string `json:"parent_branch,omitempty"`
+	Remote       string `json:"remote,omitempty"`
+	TaskKey      string `json:"task_key,omitempty"`
+	// TaskGuessed says the caller named no task, so TaskKey is only the one the agent holds:
+	// the task recorded for the branch wins, and Ancestors and BaseBranch then don't apply.
+	TaskGuessed     bool `json:"task_guessed,omitempty"`
+	SkipVerify      bool `json:"skip_verify,omitempty"`
+	KeepWorktree    bool `json:"keep_worktree,omitempty"`
+	KeepBranch      bool `json:"keep_branch,omitempty"`
+	RemoveUnmanaged bool `json:"remove_unmanaged,omitempty"`
+	MaxPushRetries  int  `json:"max_push_retries,omitempty"`
 	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
 	// what the outermost one forks from (hierarchical task branches, PTM-529).
 	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
 	BaseBranch string           `json:"base_branch,omitempty"`
+	// RepoDir is the repository's main checkout and Head a commit of the task branch. A merge
+	// whose worktree is gone counts as merged if Head is in the parent branch: an earlier try
+	// landed it, and its result was lost (PTM-911).
+	RepoDir string `json:"repo_dir,omitempty"`
+	Head    string `json:"head,omitempty"`
 	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
 	Strategy string `json:"strategy,omitempty"`
 	PRTitle  string `json:"pr_title,omitempty"`
@@ -467,26 +484,8 @@ type GitMergePayload struct {
 
 // GitResumePayload configures git.resume on ptm-link.
 type GitResumePayload struct {
-	Agent           string `json:"agent,omitempty"`
-	WorktreeDir     string `json:"worktree_dir,omitempty"`
-	Branch          string `json:"branch,omitempty"`
-	ParentBranch    string `json:"parent_branch,omitempty"`
-	Remote          string `json:"remote,omitempty"`
-	TaskKey         string `json:"task_key,omitempty"`
-	Abort           bool   `json:"abort,omitempty"`
-	SkipVerify      bool   `json:"skip_verify,omitempty"`
-	KeepWorktree    bool   `json:"keep_worktree,omitempty"`
-	KeepBranch      bool   `json:"keep_branch,omitempty"`
-	RemoveUnmanaged bool   `json:"remove_unmanaged,omitempty"`
-	MaxPushRetries  int    `json:"max_push_retries,omitempty"`
-	// Ancestors are the parent tasks' integration branches, nearest first, and BaseBranch
-	// what the outermost one forks from (hierarchical task branches, PTM-529).
-	Ancestors  []BranchAncestor `json:"ancestors,omitempty"`
-	BaseBranch string           `json:"base_branch,omitempty"`
-	// Strategy is MergeDirect ("" too) or MergePR; PRTitle and PRBody are used by MergePR.
-	Strategy string `json:"strategy,omitempty"`
-	PRTitle  string `json:"pr_title,omitempty"`
-	PRBody   string `json:"pr_body,omitempty"`
+	GitMergePayload
+	Abort bool `json:"abort,omitempty"`
 }
 
 // GitStatusPayload configures git.status on ptm-link.

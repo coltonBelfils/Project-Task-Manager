@@ -1,16 +1,16 @@
 import { api } from './api.js';
+import { askConfirm } from './ask.js';
+import { appLink, fmtDuration, rowClick, runAction, taskLink, tier } from './ui.js';
 import { el, relTime, showToast } from './utils.js';
 
 export async function renderDashboard(container, state, cb) {
-  container.replaceChildren(el('p', { class: 'muted', text: 'Loading dashboard...' }));
-  const [projects, activity, efficiency, cost, pendingTiers] = await Promise.all([
-    api.listProjects(),
-    api.getActivity('', 20),
-    api.getEfficiency('').catch(() => null),
-    api.getCostReport('').catch(() => null),
-    api.listTierChanges('pending').catch(() => []),
+  const { projects } = state;
+  const [activity, efficiency, cost, pendingTiers] = await Promise.all([
+    cb.load.getActivity('', 20),
+    cb.load.getEfficiency('').catch(() => null),
+    cb.load.getCostReport('').catch(() => null),
+    cb.load.listTierChanges('pending').catch(() => []),
   ]);
-  state.projects = projects;
 
   const frag = document.createDocumentFragment();
   if (projects.length === 0) {
@@ -25,15 +25,13 @@ export async function renderDashboard(container, state, cb) {
 
   const grid = el('div', { class: 'card-grid' });
   for (const p of projects) {
+    const open = () => cb.go({ project: p.key, tab: 'tree' });
     const card = el('div', {
       class: 'card proj-card',
-      onClick: () => {
-        cb.switchProject(p.key);
-        cb.switchTab('tree');
-      },
+      onClick: rowClick(open),
     }, [
       el('div', { class: 'proj-card-head' }, [
-        el('strong', { text: p.name }),
+        appLink({ tab: 'tree', project: p.key }, p.name, open, { class: 'proj-card-name' }),
         el('span', { class: 'proj-key', text: p.key }),
       ]),
       p.root_path ? el('div', { class: 'muted mono', text: p.root_path }) : null,
@@ -42,6 +40,8 @@ export async function renderDashboard(container, state, cb) {
         p.ready_user > 0 ? el('span', { class: 'badge badge-user', text: `Needs You: ${p.ready_user}` }) : null,
         p.needs_update_count > 0 ? el('span', { class: 'badge badge-stale', text: `Needs Update: ${p.needs_update_count}` }) : null,
         p.in_progress_count > 0 ? el('span', { class: 'badge badge-wip', text: `In Progress: ${p.in_progress_count}` }) : null,
+        p.abandoned_claims > 0 ? el('span', { class: 'badge badge-stale', title: 'In progress, but nobody has worked on it for days', text: `Abandoned: ${p.abandoned_claims}` }) : null,
+        p.in_review > 0 ? el('span', { class: 'badge badge-user', title: 'Agent feedback you have not accepted or rejected', text: `To Review: ${p.in_review}` }) : null,
         el('span', { class: 'badge badge-done', text: `Done: ${p.done_count}/${p.total_tasks}` }),
       ]),
     ]);
@@ -54,7 +54,7 @@ export async function renderDashboard(container, state, cb) {
 
   if (pendingTiers && pendingTiers.length) {
     frag.append(el('h3', { text: 'Expense Tier Changes Waiting for You' }));
-    frag.append(renderPendingTiers(pendingTiers, () => renderDashboard(container, state, cb)));
+    frag.append(renderPendingTiers(pendingTiers, cb));
   }
 
   frag.append(el('h3', { text: 'Cost by Model & Effort' }));
@@ -72,12 +72,7 @@ export async function renderDashboard(container, state, cb) {
         el('div', {}, [
           el('span', { class: `badge ${ev.actor_role === 'user' ? 'badge-user' : 'badge-neutral'}`, text: ev.actor_role }),
           ' ',
-          ev.task_key ? el('a', {
-            href: '#task-' + ev.task_key,
-            class: 'mono',
-            text: ev.task_key,
-            onClick: (e) => { e.preventDefault(); cb.selectTask(ev.task_key); },
-          }) : el('span', { class: 'mono', text: ev.project_key }),
+          ev.task_key ? taskLink(ev.task_key, state, cb, ev.task_key, { class: 'mono' }) : el('span', { class: 'mono', text: ev.project_key }),
           ' ',
           el('span', { text: ev.action.replaceAll('_', ' ') }),
         ]),
@@ -92,13 +87,6 @@ export async function renderDashboard(container, state, cb) {
 
 const pct = (r) => (r == null ? '–' : `${Math.round(r * 100)}%`);
 const num = (n) => (n ? n.toLocaleString() : '–');
-
-function fmtDuration(ms) {
-  if (!ms) return '–';
-  const m = Math.round(ms / 60000);
-  if (m < 1) return `${Math.round(ms / 1000)}s`;
-  return m < 60 ? `${m}m` : `${(m / 60).toFixed(1)}h`;
-}
 
 // renderEfficiency shows task attempt telemetry by difficulty and provider/model
 // (the same report as ptm_audit include:["efficiency"]).
@@ -128,7 +116,7 @@ function renderEfficiency(rep) {
       el('td', { text: num(r.retries) }),
       el('td', { text: num(r.escalated) }),
       el('td', { text: num(r.tokens_per_done) }),
-      el('td', { text: fmtDuration(r.duration_ms) }),
+      el('td', { text: r.duration_ms ? fmtDuration(r.duration_ms) : '–' }),
     ]))),
   ]);
   card.append(el('div', { class: 'eff-scroll' }, [table]));
@@ -136,7 +124,6 @@ function renderEfficiency(rep) {
 }
 
 const usd = (v) => (v == null ? '–' : `$${v.toFixed(2)}`);
-const tier = (t) => (t == null ? '–' : `E${t}`);
 
 // tierEvidence says in a line why a tier move was proposed (dispatch.TierEvidence).
 function tierEvidence(ev) {
@@ -148,17 +135,15 @@ function tierEvidence(ev) {
 
 // renderPendingTiers lists the tier moves that would stop a model needing approval, with their
 // evidence and the user's approve/reject (PTM-368; also ptm_next pending_tier_changes).
-function renderPendingTiers(changes, reload) {
+function renderPendingTiers(changes, cb) {
   const decide = async (c, approve) => {
     const what = `${c.provider} / ${c.model_slug}${c.effort ? ` (${c.effort})` : ''} ${tier(c.from_tier)} → E${c.to_tier}`;
-    if (approve && !window.confirm(`Move ${what}? Runs on it may then go ahead without asking you.`)) return;
-    try {
+    if (approve && !await askConfirm({ title: `Move ${what}?`, message: 'Runs on it may then go ahead without asking you.', ok: 'Approve' })) return;
+    // Someone else may have decided it meanwhile, so show what is still open either way.
+    if (!await runAction(cb, async () => {
       await api.decideTierChange(c.id, approve);
       showToast(`${approve ? 'Approved' : 'Rejected'}: ${what}`);
-    } catch (e) {
-      showToast(e.message, true);
-    }
-    reload();
+    })) await cb.refresh();
   };
   const card = el('div', { class: 'card' });
   card.append(el('p', { class: 'muted', text: 'Observed cost puts these models in a cheaper expense tier, below your approval line. Approve to move them (runs may then start without asking); reject to keep the current tier.' }));
@@ -184,8 +169,9 @@ function renderPendingTiers(changes, reload) {
 
 // renderCost shows tokens and cost per provider/model/effort with expense tiers and their
 // history (the same report as ptm_audit include:["cost"] and GET /api/v1/cost).
-function renderCost(rep) {
-  if (!rep || !rep.attempts) {
+export function renderCost(rep) {
+  const unpriced = (rep && rep.unpriced_models) || [];
+  if (!rep || (!rep.attempts && !unpriced.length)) {
     return el('p', { class: 'muted', text: 'No task attempts recorded yet, so there is no cost to show.' });
   }
   const card = el('div', { class: 'card' });
@@ -217,6 +203,20 @@ function renderCost(rep) {
     ]))),
   ]);
   card.append(el('div', { class: 'eff-scroll' }, [table]));
+  if (unpriced.length) {
+    card.append(el('h4', { text: 'Models without a price' }));
+    card.append(el('p', { class: 'muted', text: 'Their tokens (all usage here) are missing from the cost above, and a daily budget cannot count them.' }));
+    card.append(el('div', { class: 'eff-scroll' }, [el('table', { class: 'eff-table' }, [
+      el('thead', {}, [el('tr', {}, ['Provider / model', 'Input', 'Output', 'Cache read', 'Cache write'].map((h) => el('th', { text: h })))]),
+      el('tbody', {}, unpriced.map((m) => el('tr', {}, [
+        el('td', { class: 'mono', text: [m.provider, m.model].filter(Boolean).join(' / ') || 'unknown' }),
+        el('td', { text: num(m.input_tokens) }),
+        el('td', { text: num(m.output_tokens) }),
+        el('td', { text: num(m.cached_tokens) }),
+        el('td', { text: num(m.cache_write_tokens) }),
+      ]))),
+    ])]));
+  }
   if (rep.tier_changes && rep.tier_changes.length) {
     card.append(el('h4', { text: 'Expense tier history' }));
     const hist = el('table', { class: 'eff-table' }, [

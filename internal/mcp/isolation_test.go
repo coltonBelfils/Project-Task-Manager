@@ -447,9 +447,8 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 		"default project VIC":   {ActorName: "attacker", DefaultProject: "VIC"},
 		"default cwd of victim": {ActorName: "attacker", DefaultCWD: f.victimRoot},
 	}
-	fb := testFeedbackOpener(t)
 	for k, o := range configs {
-		o.Feedback = fb
+		o.FeedbackProject = "PTM"
 		configs[k] = o
 	}
 	calls := 0
@@ -475,8 +474,8 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 				{"action": "merge", "project": "ATK", "into": ref},
 				{"action": "reset", "project": ref},
 				{"action": "delete", "project": ref},
-				{"action": "reset", "project": ref, "confirm": "VIC"},
-				{"action": "delete", "project": ref, "confirm": "VIC"},
+				{"action": "reset", "project": ref, "confirm": "VIC", "by_user": true},
+				{"action": "delete", "project": ref, "confirm": "VIC", "by_user": true},
 			}
 			for _, args := range attacks {
 				reply := call(t, s, "tools/call", map[string]any{"name": "ptm_project", "arguments": args})
@@ -556,7 +555,7 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 // isolation test could pass only because every call is rejected as malformed.
 func TestIsolationGeneratorReachesRealData(t *testing.T) {
 	f := newIsolationFixture(t)
-	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true, Feedback: testFeedbackOpener(t)})
+	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true, FeedbackProject: "PTM"})
 	own := []target{
 		{name: "own project", project: "VIC", task: func(i int) string { return f.victimKeys[i%len(f.victimKeys)] }},
 		{name: "own cwd", cwd: f.victimRoot, task: func(i int) string { return fmt.Sprint(i%5 + 1) }},

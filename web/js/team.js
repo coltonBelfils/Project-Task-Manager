@@ -1,28 +1,29 @@
 import { api } from './api.js';
-import { el, relTime, showToast } from './utils.js';
+import { askConfirm } from './ask.js';
 import { clearDraft } from './drafts.js';
+import { onProjectChange } from './state.js';
+import { button, relUntil, runAction, safeURL, select } from './ui.js';
+import { el, relTime } from './utils.js';
 
 // Kept outside the DOM so the re-render after every change does not lose them.
 const view = { to: '', scroll: 0 };
 
-const button = (text, onClick, cls = 'btn') => el('button', { type: 'button', class: cls, text, onClick });
+onProjectChange(() => Object.assign(view, { to: '', scroll: 0 }));
 
-function relUntil(iso) {
-  const parsed = Date.parse(iso);
-  if (!iso || Number.isNaN(parsed)) return iso || '';
-  const diffSec = Math.round((parsed - Date.now()) / 1000);
-  if (diffSec <= 0) return 'now';
-  if (diffSec < 60) return 'in <1m';
-  if (diffSec < 3600) return `in ${Math.floor(diffSec / 60)}m`;
-  const h = Math.floor(diffSec / 3600);
-  const m = Math.floor((diffSec % 3600) / 60);
-  return m ? `in ${h}h ${m}m` : `in ${h}h`;
-}
+const threadLink = (address) => {
+  const url = safeURL(address);
+  return url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null;
+};
+
+const messageButton = (agent, cb) => button('Message', async () => {
+  view.to = agent;
+  await cb.redraw();
+  document.querySelector('[data-draft^="team:"]')?.focus();
+});
 
 function agentCard(a, act, cb) {
   const state = a.stale ? 'gone quiet' : (a.state === 'rate_limited' ? 'rate limited' : a.state);
   const files = (a.files || []).map((f) => f.path + (f.exclusive ? ' (exclusive)' : ''));
-  const url = /^https:\/\//.test(a.thread_url || '') ? a.thread_url : '';
   let limitLine = '';
   if (a.status_note && a.resume_at) limitLine = `${a.status_note} (${relUntil(a.resume_at)})`;
   else if (a.status_note) limitLine = a.status_note;
@@ -32,8 +33,8 @@ function agentCard(a, act, cb) {
       el('span', { class: `team-dot ${a.stale ? 'stale' : a.state}` }),
       el('strong', { text: a.name }),
       el('span', { class: 'muted', text: [state, a.provider, a.machine].filter(Boolean).join(' · ') }),
-      url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null,
-      button('Message', () => { view.to = a.name; cb.refresh().then(() => document.querySelector('[data-draft^="team:"]')?.focus()); }),
+      threadLink(a.thread_url),
+      messageButton(a.name, cb),
       (a.tasks || []).length ? null : button('Remove', () => act('remove', { agent: a.name })),
     ]),
     ...(a.tasks || []).map((t) => taskRow(t, act, cb)),
@@ -54,14 +55,13 @@ function agentCard(a, act, cb) {
 
 // A session that finished its work and left the team. A message from the user brings it back.
 function finishedCard(a, cb) {
-  const url = /^https:\/\//.test(a.thread_url || '') ? a.thread_url : '';
   return el('div', { class: 'card team-agent' }, [
     el('div', { class: 'team-head' }, [
       el('span', { class: 'team-dot stale' }),
       el('strong', { text: a.name }),
       el('span', { class: 'muted', text: ['finished', a.provider, a.machine].filter(Boolean).join(' · ') }),
-      url ? el('a', { href: url, target: '_blank', rel: 'noopener', text: 'Open thread' }) : null,
-      button('Message', () => { view.to = a.name; cb.refresh().then(() => document.querySelector('[data-draft^="team:"]')?.focus()); }),
+      threadLink(a.thread_url),
+      messageButton(a.name, cb),
     ]),
     el('div', { class: 'muted', text: `Finished ${relTime(a.last_active_at)}` }),
   ]);
@@ -70,8 +70,8 @@ function finishedCard(a, cb) {
 const taskRow = (t, act, cb) => el('div', { class: 'team-head' }, [
   button(t.key, () => cb.selectTask(t.key), 'chip'),
   el('span', { text: t.title }),
-  button('Release', () => {
-    if (window.confirm(`Take ${t.key} away from the agent working on it and put it back to todo?`)) act('release-task', { task: t.key });
+  button('Release', async () => {
+    if (await askConfirm({ title: `Release ${t.key}?`, message: 'It is taken away from the agent working on it and put back to todo.', ok: 'Release' })) act('release-task', { task: t.key });
   }),
 ]);
 
@@ -87,23 +87,27 @@ function messageRow(m) {
   ]);
 }
 
+// landingsList names the finished parents whose branch has not landed yet, or is null (PTM-913).
+export function landingsList(status) {
+  const landings = status.pending_landings || [];
+  if (!landings.length) return null;
+  return el('div', {}, [
+    el('h3', { text: 'Waiting to land' }),
+    el('p', { class: 'muted', text: 'All their subtasks are done. ptm merges each branch into its parent branch as soon as it can.' }),
+    ...landings.map((l) => el('div', { class: 'team-head' }, [
+      el('span', { text: `${l.task} ${l.title}: ${l.branch}, since ${relTime(l.since)}${l.note ? `. ${l.note}` : ''}` }),
+    ])),
+  ]);
+}
+
 export async function renderTeamView(container, state, cb) {
   const project = state.activeProjectKey;
   if (!project) {
     container.replaceChildren(el('p', { class: 'muted', text: 'Choose a project first.' }));
     return;
   }
-  const { status, messages } = await api.getTeam(project);
-  const act = async (action, body) => {
-    try {
-      await api.teamAction(project, action, body);
-      await cb.refresh();
-      return true;
-    } catch (err) {
-      showToast(err.message, true);
-      return false;
-    }
-  };
+  const { status, messages } = await cb.load.getTeam(project);
+  const act = (action, body) => runAction(cb, () => api.teamAction(project, action, body));
 
   const agents = el('section', { class: 'team-agents' }, [
     el('h3', { text: 'Agents' }),
@@ -131,6 +135,9 @@ export async function renderTeamView(container, state, cb) {
   }
   if (!status.merge_turns.length) agents.append(el('p', { class: 'muted', text: 'Nobody is merging.' }));
 
+  const landings = landingsList(status);
+  if (landings) agents.append(landings);
+
   const toggle = (label, key) => {
     const box = el('input', { type: 'checkbox', 'aria-label': label, onChange: (e) => act('settings', { [key]: e.target.checked }) });
     box.checked = status[key];
@@ -155,12 +162,8 @@ export async function renderTeamView(container, state, cb) {
   if (view.scroll) requestAnimationFrame(() => requestAnimationFrame(() => { log.scrollTop = view.scroll; }));
 
   if (![...status.agents, ...finished].some((a) => a.name === view.to)) view.to = '';
-  const to = el('select', { 'aria-label': 'Send to', onChange: (e) => { view.to = e.target.value; } });
-  for (const [value, label] of [['', 'Everyone'], ...status.agents.map((a) => [a.name, a.name]), ...finished.map((a) => [a.name, `${a.name} (finished)`])]) {
-    const o = el('option', { value, text: label });
-    o.selected = value === view.to;
-    to.append(o);
-  }
+  const to = select([['', 'Everyone'], ...status.agents.map((a) => [a.name, a.name]), ...finished.map((a) => [a.name, `${a.name} (finished)`])],
+    view.to, (v) => { view.to = v; }, { 'aria-label': 'Send to' });
   const draft = `team:${project}`;
   const form = el('form', {
     class: 'resolve-inline',

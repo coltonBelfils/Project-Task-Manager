@@ -159,10 +159,11 @@ type effectsTaskState struct {
 type effectsSnapshot map[int64]effectsTaskState
 
 func snapshotForEffectsTx(ctx context.Context, tx *Tx) (effectsSnapshot, error) {
-	byID, childrenOf, depsOf, _, err := loadAllTasksLightTx(ctx, tx)
+	g, err := loadGraphTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
+	byID, childrenOf, depsOf := g.byID, g.childrenOf, g.depsOf
 	selfWaiting := func(id int64) bool {
 		if byID[id].status == model.StatusBlocked {
 			return true

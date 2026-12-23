@@ -19,7 +19,7 @@ import (
 // TestEveryRoute calls every registered route at least once, in an order that builds its own
 // data, and fails when a route in server.go is not in the list.
 func TestEveryRoute(t *testing.T) {
-	ts, _, _ := newFeedbackAPI(t)
+	ts, _ := newFeedbackAPI(t)
 	steps := []struct {
 		route, path, body string
 		want              int
@@ -56,6 +56,8 @@ func TestEveryRoute(t *testing.T) {
 
 		{"POST /api/v1/tasks/{key}/start", "/api/v1/tasks/RT-1/start", "", 200},
 		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"reason":"wait"}`, 200},
+		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"wait_kind":"date","wait_target":"2099-01-02"}`, 200},
+		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"wait_kind":"date","wait_target":"soon"}`, 400},
 		{"POST /api/v1/tasks/{key}/unblock", "/api/v1/tasks/RT-1/unblock", "", 200},
 		{"POST /api/v1/tasks/{key}/done", "/api/v1/tasks/RT-1/done", `{"resolution":"ok"}`, 200},
 		{"POST /api/v1/tasks/{key}/reopen", "/api/v1/tasks/RT-1/reopen", "", 200},
@@ -77,6 +79,8 @@ func TestEveryRoute(t *testing.T) {
 		{"GET /api/v1/user-queue", "", "", 200},
 		{"GET /api/v1/search", "/api/v1/search?q=two", "", 200},
 		{"GET /api/v1/activity", "/api/v1/activity?project=RT", "", 200},
+		{"GET /api/v1/activity", "/api/v1/activity?task=RT-1", "", 200},
+		{"GET /api/v1/activity", "/api/v1/activity?task=RT-99", "", 404},
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=RT", "", 200},
 		{"GET /api/v1/efficiency", "/api/v1/efficiency?project=NONE", "", 404},
 		{"GET /api/v1/cost", "/api/v1/cost?project=RT", "", 200},
@@ -91,6 +95,7 @@ func TestEveryRoute(t *testing.T) {
 		{"POST /api/v1/expense-tier-changes/{id}/decision", "/api/v1/expense-tier-changes/999/decision", `{"approve":true}`, 404},
 		{"POST /api/v1/band-changes/recalibrate", "", "", 200},
 		{"GET /api/v1/band-changes", "/api/v1/band-changes?kind=placement&status=applied", "", 200},
+		{"GET /api/v1/ladder-changes", "/api/v1/ladder-changes?limit=5", "", 200},
 		{"PATCH /api/v1/projects/{key}/dispatch/settings", "/api/v1/projects/RT/dispatch/settings", `{"start_band_target":1.5}`, 400},
 
 		{"POST /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", `{"title":"dispatch me"}`, 201}, // RT-7
@@ -138,12 +143,12 @@ func TestEveryRoute(t *testing.T) {
 		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/999", `{"body":"x"}`, 404},
 		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
 		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{}`, 200},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{}`, 200},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/999/restore", `{}`, 404},
 
-		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
 		{"GET /api/v1/feedback", "", "", 200},
-		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},
-		{"PATCH /api/v1/feedback/{id}", "/api/v1/feedback/1", `{"status":"acknowledged"}`, 200},
-		{"POST /api/v1/feedback/promote", "", `{"ids":[1],"project":"RT"}`, 201},
+		{"POST /api/v1/tasks/{key}/review", "/api/v1/tasks/RT-1/review", `{"accept":true}`, 400},
 		{"POST /api/v1/login", "", `{"token":"ptm_wrong"}`, 401},
 		{"POST /api/v1/logout", "", `{}`, 200},
 		{"GET /api/v1/nope", "", "", 404},

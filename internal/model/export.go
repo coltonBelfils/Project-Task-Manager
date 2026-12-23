@@ -34,6 +34,7 @@ type ExportTask struct {
 	AcceptanceCriteria   string          `json:"acceptance_criteria,omitempty"`
 	Kind                 Kind            `json:"kind"`
 	Status               Status          `json:"status"`
+	Review               string          `json:"review,omitempty"`
 	OwnerRole            OwnerRole       `json:"owner_role"`
 	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`
@@ -45,6 +46,7 @@ type ExportTask struct {
 	ReviewAfter          string          `json:"review_after,omitempty"`
 	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
 	WaitTarget           string          `json:"wait_target,omitempty"`
+	WaitThen             string          `json:"wait_then,omitempty"`
 	NeedsUpdate          bool            `json:"needs_update,omitempty"`
 	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginKey string          `json:"needs_update_origin_key,omitempty"`
@@ -136,10 +138,22 @@ type ImportResult struct {
 	RequiresForce bool              `json:"requires_force,omitempty"`
 	Imported      ImportCounts      `json:"imported"`
 	Replaced      []ReplacedProject `json:"replaced,omitempty"`
+	// Skipped lists the links and comments of the export that were not written.
+	Skipped []ImportSkip `json:"skipped,omitempty"`
+}
+
+// ImportSkip is one row of an export that an import left out. Kind is dependency (From depends
+// on To), reference, stale_rule (From is flagged when To is done), comment (on From),
+// needs_update_origin or rolled_up_into.
+type ImportSkip struct {
+	Kind   string `json:"kind"`
+	From   string `json:"from"`
+	To     string `json:"to,omitempty"`
+	Reason string `json:"reason"`
 }
 
 // StaleSummaryReminder follows operations that change task keys or counts wholesale.
-const StaleSummaryReminder = "Session summaries printed before this are out of date; run ptm next (ptm_next) for the current state."
+const StaleSummaryReminder = "Session summaries printed before this are out of date; call ptm_next for the current state."
 
 // ProjectRemoval reports what deleting or resetting a project removed (or, in a dry run, would).
 type ProjectRemoval struct {
@@ -148,6 +162,28 @@ type ProjectRemoval struct {
 	// ImpactedDependents are open tasks in other projects that lose a dependency.
 	ImpactedDependents []TaskRef `json:"impacted_dependents"`
 	DryRun             bool      `json:"dry_run,omitempty"`
+	// Refused says, in a dry run, why the caller could not do it now.
+	Refused string `json:"refused,omitempty"`
+}
+
+// ProjectRemovalRecord says who deleted, reset or replaced a project. It outlives the project.
+type ProjectRemovalRecord struct {
+	Action    string `json:"action"` // delete, reset or replace (a forced import)
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	Tasks     int    `json:"tasks"`
+	OpenTasks int    `json:"open_tasks"`
+	Notes     int    `json:"notes"`
+	ActorRole string `json:"actor_role"`
+	ActorName string `json:"actor_name,omitempty"`
+	ByUser    bool   `json:"by_user,omitempty"` // the agent said the user asked for it
+	At        string `json:"at"`
+}
+
+// ProjectUpdate is an edited project, with what the edit stops.
+type ProjectUpdate struct {
+	Project
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // RekeyResult reports a project rename or a move of tasks between projects.

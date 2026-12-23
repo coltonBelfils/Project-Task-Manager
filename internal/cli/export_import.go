@@ -9,12 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"ptm/internal/config"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -31,16 +31,14 @@ to a stable, diff-friendly directory (default .ptm/), one JSON object per line s
 With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 		Example: `  ptm export
   ptm export -p LOW --dir .ptm
-  ptm export -p LOW --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm export -p LOW --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(dir) == "" {
 				dir = ".ptm"
 			}
-			remoteURL := strings.TrimSpace(rf.url)
-			if remoteURL == "" {
-				remoteURL = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
-			}
+			remoteCfg := config.LoadRemoteClientConfig(rf.url, rf.tokenFile)
+			remoteURL := remoteCfg.URL
 
 			var exp model.ProjectExport
 			if remoteURL != "" {
@@ -48,7 +46,7 @@ With --remote ($PTM_REMOTE_URL), exports from a hosted ptm server.`,
 				if projKey == "" {
 					return model.NewAppError(model.ErrCodeValidation, "remote export requires -p <PROJECT>", "Pass -p <KEY> when using --remote.")
 				}
-				tok, err := remoteToken(rf.tokenFile)
+				tok, err := remoteToken(remoteCfg)
 				if err != nil {
 					return err
 				}
@@ -118,7 +116,7 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 		Example: `  ptm import
   ptm import --dir .ptm --force --dry-run
   ptm import --dir .ptm --force
-  ptm import --dir .ptm --remote https://abc.lambda-url.us-east-1.on.aws`,
+  ptm import --dir .ptm --remote https://ptm.example.com`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(dir) == "" {
@@ -134,14 +132,12 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				rootPtr = &rootPath
 			}
 
-			remoteURL := strings.TrimSpace(rf.url)
-			if remoteURL == "" {
-				remoteURL = strings.TrimSpace(os.Getenv("PTM_REMOTE_URL"))
-			}
+			remoteCfg := config.LoadRemoteClientConfig(rf.url, rf.tokenFile)
+			remoteURL := remoteCfg.URL
 
 			var res model.ImportResult
 			if remoteURL != "" {
-				tok, err := remoteToken(rf.tokenFile)
+				tok, err := remoteToken(remoteCfg)
 				if err != nil {
 					return err
 				}
@@ -154,10 +150,16 @@ With --remote ($PTM_REMOTE_URL), imports into a hosted ptm server.`,
 				if err != nil {
 					return err
 				}
+				role, name, err := a.actor()
+				if err != nil {
+					return err
+				}
 				res, err = st.ImportProject(cmd.Context(), exp, store.ImportOptions{
-					Force:    force,
-					DryRun:   dryRun,
-					RootPath: rootPtr,
+					Force:     force,
+					DryRun:    dryRun,
+					RootPath:  rootPtr,
+					ActorRole: role,
+					ActorName: name,
 				})
 				if err != nil {
 					return err
@@ -200,6 +202,9 @@ func fetchRemoteExport(ctx context.Context, baseURL, token, project string) (mod
 	return exp, nil
 }
 
+// maxSkippedShown caps the rows left out that the text report of an import lists.
+const maxSkippedShown = 20
+
 func printImportResult(w io.Writer, res model.ImportResult, dir string) {
 	c := res.Imported
 	verb := "Imported"
@@ -208,6 +213,16 @@ func printImportResult(w io.Writer, res model.ImportResult, dir string) {
 	}
 	fmt.Fprintf(w, "%s %s (%s) from %s (%d tasks, %d dependencies, %d references, %d comments, %d notes)\n",
 		verb, res.Key, res.Name, dir, c.Tasks, c.Dependencies, c.References, c.Comments, c.Notes)
+	if n := len(res.Skipped); n > 0 {
+		fmt.Fprintf(w, "Left out %d rows of the export:\n", n)
+		for i, sk := range res.Skipped {
+			if i == maxSkippedShown {
+				fmt.Fprintf(w, "  ... and %d more (all with --json)\n", n-i)
+				break
+			}
+			fmt.Fprintf(w, "  %s %s: %s\n", strings.ReplaceAll(sk.Kind, "_", " "), strings.TrimSuffix(sk.From+" -> "+sk.To, " -> "), sk.Reason)
+		}
+	}
 	for _, rp := range res.Replaced {
 		rc := rp.Counts
 		what := "Deleted"

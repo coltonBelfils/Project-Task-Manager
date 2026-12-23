@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"ptm/internal/dispatch"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -17,19 +16,19 @@ import (
 // server; a worker token (PTM-335, store.CreateWorkerToken) opens only this profile.
 const workerInstructions = "You are working on one task. Call ptm_task to read it, do it, then call ptm_finish once and stop."
 
-func (s *Server) registerWorkerTools() {
-	s.registerTool(Tool{
+func (c *toolCatalog) addWorkerTools() {
+	c.add(Tool{
 		Name:        "ptm_task",
 		Description: "Claim your task and read it.",
 		InputSchema: objSchema(nil),
-	}, s.workerTask)
+	}, (*Server).workerTask)
 	finish := objSchema(map[string]any{
 		"outcome":   strProp("done, or escalate if you cannot complete the task.", "done", "escalate"),
 		"report":    strProp("What you changed and how you checked it, or why you cannot."),
 		"file_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files you changed."},
 		"evidence":  strProp("escalate: the failing command and its output."),
 	}, "outcome", "report")
-	s.registerTool(Tool{Name: "ptm_finish", Description: "End your work on the task.", InputSchema: finish}, s.workerFinish)
+	c.add(Tool{Name: "ptm_finish", Description: "End your work on the task.", InputSchema: finish}, (*Server).workerFinish)
 }
 
 // workerTaskDetail loads the connection's task; an unknown key is an error.
@@ -40,7 +39,7 @@ func (s *Server) workerTaskDetail(ctx context.Context) (model.TaskDetail, error)
 // workerContext reports the worker's agent as busy, joining it to the task's project the
 // first time, and ties the call to it.
 func (s *Server) workerContext(ctx context.Context, project string) (context.Context, string, error) {
-	a, err := s.store.ReportAgent(ctx, model.TeamEvent{Agent: s.opts.WorkerAgent, State: model.AgentBusy})
+	a, err := s.store.AgentActive(ctx, s.opts.WorkerAgent)
 	var appErr *model.AppError
 	if errors.As(err, &appErr) && appErr.Code == model.ErrCodeNotFound {
 		a, err = s.store.JoinTeam(ctx, model.JoinRequest{Project: project, Name: s.opts.WorkerAgent})
@@ -117,17 +116,11 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 
 	switch {
 	case in.Outcome == "done" && !dispatched:
-		args := map[string]any{"project": t.ProjectKey, "task": t.Key, "resolution": in.Report}
+		args := doneArgs{Project: t.ProjectKey, completeArgs: completeArgs{Task: t.Key, Resolution: in.Report}}
 		if len(in.FileRefs) > 0 {
-			args["file_refs"] = in.FileRefs
+			args.FileRefs = &in.FileRefs
 		}
-		b, err := json.Marshal(args)
-		if err != nil {
-			return nil, err
-		}
-		// The full server's ptm_done, so completion has one implementation.
-		full := NewServer(s.store, Options{ActorRole: s.opts.ActorRole, ActorName: agent})
-		if _, err := full.tools["ptm_done"].handler(ctx, b); err != nil {
+		if _, err := s.doneTask(ctx, args, agent); err != nil {
 			return nil, err
 		}
 	case in.Outcome == "done":
@@ -145,9 +138,9 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 		}
 	}
 	if dispatched && s.opts.WorkerFinished != nil {
-		rep := dispatch.Report{Outcome: dispatch.OutcomeDone, Summary: in.Report}
+		rep := model.WorkerReport{Outcome: model.OutcomeDone, Summary: in.Report}
 		if in.Outcome == "escalate" {
-			rep = dispatch.Report{Outcome: dispatch.OutcomeEscalate, Reason: in.Report, Evidence: in.Evidence}
+			rep = model.WorkerReport{Outcome: model.OutcomeEscalate, Reason: in.Report, Evidence: in.Evidence}
 		}
 		s.opts.WorkerFinished(runs[0].ID, rep)
 	}

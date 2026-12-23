@@ -2,29 +2,24 @@ package api
 
 import (
 	"context"
-	"database/sql/driver"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"mime"
+	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 
-	"ptm/internal/feedback"
+	"ptm/internal/config"
+	"ptm/internal/httpcore"
+	"ptm/internal/listen"
 	"ptm/internal/model"
-	"ptm/internal/remote"
 	"ptm/internal/store"
 )
 
@@ -35,79 +30,9 @@ type Server struct {
 	webFS       fs.FS
 	mux         *http.ServeMux
 	anyHost     bool
+	auth        httpcore.Auth
+	proxy       httpcore.Proxy
 	noAuth      bool // tests only: run every request as store's user
-	feedback    feedback.Opener
-	// identity detects the database file being replaced underneath the server (a restore by
-	// another ptm process renaming a new file over it). Nil means never check.
-	identity   *remote.DBIdentityWatch
-	identityMu sync.Mutex
-}
-
-// dbIdentityCheckEvery rate-limits the os.Stat behind the database replacement check.
-const dbIdentityCheckEvery = 2 * time.Second
-
-// watchDBFile makes the server reopen its database when the file behind it is replaced, so a
-// PUT /v1/admin/db restore by another process cannot leave it writing into an unlinked inode.
-// It does nothing for in-memory stores. Call it before serving; close releases the handle.
-func (s *Server) watchDBFile(ctx context.Context, checkEvery time.Duration) (close func(), err error) {
-	var path string
-	if err := s.store.DB().QueryRowContext(ctx, `SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
-		return nil, fmt.Errorf("find database file: %w", err)
-	}
-	if path == "" {
-		return func() {}, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open database handle %s: %w", path, err)
-	}
-	s.identity = remote.NewDBIdentityWatch(path, f, checkEvery, nil)
-	return func() {
-		s.identityMu.Lock()
-		defer s.identityMu.Unlock()
-		s.identity.Close()
-	}, nil
-}
-
-// dbReopenWait bounds how long a request waits for the busy pooled connection to come back
-// so it can be dropped; past it the request goes on and the next one tries again.
-const dbReopenWait = 5 * time.Second
-
-// reopenIfReplaced drops the pooled connection when the database file was replaced, so the
-// next query opens the new file. Every Store on the same *sql.DB follows.
-//
-// The pool has one connection (db.Open). It may be busy, held by another request or the
-// data_version poller, so taking it with Conn waits for it, and returning it as
-// driver.ErrBadConn makes database/sql close it rather than pool it again. Only then does
-// the watch adopt the new file: a connection still bound to the old one must never be marked
-// current, or the server would serve the replaced database for good.
-func (s *Server) reopenIfReplaced(ctx context.Context) {
-	s.identityMu.Lock()
-	defer s.identityMu.Unlock()
-	if s.identity == nil || !s.identity.Replaced() {
-		return
-	}
-	// Reopen only once the new file is there; opening a missing path would create an empty one.
-	if !s.identity.Exists() {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, dbReopenWait)
-	defer cancel()
-	c, err := s.store.DB().Conn(ctx)
-	if err != nil {
-		return // the connection stayed busy, or the request ended: the next request retries
-	}
-	_ = c.Raw(func(any) error { return driver.ErrBadConn })
-	_ = c.Close()
-	if !s.identity.Rebind() {
-		return
-	}
-	s.broadcaster.Publish(ChangeEvent{Source: "external", Action: "db_sync"})
-}
-
-// SetFeedback wires the separate feedback database behind /api/v1/feedback.
-func (s *Server) SetFeedback(fb feedback.Opener) {
-	s.feedback = fb
 }
 
 // NewServer constructs an HTTP Server without starting a background listener.
@@ -117,6 +42,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 		broadcaster: NewBroadcaster(),
 		webFS:       webFS,
 		mux:         http.NewServeMux(),
+		auth:        httpcore.Auth{Accounts: store.NewAccounts(st.DB()), Cookie: sessionCookie, Logf: log.Printf},
 	}
 	s.registerRoutes()
 	return s
@@ -124,11 +50,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	h := s.hostGuard(csrfMiddleware(s.authGuard(actorGuard(s.mux))))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.reopenIfReplaced(r.Context())
-		h.ServeHTTP(w, r)
-	})
+	return s.originGuard(s.authGuard(actorGuard(s.mux)))
 }
 
 // actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a
@@ -136,7 +58,7 @@ func (s *Server) Handler() http.Handler {
 func actorGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-PTM-Actor"))); v != "" && v != string(model.OwnerAgent) && v != string(model.OwnerUser) {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid X-PTM-Actor %q", r.Header.Get("X-PTM-Actor")), "Valid values: agent, user.")
+			badRequest(w, fmt.Sprintf("invalid X-PTM-Actor %q", r.Header.Get("X-PTM-Actor")), "Valid values: agent, user.")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -149,25 +71,27 @@ func (s *Server) AllowAnyHost() {
 	s.anyHost = true
 }
 
-// hostGuard rejects requests whose Host header is not a loopback name. Without it a web page
-// can use DNS rebinding to point its own hostname at 127.0.0.1 and read or write the API
-// as a same-origin page, which the Origin/Sec-Fetch-Site checks cannot catch.
-func (s *Server) hostGuard(next http.Handler) http.Handler {
+// originGuard refuses requests that pages of other sites send, and API writes that are not JSON.
+func (s *Server) originGuard(next http.Handler) http.Handler {
+	origins := httpcore.Guard{SameOrigin: true, LoopbackOnly: !s.anyHost}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.anyHost && !isLoopbackHost(hostOnly(r.Host)) {
-			writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "request Host is not a loopback address", "Open the UI via http://127.0.0.1:<port> or http://localhost:<port>.")
+		if err := origins.Check(r); err != nil {
+			writeAppError(w, err)
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if err := httpcore.CheckJSONBody(r); err != nil {
+				httpcore.WriteErrorStatus(w, http.StatusUnsupportedMediaType, err)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func hostOnly(hostport string) string {
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		return h
-	}
-	return hostport
-}
+// TrustProxy believes the X-Forwarded-* headers of any peer, not only of proxies on this
+// computer.
+func (s *Server) TrustProxy(trust bool) { s.proxy.Trust = trust }
 
 // Broadcaster returns the SSE broadcaster.
 func (s *Server) Broadcaster() *Broadcaster {
@@ -175,29 +99,28 @@ func (s *Server) Broadcaster() *Broadcaster {
 }
 
 // Serve runs the HTTP server with SSE background polling and graceful SIGINT/SIGTERM shutdown.
-func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
+func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
 	var assets fs.FS = embeddedFS
 	if strings.TrimSpace(webDir) != "" {
 		assets = os.DirFS(webDir)
 	}
 
 	srv := NewServer(st, assets)
-	srv.SetFeedback(fb)
-	if !isLoopbackHost(host) {
+	if !httpcore.IsLoopbackHost(strings.Trim(host, "[]")) {
 		srv.AllowAnyHost()
 	}
-	fmt.Fprintln(os.Stderr, "Sign in with an API token; create one with `ptm token create --name web`.")
-	closeWatch, err := srv.watchDBFile(ctx, dbIdentityCheckEvery)
+	trust, err := config.ParseBoolEnv(config.EnvTrustProxy)
 	if err != nil {
 		return err
 	}
-	defer closeWatch()
+	srv.TrustProxy(trust)
+	fmt.Fprintln(os.Stderr, "Sign in with an API token; create one with `ptm token create --name web`.")
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
 	StartDataVersionPoller(pollCtx, st, srv.broadcaster)
 
 	addr := net.JoinHostPort(strings.Trim(host, "[]"), fmt.Sprint(port))
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listen.TCP(ctx, addr, func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ptm serve: "+format+"\n", args...) })
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
@@ -205,36 +128,16 @@ func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS 
 	displayURL := formatServeURL(ln.Addr().String())
 	fmt.Printf("Starting ptm web server at %s\n", displayURL)
 
-	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	httpSrv.RegisterOnShutdown(srv.broadcaster.Close) // open event streams would hold up the shutdown
 
 	if openBrowser {
 		openURL(displayURL)
 	}
 
-	errCh := make(chan error, 1)
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-sigCtx.Done():
-		cancelPoll()
-		srv.broadcaster.Close()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return httpSrv.Shutdown(shutCtx)
-	}
+	return httpcore.Serve(sigCtx, ln, httpSrv)
 }
 
 func formatServeURL(boundAddr string) string {
@@ -290,7 +193,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/notes", s.handleListNotes)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes", s.handleAddNote)
 	s.mux.HandleFunc("PATCH /api/v1/projects/{key}/notes/{id}", s.handleUpdateNote)
-	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/archive", s.handleArchiveNote)
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/archive", s.handleArchiveNote(true))
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/restore", s.handleArchiveNote(false))
 
 	// Tasks
 	s.mux.HandleFunc("GET /api/v1/tasks/{key}", s.handleGetTask)
@@ -307,6 +211,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/unblock", s.handleUnblockTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/reopen", s.handleReopenTask)
+	s.mux.HandleFunc("POST /api/v1/tasks/{key}/review", s.handleReviewTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/move", s.handleMoveTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/split", s.handleSplitTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/comments", s.handleAddComment)
@@ -334,6 +239,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/model-prices", s.handleDeleteModelPrice)
 	s.mux.HandleFunc("GET /api/v1/expense-tier-changes", s.handleExpenseTierChanges)
 	s.mux.HandleFunc("GET /api/v1/band-changes", s.handleBandChanges)
+	s.mux.HandleFunc("GET /api/v1/ladder-changes", s.handleLadderChanges)
 	s.mux.HandleFunc("POST /api/v1/band-changes/recalibrate", s.handleRecalibrateBands)
 	s.mux.HandleFunc("POST /api/v1/expense-tier-changes/recalibrate", s.handleRecalibrateExpenseTiers)
 	s.mux.HandleFunc("POST /api/v1/expense-tier-changes/{id}/decision", s.handleDecideExpenseTierChange)
@@ -358,86 +264,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/team", s.handleGetTeam)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/team/{action}", s.handleTeamAction)
 
-	// Agent feedback about ptm (separate database)
+	// Agent feedback about ptm that waits for review
 	s.mux.HandleFunc("GET /api/v1/feedback", s.handleListFeedback)
-	s.mux.HandleFunc("POST /api/v1/feedback", s.handleAddFeedback)
-	s.mux.HandleFunc("POST /api/v1/feedback/promote", s.handlePromoteFeedback)
-	s.mux.HandleFunc("GET /api/v1/feedback/{id}", s.handleGetFeedback)
-	s.mux.HandleFunc("PATCH /api/v1/feedback/{id}", s.handleTriageFeedback)
 
 	// Static Web UI + SPA fallback (and JSON 404 for unknown /api/ paths across all methods)
 	s.mux.HandleFunc("/", s.handleStatic)
 }
 
-func csrfMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") &&
-			r.Method != http.MethodGet &&
-			r.Method != http.MethodHead &&
-			r.Method != http.MethodOptions {
-			if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-				if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
-					return
-				}
-			}
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-				if !isSameOrigin(origin, r.Host) {
-					writeError(w, http.StatusForbidden, model.ErrCodeForbidden, "cross-origin API request rejected", "")
-					return
-				}
-			}
-			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-			if r.ContentLength > 0 || len(r.TransferEncoding) > 0 || ct != "" {
-				mediaType, _, err := mime.ParseMediaType(ct)
-				if err != nil || mediaType != "application/json" {
-					writeError(w, http.StatusUnsupportedMediaType, model.ErrCodeValidation, "Content-Type must be application/json", "")
-					return
-				}
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func isSameOrigin(origin, reqHost string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	if strings.EqualFold(u.Host, reqHost) {
-		return true
-	}
-	oHost, oPort := splitHostPortDefault(u.Host, u.Scheme)
-	rHost, rPort := splitHostPortDefault(reqHost, u.Scheme)
-	if oPort != rPort {
-		return false
-	}
-	return isLoopbackHost(oHost) && isLoopbackHost(rHost)
-}
-
-func splitHostPortDefault(hostport, scheme string) (string, string) {
-	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		return h, p
-	}
-	if strings.EqualFold(scheme, "https") {
-		return hostport, "443"
-	}
-	return hostport, "80"
-}
-
-func isLoopbackHost(h string) bool {
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(strings.Trim(h, "[]"))
-	return ip != nil && ip.IsLoopback()
-}
-
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeError(w, http.StatusNotFound, model.ErrCodeNotFound, "API endpoint not found", "")
+		writeAppError(w, model.NewAppError(model.ErrCodeNotFound, "API endpoint not found", ""))
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -497,45 +333,13 @@ func actorFromRequest(r *http.Request) (model.OwnerRole, string) {
 	return role, name
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		return model.NewAppError(model.ErrCodeValidation, "invalid JSON request body: "+err.Error(), "")
-	}
-	return nil
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	return httpcore.DecodeJSON(w, r, dst, httpcore.MaxBodyBytes, false)
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":   true,
-		"data": data,
-	})
-}
+// writeAppError answers with err. The details of an internal one go only to the log.
+func writeAppError(w http.ResponseWriter, err error) { httpcore.WriteError(w, err, log.Printf) }
 
-func writeError(w http.ResponseWriter, status int, code, msg, hint string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok": false,
-		"error": map[string]any{
-			"code":    code,
-			"message": msg,
-			"hint":    hint,
-		},
-	})
-}
-
-func writeAppError(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if errors.As(err, &appErr) {
-		writeError(w, model.HTTPStatusFor(err), appErr.Code, appErr.Message, appErr.Hint)
-		return
-	}
-	writeError(w, http.StatusInternalServerError, model.ErrCodeGeneral, err.Error(), "")
+func badRequest(w http.ResponseWriter, msg, hint string) {
+	writeAppError(w, model.NewAppError(model.ErrCodeValidation, msg, hint))
 }

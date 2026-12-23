@@ -15,12 +15,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 const (
@@ -51,7 +53,8 @@ type Daemon struct {
 	// Runners launch dispatched work, by adapter (runner.AdapterT3, ...). A script runner is
 	// added when missing.
 	Runners map[string]runner.Runner
-	// NoDispatch refuses script.run and runner.* commands and reports dispatch_enabled: false
+	// NoDispatch refuses script.run and runner.* commands, except those that inspect or
+	// cancel a run, and reports dispatch_enabled: false
 	// (~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH). Messaging and hooks still work.
 	NoDispatch bool
 	// NoProviderProbe stops the OpenAI-compatible runner from checking provider keys with
@@ -71,7 +74,8 @@ type Daemon struct {
 	edits    []localEdit
 	online   bool
 
-	cmdMu sync.Mutex
+	launchMu sync.Mutex // guards the file of launches (see launches.go); taken after cmdMu
+	cmdMu    sync.Mutex
 	// inflight and draining are guarded by cmdMu (see drain.go).
 	inflight    map[string]inflightCommand
 	draining    bool
@@ -85,6 +89,16 @@ type Daemon struct {
 	// UsageState keeps how far token usage has been counted, across restarts.
 	UsageState string
 	usage      usageTracker
+	// reportRetry is the first wait before a failed report is sent again (0: 2 seconds).
+	reportRetry time.Duration
+	// Token counts kept over a restart (waiting.go). mu guards restored (by session key: what
+	// waits for that session) and resending (stand-ins that send an earlier ptm-link's reports);
+	// waitingMu, taken before mu, guards waitingText, what the file holds.
+	waitingMu   sync.Mutex
+	waitingText []byte
+	waitingKept atomic.Bool
+	restored    map[string][]waitingCounts
+	resending   []*session
 }
 
 // session is one agent on this machine.
@@ -116,8 +130,10 @@ type session struct {
 	pendingDur             int64
 	pendingUsage           []model.UsageDelta // counted before the server knew the agent
 	synced                 bool
+	out                    outbox // reports on their way to the server
 	waking                 bool
 	joining                chan struct{}        // closed when the running join ends
+	ended                  *Request             // the stop of a turn that ended before the session had joined
 	dispatch               *model.AgentDispatch // the dispatch run this session was launched for
 	edited                 map[string]map[string]struct{}
 }
@@ -167,6 +183,8 @@ func (d *Daemon) Run(ctx context.Context, socket string) error {
 	}
 	defer ln.Close()
 	go func() { <-ctx.Done(); _ = ln.Close() }()
+	d.loadWaiting(ctx)
+	defer d.saveWaiting()
 	go d.follow(ctx)
 	go d.tick(ctx)
 	go d.reportCapabilitiesLoop(ctx)
@@ -238,6 +256,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 					s.target.Session = rest
 				}
 				d.sessions[a.SessionKey] = s
+				d.adoptWaitingLocked(ctx, s)
 			}
 			if a.ThreadURL != "" && s.threadURL == "" {
 				s.threadURL = a.ThreadURL
@@ -256,6 +275,9 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				s.name, s.intro = a.Name, true
 				s.joining = make(chan struct{})
 				go d.join(ctx, s, s.joining)
+			}
+			if a.Dispatch != nil && s.name == a.Name {
+				s.dispatch = a.Dispatch // a session known from this list never joins to learn it
 			}
 			s.dropRead(a.ReadPos)
 			switch {
@@ -316,6 +338,10 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 		if l.Command != nil {
 			d.dispatchCommandLocked(ctx, *l.Command)
 		}
+	case "command_stop":
+		if l.Command != nil {
+			d.stopCommand(l.Command.ID)
+		}
 	}
 }
 
@@ -367,6 +393,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 	if s == nil {
 		s = &session{key: key, state: model.AgentBusy, warned: map[string]bool{}, intro: true}
 		d.sessions[key] = s
+		d.adoptWaitingLocked(ctx, s)
 	}
 	if s.root == "" || req.Event == evStart {
 		s.root = req.Root
@@ -448,11 +475,9 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 		if state == model.AgentRateLimited && !resumeAt.IsZero() && resumeAt.After(s.nextWake) {
 			s.nextWake = resumeAt
 		}
-		name := s.name
-		d.mu.Unlock()
-		if name != "" {
+		if s.name != "" {
 			d.report(ctx, s, model.TeamEvent{
-				Agent:      name,
+				Agent:      s.name,
 				State:      state,
 				Model:      modelChanged,
 				StatusNote: req.StatusNote,
@@ -460,6 +485,7 @@ func (d *Daemon) hook(ctx context.Context, req Request) (Reply, func(ok bool)) {
 				Telemetry:  telDelta,
 			})
 		}
+		d.mu.Unlock()
 		return Reply{}, nil
 	}
 	if req.Event == evStop {
@@ -503,14 +529,14 @@ func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
 		if ctx.Err() != nil {
 			return
 		}
-		usage := d.usage.collect(req.Provider, req.Transcript, req.Session)
+		usage := d.usage.collect(req.Provider, req.Transcript, req.Session, req.Event == evStart)
 		if len(usage) == 0 {
 			return
 		}
 		d.mu.Lock()
 		name := s.name
 		if name == "" {
-			s.pendingUsage = append(s.pendingUsage, usage...)
+			s.pendingUsage = addUsage(s.pendingUsage, usage)
 		}
 		d.mu.Unlock()
 		if name != "" {
@@ -650,9 +676,22 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 			d.Logf("%s is %s in %s", s.key, a.Name, a.ProjectKey)
 		}
 	}
+	ended := s.ended
+	if err == nil {
+		s.ended = nil
+	}
 	d.mu.Unlock()
 	if flushEv != nil {
+		last := ""
+		if ended != nil && flushEv.State == model.AgentIdle {
+			last = d.lastMessage(s, *ended) // may wait for the transcript
+		}
+		d.mu.Lock()
+		if last != "" && s.state == model.AgentIdle { // no new turn began meanwhile
+			flushEv.LastMessage = last
+		}
 		d.report(ctx, s, *flushEv)
+		d.mu.Unlock()
 	}
 	close(done)
 	if needURL && ctx.Err() == nil {
@@ -784,52 +823,6 @@ func (d *Daemon) takeLocked(ctx context.Context, s *session) (string, func(bool)
 	}
 }
 
-// report sends ev for session s. It carries the session's key, so an event the hook sent under
-// a stray name that a bind has since retired still reaches the agent bound to the session.
-func (d *Daemon) report(ctx context.Context, s *session, ev model.TeamEvent) {
-	if ev.SessionKey == "" && s != nil {
-		ev.SessionKey = s.key
-	}
-	go func() {
-		for try := range 3 {
-			var a model.Agent
-			err := d.Client.call(ctx, "/v1/team/event", 10*time.Second, ev, &a)
-			if err == nil {
-				if ev.State != "" || a.Dormant {
-					d.mu.Lock()
-					for _, s := range d.sessions {
-						switch {
-						case s.name != ev.Agent && (a.Name == "" || s.name != a.Name):
-						case a.Dormant && s.state == ev.State:
-							s.dormantLocked() // its turn ended with no work left: it left the team
-						case s.state == ev.State:
-							s.synced = true
-						}
-					}
-					d.mu.Unlock()
-				}
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			var app *model.AppError
-			if errors.As(err, &app) {
-				return
-			}
-			if try == 2 {
-				d.Logf("report %s: %v", ev.Agent, err)
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}()
-}
-
 // setState records what the agent is doing, and tells the server when that changed or it has
 // not heard for a while.
 func (d *Daemon) setState(ctx context.Context, s *session, state string) {
@@ -844,11 +837,10 @@ func (d *Daemon) setState(ctx context.Context, s *session, state string) {
 		s.reported = time.Now()
 		s.synced = false
 	}
-	name := s.name
-	d.mu.Unlock()
 	if tell {
-		d.report(ctx, s, model.TeamEvent{Agent: name, State: state})
+		d.report(ctx, s, model.TeamEvent{Agent: s.name, State: state})
 	}
+	d.mu.Unlock()
 }
 
 // syncRead drops messages the agent has already read in a ptm reply. It asks the server only
@@ -903,6 +895,15 @@ func (d *Daemon) stop(ctx context.Context, s *session, req Request) (Reply, func
 			return Reply{Text: text, Continue: true}, undo
 		}
 	}
+	d.mu.Lock()
+	if s.name == "" {
+		// Only the join will tell whether a dispatch run launched this session; it reports the end.
+		s.state, s.statusNote, s.resumeAt = model.AgentIdle, "", time.Time{}
+		s.ended = &req
+		d.mu.Unlock()
+		return Reply{}, nil
+	}
+	d.mu.Unlock()
 	last := d.lastMessage(s, req)
 	if last == "" {
 		d.setState(ctx, s, model.AgentIdle)
@@ -912,11 +913,10 @@ func (d *Daemon) stop(ctx context.Context, s *session, req Request) (Reply, func
 	d.mu.Lock()
 	s.state, s.statusNote, s.resumeAt = model.AgentIdle, "", time.Time{}
 	s.reported, s.synced = time.Now(), false
-	name = s.name
-	d.mu.Unlock()
-	if name != "" {
-		d.report(ctx, s, model.TeamEvent{Agent: name, State: model.AgentIdle, LastMessage: last})
+	if s.name != "" {
+		d.report(ctx, s, model.TeamEvent{Agent: s.name, State: model.AgentIdle, LastMessage: last})
 	}
+	d.mu.Unlock()
 	return Reply{}, nil
 }
 
@@ -1083,9 +1083,9 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 	for _, f := range files {
 		d.edits = append(d.edits, localEdit{s.name, f, now})
 		if f.Path != "" {
-			root := canonicalRoot(f.Root)
+			root := projpath.Resolve(f.Root)
 			if root == "" {
-				root = canonicalRoot(s.root)
+				root = projpath.Resolve(s.root)
 			}
 			if root != "" {
 				if s.edited == nil {
@@ -1117,14 +1117,6 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 	return Reply{}
 }
 
-// refPath reduces a file ref such as "a/b.go:10" or "a/b.go#Name" to its path.
-func refPath(ref string) string {
-	if i := strings.IndexAny(ref, ":# "); i > 0 {
-		ref = ref[:i]
-	}
-	return model.CleanPath(ref)
-}
-
 func (d *Daemon) checkLocked(s *session, f FileRef) (deny string, warn []string) {
 	ask := func(name string) string {
 		return fmt.Sprintf(`Work it out with them: ptm_team {action: "send", agent: %q, to: %q, needs_reply: true, message: "..."}.`, s.name, name)
@@ -1154,7 +1146,7 @@ func (d *Daemon) checkLocked(s *session, f FileRef) (deny string, warn []string)
 		}
 		for _, t := range a.Tasks {
 			for _, r := range t.FileRefs {
-				if p := refPath(r); p != "" && model.PathsOverlap(p, f.Path) {
+				if p := model.RefPath(r); p != "" && model.PathsOverlap(p, f.Path) {
 					overlap = true
 				}
 			}
@@ -1413,20 +1405,6 @@ func (d *Daemon) gitEngine() *linkgit.Engine {
 	return linkgit.New()
 }
 
-func canonicalRoot(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
-	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
-	}
-	return p
-}
-
 func (d *Daemon) sessionByAgentLocked(agent string) *session {
 	if agent == "" {
 		return nil
@@ -1445,9 +1423,9 @@ func (d *Daemon) SessionEditedFiles(agent, worktree string) []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := d.sessionByAgentLocked(agent)
-	key := canonicalRoot(worktree)
+	key := projpath.Resolve(worktree)
 	if key == "" && s != nil {
-		key = canonicalRoot(s.root)
+		key = projpath.Resolve(s.root)
 	}
 	if s != nil && key != "" && len(s.edited[key]) > 0 {
 		out := make([]string, 0, len(s.edited[key]))
@@ -1465,7 +1443,7 @@ func (d *Daemon) SessionEditedFiles(agent, worktree string) []string {
 		if a.Name != agent {
 			continue
 		}
-		if key != "" && a.Worktree != "" && canonicalRoot(a.Worktree) != key {
+		if key != "" && a.Worktree != "" && projpath.Resolve(a.Worktree) != key {
 			continue
 		}
 		for _, f := range a.Files {
@@ -1496,9 +1474,9 @@ func (d *Daemon) ClearEditedFiles(agent, worktree string, paths []string) {
 	if s == nil || s.edited == nil {
 		return
 	}
-	key := canonicalRoot(worktree)
+	key := projpath.Resolve(worktree)
 	if key == "" {
-		key = canonicalRoot(s.root)
+		key = projpath.Resolve(s.root)
 	}
 	if key == "" {
 		return
@@ -1602,7 +1580,7 @@ func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.Tea
 				opts.RepoDir = s.root
 			}
 		}
-		if opts.WorktreePath == "" && opts.Branch == "" && s.root != "" && s.repo != "" && canonicalRoot(s.root) != canonicalRoot(s.repo) {
+		if opts.WorktreePath == "" && opts.Branch == "" && s.root != "" && s.repo != "" && projpath.Resolve(s.root) != projpath.Resolve(s.repo) {
 			opts.WorktreePath = s.root
 		}
 	}
@@ -1619,54 +1597,34 @@ func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.Tea
 	return res, nil
 }
 
-func (d *Daemon) prepareMergeOptions(
-	ctx context.Context,
-	agent string,
-	branch string,
-	skipVerify bool,
-	optAgent *string,
-	worktreeDir *string,
-	taskKey *string,
-	turnClient *linkgit.MergeTurnClient,
-	taskLookup *linkgit.TaskContextClient,
-	verifyFn *linkgit.VerifyFunc,
-) {
-	if strings.TrimSpace(*optAgent) == "" {
-		*optAgent = agent
+// fillMergeOptions fills in what the caller of a merge left out: the agent, its checkout, the
+// task, and the server's part of the merge (turns, task texts, checks).
+func (d *Daemon) fillMergeOptions(ctx context.Context, agent string, opts *linkgit.MergeOptions) {
+	if strings.TrimSpace(opts.Agent) == "" {
+		opts.Agent = agent
 	}
-	d.mu.Lock()
-	if s := d.sessionByAgentLocked(agent); s != nil && *worktreeDir == "" {
-		if s.root != "" {
-			*worktreeDir = s.root
-		} else {
-			*worktreeDir = s.repo
-		}
+	if opts.WorktreeDir == "" {
+		opts.WorktreeDir = d.sessionCheckout(agent)
 	}
-	d.mu.Unlock()
-
-	*taskKey = d.resolveTaskKeyForMerge(ctx, agent, *worktreeDir, branch, *taskKey)
-	if strings.TrimSpace(d.Client.Server) != "" {
-		if *turnClient == nil && strings.TrimSpace(*optAgent) != "" {
-			*turnClient = daemonTurnClient{client: d.Client}
-		}
-		if *taskLookup == nil {
-			*taskLookup = daemonTaskLookup{client: d.Client}
-		}
-		if !skipVerify && *verifyFn == nil {
-			tk := *taskKey
-			*verifyFn = func(vCtx context.Context, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
-				return d.verifyForMerge(vCtx, tk, dir, baseSHA)
-			}
-		}
+	opts.TaskKey = d.resolveTaskKeyForMerge(ctx, agent, opts.WorktreeDir, opts.Branch, opts.TaskKey)
+	if strings.TrimSpace(d.Client.Server) == "" {
+		return
+	}
+	if opts.TurnClient == nil && strings.TrimSpace(opts.Agent) != "" {
+		opts.TurnClient = daemonTurnClient{client: d.Client}
+	}
+	if opts.TaskLookup == nil {
+		opts.TaskLookup = daemonTaskLookup{client: d.Client}
+	}
+	if !opts.SkipVerify && opts.Verify == nil {
+		opts.Verify = d.verifyForMerge(opts.TaskKey)
 	}
 }
 
 // GitMerge merges agent's task branch into its recorded parent branch, runs verify,
 // non-force pushes with retry, fast-forwards parent, reports merge_done, and cleans up.
 func (d *Daemon) GitMerge(ctx context.Context, agent string, opts linkgit.MergeOptions) (*linkgit.MergeResult, error) {
-	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
-		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
-
+	d.fillMergeOptions(ctx, agent, &opts)
 	res, err := d.gitEngine().Merge(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -1688,15 +1646,12 @@ func (d *Daemon) GitLand(ctx context.Context, p model.GitLandPayload) (*linkgit.
 			dir = s
 		}
 	}
-	opts := linkgit.LandOptions{RepoDir: dir, TaskKey: p.TaskKey, Branch: p.Branch, Ancestors: p.Ancestors, BaseBranch: p.BaseBranch,
+	opts := linkgit.LandOptions{RepoDir: dir, TaskKey: p.TaskKey, TaskCreatedAt: p.TaskCreatedAt, Branch: p.Branch, Ancestors: p.Ancestors, BaseBranch: p.BaseBranch,
 		Remote: p.Remote, Agent: p.Agent, SkipVerify: p.SkipVerify, Strategy: p.Strategy, PRTitle: p.PRTitle, PRBody: p.PRBody}
 	if strings.TrimSpace(d.Client.Server) != "" {
 		opts.TaskLookup = daemonTaskLookup{client: d.Client}
 		if !p.SkipVerify {
-			tk := p.TaskKey
-			opts.Verify = func(vCtx context.Context, wd, baseSHA string) (*linkgit.VerifyOutcome, error) {
-				return d.verifyForMerge(vCtx, tk, wd, baseSHA)
-			}
+			opts.Verify = d.verifyForMerge(p.TaskKey)
 		}
 	}
 	return d.gitEngine().Land(ctx, opts)
@@ -1709,9 +1664,7 @@ func dirExists(p string) bool {
 
 // GitResumeMerge resolves/aborts a paused conflict merge and runs the rest of the merge pipeline.
 func (d *Daemon) GitResumeMerge(ctx context.Context, agent string, opts linkgit.ResumeMergeOptions) (*linkgit.MergeResult, error) {
-	d.prepareMergeOptions(ctx, agent, opts.Branch, opts.SkipVerify,
-		&opts.Agent, &opts.WorktreeDir, &opts.TaskKey, &opts.TurnClient, &opts.TaskLookup, &opts.Verify)
-
+	d.fillMergeOptions(ctx, agent, &opts.MergeOptions)
 	res, err := d.gitEngine().ResumeMerge(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -1731,7 +1684,7 @@ func (d *Daemon) afterWorktreeRemoved(ctx context.Context, agent string, res *li
 	}
 	var joinReq *model.JoinRequest
 	d.mu.Lock()
-	if s := d.sessionByAgentLocked(agent); s != nil && canonicalRoot(s.root) == canonicalRoot(res.WorktreePath) {
+	if s := d.sessionByAgentLocked(agent); s != nil && projpath.Resolve(s.root) == projpath.Resolve(res.WorktreePath) {
 		s.root = res.MainRoot
 		s.target.Dir = res.MainRoot
 		if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {
@@ -1744,71 +1697,92 @@ func (d *Daemon) afterWorktreeRemoved(ctx context.Context, agent string, res *li
 	}
 }
 
+// resolveTaskKeyForMerge returns the task a merge is for: the one the caller named, else the one
+// recorded for the branch or worktree, else the only task the agent holds.
 func (d *Daemon) resolveTaskKeyForMerge(ctx context.Context, agent, worktreeDir, branch, explicit string) string {
 	if k := strings.TrimSpace(explicit); k != "" {
 		return k
 	}
+	if k := d.recordedTask(ctx, worktreeDir, branch); k != "" {
+		return k
+	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, a := range d.agents {
 		if a.Name == agent && len(a.Tasks) == 1 {
-			d.mu.Unlock()
 			return a.Tasks[0].Key
-		}
-	}
-	d.mu.Unlock()
-
-	if strings.TrimSpace(worktreeDir) == "" {
-		return ""
-	}
-	eng := d.gitEngine()
-	if strings.TrimSpace(branch) != "" {
-		if rec, err := eng.GetBranchRecord(ctx, worktreeDir, branch); err == nil && rec != nil && rec.TaskKey != "" {
-			return rec.TaskKey
-		}
-	} else {
-		if rec, err := eng.FindBranchRecordByWorktree(ctx, worktreeDir, worktreeDir); err == nil && rec != nil && rec.TaskKey != "" {
-			return rec.TaskKey
 		}
 	}
 	return ""
 }
 
-func (d *Daemon) verifyForMerge(ctx context.Context, taskKey, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
-	if strings.TrimSpace(taskKey) == "" || strings.TrimSpace(d.Client.Server) == "" {
-		return nil, nil
+// recordedTask returns the task that branch (or, without one, the worktree) was created for, or "".
+func (d *Daemon) recordedTask(ctx context.Context, worktreeDir, branch string) string {
+	if strings.TrimSpace(worktreeDir) == "" {
+		return ""
 	}
-	spec, err := d.Client.VerifySpec(ctx, taskKey)
-	if err != nil {
-		return nil, err
+	eng := d.gitEngine()
+	var rec *linkgit.BranchRecord
+	var err error
+	if strings.TrimSpace(branch) != "" {
+		rec, err = eng.GetBranchRecord(ctx, worktreeDir, branch)
+	} else {
+		rec, err = eng.FindBranchRecordByWorktree(ctx, worktreeDir, worktreeDir)
 	}
-	res := linkverify.Run(ctx, linkverify.Spec{
-		TaskKey:  spec.Key,
-		Dir:      dir,
-		Commands: spec.VerifyCmds,
-		FileRefs: spec.FileRefs,
-		Policy:   string(spec.FileScopePolicy),
-		Base:     baseSHA,
-	}, linkverify.ShellExec, d.gitEngine())
-	if res.Ran() {
+	if err != nil || rec == nil {
+		return ""
+	}
+	return rec.TaskKey
+}
+
+// dropWrongGuess replaces the task ptm guessed for a merge (the one the agent holds) when the
+// branch was recorded for another. The guessed task's branch chain goes with it. A pull request
+// already has the guessed task's text, and that task would wait on it, so opensPR refuses.
+func (d *Daemon) dropWrongGuess(ctx context.Context, agent, worktreeDir, branch string, opensPR bool, taskKey *string, ancestors *[]model.BranchAncestor, baseBranch *string) error {
+	if strings.TrimSpace(worktreeDir) == "" {
+		worktreeDir = d.sessionCheckout(agent)
+	}
+	recorded := d.recordedTask(ctx, worktreeDir, branch)
+	if recorded == "" || strings.EqualFold(recorded, *taskKey) {
+		return nil
+	}
+	if opensPR {
+		return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("this branch belongs to %s, not to %s, which you hold", recorded, *taskKey),
+			fmt.Sprintf("Pass the task the pull request is for: task: %q.", recorded))
+	}
+	*taskKey, *ancestors, *baseBranch = recorded, nil, ""
+	return nil
+}
+
+func (d *Daemon) verifyForMerge(taskKey string) linkgit.VerifyFunc {
+	return func(ctx context.Context, dir, baseSHA string) (*linkgit.VerifyOutcome, error) {
+		if strings.TrimSpace(taskKey) == "" {
+			return nil, nil
+		}
+		spec, err := d.Client.TaskChecks(ctx, taskKey)
+		if err != nil {
+			return nil, err
+		}
+		spec.Dir, spec.Base = dir, baseSHA
 		// A recheck: a dispatched run was already verified by verify.run, and counting this
 		// one too would leave no merged run first-pass in calibration (PTM-439).
-		_, _ = d.Client.ReportVerifyRecheck(ctx, spec.Key, res.Passed)
-	}
-	out := &linkgit.VerifyOutcome{
-		Status:     res.Status,
-		Passed:     res.Passed,
-		Summary:    strings.TrimSpace(res.Text()),
-		OutOfScope: res.Scope.OutOfScope,
-		DurationMs: res.DurationMs,
-	}
-	for _, c := range res.Commands {
-		if c.Status != linkverify.StatusPassed && c.Status != linkverify.StatusSkipped {
-			out.FailedCmd = c.Cmd
-			out.Excerpt = c.Excerpt
-			break
+		res, _ := RunChecks(ctx, spec, d.gitEngine(), d.Client.ReportVerifyRecheck)
+		out := &linkgit.VerifyOutcome{
+			Status:     res.Status,
+			Passed:     res.Passed,
+			Summary:    strings.TrimSpace(res.Text()),
+			OutOfScope: res.Scope.OutOfScope,
+			DurationMs: res.DurationMs,
 		}
+		for _, c := range res.Commands {
+			if c.Status != linkverify.StatusPassed && c.Status != linkverify.StatusSkipped {
+				out.FailedCmd = c.Cmd
+				out.Excerpt = c.Excerpt
+				break
+			}
+		}
+		return out, nil
 	}
-	return out, nil
 }
 
 type daemonTurnClient struct {

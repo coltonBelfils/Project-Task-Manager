@@ -13,19 +13,12 @@ func (a *App) newProjectCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "project",
 		Aliases: []string{"proj"},
-		Short:   "Manage tracked projects",
-		Long:    "Register, inspect, update, rename, merge, archive, reset, and delete projects stored in the ptm SQLite database.",
+		Short:   "Create and list projects",
+		Long:    "Creates and lists projects. Everything else, such as renaming, archiving or deleting one, is an action of the ptm_project MCP tool.",
 	}
 	cmd.AddCommand(
 		a.newProjectCreateCmd(),
 		a.newProjectListCmd(),
-		a.newProjectShowCmd(),
-		a.newProjectUpdateCmd(),
-		a.newProjectArchiveCmd(),
-		a.newProjectRenameCmd(),
-		a.newProjectMergeCmd(),
-		a.newProjectResetCmd(),
-		a.newProjectDeleteCmd(),
 	)
 	return cmd
 }
@@ -111,127 +104,26 @@ func (a *App) newProjectListCmd() *cobra.Command {
 	return cmd
 }
 
-func (a *App) newProjectShowCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "show [key]",
-		Short: "Show project details and task counters",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := a.ensureStore()
-			if err != nil {
-				return err
-			}
-			key := ""
-			if len(args) > 0 {
-				key = args[0]
-			} else {
-				key, err = a.resolveProjectKey(cmd.Context())
-				if err != nil {
-					return err
-				}
-			}
-			sum, err := st.GetProject(cmd.Context(), key)
-			if err != nil {
-				return err
-			}
-			if a.JSONOutput {
-				return a.printJSON(sum)
-			}
-			a.renderProjectSummaries([]model.ProjectSummary{sum})
-			return nil
-		},
+func (a *App) renderProjectSummaries(projects []model.ProjectSummary) {
+	if len(projects) == 0 {
+		if !a.Quiet {
+			fmt.Fprintln(a.Out, "No projects found. Create one with: ptm project create \"My App\" --key APP --path .")
+		}
+		return
 	}
-	return cmd
-}
-
-func (a *App) newProjectUpdateCmd() *cobra.Command {
-	var name, slug, desc, path string
-	cmd := &cobra.Command{
-		Use:   "update <key>",
-		Short: "Update project metadata",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := a.ensureStore()
-			if err != nil {
-				return err
-			}
-			role, actorName, err := a.actor()
-			if err != nil {
-				return err
-			}
-			in := store.UpdateProjectInput{
-				ActorRole: role,
-				ActorName: actorName,
-			}
-			if cmd.Flags().Changed("name") {
-				in.Name = &name
-			}
-			if cmd.Flags().Changed("slug") {
-				in.Slug = &slug
-			}
-			if cmd.Flags().Changed("desc") {
-				in.Description = &desc
-			}
-			if cmd.Flags().Changed("path") {
-				in.RootPath = &path
-			}
-			p, err := st.UpdateProject(cmd.Context(), args[0], in)
-			if err != nil {
-				return err
-			}
-			if a.JSONOutput {
-				return a.printJSON(p)
-			}
-			if a.Quiet {
-				fmt.Fprintln(a.Out, p.Key)
-				return nil
-			}
-			fmt.Fprintf(a.Out, "Updated project %s (%s)\n", p.Key, p.Name)
-			return nil
-		},
+	for _, p := range projects {
+		if a.Quiet {
+			fmt.Fprintln(a.Out, p.Key)
+			continue
+		}
+		arch := ""
+		if p.Archived {
+			arch = " [ARCHIVED]"
+		}
+		fmt.Fprintf(a.Out, "%-8s %-24s open:%d leaves:%d/%d(ready:%d) ready(agent):%d user:%d(blk:%d) stale:%d wip:%d done:%d%s\n",
+			p.Key, p.Name, p.OpenTasks, p.OpenLeaves, p.TotalLeaves, p.ReadyLeaves, p.ReadyAgent, p.ReadyUser, p.UserBlocking, p.NeedsUpdateCount, p.InProgressCount, p.DoneCount, arch)
+		if p.RootPath != "" {
+			fmt.Fprintf(a.Out, "         path: %s\n", p.RootPath)
+		}
 	}
-	cmd.Flags().StringVar(&name, "name", "", "New project name")
-	cmd.Flags().StringVar(&slug, "slug", "", "New project slug")
-	cmd.Flags().StringVar(&desc, "desc", "", "New description")
-	cmd.Flags().StringVar(&path, "path", "", "New root path (pass \"\" to clear)")
-	return cmd
-}
-
-func (a *App) newProjectArchiveCmd() *cobra.Command {
-	var unarchive bool
-	cmd := &cobra.Command{
-		Use:   "archive <key>",
-		Short: "Archive (or unarchive) a project",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			st, err := a.ensureStore()
-			if err != nil {
-				return err
-			}
-			role, actorName, err := a.actor()
-			if err != nil {
-				return err
-			}
-			archived := !unarchive
-			p, err := st.UpdateProject(cmd.Context(), args[0], store.UpdateProjectInput{
-				Archived:  &archived,
-				ActorRole: role,
-				ActorName: actorName,
-			})
-			if err != nil {
-				return err
-			}
-			if a.JSONOutput {
-				return a.printJSON(p)
-			}
-			if a.Quiet {
-				fmt.Fprintln(a.Out, p.Key)
-				return nil
-			}
-			fmt.Fprintf(a.Out, "Project %s archived=%v\n", p.Key, p.Archived)
-			return nil
-		},
-	}
-	cmd.Flags().BoolVar(&unarchive, "unarchive", false, "Restore an archived project")
-	return cmd
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -22,7 +23,7 @@ func (s *Server) handleGetTeam(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": st, "messages": msgs})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"status": st, "messages": msgs})
 }
 
 // handleTeamAction runs one of the user's controls. They act with the user's authority, so
@@ -39,7 +40,7 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		// MergeStrategy is direct or pr (PTM-472).
 		MergeStrategy *string `json:"merge_strategy"`
 	}
-	err := decodeJSON(r, &in)
+	err := decodeJSON(w, r, &in)
 	if role, _ := actorFromRequest(r); err == nil && role == model.OwnerAgent {
 		err = model.NewAppError(model.ErrCodeForbidden, "only the user can do this", "Agents use ptm_team.")
 	}
@@ -59,9 +60,7 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		case "remove":
 			err = st.LeaveTeam(r.Context(), in.Agent)
 		case "release-task":
-			if err = st.RefuseActiveDispatch(r.Context(), project, in.Task, false); err == nil {
-				err = st.ReleaseClaim(r.Context(), project, in.Task)
-			}
+			err = st.ReleaseClaim(r.Context(), project, in.Task)
 		case "release-turn":
 			err = st.ReleaseMergeTurn(r.Context(), in.Agent, in.Branch)
 		default:
@@ -73,5 +72,5 @@ func (s *Server) handleTeamAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "team_" + action, Key: strings.ToUpper(project)})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	httpcore.WriteData(w, http.StatusOK, map[string]any{"ok": true})
 }

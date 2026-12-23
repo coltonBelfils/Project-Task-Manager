@@ -2,118 +2,67 @@ package dispatch_test
 
 import (
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"ptm/internal/model"
 )
 
-// runLocks plays the server's per-run locks (remote.App.lockRun): one mutex per run.
-type runLocks struct {
-	mu sync.Mutex
-	m  map[int64]*sync.Mutex
-}
-
-func (l *runLocks) lock(id int64) func() {
-	l.mu.Lock()
-	if l.m == nil {
-		l.m = map[int64]*sync.Mutex{}
-	}
-	m := l.m[id]
-	if m == nil {
-		m = &sync.Mutex{}
-		l.m[id] = m
-	}
-	l.mu.Unlock()
-	m.Lock()
-	return m.Unlock
-}
-
-// A Tick and a Cancel of the same run, run at once, must end with the run cancelled: never
-// verified, merged or relaunched by the Tick (PTM-446). Cancel takes the run's lock, as the
-// server's runEvent does, and is held inside runner.cancel until the Tick has listed the run
-// and asked for its lock, so the two always overlap. The API worker's thread reports that it
-// has finished, so a Tick that does not wait would verify and merge the run.
-func TestTickAndCancelOfOneRunEndCancelled(t *testing.T) {
+// A Tick that runs while a Cancel of the same run is under way leaves the run alone, at once: it
+// never verifies, merges or relaunches it (PTM-446). The API worker's thread reports that it has
+// finished, so a Tick that did not respect the task's lock would verify and merge the run.
+func TestTickLeavesARunBeingCancelledAlone(t *testing.T) {
 	e := newEnv(t)
 	e.freeMachine(true, "nvidia")
-	locks := &runLocks{}
-	tickWants := make(chan int64, 64)
-	e.o.LockRun = func(id int64) func() {
-		tickWants <- id
-		return locks.lock(id)
+	tk := e.smallTask("Race", model.DifficultyEasy)
+	r := e.dispatch(tk.Key)
+	e.link.inspect[r.ThreadID] = "succeeded"
+	e.link.inspectOut[r.ThreadID] = "done"
+	before := len(e.link.kinds())
+	ticks := 0
+	e.link.hook = func(cmd model.LinkCommand) {
+		if cmd.Kind == model.LinkCmdRunnerCancel {
+			ticks++
+			e.link.hook = nil
+			within(t, "a tick during a cancel", e.tick)
+		}
 	}
-	for i := 0; i < 25; i++ {
-		tk := e.smallTask("Race "+string(rune('a'+i)), model.DifficultyEasy)
-		r := e.dispatch(tk.Key)
-		if r.State != model.RunRunning || r.ThreadID == "" {
-			t.Fatalf("iteration %d: run %+v", i, r)
+	if _, err := e.o.Cancel(e.ctx, r.ID, "race"); err != nil || ticks != 1 {
+		t.Fatalf("cancel: %v, ticks %d", err, ticks)
+	}
+	if got := e.run(r.ID); got.State != model.RunCancelled || len(e.runs(tk.Key)) != 1 {
+		t.Fatalf("run after tick and cancel: %+v, runs %d", got, len(e.runs(tk.Key)))
+	}
+	for _, k := range e.link.kinds()[before:] {
+		switch k {
+		case model.LinkCmdVerifyRun, model.LinkCmdGitMerge, model.LinkCmdRunnerLaunch, model.LinkCmdRunnerInspect:
+			t.Errorf("tick sent %s for a run being cancelled", k)
 		}
-		e.link.mu.Lock()
-		e.link.inspect[r.ThreadID] = "succeeded"
-		e.link.inspectOut[r.ThreadID] = "done"
-		before := len(e.link.cmds)
-		e.link.mu.Unlock()
-		e.link.hook = func(cmd model.LinkCommand) {
-			if cmd.Kind != model.LinkCmdRunnerCancel {
-				return
-			}
-			select {
-			case id := <-tickWants:
-				if id != r.ID {
-					t.Errorf("iteration %d: tick locked run %d, not %d", i, id, r.ID)
-				}
-			case <-time.After(5 * time.Second):
-				t.Errorf("iteration %d: tick never asked for run %d's lock", i, r.ID)
-			}
-		}
-
-		var wg sync.WaitGroup
-		var cancelErr, tickErr error
-		cancelling := make(chan struct{})
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			unlock := locks.lock(r.ID)
-			close(cancelling)
-			defer unlock()
-			_, cancelErr = e.o.Cancel(e.ctx, r.ID, "race")
-		}()
-		go func() {
-			defer wg.Done()
-			<-cancelling
-			tickErr = e.o.Tick(e.ctx)
-		}()
-		wg.Wait()
-		e.link.hook = nil
-		if cancelErr != nil || tickErr != nil {
-			t.Fatalf("iteration %d: cancel %v, tick %v", i, cancelErr, tickErr)
-		}
-		if got := e.run(r.ID); got.State != model.RunCancelled {
-			t.Fatalf("iteration %d: run after tick and cancel: %+v", i, got)
-		}
-		if runs := e.runs(tk.Key); len(runs) != 1 {
-			t.Fatalf("iteration %d: the cancelled run must not be relaunched: %d runs", i, len(runs))
-		}
-		e.link.mu.Lock()
-		for _, c := range e.link.cmds[before:] {
-			switch c.Kind {
-			case model.LinkCmdVerifyRun, model.LinkCmdGitMerge, model.LinkCmdRunnerLaunch, model.LinkCmdRunnerInspect:
-				t.Errorf("iteration %d: tick sent %s for a run being cancelled", i, c.Kind)
-			}
-		}
-		e.link.mu.Unlock()
-		if got := e.taskState(tk.Key); got.Status == model.StatusDone {
-			t.Fatalf("iteration %d: the task must not complete: %+v", i, got)
-		}
-		for len(tickWants) > 0 {
-			<-tickWants
-		}
+	}
+	if got := e.taskState(tk.Key); got.Status == model.StatusDone {
+		t.Fatalf("the task must not complete: %+v", got)
 	}
 }
 
-// An update that expects the run in another state, or with another error code, is refused, so
+// One task's long step does not hold up another task in Tick.
+func TestTickGoesOnPastABusyTask(t *testing.T) {
+	e := newEnv(t)
+	e.freeMachine(true, "nvidia")
+	slow, quick := e.dispatch(e.smallTask("Slow", model.DifficultyEasy).Key), e.dispatch(e.smallTask("Quick", model.DifficultyEasy).Key)
+	e.link.inspect[quick.ThreadID] = "succeeded"
+	e.link.hook = func(cmd model.LinkCommand) {
+		if cmd.Kind == model.LinkCmdVerifyRun && cmd.RunID == slow.ID {
+			within(t, "a tick during a verification", e.tick)
+			if got := e.run(quick.ID); got.State != model.RunSucceeded {
+				t.Errorf("the other task's run: %+v", got)
+			}
+		}
+	}
+	if got := e.finished(slow, model.WorkerReport{Summary: "done"}); got.State != model.RunSucceeded {
+		t.Fatalf("slow run: %+v", got)
+	}
+}
+
+// An update that expects the run in another state, or in another phase, is refused, so
 // a route that read the run before someone else moved it cannot move it again (PTM-446).
 func TestUpdateRunIsCompareAndSet(t *testing.T) {
 	e := newEnv(t)
@@ -124,11 +73,11 @@ func TestUpdateRunIsCompareAndSet(t *testing.T) {
 		t.Fatalf("stale state: %v", err)
 	}
 	if _, err := e.st.UpdateDispatchRun(e.ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), ExpectState: model.RunRunning,
-		ExpectErrorCode: ptr("REVIEWING")}); err == nil || !strings.Contains(err.Error(), `error code ""`) {
-		t.Fatalf("stale error code: %v", err)
+		ExpectPhase: ptr(model.PhaseReviewing)}); err == nil || !strings.Contains(err.Error(), `phase ""`) {
+		t.Fatalf("stale phase: %v", err)
 	}
 	got, err := e.st.UpdateDispatchRun(e.ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), ExpectState: model.RunRunning,
-		ExpectErrorCode: ptr("")})
+		ExpectPhase: ptr(model.RunPhase(""))})
 	if err != nil || got.State != model.RunVerifying {
 		t.Fatalf("matching update: %+v %v", got, err)
 	}

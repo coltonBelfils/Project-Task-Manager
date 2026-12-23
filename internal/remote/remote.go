@@ -1,30 +1,26 @@
-// Package remote serves ptm over HTTP for hosted deployments (ptm mcp --http, AWS Lambda).
+// Package remote serves ptm over HTTP for hosted deployments (ptm mcp --http).
 //
 // Every request except the health check authenticates with a per-user API token
 // ("Authorization: Bearer ptm_..."), checked against the database. The request then runs as
 // that user: MCP tools see only that user's projects, the /v1 account API applies the
-// account policy (see store.Accounts), and the database backup and restore endpoints are
-// admin only.
+// account policy (see store.Accounts), and the database backup endpoints are admin only.
 package remote
 
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
-	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ptm/internal/config"
 	"ptm/internal/db"
-	"ptm/internal/dispatch"
-	"ptm/internal/feedback"
+	"ptm/internal/httpcore"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -40,11 +36,9 @@ type Bootstrap struct {
 
 // Config configures a remote App.
 type Config struct {
-	DBPath      string
-	JournalMode string
-	// FeedbackDBPath is the separate database for agent feedback about ptm; empty means
-	// $PTM_FEEDBACK_DB or "<name>-feedback.db" beside DBPath (config.ResolveFeedbackDBPath).
-	FeedbackDBPath string
+	DBPath string
+	// AllowNewerSchema opens databases that a newer ptm migrated (PTM_ALLOW_NEWER_SCHEMA).
+	AllowNewerSchema bool
 	// Bootstrap, if set, is applied every time the database is opened.
 	Bootstrap *Bootstrap
 	// AllowNoAuth skips authentication and runs every request as the built-in local user:
@@ -78,21 +72,19 @@ type Config struct {
 	// DispatchRequestPoll is how often RunDispatch picks up what the user asked for from the
 	// web UI or CLI (dispatch_requests; default DefaultDispatchRequestPoll).
 	DispatchRequestPoll time.Duration
+	// RecalibrateEvery is how often RunDispatch checks whether enough attempts have finished to
+	// recalibrate expense tiers and bands (default DefaultRecalibrateEvery).
+	RecalibrateEvery time.Duration
 }
 
-// App is the HTTP application. It owns the database connection and reopens it when the file
-// is replaced (by a restore here or on another instance sharing the same filesystem).
+// App is the HTTP application. It owns the database connection.
 type App struct {
 	cfg Config
 
-	mu       sync.RWMutex
+	// conn and accounts are set by New and never change, so they need no lock: *sql.DB is safe
+	// for concurrent use, and once Close has closed it every query returns an error.
 	conn     *sql.DB
 	accounts *store.Accounts
-	// identity detects a database file that was replaced under this App (dbidentity.go).
-	identity *DBIdentityWatch
-
-	feedbackMu sync.Mutex
-	feedback   *feedback.Store
 
 	// links counts the open ptm-link streams by user, computer address, and machine name.
 	linksMu      sync.Mutex
@@ -101,6 +93,7 @@ type App struct {
 	// cmdMu coordinates instant stream wakes and command result waiters.
 	cmdMu                 sync.Mutex
 	cmdWake               map[linkMachine][]chan struct{}
+	cmdStops              atomic.Int64 // counts commands that ended without their result; see stopLinkCommands
 	cmdWaiters            map[string]*linkCmdWaiter
 	linkCmdRedeliverAfter time.Duration
 	// builds caches the hashes of the published ptm-link programs.
@@ -127,7 +120,7 @@ func New(cfg Config) (*App, error) {
 	if strings.TrimSpace(cfg.DBPath) == "" {
 		return nil, errors.New("remote: DBPath is required")
 	}
-	pubURL, err := NormalizePublicURL(cfg.PublicURL)
+	pubURL, err := httpcore.NormalizePublicURL(cfg.PublicURL)
 	if err != nil {
 		return nil, fmt.Errorf("remote: public URL: %w", err)
 	}
@@ -143,13 +136,6 @@ func New(cfg Config) (*App, error) {
 		}
 		cfg.Bootstrap = &Bootstrap{Handle: h, TokenSHA256: sum}
 	}
-	if strings.TrimSpace(cfg.FeedbackDBPath) == "" {
-		p, err := config.ResolveFeedbackDBPath(cfg.DBPath)
-		if err != nil {
-			return nil, fmt.Errorf("remote: feedback database path: %w", err)
-		}
-		cfg.FeedbackDBPath = p
-	}
 	a := &App{cfg: cfg}
 	if err := a.open(); err != nil {
 		return nil, err
@@ -157,28 +143,25 @@ func New(cfg Config) (*App, error) {
 	return a, nil
 }
 
-// open opens the database at DBPath and applies the bootstrap. The caller holds mu (or is New).
+// open opens the database at DBPath and applies the bootstrap, for New.
 func (a *App) open() error {
-	conn, err := db.OpenWithOptions(a.cfg.DBPath, db.Options{JournalMode: a.cfg.JournalMode})
+	conn, err := db.Open(a.cfg.DBPath, db.AllowNewerSchema(a.cfg.AllowNewerSchema))
 	if err != nil {
 		return fmt.Errorf("open database %s: %w", a.cfg.DBPath, err)
-	}
-	handle, err := os.Open(a.cfg.DBPath)
-	if err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("open database handle %s: %w", a.cfg.DBPath, err)
 	}
 	accounts := store.NewAccounts(conn)
 	if err := applyBootstrap(context.Background(), accounts, a.cfg.Bootstrap); err != nil {
 		_ = conn.Close()
-		_ = handle.Close()
 		return err
 	}
-	if a.identity != nil {
-		a.identity.Close()
+	if _, err := store.NewLocal(conn).ImportFeedback(context.Background(), config.OldFeedbackDBPath(a.cfg.DBPath), config.FeedbackProject()); err != nil {
+		a.logf("warning: %v", err)
 	}
-	a.identity = NewDBIdentityWatch(a.cfg.DBPath, handle, 0, nil)
 	a.conn, a.accounts = conn, accounts
+	if err := a.loadGone(context.Background()); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("read when machines disconnected: %w", err)
+	}
 	return nil
 }
 
@@ -192,50 +175,11 @@ func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap)
 	return nil
 }
 
-// Close closes the database connections.
+// Close stops the background work and closes the database connections. Requests still running
+// get errors from the database. Closing again does nothing.
 func (a *App) Close() error {
 	a.stopDispatch()
-	a.feedbackMu.Lock()
-	if a.feedback != nil {
-		_ = a.feedback.Close()
-		a.feedback = nil
-	}
-	a.feedbackMu.Unlock()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.identity != nil {
-		a.identity.Close()
-	}
-	if a.conn == nil {
-		return nil
-	}
-	err := a.conn.Close()
-	a.conn = nil
-	return err
-}
-
-// refreshIfReplaced reopens the database when the file at DBPath is no longer the one this
-// App has open, so a warm instance never keeps serving a database another instance replaced.
-func (a *App) refreshIfReplaced() error {
-	a.mu.RLock()
-	identity := a.identity
-	a.mu.RUnlock()
-	if identity != nil && !identity.Replaced() {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.identity != nil && !a.identity.Replaced() {
-		return nil
-	}
-	if a.conn != nil {
-		_ = a.conn.Close()
-		a.conn = nil
-	}
-	if a.identity != nil {
-		a.identity.Close()
-	}
-	return a.open()
+	return a.conn.Close()
 }
 
 // Handler returns the HTTP routes:
@@ -256,163 +200,88 @@ func (a *App) refreshIfReplaced() error {
 //	POST   /v1/team/join, event, wake       what ptm-link reports and asks
 //	POST   /v1/link/command-result          a finished link command (git.*, verify.run, wait.gh, script.run, runner.*)
 //	POST   /v1/link/capabilities            a ptm-link machine's adapters, repos and dispatch opt-out
-//	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
-//	GET    /v1/feedback/{id}                one piece of feedback
-//	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
-//	GET    /v1/admin/feedback-db            gzip snapshot of the separate feedback database (admin)
 //	GET    /v1/admin/db                     gzip snapshot of the whole database (admin)
-//	PUT    /v1/admin/db                     replace the whole database (admin; ?replace=1
-//	                                        when the current one has data)
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		httpcore.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
 	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
-	mux.Handle("/mcp", a.guardScoped(false, true, a.serveMCP))
-	mux.Handle("GET /v1/me", a.guard(false, a.serveMe))
-	mux.Handle("GET /v1/users", a.guard(false, a.serveListUsers))
-	mux.Handle("POST /v1/users", a.guard(false, a.serveCreateUser))
-	mux.Handle("GET /v1/users/{user}", a.guard(false, a.serveGetUser))
-	mux.Handle("PATCH /v1/users/{user}", a.guard(false, a.serveUpdateUser))
-	mux.Handle("GET /v1/users/{user}/tokens", a.guard(false, a.serveListTokens))
-	mux.Handle("POST /v1/users/{user}/tokens", a.guard(false, a.serveCreateToken))
-	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(false, a.serveRevokeToken))
-	mux.Handle("GET /v1/projects/{project}/export", a.guard(false, a.serveExportProject))
-	mux.Handle("POST /v1/projects/import", a.guard(false, a.serveImportProject))
-	mux.Handle("POST /v1/projects/import/preview", a.guard(false, a.serveImportProject))
-	mux.Handle("GET /v1/team/stream", a.guard(true, a.serveTeamStream))
-	mux.Handle("POST /v1/team/join", a.guard(false, teamCall(a, teamJoin)))
-	mux.Handle("POST /v1/team/event", a.guard(false, teamCall(a, a.teamEvent)))
-	mux.Handle("POST /v1/team/wake", a.guard(false, teamCall(a, teamWake)))
-	mux.Handle("POST /v1/team/verify-spec", a.guard(false, teamCall(a, teamVerifySpec)))
-	mux.Handle("POST /v1/team/verify-report", a.guard(false, teamCall(a, teamVerifyReport)))
-	mux.Handle("POST /v1/team/merge-start", a.guard(false, teamCall(a, teamMergeStart)))
-	mux.Handle("POST /v1/team/merge-done", a.guard(false, teamCall(a, teamMergeDone)))
-	mux.Handle("POST /v1/team/task-resolutions", a.guard(false, teamCall(a, teamTaskResolutions)))
-	mux.Handle("POST /v1/link/command-result", a.guard(false, a.serveLinkCommandResult))
-	mux.Handle("POST /v1/link/capabilities", a.guard(false, a.serveLinkCapabilities))
-	mux.Handle("GET /v1/feedback", a.guard(false, a.serveListFeedback))
-	mux.Handle("GET /v1/feedback/{id}", a.guard(false, a.serveGetFeedback))
-	mux.Handle("PATCH /v1/feedback/{id}", a.guard(false, a.serveTriageFeedback))
-	mux.Handle("GET /v1/admin/feedback-db", a.guard(false, a.serveFeedbackBackup))
-	mux.Handle("GET /v1/admin/db", a.guard(false, a.serveBackup))
-	// Restore swaps the database file, so it takes the locks it needs itself.
-	mux.Handle("PUT /v1/admin/db", a.guard(true, a.serveRestore))
+	mux.Handle("/mcp", a.guardScoped(true, a.serveMCP))
+	mux.Handle("GET /v1/me", a.guard(a.serveMe))
+	mux.Handle("GET /v1/users", a.guard(a.serveListUsers))
+	mux.Handle("POST /v1/users", a.guard(a.serveCreateUser))
+	mux.Handle("GET /v1/users/{user}", a.guard(a.serveGetUser))
+	mux.Handle("PATCH /v1/users/{user}", a.guard(a.serveUpdateUser))
+	mux.Handle("GET /v1/users/{user}/tokens", a.guard(a.serveListTokens))
+	mux.Handle("POST /v1/users/{user}/tokens", a.guard(a.serveCreateToken))
+	mux.Handle("DELETE /v1/users/{user}/tokens/{token}", a.guard(a.serveRevokeToken))
+	mux.Handle("GET /v1/projects/{project}/export", a.guard(a.serveExportProject))
+	mux.Handle("POST /v1/projects/import", a.guard(a.serveImportProject))
+	mux.Handle("POST /v1/projects/import/preview", a.guard(a.serveImportProject))
+	mux.Handle("GET /v1/team/stream", a.guard(a.serveTeamStream))
+	mux.Handle("POST /v1/team/join", a.guard(teamCall(a, teamJoin)))
+	mux.Handle("POST /v1/team/event", a.guard(teamCall(a, a.teamEvent)))
+	mux.Handle("POST /v1/team/wake", a.guard(teamCall(a, teamWake)))
+	mux.Handle("POST /v1/team/verify-spec", a.guard(teamCall(a, teamVerifySpec)))
+	mux.Handle("POST /v1/team/verify-report", a.guard(teamCall(a, teamVerifyReport)))
+	mux.Handle("POST /v1/team/merge-start", a.guard(teamCall(a, teamMergeStart)))
+	mux.Handle("POST /v1/team/merge-done", a.guard(teamCall(a, teamMergeDone)))
+	mux.Handle("POST /v1/team/task-resolutions", a.guard(teamCall(a, teamTaskResolutions)))
+	mux.Handle("POST /v1/link/command-result", a.guard(a.serveLinkCommandResult))
+	mux.Handle("POST /v1/link/capabilities", a.guard(a.serveLinkCapabilities))
+	mux.Handle("GET /v1/admin/db", a.guard(a.serveBackup))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, model.NewAppError(model.ErrCodeNotFound,
+		a.writeErr(w, model.NewAppError(model.ErrCodeNotFound,
 			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
 	})
 	return a.logRequests(mux)
 }
 
-type principalKey struct{}
-
-type workerScopeKey struct{}
-
 // workerScope returns the scope of the worker token a guarded request authenticated with,
 // or nil for a user token.
-func workerScope(ctx context.Context) *store.WorkerScope {
-	s, _ := ctx.Value(workerScopeKey{}).(*store.WorkerScope)
-	return s
-}
-
-func errWorkerTokenScope(msg string) error {
-	return model.NewAppError(model.ErrCodeAccessDenied, msg,
-		"A worker token opens only /mcp?worker=<its task>, as its own agent; use your own token for anything else.")
-}
+func workerScope(ctx context.Context) *store.WorkerScope { return httpcore.PrincipalOf(ctx).Worker }
 
 // principal returns the user a guarded request runs as.
-func principal(ctx context.Context) model.User {
-	u, _ := ctx.Value(principalKey{}).(model.User)
-	return u
+func principal(ctx context.Context) model.User { return httpcore.PrincipalOf(ctx).User }
+
+func (a *App) auth() httpcore.Auth {
+	return httpcore.Auth{Accounts: a.accounts, AllowNoAuth: a.cfg.AllowNoAuth, Logf: a.logf}
 }
 
-// bearerToken extracts the token from "Authorization: Bearer <token>".
-func bearerToken(r *http.Request) string {
-	scheme, tok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return ""
-	}
-	return strings.TrimSpace(tok)
-}
-
-// guard enforces the Origin allowlist, makes sure the current database is open, and
-// authenticates the caller. Unless exclusive, it holds the read lock while next runs, so a
-// request uses the same database it authenticated against; an exclusive handler (the
-// restore, the team stream) takes the locks it needs itself.
+// guard enforces the Origin allowlist and authenticates the caller.
 //
 // A worker token (PTM-335) is refused on every route; guardScoped lets one through where
 // the handler enforces its scope itself (only /mcp).
-func (a *App) guard(exclusive bool, next http.HandlerFunc) http.Handler {
-	return a.guardScoped(exclusive, false, next)
+func (a *App) guard(next http.HandlerFunc) http.Handler {
+	return a.guardScoped(false, next)
 }
 
-func (a *App) guardScoped(exclusive, allowWorker bool, next http.HandlerFunc) http.Handler {
+func (a *App) guardScoped(allowWorker bool, next http.HandlerFunc) http.Handler {
+	origins := httpcore.Guard{AllowedOrigins: a.cfg.AllowedOrigins}
+	authed := a.auth().Require(allowWorker, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
+			*who = principal(r.Context()).Handle
+		}
+		next(w, r)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" && !slices.Contains(a.cfg.AllowedOrigins, origin) {
-			writeError(w, model.NewAppError(model.ErrCodeAccessDenied, fmt.Sprintf("origin %q is not allowed", origin), ""))
-			return
-		}
-		if err := a.refreshIfReplaced(); err != nil {
-			a.logf("database unavailable: %v", err)
-			writeJSON(w, http.StatusServiceUnavailable, errorBody(model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")))
-			return
-		}
-		a.mu.RLock()
-		locked := true
-		defer func() {
-			if locked {
-				a.mu.RUnlock()
-			}
-		}()
-		user, scope, err := a.authenticate(r)
-		if err != nil {
-			if isCode(err, model.ErrCodeUnauthorized) {
-				w.Header().Set("WWW-Authenticate", `Bearer realm="ptm"`)
-			}
+		if err := origins.Check(r); err != nil {
 			a.writeErr(w, err)
 			return
 		}
-		if scope != nil && !allowWorker {
-			a.writeErr(w, errWorkerTokenScope("worker tokens can only open their task's worker profile"))
-			return
-		}
-		if who, ok := r.Context().Value(logWhoKey{}).(*string); ok {
-			*who = user.Handle
-		}
-		ctx := context.WithValue(r.Context(), principalKey{}, user)
-		if scope != nil {
-			ctx = context.WithValue(ctx, workerScopeKey{}, scope)
-		}
-		r = r.WithContext(ctx)
-		if exclusive {
-			a.mu.RUnlock()
-			locked = false
-		}
-		next(w, r)
+		authed.ServeHTTP(w, r)
 	})
-}
-
-// authenticate returns the caller and, for a worker token, its scope.
-func (a *App) authenticate(r *http.Request) (model.User, *store.WorkerScope, error) {
-	if a.cfg.AllowNoAuth {
-		u, err := a.accounts.UserByID(r.Context(), store.LocalUserID)
-		return u, nil, err
-	}
-	tok := bearerToken(r)
-	if tok == "" {
-		return model.User{}, nil, model.NewAppError(model.ErrCodeUnauthorized, "missing bearer token",
-			`send "Authorization: Bearer ptm_..."`)
-	}
-	return a.accounts.AuthenticateScoped(r.Context(), tok)
 }
 
 // serveMCP runs the MCP request as the authenticated user, with a server scoped to them.
 func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	user := principal(r.Context())
 	opts := a.cfg.MCP
+	if opts.Logf == nil {
+		opts.Logf = a.logf
+	}
 	if strings.TrimSpace(opts.ActorName) == "" {
 		opts.ActorName = user.Handle
 	}
@@ -422,19 +291,21 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.WorkerAgent = strings.TrimSpace(r.URL.Query().Get("agent"))
 	if scope := workerScope(r.Context()); scope != nil {
 		if !strings.EqualFold(opts.WorkerTask, scope.TaskKey) {
-			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token opens only /mcp?worker=%s", scope.TaskKey)))
+			a.writeErr(w, httpcore.ErrWorkerScope(fmt.Sprintf("this worker token opens only /mcp?worker=%s", scope.TaskKey)))
 			return
 		}
 		if opts.WorkerAgent != "" && !strings.EqualFold(opts.WorkerAgent, scope.Agent) {
-			a.writeErr(w, errWorkerTokenScope(fmt.Sprintf("this worker token acts only as agent %q", scope.Agent)))
+			a.writeErr(w, httpcore.ErrWorkerScope(fmt.Sprintf("this worker token acts only as agent %q", scope.Agent)))
 			return
 		}
 		opts.WorkerTask, opts.WorkerAgent = scope.TaskKey, scope.Agent
 	}
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
-	opts.Feedback = a.feedbackStore
-	opts.ClientAddr = a.clientAddr(r)
+	if opts.FeedbackProject == "" {
+		opts.FeedbackProject = config.FeedbackProject()
+	}
+	opts.ClientAddr = a.proxy().ClientAddr(r)
 	addr := opts.ClientAddr
 	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }
 	opts.MachineLinked = func(machine string) bool { return a.machineLinked(user.ID, machine) }
@@ -450,9 +321,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeoutSec+30) * time.Second))
 		return a.RunLinkCommand(callCtx, user.ID, machine, cmd)
 	}
-	opts.WorkerFinished = func(runID int64, rep dispatch.Report) { a.workerFinished(user.ID, runID, rep) }
+	opts.WorkerFinished = func(runID int64, rep model.WorkerReport) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
-	opts.PublicURL = a.publicURL(r)
+	opts.PublicURL = a.proxy().BaseURL(r)
 	if workerScope(r.Context()) == nil { // a worker token never mints one
 		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
 			return a.accounts.CreateWorkerToken(ctx, user, in)
@@ -467,7 +338,7 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.GHWaitsChecked = func() bool { return len(a.linkedMachines(user.ID)) > 0 }
 	st := store.ForUser(a.conn, user.ID)
 	st.SetWaitChecker(a.waitChecker(user.ID))
-	opts.Lander = a.lander(st, user.ID)
+	opts.Lander = a.lander(user.ID)
 	st.SetAfterWaitDone(a.landAfterWait(st, opts.Lander, user.ID))
 	mcp.NewServer(st, opts).HTTPHandler().ServeHTTP(w, r)
 }
@@ -480,7 +351,7 @@ func (a *App) serveExportProject(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, exp)
+	httpcore.WriteData(w, http.StatusOK, exp)
 }
 
 func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
@@ -490,9 +361,8 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		Force    bool                `json:"force"`
 		RootPath *string             `json:"root_path,omitempty"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid JSON body: %v", err), ""))
+	if err := httpcore.DecodeJSON(w, r, &body, 16<<20, false); err != nil {
+		a.writeErr(w, err)
 		return
 	}
 	st := store.ForUser(a.conn, user.ID)
@@ -500,12 +370,15 @@ func (a *App) serveImportProject(w http.ResponseWriter, r *http.Request) {
 		Force:    body.Force,
 		RootPath: body.RootPath,
 		DryRun:   strings.HasSuffix(r.URL.Path, "/preview"),
+		// The request does not say who runs the command; the token is the user's.
+		ActorRole: model.OwnerUser,
+		ActorName: "remote import",
 	})
 	if err != nil {
 		a.writeErr(w, err)
 		return
 	}
-	writeData(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func isCode(err error, code string) bool {
@@ -548,47 +421,12 @@ func (a *App) logRequests(next http.Handler) http.Handler {
 	})
 }
 
-// writeJSON writes v as the response body.
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// writeData writes the CLI-style success envelope {"ok": true, "data": ...}.
-func writeData(w http.ResponseWriter, status int, data any) {
-	writeJSON(w, status, map[string]any{"ok": true, "data": data})
-}
-
-func errorBody(appErr *model.AppError) map[string]any {
-	return map[string]any{"ok": false, "error": appErr}
-}
-
-// writeError writes the CLI-style error envelope with the HTTP status for err's code.
-// Errors that are not AppErrors are reported as a generic internal error.
-func writeError(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if !errors.As(err, &appErr) {
-		appErr = model.NewAppError(model.ErrCodeGeneral, "internal error", "")
-	}
-	writeJSON(w, model.HTTPStatusFor(appErr), errorBody(appErr))
-}
-
-// writeErr is writeError that also logs internal errors, whose details are not returned.
-func (a *App) writeErr(w http.ResponseWriter, err error) {
-	var appErr *model.AppError
-	if !errors.As(err, &appErr) {
-		a.logf("internal error: %v", err)
-	}
-	writeError(w, err)
-}
+// writeErr answers with err. The details of an internal one go only to the log.
+func (a *App) writeErr(w http.ResponseWriter, err error) { httpcore.WriteError(w, err, a.logf) }
 
 // ActiveTokenCount returns how many unrevoked, unexpired tokens of enabled users exist, so
 // callers can warn when nobody could authenticate.
 func (a *App) ActiveTokenCount(ctx context.Context) (int, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
 	var n int
 	err := a.conn.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.user_id

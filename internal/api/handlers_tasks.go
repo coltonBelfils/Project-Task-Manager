@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -27,8 +28,8 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	}
 	if v := q.Get("status"); v != "" {
 		st := model.Status(v)
-		if !st.Valid() {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !st.ValidFilter() {
+			badRequest(w, fmt.Sprintf("invalid status %q", v), model.StatusFilterHint)
 			return
 		}
 		f.Status = &st
@@ -36,7 +37,7 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	if v := q.Get("for"); v != "" {
 		own := model.OwnerRole(v)
 		if !own.Valid() {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid owner %q", v), "Valid: agent, user.")
+			badRequest(w, fmt.Sprintf("invalid owner %q", v), "Valid: agent, user.")
 			return
 		}
 		f.OwnerRole = &own
@@ -44,14 +45,14 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	if v := q.Get("kind"); v != "" {
 		k := model.Kind(v)
 		if !k.Valid() {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", v), "Valid: task, decision, question, bug, chore, epic.")
+			badRequest(w, fmt.Sprintf("invalid kind %q", v), "Valid: task, decision, question, bug, chore, epic.")
 			return
 		}
 		f.Kind = &k
 	}
 	if v := q.Get("needs_update"); v != "" {
 		if v != "1" && v != "true" && v != "0" && v != "false" {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid needs_update %q", v), "Valid: true, false, 1, 0.")
+			badRequest(w, fmt.Sprintf("invalid needs_update %q", v), "Valid: true, false, 1, 0.")
 			return
 		}
 		b := v == "1" || v == "true"
@@ -60,12 +61,12 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	if v := q.Get("priority"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid priority %q", v), "Priority must be 0-3.")
+			badRequest(w, fmt.Sprintf("invalid priority %q", v), "Priority must be 0-3.")
 			return
 		}
 		p := model.Priority(n)
 		if !p.Valid() {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", n), "Priority must be 0-3.")
+			badRequest(w, fmt.Sprintf("invalid priority %d", n), "Priority must be 0-3.")
 			return
 		}
 		f.Priority = &p
@@ -84,7 +85,7 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tasks)
+	httpcore.WriteData(w, http.StatusOK, tasks)
 }
 
 func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
@@ -97,15 +98,15 @@ func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(q.Get("max_depth")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid max_depth %q", v), "max_depth must be an integer >= 0.")
+			badRequest(w, fmt.Sprintf("invalid max_depth %q", v), "max_depth must be an integer >= 0.")
 			return
 		}
 		opts.MaxDepth = &n
 	}
 	if v := strings.TrimSpace(q.Get("status")); v != "" {
 		st := model.Status(v)
-		if !st.Valid() {
-			writeError(w, http.StatusBadRequest, model.ErrCodeValidation, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !st.ValidFilter() {
+			badRequest(w, fmt.Sprintf("invalid status %q", v), model.StatusFilterHint)
 			return
 		}
 		opts.Status = &st
@@ -116,16 +117,16 @@ func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Get("compact") == "1" || q.Get("compact") == "true" {
-		writeJSON(w, http.StatusOK, model.CompactTree(tree))
+		httpcore.WriteData(w, http.StatusOK, model.CompactTree(tree))
 		return
 	}
-	writeJSON(w, http.StatusOK, tree)
+	httpcore.WriteData(w, http.StatusOK, tree)
 }
 
 func (s *Server) handleBatchCreateTasks(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var in store.BatchCreateTasksInput
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -138,13 +139,13 @@ func (s *Server) handleBatchCreateTasks(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "tasks_batch_created", Key: key})
-	writeJSON(w, http.StatusCreated, res)
+	httpcore.WriteData(w, http.StatusCreated, res)
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var in store.CreateTaskInput
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -157,7 +158,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_created", Key: t.Key})
-	writeJSON(w, http.StatusCreated, t)
+	httpcore.WriteData(w, http.StatusCreated, t)
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +168,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, detail)
+	httpcore.WriteData(w, http.StatusOK, detail)
 }
 
 func (s *Server) handleGetTaskContext(w http.ResponseWriter, r *http.Request) {
@@ -177,13 +178,13 @@ func (s *Server) handleGetTaskContext(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, ctxDossier)
+	httpcore.WriteData(w, http.StatusOK, ctxDossier)
 }
 
 func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var in store.UpdateTaskInput
-	if err := decodeJSON(r, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -194,7 +195,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_updated", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, t)
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
@@ -202,17 +203,13 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 	cascade := r.URL.Query().Get("cascade") == "1" || r.URL.Query().Get("cascade") == "true"
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, true); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).DeleteTask(r.Context(), "", key, cascade, force, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_deleted", Key: res.Deleted})
-	writeJSON(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +217,7 @@ func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AckStale bool `json:"ack_stale"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -231,7 +228,7 @@ func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_started", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, t)
 }
 
 func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
@@ -242,7 +239,7 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 		CompleteChildren bool   `json:"complete_children"`
 		AckStale         bool   `json:"ack_stale"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -250,17 +247,13 @@ func (s *Server) handleDoneTask(w http.ResponseWriter, r *http.Request) {
 	if role == model.OwnerUser {
 		body.ByUser = true
 	}
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, body.CompleteChildren); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, body.ByUser, body.CompleteChildren, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_completed", Key: res.Task.Key})
-	writeJSON(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
@@ -270,12 +263,12 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 		ByUser     *bool  `json:"by_user"`
 		AckStale   bool   `json:"ack_stale"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	if strings.TrimSpace(body.Resolution) == "" {
-		writeError(w, http.StatusBadRequest, model.ErrCodeValidation, "resolution is required", "")
+		badRequest(w, "resolution is required", "")
 		return
 	}
 	role, name := actorFromRequest(r)
@@ -284,57 +277,49 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 	if body.ByUser != nil {
 		byUser = *body.ByUser
 	}
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	res, err := s.st(r).CompleteTask(r.Context(), "", key, body.Resolution, byUser, false, body.AckStale, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_resolved", Key: res.Task.Key})
-	writeJSON(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var body struct {
-		Reason      string `json:"reason"`
-		ReviewAfter string `json:"review_after"`
+		Reason      string         `json:"reason"`
+		ReviewAfter string         `json:"review_after"`
+		WaitKind    model.WaitKind `json:"wait_kind"`
+		WaitTarget  string         `json:"wait_target"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
-	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
+	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{
+		Reason: body.Reason, ReviewAfter: body.ReviewAfter, WaitKind: body.WaitKind, WaitTarget: body.WaitTarget,
+	}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_blocked", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, t)
 }
 
 func (s *Server) handleUnblockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, err := s.st(r).UnblockTask(r.Context(), "", key, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_unblocked", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, t)
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
@@ -343,15 +328,11 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		Reason         string `json:"reason"`
 		FlagDependents bool   `json:"flag_dependents"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, true); err != nil {
-		writeAppError(w, err)
-		return
-	}
 	t, impacted, err := s.st(r).CancelTask(r.Context(), "", key, body.Reason, body.FlagDependents, role, name)
 	if err != nil {
 		writeAppError(w, err)
@@ -361,7 +342,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	if impacted == nil {
 		impacted = []model.TaskRef{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	httpcore.WriteData(w, http.StatusOK, map[string]any{
 		"task":                t,
 		"impacted_dependents": impacted,
 	})
@@ -369,18 +350,24 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	role, name := actorFromRequest(r)
-	if err := s.st(r).RefuseActiveDispatch(r.Context(), "", key, false); err != nil {
+	var body struct {
+		FlagDependents bool `json:"flag_dependents"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
-	t, err := s.st(r).ReopenTask(r.Context(), "", key, role, name)
+	role, name := actorFromRequest(r)
+	t, dependents, err := s.st(r).ReopenTaskWithOptions(r.Context(), "", key, store.ReopenOptions{FlagDependents: body.FlagDependents}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_reopened", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, struct {
+		model.Task
+		Dependents []model.TaskRef `json:"dependents,omitempty"` // built on, or planned with, the old outcome
+	}{t, dependents})
 }
 
 func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
@@ -388,7 +375,7 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Parent string `json:"parent"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -399,7 +386,7 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_moved", Key: t.Key})
-	writeJSON(w, http.StatusOK, t)
+	httpcore.WriteData(w, http.StatusOK, t)
 }
 
 func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
@@ -409,7 +396,7 @@ func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
 		Chain     bool                      `json:"chain"`
 		OwnerRole *model.OwnerRole          `json:"owner_role"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -420,7 +407,7 @@ func (s *Server) handleSplitTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "task_split", Key: canonicalKey(key)})
-	writeJSON(w, http.StatusCreated, children)
+	httpcore.WriteData(w, http.StatusCreated, children)
 }
 
 func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +415,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Body string `json:"body"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -439,7 +426,7 @@ func (s *Server) handleAddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "comment_added", Key: c.TaskKey})
-	writeJSON(w, http.StatusCreated, c)
+	httpcore.WriteData(w, http.StatusCreated, c)
 }
 
 func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
@@ -449,7 +436,7 @@ func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
 		IncludeDone       bool   `json:"include_done"`
 		CascadeDependents bool   `json:"cascade_dependents"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -460,7 +447,7 @@ func (s *Server) handleFlagUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "flagged_needs_update", Key: canonicalKey(key)})
-	writeJSON(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
@@ -470,7 +457,7 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 		ForceAll  bool   `json:"force_all"`
 		Note      string `json:"note"`
 	}
-	if err := decodeJSON(r, &body); err != nil {
+	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
@@ -481,7 +468,7 @@ func (s *Server) handleClearUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publish(r, ChangeEvent{Source: "api", Action: "cleared_needs_update", Key: canonicalKey(key)})
-	writeJSON(w, http.StatusOK, res)
+	httpcore.WriteData(w, http.StatusOK, res)
 }
 
 func (s *Server) handleWhyBlocked(w http.ResponseWriter, r *http.Request) {
@@ -490,5 +477,5 @@ func (s *Server) handleWhyBlocked(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, exp)
+	httpcore.WriteData(w, http.StatusOK, exp)
 }

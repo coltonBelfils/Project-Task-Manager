@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -20,24 +19,24 @@ func readyTask(d model.Difficulty) model.Task {
 		FileRefs: []string{"internal/x/x.go"}, VerifyCmds: []string{"go test ./internal/x/..."}}
 }
 
-func machine(name string, maxConc int, adapters ...runner.Capabilities) model.MachineCapabilities {
+func machine(name string, maxConc int, adapters ...model.RunnerCapabilities) model.MachineCapabilities {
 	a, _ := json.Marshal(adapters)
 	r, _ := json.Marshal([]model.MachineRepo{{RootPath: "/home/u/ptm", ProjectKey: "PTM"}})
 	return model.MachineCapabilities{Machine: name, Adapters: a, Repos: r, MaxConcurrency: maxConc, DispatchEnabled: true}
 }
 
-func adapter(name string, offers ...runner.ProviderOffering) runner.Capabilities {
-	return runner.Capabilities{Adapter: name, Available: true, SupportsLaunch: true, Providers: offers}
+func adapter(name string, offers ...model.ProviderOffering) model.RunnerCapabilities {
+	return model.RunnerCapabilities{Adapter: name, Available: true, SupportsLaunch: true, Providers: offers}
 }
 
-func offer(provider string, models ...string) runner.ProviderOffering {
-	return runner.ProviderOffering{Provider: provider, Models: models}
+func offer(provider string, models ...string) model.ProviderOffering {
+	return model.ProviderOffering{Provider: provider, Models: models}
 }
 
 // t3All offers every provider/model through T3, plus the script runner.
-func t3All() []runner.Capabilities {
-	return []runner.Capabilities{adapter(runner.AdapterScript),
-		adapter(runner.AdapterT3, offer("claude"), offer("antigravity"))}
+func t3All() []model.RunnerCapabilities {
+	return []model.RunnerCapabilities{adapter(model.AdapterScript),
+		adapter(model.AdapterT3, offer("claude"), offer("antigravity"))}
 }
 
 func baseInput(task model.Task) RouteInput {
@@ -122,11 +121,11 @@ func TestSelectScriptMode(t *testing.T) {
 	if p.Deferred || p.ExecutionMode != model.ExecScript || p.Band != model.BandScript || p.NeedsApproval {
 		t.Fatalf("plan = %+v", p)
 	}
-	if len(p.Candidates) != 1 || p.Candidates[0].Adapter != runner.AdapterScript || p.Candidates[0].Profile.ModelSlug != "" {
+	if len(p.Candidates) != 1 || p.Candidates[0].Adapter != model.AdapterScript || p.Candidates[0].Profile.ModelSlug != "" {
 		t.Fatalf("candidates = %+v", p.Candidates)
 	}
 	// A machine without a script runner cannot take it.
-	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(runner.AdapterT3, offer("claude")))}
+	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("claude")))}
 	if p := Select(in); !p.Deferred || p.DeferCode != DeferNoMachine {
 		t.Fatalf("no script runner: %+v", p)
 	}
@@ -183,8 +182,8 @@ func TestSelectMachineFiltering(t *testing.T) {
 		{"dispatch disabled", []model.MachineCapabilities{disabled}, nil, "dispatch disabled"},
 		{"wrong repo", []model.MachineCapabilities{wrongRepo}, nil, "no checkout"},
 		{"full", []model.MachineCapabilities{machine("mac", 1, t3All()...)}, []ActiveRun{{RunID: 9, TaskKey: "PTM-9", Machine: "mac"}}, "full (1/1"},
-		{"model not offered", []model.MachineCapabilities{machine("mac", 4, adapter(runner.AdapterT3, offer("claude", "claude-haiku-5-5")))}, nil, ""},
-		{"adapter unavailable", []model.MachineCapabilities{machine("mac", 4, runner.Capabilities{Adapter: runner.AdapterT3, Providers: []runner.ProviderOffering{offer("claude")}})}, nil, ""},
+		{"model not offered", []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("claude", "claude-haiku-5-5")))}, nil, ""},
+		{"adapter unavailable", []model.MachineCapabilities{machine("mac", 4, model.RunnerCapabilities{Adapter: model.AdapterT3, Providers: []model.ProviderOffering{offer("claude")}})}, nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,13 +223,13 @@ func TestSelectPicksAdapterPerCandidate(t *testing.T) {
 	in := baseInput(readyTask(model.DifficultyMedium))
 	in.Profiles = append(in.Profiles, prof(20, 4, "groq", "llama-4-scout", "", 10, 0))
 	in.Machines = []model.MachineCapabilities{machine("mac", 4,
-		adapter(runner.AdapterT3, offer("claude"), offer("antigravity")),
+		adapter(model.AdapterT3, offer("claude"), offer("antigravity")),
 		adapter("openai_compat", offer("groq", "llama-4-scout"), offer("claude")))}
 	got := map[int64]string{}
 	for _, c := range Select(in).Candidates {
 		got[c.Profile.ID] = c.Adapter
 	}
-	if got[4] != runner.AdapterT3 || got[20] != "openai_compat" {
+	if got[4] != model.AdapterT3 || got[20] != "openai_compat" {
 		t.Fatalf("adapters = %v", got)
 	}
 	// With another preferred adapter that offers the model, it wins.
@@ -346,5 +345,81 @@ func TestSelectSkipsTrainingProfilesUnlessOptedIn(t *testing.T) {
 	in.Profiles = in.Profiles[:1]
 	if p := Select(in); !p.Deferred || p.DeferCode != DeferNoProfiles {
 		t.Fatalf("only training profile: %+v", p)
+	}
+}
+
+// Cooldowns that hold on each machine alone still leave nothing to run now, only later (PTM-842).
+func TestSelectMachineCooldownsPauseTheBand(t *testing.T) {
+	in := baseInput(readyTask(model.DifficultyMedium))
+	in.Machines = append(in.Machines, machine("pi", 4, t3All()...))
+	// "...00.5Z" sorts before "...00Z" as text, but is later.
+	early, late := routeNow.Add(time.Hour).Format(time.RFC3339), routeNow.Add(time.Hour+500*time.Millisecond).Format(time.RFC3339Nano)
+	for _, m := range []string{"mac", "pi"} {
+		for _, pool := range []string{"claude", "antigravity:partner", "antigravity:gemini"} {
+			until := late
+			if m == "pi" && pool == "claude" {
+				until = early
+			}
+			in.Health = append(in.Health, model.ProviderHealth{Provider: pool, Scope: m, State: model.ProviderRateLimited, CooldownUntil: until})
+		}
+	}
+	sameTime := func(got, want string) bool {
+		a, err := time.Parse(time.RFC3339Nano, got)
+		b, _ := time.Parse(time.RFC3339Nano, want)
+		return err == nil && a.Equal(b)
+	}
+	if p := Select(in); p.DeferCode != DeferAllCooling || !sameTime(p.ResumeAt, early) {
+		t.Fatalf("want a pause until %s: %+v", early, p)
+	}
+	// A pool is back when the last of its cooldowns ends.
+	in.Machines = in.Machines[:1]
+	in.Health = append(in.Health, model.ProviderHealth{Provider: "claude", Scope: model.ProviderScopeGlobal, State: model.ProviderRateLimited, CooldownUntil: early})
+	if p := Select(in); p.DeferCode != DeferAllCooling || !sameTime(p.ResumeAt, late) {
+		t.Fatalf("want a pause until %s: %+v", late, p)
+	}
+}
+
+// A machine whose ptm-link is not connected runs nothing now; the plan says when it left (PTM-912).
+func TestSelectSkipsOfflineMachines(t *testing.T) {
+	in := baseInput(readyTask(model.DifficultyMedium))
+	away := machine("pi", 4, t3All()...)
+	away.DisconnectedAt = "2026-12-08T09:30:00.123Z"
+	in.Machines = append(in.Machines, away)
+	p := Select(in)
+	if p.Deferred || slices.ContainsFunc(p.Candidates, func(c Candidate) bool { return c.Machine == "pi" }) {
+		t.Fatalf("one machine is online: %+v", p)
+	}
+	in.Machines[0].DisconnectedAt = "2026-12-09T10:00:00Z"
+	for _, script := range []bool{false, true} {
+		in.Script = script
+		p = Select(in)
+		if p.DeferCode != DeferOffline || !strings.Contains(p.DeferReason, "mac (offline since 2026-12-09 10:00 UTC)") || !strings.Contains(p.DeferReason, "pi (offline since 2026-12-08 09:30 UTC)") {
+			t.Fatalf("script %v: %+v", script, p)
+		}
+	}
+	// One that could not run it anyway is not what it waits for.
+	in.Script = false
+	in.Machines = []model.MachineCapabilities{machine("mac", 4, adapter(model.AdapterT3, offer("groq"))), machine("pi", 4, adapter(model.AdapterT3, offer("groq")))}
+	in.Machines[1].DisconnectedAt = away.DisconnectedAt
+	if p = Select(in); p.DeferCode != DeferNoMachine {
+		t.Fatalf("no machine has the model: %+v", p)
+	}
+	// Nor is it named beside one that could, whether the model, the script runner or the
+	// checkout is what it lacks.
+	noCheckout := machine("old", 4, t3All()...)
+	noCheckout.Repos = nil
+	for _, script := range []bool{false, true} {
+		in.Script = script
+		in.Machines = []model.MachineCapabilities{machine("mac", 4, t3All()...), machine("pi", 4, adapter(model.AdapterT3, offer("groq"))), noCheckout}
+		for i := range in.Machines {
+			in.Machines[i].DisconnectedAt = away.DisconnectedAt
+		}
+		if p = Select(in); p.DeferCode != DeferOffline || !strings.Contains(p.DeferReason, "mac (") || strings.Contains(p.DeferReason, "pi (") || strings.Contains(p.DeferReason, "old (") {
+			t.Errorf("script %v: %+v", script, p)
+		}
+		in.Machines = in.Machines[1:]
+		if p = Select(in); p.DeferCode != DeferNoMachine {
+			t.Errorf("script %v, nothing could run it: %+v", script, p)
+		}
 	}
 }

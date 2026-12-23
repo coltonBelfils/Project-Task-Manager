@@ -14,8 +14,8 @@ import (
 func TestDispatchCommands(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Dispatch", "--key", "DSP", "--path", t.TempDir())
-	env.mustJSON("-p", "DSP", "add", "Leaf", "--difficulty", "medium")
-	env.mustJSON("-p", "DSP", "add", "Other")
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf", Difficulty: model.DifficultyMedium})
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Other"})
 
 	// No machine has reported, so the plan explains why it cannot run.
 	if out := env.mustRun("-p", "DSP", "dispatch", "plan", "DSP-1"); !strings.Contains(out, "cannot be dispatched now") {
@@ -100,5 +100,23 @@ func TestDispatchCommands(t *testing.T) {
 	}
 	if out := env.mustRun("dispatch", "models", "--band", "2"); !strings.Contains(out, "claude/claude-haiku-5-5") || strings.Contains(out, "opus") {
 		t.Fatalf("models: %q", out)
+	}
+}
+
+// PTM-851: scripts can tell from the exit code that nothing was dispatched.
+func TestDispatchRunFailsWhenNoTaskCould(t *testing.T) {
+	env := newCLITestEnv(t)
+	env.mustJSON("project", "create", "Dispatch", "--key", "DSP", "--path", t.TempDir())
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf"})
+	code, _, _, stderr := env.run("--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-8", "DSP-9")
+	if code == model.ExitOK || !strings.Contains(stderr, "Not dispatched: DSP-8") || !strings.Contains(stderr, "Not dispatched: DSP-9") {
+		t.Fatalf("code %d, stderr %q", code, stderr)
+	}
+	code, e, _, _ := env.run("--json", "--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-8", "DSP-9")
+	if code == model.ExitOK || e.OK || e.Error == nil || e.Error.Code != model.ErrCodeNotFound {
+		t.Fatalf("json: code %d %+v", code, e)
+	}
+	if code, _, _, stderr := env.run("--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-1", "DSP-9"); code != model.ExitOK || !strings.Contains(stderr, "Not dispatched: DSP-9") {
+		t.Fatalf("one of two: code %d, stderr %q", code, stderr)
 	}
 }

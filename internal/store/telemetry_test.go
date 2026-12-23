@@ -126,7 +126,7 @@ func TestTelemetryTakeOverBlockCancelReleaseClaimAndUserTasks(t *testing.T) {
 	}
 
 	// Block closes attempt as blocked; Unblock restores in_progress and opens a new attempt.
-	if _, err := s.BlockTaskWithOptions(ctx, "RV", tk1.Key, BlockOptions{Reason: "waiting on API"}, agent, "beta"); err != nil {
+	if _, err := s.BlockTaskWithOptions(WithAgent(ctx, "beta"), "RV", tk1.Key, BlockOptions{Reason: "waiting on API"}, agent, "beta"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UnblockTask(WithAgent(ctx, "beta"), "RV", tk1.Key, agent, "beta"); err != nil {
@@ -141,7 +141,7 @@ func TestTelemetryTakeOverBlockCancelReleaseClaimAndUserTasks(t *testing.T) {
 	}
 
 	// Cancel closes open attempt as cancelled.
-	if _, _, err := s.CancelTask(ctx, "RV", tk1.Key, "no longer needed", false, agent, "beta"); err != nil {
+	if _, _, err := s.CancelTask(WithAgent(ctx, "beta"), "RV", tk1.Key, "no longer needed", false, agent, "beta"); err != nil {
 		t.Fatal(err)
 	}
 	att1, err = s.ListTaskAttempts(ctx, "RV", tk1.Key)
@@ -496,7 +496,7 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 	}
 
 	// MergeProject updates remaining RV task_attempts.project_id into DEST.
-	if _, err := s.MergeProject(ctx, "RV", "DEST", agent, "heron"); err != nil {
+	if _, err := s.MergeProject(WithAgent(ctx, "heron"), "RV", "DEST", agent, "heron"); err != nil {
 		t.Fatal(err)
 	}
 	destAll, err := s.ListProjectAttempts(ctx, "DEST", false, 0)
@@ -679,12 +679,7 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The orchestrator pre-claims, then creates the run.
-	o := Orchestration{S: s}
-	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-1", "pi"); err != nil {
-		t.Fatal(err)
-	}
-	run, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
+	run, err := s.StartDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude",
 		Model: "claude-haiku-5-5", Band: ptr(2), Effort: "low", AgentName: "d-dsp-1-1"})
 	if err != nil {
 		t.Fatal(err)
@@ -709,8 +704,11 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 		t.Fatalf("manual attempt = %+v", m)
 	}
 
-	// An approved run claims after it is created: the new attempt is stamped when it opens.
-	if err := o.Release(ctx, "DSP", task.Key, "d-dsp-1-1", "next"); err != nil {
+	// An approved run claims after it is created.
+	if _, err := s.ReleaseTask(WithAgent(AsOrchestrator(ctx), "d-dsp-1-1"), "DSP", task.Key, "next", model.OwnerAgent, "d-dsp-1-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LeaveTeam(AsOrchestrator(ctx), "d-dsp-1-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled)}); err != nil {
@@ -721,7 +719,7 @@ func TestDispatchedAttemptCarriesBandAndEffort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := o.Claim(ctx, "DSP", task.Key, "d-dsp-1-2", "pi"); err != nil {
+	if _, err := s.ClaimDispatchRun(ctx, run2.ID); err != nil {
 		t.Fatal(err)
 	}
 	atts, err = s.ListTaskAttempts(ctx, "DSP", task.Key)

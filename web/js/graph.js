@@ -1,4 +1,4 @@
-import { api } from './api.js';
+import { checkbox } from './ui.js';
 import { el } from './utils.js';
 
 const svgNS = 'http://www.w3.org/2000/svg';
@@ -52,7 +52,7 @@ function colorForNode(n) {
 
 // Layered layout: longest-path layering over parent + dependency edges, then a few
 // barycenter sweeps so nodes sit near their neighbours and edges cross less.
-function layout(nodes, edges) {
+export function layout(nodes, edges) {
   const keys = nodes.map((n) => n.key);
   const known = new Set(keys);
   const preds = new Map(keys.map((k) => [k, []]));
@@ -151,7 +151,7 @@ export async function renderGraphView(container, state, cb) {
   }
 
   const projectKey = state.activeProjectKey;
-  const data = await api.getGraph(projectKey);
+  const data = await cb.load.getGraph(projectKey);
   if (!data.nodes || data.nodes.length === 0) {
     container.replaceChildren(el('p', { class: 'muted', text: 'No tasks in this project yet.' }));
     return;
@@ -162,18 +162,9 @@ export async function renderGraphView(container, state, cb) {
 
   const toolbar = el('div', { class: 'graph-toolbar' }, [
     el('div', { class: 'graph-toolbar-group' }, [
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', { type: 'checkbox', checked: vs.showParentEdges, onChange: (e) => { vs.showParentEdges = e.target.checked; draw(); } }),
-        'Parent/Subtask links',
-      ]),
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', { type: 'checkbox', checked: vs.showRefEdges, onChange: (e) => { vs.showRefEdges = e.target.checked; draw(); } }),
-        'References',
-      ]),
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', { type: 'checkbox', checked: vs.showRuleEdges, onChange: (e) => { vs.showRuleEdges = e.target.checked; draw(); } }),
-        'Staleness rules',
-      ]),
+      checkbox('Parent/Subtask links', vs.showParentEdges, (on) => { vs.showParentEdges = on; draw(); }),
+      checkbox('References', vs.showRefEdges, (on) => { vs.showRefEdges = on; draw(); }),
+      checkbox('Staleness rules', vs.showRuleEdges, (on) => { vs.showRuleEdges = on; draw(); }),
       el('button', {
         type: 'button',
         class: 'btn btn-sm',

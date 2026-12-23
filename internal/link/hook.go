@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ptm/internal/link/runner"
+	"ptm/internal/projpath"
 )
 
 // Moments in an agent's work that its hooks report, the same for every provider.
@@ -408,24 +409,14 @@ func editedFiles(cwd string, args json.RawMessage) []FileRef {
 			p = filepath.Join(cwd, p)
 		}
 		// The file, and even its directory, may not exist yet.
-		dir, rest := filepath.Dir(p), filepath.Base(p)
-		for {
-			if real, err := filepath.EvalSymlinks(dir); err == nil {
-				dir = real
-				break
-			}
-			if up := filepath.Dir(dir); up == dir {
-				break
-			}
-			dir, rest = filepath.Dir(dir), filepath.Join(filepath.Base(dir), rest)
-		}
+		dir := projpath.Resolve(filepath.Dir(p))
 		fileRoot, fileRepo := checkout(dir)
 		// A linked worktree's .git file may name the repository through a symlink (on macOS
 		// /var is /private/var), so compare the real paths.
-		if root == "" || (fileRepo != repo && canonicalRoot(fileRepo) != canonicalRoot(repo)) {
+		if root == "" || (fileRepo != repo && projpath.Resolve(fileRepo) != projpath.Resolve(repo)) {
 			continue
 		}
-		if rel, err := filepath.Rel(fileRoot, filepath.Join(dir, rest)); err == nil {
+		if rel, err := filepath.Rel(fileRoot, filepath.Join(dir, filepath.Base(p))); err == nil {
 			out = append(out, FileRef{Root: fileRoot, Path: filepath.ToSlash(rel)})
 		}
 	}

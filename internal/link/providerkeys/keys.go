@@ -7,25 +7,10 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"ptm/internal/config"
 )
-
-// EnvPath names an environment variable that overrides the key file's location.
-const EnvPath = "PTM_PROVIDERS_ENV"
-
-// Path returns the key file: $PTM_PROVIDERS_ENV, else ~/.config/ptm/providers.env.
-func Path() string {
-	if p := strings.TrimSpace(os.Getenv(EnvPath)); p != "" {
-		return p
-	}
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".config")
-	}
-	return filepath.Join(dir, "ptm", "providers.env")
-}
 
 // Keys holds provider keys by environment variable name.
 type Keys struct {
@@ -44,9 +29,9 @@ func (k Keys) Get(envVar string) (string, bool) {
 	return v, ok && v != ""
 }
 
-// Load reads Path(). A missing file is not an error. A file that group or others can read is
-// refused, so a key never sits world-readable on a shared machine.
-func Load() (Keys, error) { return LoadFile(Path()) }
+// Load reads config.ProvidersEnvPath(). A missing file is not an error. A file that group or
+// others can read is refused, so a key never sits world-readable on a shared machine.
+func Load() (Keys, error) { return LoadFile(config.ProvidersEnvPath()) }
 
 // LoadFile reads KEY=value lines (blank lines and # comments ignored; an optional "export "
 // prefix and matching quotes around the value are stripped).

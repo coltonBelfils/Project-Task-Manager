@@ -97,7 +97,7 @@ func TestAPIWorkerGetsItsVerifyFailureBackAndRetries(t *testing.T) {
 	tk := e.smallTask("Free work", model.DifficultyEasy)
 	e.link.verify = []string{"fail", "pass"}
 	r := e.dispatch(tk.Key)
-	if r.Adapter != runner.AdapterOpenAICompat {
+	if r.Adapter != model.AdapterOpenAICompat {
 		t.Fatalf("run: %+v", r)
 	}
 

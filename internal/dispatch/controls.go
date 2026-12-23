@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"ptm/internal/model"
@@ -89,7 +90,8 @@ func (o *Orchestrator) Preview(ctx context.Context, project, task string, tg Tar
 // and its work so far committed on the task branch, the task goes back to todo, and a run that
 // waited for approval drops its approval decision.
 func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
 	if err != nil {
 		return run, err
 	}
@@ -100,29 +102,24 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	if r := strings.TrimSpace(reason); r != "" {
 		note += ": " + r
 	}
+	cancelled := Transition{To: stepCancelled, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}}
 	if run.State == model.RunAwaitingApproval {
-		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note,
-			ExpectState: model.RunAwaitingApproval})
-		if err != nil {
+		if run, err = o.transition(ctx, run, cancelled); err != nil {
 			return run, err
 		}
-		if run.ApprovalTaskKey != "" {
-			_ = o.Store.Withdraw(ctx, run.ProjectKey, run.ApprovalTaskKey, "dispatch run "+itoa(run.ID)+" was cancelled")
+		if run.Role == model.RoleConsult { // as below: the failed worker still waits on it
+			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "the consult was " + note})
 		}
-		return run, nil
+		return run, err
 	}
 	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {
 		return run, err
 	}
-	if run, err = o.stop(ctx, run, t, model.StopUser, "WIP before cancel"); err != nil {
-		return run, err
-	}
+	run = o.stop(ctx, run, t, model.StopUser, "WIP before cancel")
 	if run.Role == model.RoleConsult {
 		// The task stays with the failed worker: escalation moves on without the advice.
-		run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr(""),
-			ExpectState: run.State})
-		if err != nil {
+		if run, err = o.transition(ctx, run, cancelled); err != nil {
 			return run, err
 		}
 		if _, err := o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "the consult was " + note}); err != nil {
@@ -131,21 +128,8 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 		return run, nil
 	}
 	holder := o.holder(ctx, t, run)
-	review := ""
-	if run.ErrorCode == ErrCodeAwaitingReview {
-		review = run.ApprovalTaskKey
-	}
-	reviewing := run.ErrorCode == ErrCodeReviewing
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ErrorCode: ptr(""),
-		ExpectState: run.State})
-	if err != nil {
+	if run, err = o.transition(ctx, run, cancelled); err != nil {
 		return run, err
-	}
-	if review != "" {
-		_ = o.Store.Withdraw(ctx, run.ProjectKey, review, "dispatch run "+itoa(run.ID)+" was cancelled")
-	}
-	if reviewing {
-		o.withdrawReviewers(ctx, run, note)
 	}
 	_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch run "+itoa(run.ID)+" "+note)
 	if run.AgentName != holder {
@@ -156,7 +140,7 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 
 // stop halts a launched worker, telling it why (reason, a model.Stop* value), and commits what
 // it has done; it reports trouble on the run rather than failing, since the run ends either way.
-func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.Task, reason, why string) (model.DispatchRun, error) {
+func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.Task, reason, why string) model.DispatchRun {
 	if run.ThreadID != "" {
 		if res, err := o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: reason}, nil); err != nil || !res.OK {
 			msg := ""
@@ -170,11 +154,12 @@ func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.
 		}
 	}
 	if run.WorktreePath != "" && run.Role != model.RoleConsult {
-		if err := o.checkpoint(ctx, run, t, why); err != nil {
+		var err error
+		if run, err = o.saveWork(ctx, run, t, why); err != nil {
 			_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d: could not commit its work before stopping: %s", run.ID, err))
 		}
 	}
-	return run, nil
+	return run
 }
 
 // Retry starts a failed or cancelled run's task again, as a new first attempt on the same
@@ -183,7 +168,8 @@ func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.
 // is resolved first; otherwise it would keep the task blocked. A zero tg keeps the failed run's
 // model and effort (or its band, if that model has no profile any more).
 func (o *Orchestrator) Retry(ctx context.Context, runID int64, tg Target) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, release, err := o.enter(ctx, runID)
+	defer release()
 	if err != nil {
 		return run, err
 	}
@@ -194,9 +180,12 @@ func (o *Orchestrator) Retry(ctx context.Context, runID int64, tg Target) (model
 	if err != nil {
 		return run, err
 	}
-	title := giveUpTitle(run.TaskKey)
+	runs, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, false)
+	if err != nil {
+		return run, err
+	}
 	for _, b := range t.BlockingDeps {
-		if b.Inherited || b.OwnerRole != model.OwnerUser || b.Kind != model.KindDecision || b.Title != title {
+		if b.Inherited || !slices.ContainsFunc(runs, func(r model.DispatchRun) bool { return r.GiveUpTaskKey == b.Key }) {
 			continue
 		}
 		if err := o.Store.Answer(ctx, run.ProjectKey, b.Key, fmt.Sprintf("Dispatch it again: the user retried run %d.", run.ID)); err != nil {
@@ -242,7 +231,8 @@ func (o *Orchestrator) retryTarget(ctx context.Context, run model.DispatchRun) (
 // Redirect replaces an active run with one in another band or on another model, on the same
 // machine, branch and worktree, so the work so far carries over (move resume).
 func (o *Orchestrator) Redirect(ctx context.Context, runID int64, tg Target, reason string) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, release, err := o.enter(ctx, runID)
+	defer release()
 	if err != nil {
 		return run, err
 	}
@@ -276,16 +266,14 @@ func (o *Orchestrator) Redirect(ctx context.Context, runID int64, tg Target, rea
 		}
 		return o.Dispatch(ctx, Request{Project: run.ProjectKey, Task: run.TaskKey, ParentBranch: run.ParentBranch, Target: tg})
 	}
-	if run, err = o.stop(ctx, run, t, model.StopRedirect, "WIP before redirect"); err != nil {
-		return run, err
-	}
+	run = o.stop(ctx, run, t, model.StopRedirect, "WIP before redirect")
 	holder := o.holder(ctx, t, run)
 	c := plan.Candidates[0]
 	note := fmt.Sprintf("redirected by the user to %s/%s band %d", c.Profile.Provider, c.Profile.ModelSlug, plan.Band)
 	if r := strings.TrimSpace(reason); r != "" {
 		note += ": " + r
 	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled), StatusNote: &note, ExpectState: run.State})
+	run, err = o.transition(ctx, run, Transition{To: stepCancelled, Set: model.DispatchRunPatch{StatusNote: &note}})
 	if err != nil {
 		return run, err
 	}

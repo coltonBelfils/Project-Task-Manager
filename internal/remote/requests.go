@@ -33,13 +33,7 @@ func (a *App) drainRequests(ctx context.Context) {
 		return
 	}
 	for _, u := range users {
-		a.mu.RLock()
-		conn := a.conn
-		a.mu.RUnlock()
-		if conn == nil {
-			return
-		}
-		st := store.ForUser(conn, u)
+		st := store.ForUser(a.conn, u)
 		reqs, err := st.ClaimDispatchRequests(ctx, requestStaleAfter, 20)
 		if err != nil {
 			a.logf("dispatch requests of user %d: %v", u, err)
@@ -53,27 +47,9 @@ func (a *App) drainRequests(ctx context.Context) {
 
 // requestUsers lists the users with a dispatch request to pick up.
 func (a *App) requestUsers(ctx context.Context) ([]int64, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.conn == nil {
-		return nil, nil
-	}
 	stale := time.Now().UTC().Add(-requestStaleAfter).Format(time.RFC3339Nano)
-	rows, err := a.conn.QueryContext(ctx, `SELECT DISTINCT owner_id FROM dispatch_requests
+	return a.userIDs(ctx, `SELECT DISTINCT owner_id FROM dispatch_requests
 		WHERE state = ? OR (state = ? AND updated_at < ?)`, model.RequestPending, model.RequestWorking, stale)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
 }
 
 // carryOut runs one claimed request and records its outcome on it.
@@ -89,18 +65,10 @@ func (a *App) carryOut(user int64, r model.DispatchRequest) {
 		if err != nil {
 			msg = err.Error()
 		}
-		st, serr := a.userStore(user)
-		if serr != nil {
-			return serr
-		}
-		if _, cerr := st.CompleteDispatchRequest(ctx, r.ID, result, msg); cerr != nil {
+		if _, cerr := store.ForUser(a.conn, user).CompleteDispatchRequest(ctx, r.ID, result, msg); cerr != nil {
 			return cerr
 		}
 		return err
-	}
-	if r.RunID != nil {
-		a.runEvent(user, *r.RunID, what, f)
-		return
 	}
 	a.background(user, what, f, nil, nil)
 }
@@ -124,15 +92,4 @@ func execRequest(ctx context.Context, o *dispatch.Orchestrator, r model.Dispatch
 		return o.Redirect(ctx, runID, tg, r.Payload.Reason)
 	}
 	return model.DispatchRun{}, model.NewAppError(model.ErrCodeValidation, "unknown dispatch request action "+r.Action, "")
-}
-
-// userStore is the user's store over the current connection.
-func (a *App) userStore(user int64) (*store.Store, error) {
-	a.mu.RLock()
-	conn := a.conn
-	a.mu.RUnlock()
-	if conn == nil {
-		return nil, model.NewAppError(model.ErrCodeGeneral, "database unavailable", "")
-	}
-	return store.ForUser(conn, user), nil
 }

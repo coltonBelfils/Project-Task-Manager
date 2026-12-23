@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/remote"
 	"ptm/internal/store"
@@ -78,7 +77,7 @@ func TestCLIUserAndTokenLocal(t *testing.T) {
 
 	// A worker token (PTM-335): printed with the worker URL it opens.
 	mustCLI(t, dbPath, "project", "create", "Workers", "--key", "WK")
-	mustCLI(t, dbPath, "add", "Leaf", "-p", "WK")
+	addTask(t, openStore(t, dbPath), store.CreateTaskInput{ProjectKey: "WK", Title: "Leaf"})
 	out.Reset()
 	errOut.Reset()
 	if code := Execute([]string{"--db", dbPath, "token", "create", "--worker", "WK-1"}, &out, &errOut, nil); code != 0 {
@@ -122,9 +121,8 @@ func TestCLIUserAndTokenRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, err := remote.New(remote.Config{
-		DBPath:      filepath.Join(t.TempDir(), "hosted.db"),
-		JournalMode: db.JournalDelete,
-		Bootstrap:   &remote.Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(adminTok)},
+		DBPath:    filepath.Join(t.TempDir(), "hosted.db"),
+		Bootstrap: &remote.Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(adminTok)},
 	})
 	if err != nil {
 		t.Fatal(err)

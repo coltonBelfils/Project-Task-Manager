@@ -136,3 +136,49 @@ func TestCreateProjectTrainingChoice(t *testing.T) {
 		}
 	}
 }
+
+// A full task key names its project, so the guardrails come from there and not from the
+// project the caller passed (PTM-829).
+func TestDispatchRunGuardrailsUseTheTasksProject(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, key := range []string{"PUB", "PRIV"} {
+		if _, err := s.CreateProject(ctx, CreateProjectInput{Key: key, Name: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "PRIV", Title: "Secret", Difficulty: "easy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, patch := range map[string]model.DispatchSettingsPatch{
+		"PUB":  {AllowTrainingFreeTiers: ptr(true), ApproveFromExpense: ptr(6)},
+		"PRIV": {AllowTrainingFreeTiers: ptr(false), ApproveFromExpense: ptr(1)},
+	} {
+		if _, err := s.UpdateDispatchSettings(ctx, key, patch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for slug, trains := range map[string]bool{"trainer": true, "paid": false} {
+		if _, err := s.SaveModelProfile(ctx, model.ModelProfile{Band: 2, Provider: "acme", ModelSlug: slug,
+			ExpenseTier: ptr(3), TrainsOnData: trains, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(project, slug, state string) (model.DispatchRun, error) {
+		return s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: project, TaskKey: task.Key, Band: ptr(2),
+			Provider: "acme", Model: slug, State: state})
+	}
+	for _, slug := range []string{"trainer", "paid"} {
+		if _, err := run("PUB", slug, ""); appCode(err) != model.ErrCodeValidation {
+			t.Errorf("%s through another project: %v", slug, err)
+		}
+		if _, err := run("", slug, ""); appCode(err) != model.ErrCodeGuardrailUserTask {
+			t.Errorf("%s without a project: %v", slug, err)
+		}
+	}
+	r, err := run("", "paid", model.RunAwaitingApproval)
+	if err != nil || r.ProjectKey != "PRIV" || r.RiskLevel != model.RiskR3 {
+		t.Fatalf("empty project with a full key: %+v %v", r, err)
+	}
+}

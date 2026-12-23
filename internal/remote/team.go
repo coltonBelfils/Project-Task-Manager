@@ -2,20 +2,21 @@ package remote
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
-// The team stream and the calls ptm-link makes. See docs/superpowers/specs/2026-12-09-agent-team-design.md.
+// The team stream and the calls ptm-link makes. See docs/archive/2026-12-09-agent-team-design.md.
 
 const (
 	teamTick      = 400 * time.Millisecond // new messages
@@ -30,7 +31,7 @@ const (
 func teamCall[In any](a *App, f func(ctx context.Context, st *store.Store, in In) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in In
-		err := decodeBody(w, r, &in)
+		err := decodeLinkBody(w, r, &in)
 		var out any
 		if err == nil {
 			out, err = f(r.Context(), store.ForUser(a.conn, principal(r.Context()).ID), in)
@@ -39,7 +40,7 @@ func teamCall[In any](a *App, f func(ctx context.Context, st *store.Store, in In
 			a.writeErr(w, err)
 			return
 		}
-		writeData(w, http.StatusOK, out)
+		httpcore.WriteData(w, http.StatusOK, out)
 	}
 }
 
@@ -53,6 +54,28 @@ func teamJoin(ctx context.Context, st *store.Store, in model.JoinRequest) (any, 
 		a.Dispatch = d
 	}
 	return a, nil
+}
+
+// addDispatch says which run each of machine's agents works for, as teamJoin does: a session
+// that ptm-link learns from the agent list never joins (PTM-525).
+func addDispatch(ctx context.Context, st *store.Store, machine string, agents []model.Agent) error {
+	if machine == "" || !slices.ContainsFunc(agents, func(a model.Agent) bool { return a.Machine == machine }) {
+		return nil
+	}
+	runs, err := st.ListDispatchRuns(ctx, store.DispatchRunFilter{Machine: machine, ActiveOnly: true, Limit: 1000})
+	if err != nil {
+		return err
+	}
+	for i := range agents {
+		if agents[i].Machine != machine {
+			continue
+		}
+		if j := slices.IndexFunc(runs, func(r model.DispatchRun) bool { return strings.EqualFold(r.AgentName, agents[i].Name) }); j >= 0 {
+			r := runs[j]
+			agents[i].Dispatch = &model.AgentDispatch{RunID: r.ID, TaskKey: r.TaskKey, TaskBranch: r.TaskBranch, ParentBranch: r.ParentBranch}
+		}
+	}
+	return nil
 }
 
 // teamEvent records what ptm-link reports about an agent, and passes a dispatched session's
@@ -203,25 +226,18 @@ func teamWake(ctx context.Context, st *store.Store, in model.WakeRequest) (any, 
 	return model.WakeReply{Allowed: ok}, err
 }
 
-// stoppingKey carries a channel that is closed when the server starts to shut down.
-type stoppingKey struct{}
-
 // serveTeamStream pushes the user's agents, and the messages for those on one machine, as
-// newline-delimited JSON (model.StreamLine). It registers with guard(true), so it does not
-// hold the database lock while it waits.
+// newline-delimited JSON (model.StreamLine).
 func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	machine := r.URL.Query().Get("machine")
 	if machine == "" {
-		writeError(w, model.NewAppError(model.ErrCodeValidation, "machine is required", ""))
+		a.writeErr(w, model.NewAppError(model.ErrCodeValidation, "machine is required", ""))
 		return
 	}
 	ctx := r.Context()
 	// Agents calling from these addresses need no word about installing ptm-link.
-	addrs := append([]string{a.clientAddr(r)}, r.URL.Query()["addr"]...)
-	a.mu.RLock()
-	err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs)
-	a.mu.RUnlock()
-	if err != nil {
+	addrs := append([]string{a.proxy().ClientAddr(r)}, r.URL.Query()["addr"]...)
+	if err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs); err != nil {
 		a.writeErr(w, err)
 		return
 	}
@@ -230,7 +246,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	defer a.linkOpen(principal(ctx).ID, machine, addrs, goos == "")()
 	wakeCh, unregisterWake := a.registerLinkWake(principal(ctx).ID, machine)
 	defer unregisterWake()
-	stopping, _ := ctx.Value(stoppingKey{}).(<-chan struct{})
+	stopping := httpcore.Stopping(ctx)
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
 	send := func(line model.StreamLine) error {
@@ -242,7 +258,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 		return rc.Flush()
 	}
 
-	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, wakeCh: wakeCh, sent: map[int64]int64{}, head: -1}
+	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, wakeCh: wakeCh, sent: map[int64]int64{}, stops: -1, stopped: map[string]bool{}, head: -1}
 	if goos != "" {
 		s.build = "ptm-link-" + goos + "-" + arch
 	}
@@ -276,16 +292,17 @@ type teamStream struct {
 	send    func(model.StreamLine) error
 	wakeCh  chan struct{}
 
-	conn                  *sql.DB
 	head                  int64
 	last                  []model.Agent
 	started               bool
 	sent                  map[int64]int64 // agent ID -> newest message sent on this connection
+	stops                 int64           // App.cmdStops when stopped commands were last read
+	stopped               map[string]bool // commands ptm-link was told to stop on this connection
 	build, offered        string          // the ptm-link program for this client, and the hash last offered
 	agentsAt, pingAt, swp time.Time
 }
 
-// step reads what changed under the lock, then sends it without the lock.
+// step reads what changed, then sends it.
 func (s *teamStream) step(ctx context.Context) error {
 	lines, err := s.collect(ctx)
 	if err != nil {
@@ -301,20 +318,12 @@ func (s *teamStream) step(ctx context.Context) error {
 
 func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 	a := s.app
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if s.conn == nil {
-		s.conn = a.conn
-	}
-	if a.conn == nil || a.conn != s.conn {
-		return nil, fmt.Errorf("the database was replaced")
-	}
 	now := time.Now()
 	var lines []model.StreamLine
 	if now.Sub(s.pingAt) >= teamPing {
-		if u, scope, err := a.authenticate(s.req); err != nil {
+		if p, err := a.auth().Authenticate(s.req); err != nil {
 			return nil, err
-		} else if u.ID != s.user || scope != nil {
+		} else if p.User.ID != s.user || p.Worker != nil {
 			return nil, fmt.Errorf("the token changed hands")
 		}
 		s.pingAt = now
@@ -334,6 +343,20 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		for i := range cmds {
 			c := cmds[i]
 			lines = append(lines, model.StreamLine{Type: "command", Command: &c})
+		}
+		// After the commands: one can end while it is being sent.
+		if n := a.cmdStops.Load(); n != s.stops {
+			ids, err := st.StoppedLinkCommands(ctx, s.machine, now.Add(-linkCmdStopWindow))
+			if err != nil {
+				return nil, err
+			}
+			s.stops = n
+			for _, id := range ids {
+				if !s.stopped[id] {
+					s.stopped[id] = true
+					lines = append(lines, model.StreamLine{Type: "command_stop", Command: &model.LinkCommand{ID: id}})
+				}
+			}
 		}
 		if len(cmds) == teamBatch && s.wakeCh != nil {
 			select {
@@ -361,6 +384,9 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 
 	head, agents, unread, err := st.TeamStreamSnapshot(ctx, s.machine, s.sent, teamBatch)
 	if err != nil {
+		return nil, err
+	}
+	if err := addDispatch(ctx, st, s.machine, agents); err != nil {
 		return nil, err
 	}
 	s.head, s.agentsAt = head, now

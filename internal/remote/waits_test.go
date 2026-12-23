@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -63,7 +62,7 @@ func (p *ghLinkPlayer) serve(lines <-chan model.StreamLine) {
 // when it cannot, and with no ptm-link connected leaves them blocked without erroring.
 func TestHostedGHWaitsThroughLink(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +114,9 @@ func TestHostedGHWaitsThroughLink(t *testing.T) {
 	if err != nil || len(cleared) != 0 || status(pr.Key) != model.StatusBlocked {
 		t.Fatalf("without a link: cleared=%+v err=%v status=%s", cleared, err, status(pr.Key))
 	}
+	if d, err := st.GetTask(ctx, "GW", pr.Key); err != nil || d.WaitCheck == nil || d.WaitCheck.LastError != "no ptm-link is connected to check it" {
+		t.Fatalf("the task does not say why: %+v %v", d.WaitCheck, err)
+	}
 
 	// 3. Machine "a" has no gh; machine "b" answers merged. The wait clears through "b".
 	noGH := &ghLinkPlayer{app: app, tok: tokA, answer: func(model.WaitGHPayload) (string, string) { return "", model.ErrCodeGHUnavailable }}
@@ -143,15 +145,17 @@ func TestHostedGHWaitsThroughLink(t *testing.T) {
 	if err != nil || len(cleared) != 1 || cleared[0].Key != pr.Key || status(pr.Key) != model.StatusTodo || status(other.Key) != model.StatusBlocked {
 		t.Fatalf("with a link: cleared=%+v err=%v", cleared, err)
 	}
-	if noGH.asked() != 1 || withGH.asked() != 2 {
-		t.Fatalf("machine a asked %d times (want 1: then skipped), b %d (want 2)", noGH.asked(), withGH.asked())
+	// The two waits are checked side by side, so both may ask "a" before it says it has no gh.
+	askedA := noGH.asked()
+	if askedA < 1 || askedA > 2 || withGH.asked() != 2 {
+		t.Fatalf("machine a asked %d times (want 1 or 2: then skipped), b %d (want 2)", askedA, withGH.asked())
 	}
 
 	// 4. Answers are reused for a minute: another evaluation sends no command.
 	if _, err := st.EvaluateWaits(ctx, "GW", false); err != nil {
 		t.Fatal(err)
 	}
-	if noGH.asked() != 1 || withGH.asked() != 2 {
+	if noGH.asked() != askedA || withGH.asked() != 2 {
 		t.Fatalf("cached answers were not reused: a=%d b=%d", noGH.asked(), withGH.asked())
 	}
 }

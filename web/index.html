@@ -94,7 +94,7 @@
       <section id="main-content" class="main-content"></section>
     </main>
 
-    <aside id="inspector-drawer" class="inspector hidden" aria-label="Task Inspector">
+    <aside id="inspector-drawer" class="inspector hidden" aria-label="Task Inspector" tabindex="-1">
       <div id="inspector-body" class="inspector-body"></div>
     </aside>
   </div>
@@ -275,7 +275,7 @@
     <div class="cmd-palette">
       <div class="cmd-header">
         <h2 id="dialog-cmd-title" class="sr-only">Command Palette</h2>
-        <input id="cmd-input" type="search" placeholder="Jump to task key, search title, or switch view..." autocomplete="off">
+        <input id="cmd-input" type="search" aria-label="Jump to a task or page" placeholder="Jump to task key, search title, or switch view..." autocomplete="off">
         <button type="button" class="icon-btn" data-close-dialog="dialog-cmd" aria-label="Close">✕</button>
       </div>
       <div id="cmd-results" class="cmd-results"></div>

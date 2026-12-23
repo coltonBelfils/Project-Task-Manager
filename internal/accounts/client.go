@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 )
 
@@ -29,9 +29,9 @@ func NewClient(baseURL, token string, hc *http.Client) (*Client, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid server URL %q", baseURL),
-			"use the deployment's base URL, e.g. https://abc.lambda-url.us-east-1.on.aws")
+			"use the deployment's base URL, e.g. https://ptm.example.com")
 	}
-	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+	if u.Scheme == "http" && !httpcore.ReachesLoopback(u.Hostname()) {
 		return nil, model.NewAppError(model.ErrCodeValidation, "refusing to send a token over plain http to a non-loopback host",
 			"use https")
 	}
@@ -46,14 +46,6 @@ func NewClient(baseURL, token string, hc *http.Client) (*Client, error) {
 		hc = &http.Client{Timeout: 60 * time.Second}
 	}
 	return &Client{base: u, token: token, http: hc}, nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func handlePath(handle string) string {
@@ -121,7 +113,7 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return strings.ToValidUTF8(s[:n], "") + "…"
 }
 
 func (c *Client) Me(ctx context.Context) (model.User, error) {

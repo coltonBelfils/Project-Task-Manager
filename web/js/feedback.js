@@ -1,215 +1,93 @@
 import { api } from './api.js';
+import { clearDraft } from './drafts.js';
+import { button, runAction, taskLink } from './ui.js';
 import { el, showToast } from './utils.js';
 
-const STATUSES = ['new', 'acknowledged', 'planned', 'done', 'wont_fix', 'duplicate'];
-const CATEGORIES = ['ergonomics', 'efficiency', 'missing_capability', 'docs', 'error_message', 'bug', 'praise', 'other'];
+// Reports whose captured context is open. It survives the re-renders that every live change triggers.
+const openContext = new Set();
 
-// View state survives the re-renders that every SSE change triggers, so a triage note being
-// typed or a promotion selection is not wiped by an unrelated update (see PTM-35).
-const view = {
-  filters: { status: 'open', category: '', tool: '' },
-  selected: new Set(),
-  drafts: new Map(), // id -> { status, note }
-  promote: { project: '', title: '' },
-  openContext: new Set(),
-};
+const SEVERITY_BADGE = { high: 'badge-blocked', medium: 'badge-stale', low: 'badge-neutral' };
 
-function statusBadgeClass(status) {
-  switch (status) {
-    case 'new': return 'badge-user';
-    case 'acknowledged': return 'badge-agent';
-    case 'planned': return 'badge-wip';
-    case 'done': return 'badge-done';
-    default: return 'badge-neutral';
-  }
-}
+const reasonDraft = (key) => `feedback-reason:${key}`;
 
-function select(options, value, onChange, attrs = {}) {
-  const s = el('select', { ...attrs, onChange: (e) => onChange(e.target.value) });
-  for (const opt of options) {
-    const [v, label] = Array.isArray(opt) ? opt : [opt, opt];
-    const o = el('option', { value: v, text: label });
-    if (v === value) o.selected = true;
-    s.append(o);
-  }
-  return s;
-}
+// Sends the user's review of a task. True means it was recorded.
+export const reviewTask = (key, accept, reason, cb) => runAction(cb, async () => {
+  await api.reviewTask(key, accept, reason);
+  clearDraft(reasonDraft(key));
+  showToast(accept ? `Accepted ${key}. It is ready to work on.` : `Rejected ${key}`);
+});
 
-function filterBar(container, state, cb) {
-  const rerender = () => renderFeedbackView(container, state, cb);
-  const toolInput = el('input', {
-    placeholder: 'Tool (e.g. ptm_add)',
-    value: view.filters.tool,
-    'aria-label': 'Filter by tool',
-    onChange: (e) => { view.filters.tool = e.target.value.trim(); rerender(); },
+function reviewForm({ task }, cb) {
+  const reason = el('input', {
+    name: 'reason', placeholder: 'Reason (needed to reject)', 'aria-label': `Reason for ${task}`, dataset: { draft: reasonDraft(task), draftKeep: '' },
   });
-  return el('div', { class: 'filter-bar' }, [
-    select([['open', 'Open'], ['all', 'All'], ...STATUSES], view.filters.status,
-      (v) => { view.filters.status = v; rerender(); }, { 'aria-label': 'Filter by status' }),
-    select([['', 'Any category'], ...CATEGORIES], view.filters.category,
-      (v) => { view.filters.category = v; rerender(); }, { 'aria-label': 'Filter by category' }),
-    toolInput,
+  const review = (accept) => {
+    const text = reason.value.trim();
+    if (!accept && !text) {
+      showToast('Say why you reject it.', true);
+      reason.focus();
+      return;
+    }
+    reviewTask(task, accept, text, cb);
+  };
+  return el('div', { class: 'resolve-inline' }, [
+    reason,
+    button('Accept', () => review(true), 'btn btn-primary', { 'aria-label': `Accept ${task}` }),
+    button('Reject', () => review(false), 'btn', { 'aria-label': `Reject ${task}` }),
   ]);
 }
 
-function promoteBar(container, state, cb, entries) {
-  const ids = [...view.selected].filter((id) => entries.some((e) => e.id === id && !e.task_ref));
-  if (!ids.length) return null;
-  if (!view.promote.project) view.promote.project = state.activeProjectKey || state.projects[0]?.key || '';
-  const titleInput = el('input', {
-    placeholder: 'Task title (default: first summary)',
-    value: view.promote.title,
-    'aria-label': 'Task title',
-    onInput: (e) => { view.promote.title = e.target.value; },
-  });
-  return el('div', { class: 'card feedback-promote' }, [
-    el('strong', { text: `Promote ${ids.length} selected to a task in` }),
-    select(state.projects.filter((p) => !p.archived).map((p) => [p.key, `${p.key} · ${p.name}`]), view.promote.project,
-      (v) => { view.promote.project = v; }, { 'aria-label': 'Project for the new task' }),
-    titleInput,
-    el('button', {
-      type: 'button',
-      class: 'btn btn-primary',
-      text: 'Create task',
-      onClick: async () => {
-        try {
-          const res = await api.promoteFeedback(ids, view.promote.project, view.promote.title.trim());
-          showToast(`Created ${res.task.key} from ${res.feedback.length} feedback item(s)`);
-          view.selected.clear();
-          view.promote.title = '';
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      },
-    }),
-  ]);
-}
-
-function entryCard(e, container, state, cb, showUser) {
-  const draft = view.drafts.get(e.id) || { status: e.status, note: e.triage_note || '' };
-  const setDraft = (patch) => view.drafts.set(e.id, { ...(view.drafts.get(e.id) || draft), ...patch });
-
-  const checkbox = el('input', {
-    type: 'checkbox',
-    'aria-label': `Select feedback ${e.id}`,
-    disabled: Boolean(e.task_ref),
-    onChange: (ev) => {
-      if (ev.target.checked) view.selected.add(e.id); else view.selected.delete(e.id);
-      renderFeedbackView(container, state, cb);
-    },
-  });
-  checkbox.checked = view.selected.has(e.id);
-
-  const meta = [e.category, e.severity !== 'medium' ? e.severity : null, e.count > 1 ? `reported ${e.count}×` : null,
-    showUser && e.user_handle ? e.user_handle : null, e.client_name ? `${e.client_name} ${e.client_version || ''}`.trim() : null,
-    e.project_key || null, new Date(e.created_at).toLocaleString()].filter(Boolean).join(' · ');
-
-  const body = [];
-  for (const [label, text] of [['Details', e.details], ['Suggestion', e.suggestion], ['Example', e.example]]) {
-    if (text) body.push(el('div', { class: 'feedback-field' }, [el('span', { class: 'muted', text: `${label}: ` }), text]));
-  }
-  if (e.context) {
-    const det = el('details', {
-      onToggle: (ev) => { if (ev.target.open) view.openContext.add(e.id); else view.openContext.delete(e.id); },
-    }, [
-      el('summary', { class: 'muted', text: 'Captured context' }),
-      el('pre', { text: JSON.stringify(e.context, null, 2) }),
-    ]);
-    det.open = view.openContext.has(e.id);
-    body.push(det);
-  }
-
-  const noteInput = el('input', {
-    placeholder: 'Triage note',
-    value: draft.note,
-    'aria-label': `Triage note for feedback ${e.id}`,
-    onInput: (ev) => setDraft({ note: ev.target.value }),
-  });
-  const triage = el('form', {
-    class: 'resolve-inline',
-    onSubmit: async (ev) => {
-      ev.preventDefault();
-      const d = view.drafts.get(e.id) || draft;
-      try {
-        await api.triageFeedback(e.id, { status: d.status, triage_note: d.note });
-        view.drafts.delete(e.id);
-        showToast(`Feedback #${e.id} updated`);
-        await cb.refresh();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    },
+function capturedContext({ id, context }) {
+  const details = el('details', {
+    onToggle: (ev) => { if (ev.target.open) openContext.add(id); else openContext.delete(id); },
   }, [
-    select(STATUSES, draft.status, (v) => setDraft({ status: v }), { 'aria-label': `Status of feedback ${e.id}` }),
-    noteInput,
-    el('button', { type: 'submit', class: 'btn', text: 'Save' }),
+    el('summary', { class: 'muted', text: 'Captured context' }),
+    el('pre', { text: JSON.stringify(context, null, 2) }),
   ]);
+  details.open = openContext.has(id);
+  return details;
+}
 
-  return el('div', { class: `card feedback-card status-${e.status}` }, [
+function reportCard(r, state, cb) {
+  const meta = [
+    `from ${r.reporter}`, r.author_name, `${r.client_name || ''} ${r.client_version || ''}`.trim(),
+    r.project_key && `working in ${r.project_key}`, new Date(r.created_at).toLocaleString(),
+  ].filter(Boolean).join(' · ');
+  return el('div', { class: 'card feedback-card' }, [
     el('div', { class: 'feedback-head' }, [
-      checkbox,
-      el('span', { class: 'mono', text: `#${e.id}` }),
-      el('span', { class: `badge ${statusBadgeClass(e.status)}`, text: e.status }),
-      el('strong', { text: e.summary }),
-      e.task_ref ? el('button', { type: 'button', class: 'chip', text: e.task_ref, onClick: () => cb.selectTask(e.task_ref) }) : null,
+      r.task ? el('span', { class: 'tree-key', text: r.task }) : null,
+      el('span', { class: 'badge badge-neutral', text: r.category }),
+      el('span', { class: `badge ${SEVERITY_BADGE[r.severity] || 'badge-neutral'}`, text: r.severity }),
+      r.count > 1 ? el('span', { class: 'badge badge-wip', text: `Reported ${r.count}×` }) : null,
+      r.task ? taskLink(r.task, state, cb, r.summary, { class: 'feedback-title' }) : el('strong', { text: r.summary }),
     ]),
     el('div', { class: 'muted', text: meta }),
-    ...body,
-    e.triage_note && !view.drafts.has(e.id) ? el('div', { class: 'muted', text: `Note: ${e.triage_note}` }) : null,
-    triage,
+    ...[['Details', r.details], ['Suggestion', r.suggestion], ['Example', r.example]].filter(([, text]) => text)
+      .map(([label, text]) => el('div', { class: 'feedback-field' }, [el('span', { class: 'muted', text: `${label}: ` }), text])),
+    r.context ? capturedContext(r) : null,
+    r.task ? reviewForm(r, cb)
+      : el('p', { class: 'muted', text: 'You can review this once the project that receives feedback exists: the one with key PTM, or $PTM_FEEDBACK_PROJECT.' }),
   ]);
 }
 
 export async function renderFeedbackView(container, state, cb) {
-  // Keep focus (and the caret) in the field being edited across a re-render.
-  const active = container.contains(document.activeElement) ? document.activeElement : null;
-  const focusLabel = active?.getAttribute('aria-label');
-  const caret = active && 'selectionStart' in active ? active.selectionStart : null;
-  if (!container.childElementCount) {
-    container.replaceChildren(el('p', { class: 'muted', text: 'Loading feedback...' }));
-  }
-  const entries = await api.listFeedback(view.filters);
-  // Drop selections and drafts for entries that are gone from this list.
-  const ids = new Set(entries.map((e) => e.id));
-  for (const id of [...view.selected]) if (!ids.has(id)) view.selected.delete(id);
-
-  const showUser = new Set(entries.map((e) => e.user_id)).size > 1;
+  const reports = await cb.load.listFeedback();
   const frag = document.createDocumentFragment();
-  frag.append(filterBar(container, state, cb));
-  const bar = promoteBar(container, state, cb, entries);
-  if (bar) frag.append(bar);
-
-  if (!entries.length) {
+  if (!reports.length) {
     frag.append(el('div', { class: 'card' }, [
-      el('h3', { text: 'No feedback here' }),
-      el('p', { class: 'muted', text: 'Agents send feedback about ptm with the ptm_feedback tool; it shows up here for triage.' }),
+      el('h3', { text: 'Nothing to review' }),
+      el('p', { class: 'muted', text: 'Agents report what slows them down in ptm with the ptm_feedback tool. Each report waits here until you accept it as a task or reject it.' }),
     ]));
-    container.replaceChildren(frag);
-    return;
   }
-
   const groups = new Map();
-  for (const e of entries) {
-    const k = e.tool || 'General';
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(e);
+  for (const r of reports) {
+    const tool = r.tool || 'General';
+    groups.set(tool, [...(groups.get(tool) || []), r]);
   }
-  const ordered = [...groups.entries()].sort((a, b) =>
-    b[1].reduce((n, e) => n + e.count, 0) - a[1].reduce((n, e) => n + e.count, 0));
-  for (const [tool, list] of ordered) {
-    const reports = list.reduce((n, e) => n + e.count, 0);
-    frag.append(el('h3', { class: 'feedback-group', text: `${tool} · ${list.length} item(s), ${reports} report(s)` }));
-    for (const e of list) frag.append(entryCard(e, container, state, cb, showUser));
+  const total = (list) => list.reduce((n, r) => n + r.count, 0);
+  for (const [tool, list] of [...groups].sort((a, b) => total(b[1]) - total(a[1]))) {
+    frag.append(el('h3', { class: 'feedback-group', text: `${tool} · ${list.length} to review, reported ${total(list)}×` }));
+    for (const r of list) frag.append(reportCard(r, state, cb));
   }
   container.replaceChildren(frag);
-  if (focusLabel) {
-    const again = [...container.querySelectorAll('[aria-label]')].find((n) => n.getAttribute('aria-label') === focusLabel);
-    if (again) {
-      again.focus();
-      if (caret !== null && 'setSelectionRange' in again) {
-        try { again.setSelectionRange(caret, caret); } catch { /* not a text field */ }
-      }
-    }
-  }
 }

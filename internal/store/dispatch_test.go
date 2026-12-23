@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"ptm/internal/dispatch"
-	"ptm/internal/link/providerkeys"
 	"ptm/internal/model"
+	"ptm/internal/risk"
 )
 
 func dispatchFixture(t *testing.T, s *Store) (model.Project, model.Task) {
@@ -154,6 +154,25 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	}
 	if err := s.DeleteModelProfile(ctx, local.ID); appCode(err) != model.ErrCodeNotFound {
 		t.Fatalf("second delete: %v", err)
+	}
+}
+
+// The later of two cooldowns counts, also when only one of them has a fraction of a second.
+func TestProviderCooldownsCompareAsTimes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	at := now.Add(time.Hour).Truncate(time.Second)
+	early, late := at.Format(time.RFC3339Nano), at.Add(time.Second/2).Format(time.RFC3339Nano)
+	for provider, resume := range map[string][2]string{"claude": {early, late}, "codex": {late, early}} {
+		for i, machine := range []string{"", "mac"} {
+			if _, err := s.ReportProviderRateLimited(ctx, provider, machine, "429", resume[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ok, until, err := s.ProviderAvailable(ctx, provider, "mac", now); err != nil || ok || until != late {
+			t.Errorf("%s: %v %q %v", provider, ok, until, err)
+		}
 	}
 }
 
@@ -302,12 +321,84 @@ func TestDispatchRunLifecycle(t *testing.T) {
 		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript, Band: ptr(3)},
 		{ProjectKey: "DSP", TaskKey: task.Key, Effort: "turbo"},
 		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: "swarm"},
+		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: "multi_agent"}, // reserved, not implemented
 		{ProjectKey: "DSP", TaskKey: task.Key, RiskLevel: "R7"},
 		{ProjectKey: "DSP", TaskKey: task.Key, State: model.RunRunning},
 	} {
 		if _, err := s.CreateDispatchRun(ctx, bad); appCode(err) != model.ErrCodeValidation {
 			t.Fatalf("%+v: %v", bad, err)
 		}
+	}
+}
+
+// A phase says what a run waits for within one state (PTM-865), so it ends with that state.
+func TestDispatchRunPhaseBelongsToItsState(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Band: ptr(1), Effort: "low", Meta: model.RunMeta{ReviewRound: 2}})
+	if err != nil || r.Phase != "" || r.Meta != (model.RunMeta{ReviewRound: 2}) {
+		t.Fatalf("created = %+v, %v", r, err)
+	}
+	for _, bad := range []model.DispatchRunPatch{
+		{Phase: ptr(model.PhaseReviewing)},
+		{Phase: ptr(model.RunPhase("bogus"))},
+		{State: ptr(model.RunVerifying), Phase: ptr(model.PhaseMergeQueued)},
+	} {
+		if _, err := s.UpdateDispatchRun(ctx, r.ID, bad); appCode(err) != model.ErrCodeValidation {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunVerifying), Phase: ptr(model.PhaseReviewing)})
+	if err != nil || r.Phase != model.PhaseReviewing {
+		t.Fatalf("reviewing = %+v, %v", r, err)
+	}
+	if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectState: model.RunVerifying,
+		ExpectPhase: ptr(model.RunPhase(""))}); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("expected no phase, but the run is in one: %v", err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{StatusNote: ptr("a note"), Meta: &model.RunMeta{MergePaused: true}})
+	if err != nil || r.Phase != model.PhaseReviewing || r.Meta != (model.RunMeta{MergePaused: true}) {
+		t.Fatalf("noted = %+v, %v", r, err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{State: ptr(model.RunMerging), ExpectPhase: ptr(model.PhaseReviewing)})
+	if err != nil || r.Phase != "" || !r.Meta.MergePaused {
+		t.Fatalf("merging = %+v, %v", r, err)
+	}
+}
+
+// Each decision raised for a run has its own link, and only the user's tasks can be one (PTM-865).
+func TestDispatchRunDecisionLinks(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	r, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-haiku-5-5", Band: ptr(1), Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(title string) string {
+		d, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DSP", Title: title, Kind: model.KindDecision, OwnerRole: model.OwnerUser})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Key
+	}
+	for _, bad := range []model.DispatchRunPatch{{ReviewTaskKey: ptr(task.Key)}, {GiveUpTaskKey: ptr(task.Key)}} {
+		if _, err := s.UpdateDispatchRun(ctx, r.ID, bad); appCode(err) != model.ErrCodeValidation {
+			t.Errorf("an agent's task as the decision: %v", err)
+		}
+	}
+	launch, review, giveUp := ask("Launch?"), ask("Merge?"), ask("Continue?")
+	if _, err := s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{ApprovalTaskKey: &launch, ReviewTaskKey: &review, GiveUpTaskKey: &giveUp}); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.GetDispatchRun(ctx, r.ID)
+	if err != nil || r.ApprovalTaskKey != launch || r.ReviewTaskKey != review || r.GiveUpTaskKey != giveUp {
+		t.Fatalf("run = %+v, %v", r, err)
+	}
+	r, err = s.UpdateDispatchRun(ctx, r.ID, model.DispatchRunPatch{ReviewTaskKey: ptr("")})
+	if err != nil || r.ApprovalTaskKey != launch || r.ReviewTaskKey != "" || r.GiveUpTaskKey != giveUp {
+		t.Fatalf("review unlinked: %+v, %v", r, err)
 	}
 }
 
@@ -719,10 +810,10 @@ func TestDefaultFreeProfiles(t *testing.T) {
 		if p.Band < 1 || p.Band > 3 || p.Priority != 5 || p.CostWeight != 0 || p.Effort != "" || p.Locality != "cloud" {
 			t.Errorf("%s: %+v", k, p)
 		}
-		if p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree || dispatch.NeedsApproval(settings, p.ExpenseTier) {
+		if p.ExpenseTier == nil || *p.ExpenseTier != model.ExpenseFree || risk.NeedsApproval(settings, p.ExpenseTier) {
 			t.Errorf("%s needs approval or is not tier free", k)
 		}
-		pre, ok := providerkeys.Presets[p.Provider]
+		pre, ok := model.ProviderPresets[p.Provider]
 		if !ok || pre.TrainsOnData != p.TrainsOnData || pre.NonCommercialOnly != p.NonCommercialOnly || pre.ZeroDataRetention != p.ZeroDataRetention {
 			t.Errorf("%s terms differ from its preset %+v", k, pre)
 		}

@@ -203,7 +203,9 @@ func TestDailyLimitCoolsUntilReset(t *testing.T) {
 
 func TestTPMPreflightSkipsGroqForALargePacket(t *testing.T) {
 	e := newEnv(t)
-	e.o.Packet = func(context.Context, string, string) (string, error) { return strings.Repeat("x", 40000), nil } // ~10K tokens
+	e.o.Dossier = func(_ context.Context, _, task string) (model.ContextDossier, error) {
+		return packetFor(task, strings.Repeat("x", 40000)), nil // ~10K tokens
+	}
 	e.freeMachine(true, "groq", "nvidia")
 	tk := e.smallTask("Big packet", model.DifficultyTrivial)
 	r := e.dispatch(tk.Key)
@@ -233,7 +235,7 @@ func TestFreeFailoverFromT3RemovesTheT3Worktree(t *testing.T) {
 	if !isFree(next) || next.WorktreePath != first.WorktreePath || next.TaskBranch != first.TaskBranch {
 		t.Fatalf("free failover in place: %+v", next)
 	}
-	if done := e.finished(next, dispatch.Report{Summary: "done"}); done.State != model.RunSucceeded {
+	if done := e.finished(next, model.WorkerReport{Summary: "done"}); done.State != model.RunSucceeded {
 		t.Fatalf("finish: %+v", done)
 	}
 	var mp model.GitMergePayload

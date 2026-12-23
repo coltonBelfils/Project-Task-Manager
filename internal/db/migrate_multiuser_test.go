@@ -12,12 +12,12 @@ import (
 // openRawAt opens a database with ptm's connection settings and migrates it only up to maxVersion.
 func openRawAt(t *testing.T, path string, maxVersion int) *sql.DB {
 	t.Helper()
-	conn, err := sql.Open("sqlite", buildDSN(path, JournalWAL))
+	conn, err := sql.Open("sqlite", buildDSN(path))
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.SetMaxOpenConns(1)
-	if err := applyPragmas(conn, JournalWAL); err != nil {
+	if err := applyPragmas(conn); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrateTo(conn, maxVersion); err != nil {

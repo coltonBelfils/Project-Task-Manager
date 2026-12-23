@@ -6,23 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
-	"ptm/internal/dispatch"
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
+	"ptm/internal/risk"
 )
 
 // Dispatch commands (script.run, runner.*) sent by the Pi over the team stream, and the
 // capability snapshot that tells the Pi what this machine can run. See
-// docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
+// docs/archive/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
 
 const (
 	// maxDispatchWorkers bounds the long dispatch commands (script.run, runner.launch) running
@@ -35,24 +35,19 @@ const (
 	ErrCodeDispatchDisabled = "DISPATCH_DISABLED"
 )
 
-// NoDispatch reports whether this computer opted out of dispatched work, and why:
-// ~/.config/ptm/link-no-dispatch exists or $PTM_LINK_NO_DISPATCH is set.
-func NoDispatch() (bool, string) {
-	if os.Getenv("PTM_LINK_NO_DISPATCH") != "" {
-		return true, "$PTM_LINK_NO_DISPATCH is set"
-	}
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		if _, err := os.Stat(filepath.Join(home, ".config", "ptm", "link-no-dispatch")); err == nil {
-			return true, "~/.config/ptm/link-no-dispatch exists"
-		}
-	}
-	return false, ""
-}
-
 // longDispatchCommand reports whether kind takes a dispatch worker slot.
 func longDispatchCommand(kind string) bool {
 	return kind == model.LinkCmdScriptRun || kind == model.LinkCmdRunnerLaunch
+}
+
+// controlCommand reports whether kind only stops, messages or looks at a run. Such a command is
+// short and must not wait behind verifications and merges, so it takes no slot (PTM-919).
+func controlCommand(kind string) bool {
+	switch kind {
+	case model.LinkCmdRunnerCancel, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerInspect:
+		return true
+	}
+	return false
 }
 
 // runnerFor returns the adapter's runner. The script runner is always there.
@@ -181,11 +176,11 @@ func guardRisk(argv []string, shell string, approved bool) error {
 	if approved {
 		return nil
 	}
-	class, why := dispatch.ClassifyCommand(argv)
+	class, why := risk.ClassifyCommand(argv)
 	if shell != "" {
-		class, why = dispatch.ClassifyShell(shell)
+		class, why = risk.ClassifyShell(shell)
 	}
-	if class == dispatch.ClassDestructive || class == dispatch.ClassDeploy {
+	if class == risk.ClassDestructive || class == risk.ClassDeploy {
 		return newCmdError("APPROVAL_REQUIRED", fmt.Sprintf("refusing a %s command without the user's approval: %s", class, why),
 			"Dispatch it as an R3 run so the user approves it first.")
 	}
@@ -206,7 +201,7 @@ type ScriptRunResult struct {
 // executeDispatch runs a script.run or runner.* command. A script that runs and fails is a
 // successful command whose result says ok: false, as with verify.run.
 func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (any, error) {
-	if d.NoDispatch {
+	if d.NoDispatch && model.StartsDispatchedWork(cmd.Kind) {
 		return nil, newCmdError(ErrCodeDispatchDisabled, fmt.Sprintf("%s does not accept dispatched work", d.Machine),
 			"This computer has ~/.config/ptm/link-no-dispatch or $PTM_LINK_NO_DISPATCH.")
 	}
@@ -277,14 +272,14 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if spec.RepoPath == "" && spec.WorktreePath == "" {
 			spec.RepoPath = d.projectRepo(spec.ProjectKey)
 		}
-		h, err := r.Launch(ctx, spec)
+		h, err := d.launches().once(cmd.ID, func() (runner.Handle, error) { return r.Launch(ctx, spec) })
 		if err != nil {
 			return nil, runnerError(err)
 		}
 		if err := d.adoptRunnerWorktree(ctx, r, p.Agent, spec, h); err != nil {
 			return nil, err
 		}
-		return model.RunnerHandle(h), nil
+		return h, nil
 
 	case model.LinkCmdRunnerInspect, model.LinkCmdRunnerDeliver, model.LinkCmdRunnerCancel:
 		var p struct { // the widest of the three: {handle, text, reason}
@@ -301,7 +296,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if err != nil {
 			return nil, err
 		}
-		h := runner.Handle(p.Handle)
+		h := p.Handle
 		switch cmd.Kind {
 		case model.LinkCmdRunnerInspect:
 			st, err := r.Inspect(ctx, h)
@@ -409,7 +404,7 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	seen := map[string]bool{}
 	var out []model.MachineRepo
 	add := func(root, project string) {
-		root = canonicalRoot(root)
+		root = projpath.Resolve(root)
 		if root == "" || project == "" || seen[root] {
 			return
 		}
@@ -421,7 +416,7 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	}
 	d.mu.Lock()
 	for _, s := range d.sessions {
-		add(firstNonEmpty(s.repo, s.root), s.project)
+		add(mainCheckout(firstNonEmpty(s.repo, s.root)), s.project)
 	}
 	d.mu.Unlock()
 	d.cmdMu.Lock()
@@ -434,15 +429,16 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	return out
 }
 
-// defaultBranch is the branch origin/HEAD names, or "" when the clone does not say.
-func defaultBranch(ctx context.Context, root string) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").Output()
-	if err != nil {
+// mainCheckout is the main checkout of the repository that the checkout at root belongs to: a
+// linked worktree is some agent's own. It is root itself when there is no other.
+func mainCheckout(root string) string {
+	if root == "" {
 		return ""
 	}
-	return strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
+	if _, git := checkout(root); filepath.Base(git) == ".git" {
+		return filepath.Dir(git)
+	}
+	return root
 }
 
 // Capabilities is this machine's snapshot: its adapters and what they launch, its checkouts,
@@ -463,7 +459,9 @@ func (d *Daemon) Capabilities(ctx context.Context) model.MachineCapabilities {
 	}
 	repos := d.knownRepos()
 	for i := range repos {
-		repos[i].DefaultBranch = defaultBranch(ctx, repos[i].RootPath)
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		repos[i].DefaultBranch = d.gitEngine().DefaultBranch(rctx, repos[i].RootPath, "origin")
+		cancel()
 	}
 	m := model.MachineCapabilities{Machine: d.Machine, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		MaxConcurrency: maxDispatchWorkers, DispatchEnabled: !d.NoDispatch}

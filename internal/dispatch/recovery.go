@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/link/runner"
 	"ptm/internal/model"
 )
 
@@ -54,6 +53,14 @@ const ErrCodeTooLarge = "REQUEST_TOO_LARGE"
 // 429/413, a 5xx, a network or response failure): failover excludes that model for the task,
 // and its pool cools for ProviderErrorCooldown.
 const ErrCodeProviderError = "PROVIDER_ERROR"
+
+// MaxConsultTries caps the diagnosis consults one failed run gets when they fail themselves; its
+// escalation then goes on without advice.
+const MaxConsultTries = 3
+
+// StuckAfter is how long a run may stay between two steps (escalating with no consult going, or
+// failing over) before Tick takes the next step itself.
+const StuckAfter = 2 * time.Minute
 
 // ProviderErrorCooldown is how long a provider-side API error cools the run's pool: long enough
 // that other tasks skip a broken provider for a while, short enough that a blip costs little.
@@ -105,7 +112,8 @@ func (o *Orchestrator) cooldownEnd(ctx context.Context, run model.DispatchRun, n
 // the run's quota pool cools down until resumeAt ("" = the store's default), and a successor
 // takes over in the same band, on the same machine, branch and worktree, from another pool
 // (failover_from_run_id). Every switch counts against max_failovers. When every candidate's
-// pool is cooling, the run waits in paused_rate_limit and Tick resumes it.
+// pool is cooling, the run waits in paused_rate_limit and Tick resumes it. A run whose work is
+// already being checked or merged goes on: only the pool cools.
 func (o *Orchestrator) RateLimited(ctx context.Context, runID int64, note, resumeAt string) (model.DispatchRun, error) {
 	return o.moveOver(ctx, runID, note, resumeAt, false)
 }
@@ -120,7 +128,8 @@ func (o *Orchestrator) ProviderFailed(ctx context.Context, runID int64, note str
 
 // moveOver is RateLimited and ProviderFailed: checkpoint, cool, and fail over in the band.
 func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt string, providerErr bool) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
 	if err != nil || model.RunStateTerminal(run.State) {
 		return run, err
 	}
@@ -145,6 +154,9 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 			return run, err
 		}
 	}
+	if !CanMove(stepOf(run), stepFailingOver) || run.State == model.RunFailingOver {
+		return run, nil // its work is done, or its successor is on the way: it needs no model now
+	}
 	if run.ThreadID != "" { // a T3 thread may resume by itself later: stop it editing the worktree
 		why := model.StopRateLimit
 		if providerErr {
@@ -152,14 +164,19 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		}
 		_, _ = o.cmd(ctx, run, model.LinkCmdRunnerCancel, model.RunnerCancelPayload{Handle: handle(run), Reason: why}, nil)
 	}
-	if isReview(run) {
-		w, err := o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")", true)
-		_, _ = o.finishFailed(ctx, run, what+": "+note) // the worker has moved on either way
-		return w, err
+	code := "RATE_LIMITED"
+	switch {
+	case providerErr:
+		code = ErrCodeProviderError
+	case tooLarge:
+		code = ErrCodeTooLarge
 	}
 	if run.Role == model.RoleConsult {
-		if run, err = o.finishFailed(ctx, run, what+": "+note); err != nil {
+		if run, err = o.transition(ctx, run, Transition{To: stepFailed, Set: model.DispatchRunPatch{ErrorCode: &code, StatusNote: ptr(what + ": " + note)}}); err != nil {
 			return run, err
+		}
+		if isReview(run) {
+			return o.reviewEnded(ctx, run, "was stopped ("+what+": "+note+")", true)
 		}
 		o.leaveConsult(ctx, run)
 		if run.ParentRunID == nil {
@@ -176,21 +193,25 @@ func (o *Orchestrator) moveOver(ctx context.Context, runID int64, note, resumeAt
 		return o.consult(ctx, failed, t, settings, Failure{Trigger: TriggerVerify, Reason: "consult " + what})
 	}
 	if run.WorktreePath != "" {
-		_ = o.checkpoint(ctx, run, t, "WIP before "+what+" failover")
+		run, _ = o.saveWork(ctx, run, t, "WIP before "+what+" failover")
 	}
-	code := "RATE_LIMITED"
-	switch {
-	case providerErr:
-		code = ErrCodeProviderError
-	case tooLarge:
-		code = ErrCodeTooLarge
-	}
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), ErrorCode: ptr(code),
-		StatusNote: ptr(what + ": " + note), ExpectState: run.State})
+	run, err = o.transition(ctx, run, Transition{To: stepFailingOver, Set: model.DispatchRunPatch{ErrorCode: &code, StatusNote: ptr(what + ": " + note)}})
 	if err != nil {
 		return run, err
 	}
 	return o.failover(ctx, run, t)
+}
+
+// brokenModels excludes the models whose provider failed on, or whose cap was too small for, one
+// of a task's runs: trying them on the task again would end the same way.
+func brokenModels(runs []model.DispatchRun) []Exclusion {
+	var out []Exclusion
+	for _, r := range runs {
+		if (r.ErrorCode == ErrCodeTooLarge || r.ErrorCode == ErrCodeProviderError) && r.Provider != "" {
+			out = append(out, Exclusion{Provider: r.Provider, Model: r.Model})
+		}
+	}
+	return out
 }
 
 // failover moves a rate-limited, provider-failed or paused run to a candidate whose pool is
@@ -204,29 +225,30 @@ func (o *Orchestrator) failover(ctx context.Context, run model.DispatchRun, t mo
 	if err != nil {
 		return run, err
 	}
+	runs = sinceDispatched(runs)
 	switches := 0
-	var exclude []Exclusion
 	for _, r := range runs {
 		if r.Move == model.MoveFailover {
 			switches++
 		}
-		if (r.ErrorCode == ErrCodeTooLarge || r.ErrorCode == ErrCodeProviderError) && r.Provider != "" {
-			exclude = append(exclude, Exclusion{Provider: r.Provider, Model: r.Model})
-		}
 	}
-	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript, exclude: exclude})
+	plan, err := o.route(ctx, t, routeOpts{band: run.Band, machine: run.Machine, script: run.ExecutionMode == model.ExecScript, exclude: brokenModels(runs)})
 	if err != nil {
 		return run, err
 	}
 	if plan.Deferred {
-		if plan.DeferCode == DeferAllCooling {
-			if run.State == model.RunPausedRateLimit {
-				return run, nil // still cooling
-			}
-			until := orDefault(plan.ResumeAt, "the earliest cooldown ends")
-			return o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunPausedRateLimit),
-				StatusNote:  ptr("every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + until),
-				ExpectState: run.State})
+		wait := ""
+		switch plan.DeferCode {
+		case DeferAllCooling:
+			wait = "every band " + itoa(int64(run.Band)) + " candidate is rate limited; resumes after " + orDefault(plan.ResumeAt, "the earliest cooldown ends")
+		case DeferOffline: // its work is on that machine
+			wait = "waiting for " + run.Machine + " to reconnect before it goes on"
+		}
+		if wait != "" && run.State == model.RunPausedRateLimit {
+			return run, o.note(ctx, run, wait)
+		}
+		if wait != "" {
+			return o.transition(ctx, run, Transition{To: stepPaused, Set: withNote(wait)})
 		}
 		return o.giveUp(ctx, run, Failure{Trigger: "rate_limited", Reason: "no candidate to fail over to: " + plan.DeferReason}, o.history(ctx, t))
 	}
@@ -259,7 +281,7 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 	}
 	var errs []string
 	for _, r := range runs {
-		if err := o.tickRun(ctx, r.ID); err != nil && !moved(err) {
+		if err := o.tickRun(ctx, r); err != nil && !moved(err) {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -272,40 +294,62 @@ func (o *Orchestrator) Tick(ctx context.Context) error {
 	return nil
 }
 
-// tickRun is Tick for one run. It holds the run (LockRun) and reads it again first, so it acts
-// on the run as it is after any event that changed it since Tick listed the runs.
-func (o *Orchestrator) tickRun(ctx context.Context, id int64) error {
-	defer o.lockRun(id)()
-	r, err := o.Store.Run(ctx, id)
+// tickRun is Tick for one run. It holds the task and reads the run again first, so it acts on
+// the run as it is after any event that changed it since Tick listed the runs. A run something
+// else is working on now is left for the next Tick, so one task's long step does not hold up
+// the others.
+func (o *Orchestrator) tickRun(ctx context.Context, r model.DispatchRun) error {
+	ctx, release, ok := o.tryHold(ctx, r.TaskID)
+	if !ok {
+		return nil
+	}
+	defer release()
+	r, err := o.Store.Run(ctx, r.ID)
 	if err != nil || model.RunStateTerminal(r.State) {
 		return err
 	}
+	if r, err = o.checkAway(ctx, r); err != nil || model.RunStateTerminal(r.State) {
+		return err
+	}
 	switch {
+	case launchLost(r) && o.online(r.Machine):
+		err = o.settleLaunch(ctx, r)
+	case stepOf(r) == stepQueued && o.online(r.Machine):
+		_, err = o.launchQueued(ctx, r)
 	case liveOnMachine(r.State):
-		if err = o.checkOffline(ctx, r); err == nil && r.State == model.RunRunning && hookless(r) && o.online(r.Machine) {
+		if err = o.checkOffline(ctx, r); err == nil && workerTurn(r.State) && hookless(r) && o.online(r.Machine) {
 			err = o.poll(ctx, r)
 		}
 	case r.State == model.RunAwaitingApproval:
 		err = o.checkApproval(ctx, r)
-	case r.State == model.RunQueued && r.ErrorCode == model.ErrCodeLinkUpdating && o.online(r.Machine):
+	case stepOf(r) == stepLinkUpdating && o.online(r.Machine):
 		var t model.Task
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.launch(ctx, r, t, o.previousRun(ctx, r))
 		}
-	case r.State == model.RunPausedRateLimit:
+	case r.State == model.RunPausedRateLimit && o.online(r.Machine):
 		var t model.Task
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.failover(ctx, r, t)
 		}
-	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeAwaitingReview:
+	case r.State == model.RunEscalating && o.online(r.Machine):
+		err = o.resumeEscalation(ctx, r)
+	case r.State == model.RunFailingOver && o.stuck(r) && o.online(r.Machine):
+		var t model.Task
+		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
+			_, err = o.failover(ctx, r, t)
+		}
+	case stepOf(r) == stepAwaitingReview:
 		err = o.checkReview(ctx, r)
-	case r.State == model.RunVerifying && r.ErrorCode == ErrCodeReviewing:
+	case stepOf(r) == stepReviewing:
 		err = o.checkReviewer(ctx, r)
-	case r.State == model.RunMerging && r.ErrorCode == ErrCodeMergeQueued:
+	case stepOf(r) == stepMergeQueued:
 		var t model.Task
 		if t, err = o.Store.Task(ctx, r.ProjectKey, r.TaskKey); err == nil {
 			_, err = o.merge(ctx, r, t)
 		}
+	case stepOf(r) == stepVerifying || stepOf(r) == stepMerging:
+		err = o.resumeStep(ctx, r)
 	}
 	return err
 }
@@ -322,8 +366,11 @@ func (o *Orchestrator) checkApproval(ctx context.Context, run model.DispatchRun)
 	}
 	switch at.Status {
 	case model.StatusCancelled:
-		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunCancelled),
-			StatusNote: ptr("the user rejected the run (" + at.Key + " cancelled)"), ExpectState: model.RunAwaitingApproval})
+		why := "the user rejected the run (" + at.Key + " cancelled)"
+		run, err := o.transition(ctx, run, Transition{To: stepCancelled, Set: withNote(why)})
+		if err == nil && run.Role == model.RoleConsult {
+			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "no consult: " + why})
+		}
 		return err
 	case model.StatusDone:
 		_, err := o.Approved(ctx, run.ID)
@@ -334,19 +381,26 @@ func (o *Orchestrator) checkApproval(ctx context.Context, run model.DispatchRun)
 
 // Approved launches a run whose approval the user gave.
 func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.DispatchRun, error) {
-	run, err := o.Store.Run(ctx, runID)
+	ctx, run, release, err := o.enter(ctx, runID)
+	defer release()
 	if err != nil {
 		return run, err
 	}
 	if run.State != model.RunAwaitingApproval {
 		return run, nil
 	}
-	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+	// The store refuses to leave awaiting_approval until the user resolved the approval task.
+	run, err = o.transition(ctx, run, Transition{To: stepQueued})
 	if err != nil {
 		return run, err
 	}
-	// The store refuses to leave awaiting_approval until the user resolved the approval task.
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunQueued), ExpectState: model.RunAwaitingApproval})
+	return o.launchQueued(ctx, run)
+}
+
+// launchQueued has run's agent take the task over from the run before it and launches run. The
+// agent may hold the task already, when a server that stopped left the run queued.
+func (o *Orchestrator) launchQueued(ctx context.Context, run model.DispatchRun) (model.DispatchRun, error) {
+	t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
 	if err != nil {
 		return run, err
 	}
@@ -354,7 +408,7 @@ func (o *Orchestrator) Approved(ctx context.Context, runID int64) (model.Dispatc
 	if run.Role != model.RoleConsult && prev != nil && prev.AgentName != run.AgentName {
 		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, prev.AgentName, "handed to dispatch run "+itoa(run.ID))
 	}
-	if err := o.join(ctx, t, run.AgentName, run.Machine, run.Role); err != nil {
+	if _, err := o.Store.ClaimRun(ctx, run.ID); err != nil {
 		if run.Role == model.RoleConsult {
 			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not join the consult's agent: " + err.Error()})
 		}
@@ -394,40 +448,31 @@ func liveOnMachine(state string) bool {
 	return false
 }
 
-// runnerStatus mirrors internal/link/runner.RunStatus.
-type runnerStatus struct {
-	State    string `json:"state"`
-	Error    string `json:"error"`
-	ResumeAt string `json:"resume_at"`
-	ExitCode *int   `json:"exit_code"`
-	Excerpt  string `json:"excerpt"`
-	// Usage is the run's token usage so far, from runners that count it (openai_compat).
-	Usage *model.UsageDelta `json:"usage"`
-	// Interrupted marks a missing run that ptm-link saved and reloaded after a restart: a
-	// runner.deliver resumes it from its last whole turn (openai_compat, PTM-471).
-	Interrupted bool `json:"interrupted"`
-}
-
-// resumedNote marks a run the orchestrator resumed after a ptm-link restart, so an
-// interruption that comes back is relaunched instead of resumed again.
-const resumedNote = "resumed after ptm-link restarted"
-
 // resumeText is what an interrupted API worker is told when it is resumed.
 const resumeText = "ptm-link restarted and your run was interrupted. Your conversation and the worktree are as you left them: continue the task from where you were."
 
-// resumeInterrupted resumes an interrupted hookless run with runner.deliver, once per run.
-// It reports false when the run must take the relaunch path instead: it is not interrupted,
+// resumeInterrupted resumes an interrupted hookless run with runner.deliver, once per turn of
+// its worker: an interruption that comes back is relaunched. It reports false when the run must take the relaunch path instead: it is not interrupted,
 // it was resumed before, or the delivery failed.
-func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.DispatchRun, st runnerStatus) (bool, error) {
-	if !st.Interrupted || !hookless(run) || strings.HasPrefix(run.StatusNote, resumedNote) {
+func (o *Orchestrator) resumeInterrupted(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) (bool, error) {
+	if !st.Interrupted || !hookless(run) || run.Meta.ResumedOnce {
 		return false, nil
 	}
 	if err := o.deliver(ctx, run, resumeText); err != nil {
 		return false, nil // the saved conversation cannot continue: relaunch as before
 	}
-	_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr(resumedNote),
-		ExpectState: run.State})
+	_, err := o.transition(ctx, run, Transition{To: workingStep(run), Set: withNote("resumed after ptm-link restarted"),
+		Meta: func(m *model.RunMeta) { m.ResumedOnce = true }})
 	return true, err
+}
+
+// workingStep is the step a run goes on in when its worker is at work again: with a merge paused
+// on conflicts, the worker's next finished turn resumes that merge.
+func workingStep(run model.DispatchRun) Step {
+	if run.Meta.MergePaused {
+		return stepConflict
+	}
+	return stepRunning
 }
 
 // hookless reports whether run's worker lives inside ptm-link (a script, or a model called
@@ -437,21 +482,25 @@ func hookless(run model.DispatchRun) bool {
 	if run.ThreadID == "" {
 		return false
 	}
-	return run.Adapter == runner.AdapterScript || run.Adapter == runner.AdapterOpenAICompat
+	return run.Adapter == model.AdapterScript || run.Adapter == model.AdapterOpenAICompat
 }
 
 func (o *Orchestrator) online(machine string) bool {
-	if o.Online == nil {
-		return true
-	}
-	ok, _ := o.Online(machine)
+	ok, _ := o.machineOnline(machine)
 	return ok
+}
+
+func (o *Orchestrator) machineOnline(machine string) (online bool, since time.Time) {
+	if o.Online == nil {
+		return true, time.Time{}
+	}
+	return o.Online(machine)
 }
 
 // inspect asks the run's machine how its worker is doing. A handle ptm-link no longer knows
 // reports "missing".
-func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (runnerStatus, error) {
-	var st runnerStatus
+func (o *Orchestrator) inspect(ctx context.Context, run model.DispatchRun) (model.RunnerStatus, error) {
+	var st model.RunnerStatus
 	res, err := o.cmd(ctx, run, model.LinkCmdRunnerInspect, model.RunnerInspectPayload{Handle: handle(run)}, &st)
 	if err != nil {
 		return st, err
@@ -488,15 +537,15 @@ func (o *Orchestrator) poll(ctx context.Context, run model.DispatchRun) error {
 // completes a script), failed and timed_out fail the run with the worker's output, and
 // rate_limited fails over. It reports false while the worker is still going, and for states
 // it leaves to the caller (missing, cancelled).
-func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st runnerStatus) (model.DispatchRun, bool, error) {
+func (o *Orchestrator) stopped(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) (model.DispatchRun, bool, error) {
 	switch st.State {
-	case runner.StateSucceeded:
-		r, err := o.WorkerFinished(ctx, run.ID, Report{Outcome: OutcomeDone, Summary: strings.TrimSpace(st.Excerpt)})
+	case model.RunnerStateSucceeded:
+		r, err := o.WorkerFinished(ctx, run.ID, model.WorkerReport{Outcome: model.OutcomeDone, Summary: strings.TrimSpace(st.Excerpt)})
 		return r, true, err
-	case runner.StateRateLimited:
+	case model.RunnerStateRateLimited:
 		r, err := o.RateLimited(ctx, run.ID, orDefault(st.Error, "rate limited"), st.ResumeAt)
 		return r, true, err
-	case runner.StateFailed, runner.StateTimedOut:
+	case model.RunnerStateFailed, model.RunnerStateTimedOut:
 		reason := orDefault(st.Error, st.State)
 		if st.ExitCode != nil {
 			reason = fmt.Sprintf("exit status %d", *st.ExitCode)
@@ -535,7 +584,7 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 	}
 	var errs []string
 	for _, r := range runs {
-		if r.Machine != machine || !liveOnMachine(r.State) || r.ThreadID == "" {
+		if !reconcilable(r, machine) {
 			continue
 		}
 		if err := o.reconcile(ctx, machine, r.ID); err != nil && !moved(err) {
@@ -548,12 +597,22 @@ func (o *Orchestrator) Reconnected(ctx context.Context, machine string) error {
 	return nil
 }
 
-// reconcile is Reconnected for one run: like tickRun it holds the run and reads it again first.
+// reconcilable reports whether a reconnected machine has run to reconcile. A run with no thread
+// is still launching, which its launch or Tick settles, unless it was orphaned meanwhile.
+func reconcilable(run model.DispatchRun, machine string) bool {
+	return run.Machine == machine && liveOnMachine(run.State) && (run.ThreadID != "" || run.State == model.RunOrphaned)
+}
+
+// reconcile is Reconnected for one run. It waits for whatever works on the task, since the
+// machine reconnects only once, and then reads the run again.
 func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) error {
-	defer o.lockRun(id)()
-	run, err := o.Store.Run(ctx, id)
-	if err != nil || run.Machine != machine || !liveOnMachine(run.State) || run.ThreadID == "" {
+	ctx, run, release, err := o.enter(ctx, id)
+	defer release()
+	if err != nil || !reconcilable(run, machine) {
 		return err
+	}
+	if launchLost(run) {
+		return o.settleLaunch(ctx, run)
 	}
 	st, err := o.inspect(ctx, run)
 	if err != nil {
@@ -562,13 +621,12 @@ func (o *Orchestrator) reconcile(ctx context.Context, machine string, id int64) 
 	return o.reconcileStatus(ctx, run, st)
 }
 
-func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRun, st runnerStatus) error {
+func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRun, st model.RunnerStatus) error {
 	var err error
-	if hookless(run) && st.State != "missing" && st.State != runner.StateCancelled {
+	if hookless(run) && st.State != model.RunnerStateMissing && st.State != model.RunnerStateCancelled {
 		// A script or API worker that ended while the machine was away has its result.
 		if run.State == model.RunOrphaned {
-			if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected"),
-				ExpectState: model.RunOrphaned}); err != nil {
+			if run, err = o.transition(ctx, run, Transition{To: workingStep(run), Set: withNote("machine reconnected")}); err != nil {
 				return err
 			}
 		}
@@ -579,10 +637,9 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 	switch st.State {
 	case "running", "idle", "launching":
 		if run.State == model.RunOrphaned {
-			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), StatusNote: ptr("machine reconnected"),
-				ExpectState: model.RunOrphaned})
-		} else if run.StatusNote != "" && strings.HasPrefix(run.StatusNote, "machine offline") {
-			_, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr(""), ExpectState: run.State})
+			_, err = o.transition(ctx, run, Transition{To: workingStep(run), Set: withNote("machine reconnected")})
+		} else if run.Meta.OfflineSince != "" {
+			_, err = o.transition(ctx, run, Transition{Set: withNote(""), Meta: func(m *model.RunMeta) { m.OfflineSince = "" }})
 		}
 		return err
 	case "rate_limited":
@@ -599,7 +656,7 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		return err
 	}
 	if run.State == model.RunOrphaned {
-		if run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunRunning), ExpectState: model.RunOrphaned}); err != nil {
+		if run, err = o.transition(ctx, run, Transition{To: workingStep(run)}); err != nil {
 			return err
 		}
 	}
@@ -615,8 +672,8 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 		_, err = o.fail(ctx, run, Failure{Trigger: TriggerLost, Reason: reason + " (already relaunched once)"})
 		return err
 	}
-	_ = o.checkpoint(ctx, run, t, "WIP before relaunch")
-	run, err = o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailingOver), StatusNote: ptr(reason), ExpectState: run.State})
+	run, _ = o.saveWork(ctx, run, t, "WIP before relaunch")
+	run, err = o.transition(ctx, run, Transition{To: stepFailingOver, Set: withNote(reason)})
 	if err != nil {
 		return err
 	}
@@ -639,7 +696,9 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 	if run, err = o.finishFailed(ctx, run, reason+"; relaunched"); err != nil {
 		return err
 	}
-	_, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder})
+	if _, err = o.start(ctx, t, plan, *c, startOpts{prev: &run, role: model.RoleWorker, move: model.MoveResume, failover: true, releaseAgent: holder}); err != nil {
+		_, err = o.giveUp(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not relaunch the lost worker: " + err.Error()}, o.history(ctx, t))
+	}
 	return err
 }
 
@@ -647,13 +706,14 @@ func (o *Orchestrator) reconcileStatus(ctx context.Context, run model.DispatchRu
 // them past OrphanAfter. An orphan is never relaunched elsewhere: its worktree may hold
 // commits that exist only on that machine. Reconnected brings it back.
 func (o *Orchestrator) checkOffline(ctx context.Context, run model.DispatchRun) error {
-	if o.Online == nil || !liveOnMachine(run.State) || run.State == model.RunOrphaned {
+	if !liveOnMachine(run.State) || run.State == model.RunOrphaned {
 		return nil
 	}
-	online, since := o.Online(run.Machine)
+	online, since := o.machineOnline(run.Machine)
 	if online {
 		return nil
 	}
+	gone := since.UTC().Format(time.RFC3339)
 	grace, orphan := o.ReconnectGrace, o.OrphanAfter
 	if grace <= 0 {
 		grace = DefaultReconnectGrace
@@ -664,18 +724,82 @@ func (o *Orchestrator) checkOffline(ctx context.Context, run model.DispatchRun) 
 	away := o.now().Sub(since)
 	switch {
 	case away >= orphan:
-		note := fmt.Sprintf("orphaned: %s offline since %s; waiting for it to reconnect (its worktree may hold unpushed work)",
-			run.Machine, since.UTC().Format(time.RFC3339))
-		if _, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunOrphaned), StatusNote: &note, ExpectState: run.State}); err != nil {
+		if _, err := o.transition(ctx, run, Transition{To: stepOrphaned, Set: withNote(fmt.Sprintf(
+			"orphaned: %s offline since %s; waiting for it to reconnect (its worktree may hold unpushed work)", run.Machine, gone)),
+			Meta: func(m *model.RunMeta) { m.OfflineSince = gone }}); err != nil {
 			return err
 		}
 		return o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d is orphaned: %s has been offline since %s. "+
 			"ptm waits for it to reconnect rather than redo the work elsewhere, since its worktree may hold unpushed commits.",
-			run.ID, run.Machine, since.UTC().Format(time.RFC3339)))
-	case away >= grace && !strings.HasPrefix(run.StatusNote, "machine offline"):
-		_, err := o.Store.UpdateRun(ctx, run.ID, model.DispatchRunPatch{StatusNote: ptr("machine offline since " + since.UTC().Format(time.RFC3339)),
-			ExpectState: run.State})
+			run.ID, run.Machine, gone))
+	case away >= grace && run.Meta.OfflineSince == "":
+		_, err := o.transition(ctx, run, Transition{Set: withNote("machine offline since " + gone), Meta: func(m *model.RunMeta) { m.OfflineSince = gone }})
 		return err
 	}
 	return nil
+}
+
+// checkAway asks the user, once per absence, whether to go on waiting for a run whose machine has
+// been away for AskAfter, and withdraws the question when the machine is back (leave does when
+// the run ends). Resolving it goes on waiting; cancelling it cancels the run.
+func (o *Orchestrator) checkAway(ctx context.Context, run model.DispatchRun) (model.DispatchRun, error) {
+	key := run.Meta.AwayTaskKey
+	online, since := o.machineOnline(run.Machine)
+	if online {
+		if key == "" {
+			return run, nil
+		}
+		if err := o.Store.Withdraw(ctx, run.ProjectKey, run.TaskKey, key, run.Machine+" is connected again"); err != nil {
+			return run, err
+		}
+		return o.transition(ctx, run, Transition{Meta: func(m *model.RunMeta) { m.AwayTaskKey = "" }})
+	}
+	if key != "" {
+		d, err := o.Store.Task(ctx, run.ProjectKey, key)
+		if err != nil || d.Status != model.StatusCancelled {
+			return run, err
+		}
+		return o.Cancel(ctx, run.ID, fmt.Sprintf("%s stays offline (%s cancelled)", run.Machine, key))
+	}
+	limit := o.AskAfter
+	if limit <= 0 {
+		limit = DefaultAskAfter
+	}
+	// A live or interrupted run first notes that its machine is away, with the command it waits
+	// for: changing the run before that would make the command look like an earlier step's.
+	waits := run.Meta.OfflineSince != ""
+	switch run.State {
+	case model.RunQueued, model.RunPausedRateLimit, model.RunEscalating, model.RunFailingOver: // waits for no command
+		waits = true
+	}
+	if !waits || o.now().Sub(since) < limit {
+		return run, nil
+	}
+	if run.State == model.RunEscalating { // while its consult is open, that run asks if it has to
+		if open, err := o.Store.Runs(ctx, run.ProjectKey, run.TaskKey, true); err != nil || len(open) > 1 {
+			return run, err
+		}
+	}
+	gone := since.UTC().Format("2006-01-02 15:04 UTC")
+	text := fmt.Sprintf("Dispatch run %d of %s (%s) needs %s, whose ptm-link has not been connected since %s. ptm does not start the work again elsewhere, "+
+		"because commits may exist only on that machine. The run goes on by itself, and this question goes away, when the machine reconnects.\n\n"+
+		"Giving the run up returns %s to the ready tasks; if its agent is still working when the machine comes back, stop it there.",
+		run.ID, run.TaskKey, run.State, run.Machine, gone, run.TaskKey)
+	if run.TaskBranch != "" {
+		text += " Its branch is " + run.TaskBranch + "."
+	}
+	// It blocks no task: a decision the user cancels would block the task for good.
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("%s has been offline since %s: keep waiting for it to finish %s?", run.Machine, gone, run.TaskKey),
+		Context: text,
+		Options: []string{"Keep waiting: resolve this decision", "Give the run up: cancel this decision"},
+	})
+	if err != nil {
+		return run, err
+	}
+	out, err := o.transition(ctx, run, Transition{Meta: func(m *model.RunMeta) { m.AwayTaskKey = key }})
+	if err != nil {
+		_ = o.Store.Withdraw(ctx, run.ProjectKey, run.TaskKey, key, "dispatch run "+itoa(run.ID)+" has moved on")
+	}
+	return out, err
 }

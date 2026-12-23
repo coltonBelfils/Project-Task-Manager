@@ -284,10 +284,7 @@ func (s *Store) CompleteDispatchRequest(ctx context.Context, id int64, resultRun
 			return err
 		}
 		state := model.RequestDone
-		errText = strings.TrimSpace(Redact(errText))
-		if r := []rune(errText); len(r) > 2000 {
-			errText = string(r[:2000])
-		}
+		errText = clipRunes(strings.TrimSpace(Redact(errText)), 2000)
 		if errText != "" {
 			state = model.RequestFailed
 		}

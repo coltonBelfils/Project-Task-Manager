@@ -21,75 +21,26 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// MigrationSet is an ordered set of NNN_name.sql migrations in Dir of FS. The main ptm
-// database uses the embedded set in this package; other databases (such as the separate
-// feedback database) bring their own and open with OpenSet.
-type MigrationSet struct {
-	FS  fs.FS
-	Dir string
-}
+// Option changes how a database is opened.
+type Option func(*options)
 
-var mainMigrations = MigrationSet{FS: migrationsFS, Dir: "migrations"}
+type options struct{ allowNewerSchema bool }
 
-// Journal modes accepted by Options.JournalMode.
-const (
-	JournalWAL      = "wal"
-	JournalDelete   = "delete"
-	JournalTruncate = "truncate"
-	JournalPersist  = "persist"
-)
-
-// ValidJournalModes lists the journal modes Options.JournalMode accepts.
-var ValidJournalModes = []string{JournalWAL, JournalDelete, JournalTruncate, JournalPersist}
-
-// Options tunes how Open configures the SQLite connection.
-type Options struct {
-	// JournalMode is the SQLite journal mode: wal (default), delete, truncate or persist.
-	// WAL needs shared memory between processes on one host, so it does not work on network
-	// filesystems (NFS, Amazon EFS); use a rollback-journal mode such as delete there.
-	JournalMode string
-}
-
-// NormalizeJournalMode lowercases and validates a journal mode; empty means wal.
-func NormalizeJournalMode(mode string) (string, error) {
-	m := strings.ToLower(strings.TrimSpace(mode))
-	if m == "" {
-		return JournalWAL, nil
-	}
-	for _, v := range ValidJournalModes {
-		if m == v {
-			return m, nil
-		}
-	}
-	return "", fmt.Errorf("invalid journal mode %q (valid: %s)", mode, strings.Join(ValidJournalModes, ", "))
-}
+// AllowNewerSchema opens a database that a newer ptm has migrated, which is refused otherwise.
+func AllowNewerSchema(allow bool) Option { return func(o *options) { o.allowNewerSchema = allow } }
 
 // Open opens (or creates) the SQLite database with WAL, foreign keys, and busy timeout enabled,
-// and applies any pending embedded migrations.
-func Open(dbPath string) (*sql.DB, error) {
-	return OpenWithOptions(dbPath, Options{})
+// and applies any pending embedded migrations. WAL needs shared memory between processes on one
+// host, so the database must live on a local filesystem.
+func Open(dbPath string, opts ...Option) (*sql.DB, error) {
+	return openDB(dbPath, ensureDBDir, opts...)
 }
 
-// OpenWithOptions is Open with a configurable journal mode.
-func OpenWithOptions(dbPath string, opts Options) (*sql.DB, error) {
-	mode, err := NormalizeJournalMode(opts.JournalMode)
-	if err != nil {
-		return nil, err
+func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error), opts ...Option) (*sql.DB, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
 	}
-	return openDB(dbPath, mode, mainMigrations, ensureDBDir)
-}
-
-// OpenSet opens (or creates) a SQLite database configured like the main ptm database and
-// applies the given migration set to it instead of the main schema.
-func OpenSet(dbPath string, opts Options, set MigrationSet) (*sql.DB, error) {
-	mode, err := NormalizeJournalMode(opts.JournalMode)
-	if err != nil {
-		return nil, err
-	}
-	return openDB(dbPath, mode, set, ensureDBDir)
-}
-
-func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error)) (*sql.DB, error) {
 	var dirPermErr error
 	// SQLite URIs (file:...) and :memory: are not plain paths: filepath.Dir would create a
 	// bogus "file:" directory under the cwd, so leave them to SQLite.
@@ -101,7 +52,7 @@ func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(strin
 		}
 	}
 
-	dsn := buildDSN(dbPath, journalMode)
+	dsn := buildDSN(dbPath)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -125,10 +76,10 @@ func openDB(dbPath, journalMode string, set MigrationSet, ensureDirFn func(strin
 	if err := pingWithBusyRetry(conn, 5*time.Second); err != nil {
 		return fail("ping sqlite", err)
 	}
-	if err := applyPragmas(conn, journalMode); err != nil {
+	if err := applyPragmas(conn); err != nil {
 		return fail("", err)
 	}
-	if err := migrateWithBackup(conn, set, dbPath, 0); err != nil {
+	if err := migrateWithBackup(conn, dbPath, 0, o.allowNewerSchema); err != nil {
 		return fail("", err)
 	}
 	return conn, nil
@@ -265,28 +216,20 @@ func ensureDBDirWith(
 	return nil, fmt.Errorf("create db directory %s: %w", dir, mkErr)
 }
 
-// synchronousFor returns NORMAL for WAL (durable enough there) and FULL for rollback
-// journals, where NORMAL can lose the last transactions on power loss.
-func synchronousFor(journalMode string) string {
-	if journalMode == JournalWAL {
-		return "NORMAL"
-	}
-	return "FULL"
-}
-
-func buildDSN(dbPath, journalMode string) string {
+// buildDSN adds the connection pragmas: WAL, with synchronous NORMAL (durable enough in WAL).
+func buildDSN(dbPath string) string {
 	sep := "?"
 	if strings.Contains(dbPath, "?") {
 		sep = "&"
 	}
-	return dbPath + sep + "_pragma=journal_mode(" + strings.ToUpper(journalMode) + ")&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(" + synchronousFor(journalMode) + ")&_txlock=immediate"
+	return dbPath + sep + "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 }
 
-func applyPragmas(conn *sql.DB, journalMode string) error {
+func applyPragmas(conn *sql.DB) error {
 	pragmas := []string{
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
-		"PRAGMA synchronous = " + synchronousFor(journalMode) + ";",
+		"PRAGMA synchronous = NORMAL;",
 	}
 	for _, p := range pragmas {
 		if _, err := conn.Exec(p); err != nil {
@@ -294,7 +237,7 @@ func applyPragmas(conn *sql.DB, journalMode string) error {
 		}
 	}
 	// Journal mode changes fail silently on :memory:, so run it best-effort for in-memory tests.
-	_, _ = conn.Exec("PRAGMA journal_mode = " + strings.ToUpper(journalMode) + ";")
+	_, _ = conn.Exec("PRAGMA journal_mode = WAL;")
 	return nil
 }
 
@@ -306,27 +249,13 @@ type migrationFile struct {
 
 const maxMigrationBackups = 5
 
-// Migrate runs all embedded SQL migrations that have not yet been recorded in schema_migrations.
-func Migrate(conn *sql.DB) error {
-	return migrateWithBackup(conn, mainMigrations, "", 0)
-}
-
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
-	return migrateWithBackup(conn, mainMigrations, "", maxVersion)
-}
-
-func allowNewerSchema() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("PTM_ALLOW_NEWER_SCHEMA")))
-	return v == "1" || v == "true" || v == "yes"
+	return migrateWithBackup(conn, "", maxVersion, false)
 }
 
 func loadMigrations() ([]migrationFile, error) {
-	return loadMigrationSet(mainMigrations)
-}
-
-func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
-	entries, err := fs.ReadDir(set.FS, set.Dir)
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return nil, fmt.Errorf("read migrations: %w", err)
 	}
@@ -341,7 +270,7 @@ func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid migration filename %q: %w", e.Name(), err)
 		}
-		content, err := fs.ReadFile(set.FS, path.Join(set.Dir, e.Name()))
+		content, err := fs.ReadFile(migrationsFS, path.Join("migrations", e.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("read migration %s: %w", e.Name(), err)
 		}
@@ -357,12 +286,12 @@ func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
 	return migrations, nil
 }
 
-func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion int) error {
+func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int, allowNewer bool) error {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
 
-	migrations, err := loadMigrationSet(set)
+	migrations, err := loadMigrations()
 	if err != nil {
 		return err
 	}
@@ -392,7 +321,7 @@ func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion
 
 	if maxVersion == 0 && len(migrations) > 0 {
 		highestEmbedded := migrations[len(migrations)-1].version
-		if currentVer > highestEmbedded && !allowNewerSchema() {
+		if currentVer > highestEmbedded && !allowNewer {
 			return fmt.Errorf(
 				"database schema version %d is newer than this ptm binary (supports up to %d); upgrade ptm or set PTM_ALLOW_NEWER_SCHEMA=1 to override",
 				currentVer, highestEmbedded,

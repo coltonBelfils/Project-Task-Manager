@@ -52,18 +52,18 @@ func TestDeleteAndResetProject(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dry, err := s.DeleteProject(ctx, "RV", true, agent, "")
+	dry, err := s.DeleteProject(ctx, "RV", ProjectRemovalOptions{DryRun: true}, agent, "")
 	if err != nil || dry.Counts.Tasks != 2 || dry.Counts.Notes != 1 || dry.OpenTasks != 2 || len(dry.ImpactedDependents) != 1 {
 		t.Fatalf("dry run: %+v %v", dry, err)
 	}
 	status(t, s, ctx, a.Key) // still there
-	_, err = s.DeleteProject(ctx, "RV", false, agent, "")
+	_, err = s.DeleteProject(ctx, "RV", ProjectRemovalOptions{}, agent, "")
 	wantCode(t, err, model.ErrCodeGuardrailUserTask)
-	_, err = s.ResetProject(ctx, "RV", false, agent, "")
+	_, err = s.ResetProject(ctx, "RV", ProjectRemovalOptions{}, agent, "")
 	wantCode(t, err, model.ErrCodeGuardrailUserTask)
 	status(t, s, ctx, ask.Key)
 
-	if _, err := s.ResetProject(ctx, "RV", false, model.OwnerUser, ""); err != nil {
+	if _, err := s.ResetProject(ctx, "RV", ProjectRemovalOptions{}, model.OwnerUser, ""); err != nil {
 		t.Fatal(err)
 	}
 	if d := status(t, s, ctx, out.Key); len(d.Dependencies) != 0 || d.EffectiveState != model.EffectiveReady {
@@ -75,7 +75,7 @@ func TestDeleteAndResetProject(t *testing.T) {
 	if notes, err := s.ListNotes(ctx, NoteFilter{ProjectKey: "RV"}); err != nil || len(notes) != 0 {
 		t.Fatalf("notes after reset: %v %v", notes, err)
 	}
-	if hits, err := s.DeleteProject(ctx, "RV", false, agent, ""); err != nil || hits.Counts.Tasks != 1 {
+	if hits, err := s.DeleteProject(ctx, "RV", ProjectRemovalOptions{ByUser: true}, agent, ""); err != nil || hits.Counts.Tasks != 1 {
 		t.Fatalf("delete: %+v %v", hits, err)
 	}
 	_, err = s.GetTask(ctx, "", "RV-1")
@@ -187,6 +187,9 @@ func TestMoveCarriesUsageAndDispatchRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed)}); err != nil {
+		t.Fatal(err) // an open run would refuse the move
+	}
 
 	if _, err := s.MoveTaskToProject(ctx, "", moved.Key, "DST", "", agent, ""); err != nil {
 		t.Fatal(err)
@@ -228,5 +231,31 @@ func TestMoveCarriesUsageAndDispatchRuns(t *testing.T) {
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_usage WHERE project_id = ?`, rv).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("usage left in RV after merge: %d %v", left, err)
+	}
+}
+
+// Merging projects keeps what providers charged, and never folds charged usage into uncharged.
+func TestMergeProjectKeepsUsageCharges(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	for _, r := range []struct {
+		project string
+		out     int
+		charge  any
+	}{{"RV", 10, 0.5}, {"DST", 5, 0.25}, {"RV", 3, nil}, {"DST", 2, nil}} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO model_usage(project_id, agent_name, day, provider, model, output_tokens, charge_usd, updated_at)
+			VALUES ((SELECT id FROM projects WHERE key = ?), 'heron', '2026-12-10', 'openrouter', 'm', ?, ?, '2026-12-10T00:00:00Z')`,
+			r.project, r.out, r.charge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.MergeProject(ctx, "RV", "DST", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM model_usage WHERE (output_tokens = 15 AND charge_usd = 0.75) OR (output_tokens = 5 AND charge_usd IS NULL)`); n != 2 {
+		t.Fatalf("%d of the 2 merged slots are right", n)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM model_usage`); n != 2 {
+		t.Fatalf("%d slots, want 2", n)
 	}
 }

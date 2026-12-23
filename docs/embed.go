@@ -10,12 +10,12 @@ import (
 //go:embed AGENT_GUIDE.md
 var AgentGuide string
 
-// AgentsSnippet is the drop-in AGENTS.md / CLAUDE.md section printed by ptm init-agent-docs.
+// AgentsSnippet is the drop-in AGENTS.md / CLAUDE.md section that the setup guide hands out.
 //
 //go:embed AGENTS_SNIPPET.md
 var AgentsSnippet string
 
-// SkillMD is the agent skill file printed by ptm init-agent-docs --format skill.
+// SkillMD is the agent skill file that the setup guide hands out.
 //
 //go:embed skill/SKILL.md
 var SkillMD string
@@ -25,7 +25,7 @@ var setupMD string
 
 // SetupGuide tells an agent how to write ptm's files into a repository using only its MCP
 // connection. project is the key to put in AGENTS.md ("" leaves <KEY> for the agent to fill
-// in). hosted adds the steps that remove hooks and config needing a local ptm command.
+// in). hosted adds the step that removes config needing a local ptm command.
 func SetupGuide(project string, hosted bool) string {
 	if project = strings.TrimSpace(project); project == "" {
 		project = "<KEY>"
@@ -57,9 +57,9 @@ var GuideTopics = []string{
 	"staleness",
 	"replanning",
 	"reference",
-	"cli",
 	"remote",
 	"team",
+	"git",
 	"feedback",
 	"setup",
 	"all",
@@ -75,9 +75,9 @@ var guideSections = map[string]string{
 	"staleness":  "## Staleness",
 	"replanning": "## Replanning",
 	"reference":  "## Reference",
-	"cli":        "## CLI",
 	"remote":     "## Remote",
 	"team":       "## Team",
+	"git":        "## Git",
 	"feedback":   "## Feedback",
 
 	// Older topic names.
@@ -91,6 +91,7 @@ var guideSections = map[string]string{
 	"atomicity":    "## Replanning",
 	"json":         "## Reference",
 	"mcp":          "## Reference",
+	"cli":          "## Remote", // the commands themselves are in OPERATORS.md
 	"replies":      "## Reference",
 }
 

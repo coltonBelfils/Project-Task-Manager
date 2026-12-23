@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
+	"ptm/internal/httpcore"
+	"ptm/internal/listen"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
 	"ptm/internal/remote"
@@ -34,16 +36,15 @@ Respects global --db ($PTM_DB), -p/--project, --actor ($PTM_ACTOR), --actor-name
 and --cwd for default project auto-detection. Writes strictly JSON-RPC frames to stdout.
 
 With --http ADDR it serves the MCP Streamable HTTP transport at POST /mcp instead (stateless,
-JSON responses), plus GET /healthz, the /v1 account API and the admin-only GET/PUT /v1/admin/db
-backup and restore endpoints. Every request authenticates with "Authorization: Bearer <token>"
+JSON responses), plus GET /healthz, the /v1 account API and the admin-only GET /v1/admin/db
+backup endpoint. Every request authenticates with "Authorization: Bearer <token>"
 using a per-user API token from the database (create one with ` + "`ptm token create`" + `) and runs
 as that user, seeing only that user's projects. $PTM_BOOTSTRAP_TOKEN_SHA256 (and optionally
 $PTM_BOOTSTRAP_ADMIN, default "admin") creates a first admin holding the token with that SHA-256
 digest. --no-auth runs every request as the local user and is only allowed on a loopback address.
 --public-url ($PTM_PUBLIC_URL) sets the canonical base URL embedded in install scripts and worker
 URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopback proxies unless
---trust-proxy ($PTM_TRUST_PROXY=1) is set.
-$PTM_JOURNAL_MODE=delete is required when the database lives on a network filesystem.`,
+--trust-proxy ($PTM_TRUST_PROXY=1) is set. The database must be on a local filesystem (SQLite WAL).`,
 		Example: `  ptm mcp
   ptm mcp --cwd ~/Developer/Lowlight
   ptm --db ~/.local/share/ptm/ptm.db mcp -p LOW
@@ -59,18 +60,18 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 			defer stop()
 
 			opts := mcp.Options{
-				DefaultProject: a.ProjectFlag,
-				DefaultCWD:     cwdFlag,
-				ActorRole:      role,
-				ActorName:      name,
-				Feedback:       a.ensureFeedback,
+				DefaultProject:  a.ProjectFlag,
+				DefaultCWD:      cwdFlag,
+				ActorRole:       role,
+				ActorName:       name,
+				FeedbackProject: config.FeedbackProject(),
 			}
 
 			if httpAddr == "" {
 				if noAuth || len(allowOrigins) > 0 || publicURL != "" || trustProxy {
 					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --allow-origin, --public-url and --trust-proxy require --http", "")
 				}
-				st, err := a.ensureStore()
+				st, err := a.serverStore(ctx)
 				if err != nil {
 					return err
 				}
@@ -80,8 +81,10 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				}
 				if worker != "" {
 					opts.WorkerTask = worker
-					opts.WorkerAgent = cmp.Or(os.Getenv("PTM_WORKER_AGENT"), a.ActorName)
+					opts.WorkerAgent = cmp.Or(config.WorkerAgent(), a.ActorName)
 				}
+				// stdout carries the protocol; notes go to stderr.
+				opts.Logf = func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ptm mcp: "+format+"\n", args...) }
 				return mcp.NewServer(st, opts).Serve(ctx, in, a.Out)
 			}
 
@@ -89,33 +92,26 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				return model.NewAppError(model.ErrCodeValidation, "--worker is for stdio", "Over HTTP, add ?worker=KEY&agent=NAME to the /mcp URL.")
 			}
 
-			if os.Getenv("PTM_MCP_TOKENS") != "" {
-				return model.NewAppError(model.ErrCodeValidation, "$PTM_MCP_TOKENS is no longer supported",
-					"Tokens are per user and stored in the database: unset it and create one with `ptm token create`.")
-			}
-			bootstrap, err := remote.BootstrapFromEnv(os.Getenv)
+			server, err := config.LoadServerConfig()
 			if err != nil {
-				return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
+				return err
+			}
+			var bootstrap *remote.Bootstrap
+			if server.BootstrapTokenSHA256 != "" {
+				bootstrap = &remote.Bootstrap{Handle: server.BootstrapAdmin, TokenSHA256: server.BootstrapTokenSHA256}
 			}
 			if noAuth {
 				if bootstrap != nil {
 					return model.NewAppError(model.ErrCodeValidation, "--no-auth conflicts with $PTM_BOOTSTRAP_TOKEN_SHA256", "")
 				}
-				if !remote.IsLoopbackAddr(httpAddr) {
+				if !httpcore.IsLoopbackAddr(httpAddr) {
 					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("--no-auth is only allowed on a loopback address, not %q", httpAddr), "Bind 127.0.0.1:<port>, or use API tokens.")
 				}
 			}
 
-			pubURL := strings.TrimSpace(publicURL)
-			if pubURL == "" {
-				pubURL = remote.PublicURLFromEnv(os.Getenv)
-			}
+			pubURL := cmp.Or(strings.TrimSpace(publicURL), server.PublicURL)
 			if !cmd.Flags().Changed("trust-proxy") {
-				tp, err := remote.TrustProxyFromEnv(os.Getenv)
-				if err != nil {
-					return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
-				}
-				trustProxy = tp
+				trustProxy = server.TrustProxy
 			}
 
 			dbPath, err := config.ResolveDBPath(a.DBPathFlag)
@@ -123,23 +119,23 @@ $PTM_JOURNAL_MODE=delete is required when the database lives on a network filesy
 				return err
 			}
 			app, err := remote.New(remote.Config{
-				DBPath:         dbPath,
-				JournalMode:    config.ResolveJournalMode(),
-				Bootstrap:      bootstrap,
-				AllowNoAuth:    noAuth,
-				AllowedOrigins: allowOrigins,
-				MCP:            opts,
-				LinkDir:        filepath.Join(filepath.Dir(dbPath), "link"),
-				PublicURL:      pubURL,
-				TrustProxy:     trustProxy,
-				Logger:         log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
+				DBPath:           dbPath,
+				AllowNewerSchema: config.AllowNewerSchema(),
+				Bootstrap:        bootstrap,
+				AllowNoAuth:      noAuth,
+				AllowedOrigins:   allowOrigins,
+				MCP:              opts,
+				LinkDir:          filepath.Join(filepath.Dir(dbPath), "link"),
+				PublicURL:        pubURL,
+				TrustProxy:       trustProxy,
+				Logger:           log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
 			})
 			if err != nil {
 				return model.NewAppError(model.ErrCodeValidation, err.Error(), "")
 			}
 			defer app.Close()
 
-			ln, err := net.Listen("tcp", httpAddr)
+			ln, err := listen.TCP(ctx, httpAddr, func(format string, args ...any) { fmt.Fprintf(a.ErrOut, "ptm mcp: "+format+"\n", args...) })
 			if err != nil {
 				return model.NewAppError(model.ErrCodeGeneral, fmt.Sprintf("listen on %s: %v", httpAddr, err), "")
 			}

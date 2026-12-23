@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 
+	"ptm/internal/harness"
 	"ptm/internal/link/runner"
 )
 
@@ -31,16 +31,13 @@ func (r *Runner) settingsPath() string {
 	}
 	home := r.BaseDir
 	if home == "" {
-		home = os.Getenv("T3CODE_HOME")
-	}
-	if home == "" {
 		h, err := os.UserHomeDir()
 		if err != nil {
 			return ""
 		}
-		home = filepath.Join(h, ".t3")
+		home = harness.T3.Dir(h)
 	}
-	return filepath.Join(home, "userdata", "settings.json")
+	return harness.T3Settings(home)
 }
 
 // providers lists what T3 on this machine can launch, for the router (dispatch.adapterOffers):

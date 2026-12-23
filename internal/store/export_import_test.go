@@ -3,9 +3,11 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"ptm/internal/model"
@@ -322,5 +324,139 @@ func TestImportDryRunAndReplacedSummary(t *testing.T) {
 	}
 	if _, err := s2.GetProject(ctx, "DRY"); appCode(err) != model.ErrCodeNotFound {
 		t.Fatalf("fresh dry run created the project: %v", err)
+	}
+}
+
+// The import reports the rows it wrote and, for each link it left out, why (PTM-923).
+func TestImportCountsWhatItWrote(t *testing.T) {
+	s, ctx := setupProject(t)
+	outside := add(t, s, ctx, CreateTaskInput{Title: "in another project"})
+	const at = "2026-01-01T00:00:00Z"
+	exp := model.ProjectExport{
+		Project: model.ExportProjectMeta{Key: "IM", Name: "Imported"},
+		Tasks: []model.ExportTask{
+			{Key: "IM-1", TaskNum: 1, Title: "one", NeedsUpdate: true, NeedsUpdateOriginKey: "GONE-1"},
+			{Key: "IM-2", TaskNum: 2, Title: "two", RolledUpIntoKey: "GONE-2"},
+		},
+		Dependencies: []model.ExportDependency{
+			{Task: "IM-2", DependsOn: "IM-1", CreatedAt: at}, {Task: "IM-2", DependsOn: "IM-1", CreatedAt: at},
+			{Task: "IM-2", DependsOn: outside.Key, CreatedAt: at}, {Task: "IM-2", DependsOn: "GONE-3"}, {Task: "IM-9", DependsOn: "IM-1"},
+		},
+		References: []model.ExportReference{
+			{From: "IM-1", To: "IM-2"}, {From: "IM-1", To: "GONE-4", RelationType: model.RelRelated}, {From: "IM-1", To: "IM-1"},
+		},
+		StaleRules: []model.ExportStaleRule{{When: "IM-1", Target: "IM-2"}, {When: "GONE-5", Target: "IM-2"}},
+		Comments:   []model.ExportComment{{Task: "IM-1", Body: "kept"}, {Task: "IM-8", Body: "lost"}},
+		Notes:      []model.ExportNote{{Title: "note"}},
+	}
+	for _, dry := range []bool{true, false} {
+		res, err := s.ImportProject(ctx, exp, ImportOptions{DryRun: dry})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (model.ImportCounts{Tasks: 2, Dependencies: 2, References: 1, StaleRules: 1, Comments: 1, Notes: 1}); res.Imported != want {
+			t.Errorf("dry %v: imported %+v, want %+v", dry, res.Imported, want)
+		}
+		var got []string
+		for _, sk := range res.Skipped {
+			if sk.Reason == "" {
+				t.Errorf("no reason: %+v", sk)
+			}
+			got = append(got, sk.Kind+" "+sk.From+" "+sk.To)
+		}
+		want := []string{
+			"needs_update_origin IM-1 GONE-1", "rolled_up_into IM-2 GONE-2",
+			"dependency IM-2 IM-1", "dependency IM-2 GONE-3", "dependency IM-9 IM-1",
+			"reference IM-1 GONE-4", "reference IM-1 IM-1", "stale_rule IM-2 GONE-5", "comment IM-8 ",
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("dry %v: skipped\n%s\nwant\n%s", dry, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	back, err := s.ExportProject(ctx, "IM")
+	if err != nil || len(back.Dependencies) != 2 || len(back.References) != 1 || len(back.Comments) != 1 || len(back.StaleRules) != 1 {
+		t.Fatalf("the project holds %+v, %v", back, err)
+	}
+}
+
+func TestImportRefusesDependencyCycles(t *testing.T) {
+	s, ctx := setupProject(t)
+	tasks := []model.ExportTask{
+		{Key: "CY-1", TaskNum: 1, Title: "parent"}, {Key: "CY-2", TaskNum: 2, Title: "child", ParentKey: "CY-1"},
+		{Key: "CY-3", TaskNum: 3, Title: "three"}, {Key: "CY-4", TaskNum: 4, Title: "four"},
+	}
+	for name, deps := range map[string][]model.ExportDependency{
+		"two tasks":             {{Task: "CY-3", DependsOn: "CY-4"}, {Task: "CY-4", DependsOn: "CY-3"}},
+		"a task on itself":      {{Task: "CY-3", DependsOn: "CY-3"}},
+		"a child on its parent": {{Task: "CY-2", DependsOn: "CY-1"}},
+	} {
+		exp := model.ProjectExport{Project: model.ExportProjectMeta{Key: "CY", Name: "Cycle"}, Tasks: tasks, Dependencies: deps}
+		for _, dry := range []bool{true, false} {
+			_, err := s.ImportProject(ctx, exp, ImportOptions{DryRun: dry})
+			var app *model.AppError
+			if !errors.As(err, &app) || app.Code != model.ErrCodeCycle {
+				t.Errorf("%s (dry %v): %v, want %s", name, dry, err, model.ErrCodeCycle)
+			}
+		}
+	}
+	if _, err := s.GetProject(ctx, "CY"); err == nil {
+		t.Error("a refused import left its project")
+	}
+}
+
+func TestExportedHugeDescriptionImportsAgain(t *testing.T) {
+	s, ctx := setupProject(t)
+	huge := strings.Repeat("0123456789abcde\n", 5<<20/16) + "end"
+	tk := add(t, s, ctx, CreateTaskInput{Title: "huge", Description: huge})
+	exp, err := s.ExportProject(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := WriteExportDir(dir, exp); err != nil {
+		t.Fatal(err)
+	}
+	if exp, err = ReadExportDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ImportProject(ctx, exp, ImportOptions{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if d := status(t, s, ctx, tk.Key); d.Task.Description != huge {
+		t.Fatalf("the description came back with %d bytes, want %d", len(d.Task.Description), len(huge))
+	}
+}
+
+// PTM-849: a task that ptm finishes when its pull request merges still does after an import.
+func TestImportKeepsWhatAWaitDoesWhenItClears(t *testing.T) {
+	s, ctx := setupProject(t)
+	tk := add(t, s, ctx, CreateTaskInput{Title: "One"})
+	if _, err := s.AwaitPullRequest(ctx, "", tk.Key, "o/r", 1, "", "x", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := s.ExportProject(ctx, "RV")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "dst.db")))
+	if _, err := s2.ImportProject(ctx, exp, ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s2.SetWaitChecker(fixedWaits{"o/r#1": WaitCleared})
+	if _, err := s2.EvaluateWaits(ctx, "RV", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, s2, ctx, tk.Key); got.Status != model.StatusDone {
+		t.Fatalf("after the merge the task is %s", got.Status)
+	}
+
+	bad := NewLocal(openTestDB(t, filepath.Join(t.TempDir(), "bad.db")))
+	exp.Tasks[0].WaitThen = "explode"
+	if _, err := bad.ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("a bad wait_then: %v", err)
+	}
+	exp.Tasks[0].WaitKind, exp.Tasks[0].WaitTarget, exp.Tasks[0].WaitThen = "", "", model.WaitThenDone
+	if _, err := bad.ImportProject(ctx, exp, ImportOptions{}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("a wait_then without a wait: %v", err)
 	}
 }

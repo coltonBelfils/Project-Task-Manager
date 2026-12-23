@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"ptm/internal/model"
@@ -196,5 +197,79 @@ func TestSaveModelPriceOverridesDefault(t *testing.T) {
 	}
 	if _, err := s.SaveModelPrice(ctx, model.ModelPrice{Input: 1}); appCode(err) != model.ErrCodeValidation {
 		t.Fatalf("missing model: %v", err)
+	}
+}
+
+// The shipped prices cover every paid model of the ladder and the models agents report today,
+// and what a provider gives away costs nothing (PTM-904).
+func TestDefaultPricesCoverCurrentModels(t *testing.T) {
+	s, ctx := setupProject(t)
+	var book priceBook
+	if err := s.withReadTx(ctx, func(tx *Tx) (err error) { book, err = priceBookTx(ctx, tx); return err }); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range DefaultModelProfiles {
+		if _, ok := book.find(p.Provider, p.ModelSlug); !ok {
+			t.Errorf("no price for the ladder's %s/%s", p.Provider, p.ModelSlug)
+		}
+	}
+	const m = 1_000_000
+	for _, c := range []struct {
+		provider, name string
+		want           float64 // a million of each token class
+	}{
+		{"claude", "claude-opus-5-6", 4 + 20 + 5 + 0.2},
+		{"claude", "claude-sonnet-5-6[1m]", 2 + 10 + 2.5 + 0.1},
+		{"gemini", "gemini-3.5-flash-lite", 0.30 + 2.50 + 0.30 + 0.03},
+		{"groq", "openai/gpt-oss-20b", 0.17 + 0.36 + 0.17 + 0.09},
+		{"gemini", "gemini-3.5-flash", 1.5 + 9 + 1.5 + 0.15},
+		{"zai", "glm-5.3-flash", 0.15 + 0.50 + 0.15 + 0.03},
+		{"openrouter", "openrouter/free", 0},
+		{"openrouter", "meta/llama-9:free", 0},
+	} {
+		got, basis := book.estimate(c.provider, c.name, m, m, m, m)
+		wantCost(t, c.provider+"/"+c.name, got, basis, model.CostEstimate, c.want)
+	}
+	// Only OpenRouter marks its free variants so, and another provider's price is not guessed.
+	for _, c := range [][2]string{{"ollamacloud", "x:free"}, {"nvidia", "z-ai/glm-5.3-flash"}} {
+		if got, basis := book.estimate(c[0], c[1], m, 0, 0, 0); got != nil || basis != model.CostUnpriced {
+			t.Errorf("%s/%s should have no price: %v %s", c[0], c[1], got, basis)
+		}
+	}
+}
+
+// SpendOn says what the day's spend leaves out: usage with no price, unless the model is free.
+func TestSpendOnListsUnpricedUsage(t *testing.T) {
+	s, ctx := setupProject(t)
+	if err := s.EnsureDefaultModelProfiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "heron", Provider: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	charge := 0.42
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "heron", Quiet: true, Usage: []model.UsageDelta{
+		{Provider: "claude", Model: "claude-opus-5-5", OutputTokens: 1_000_000},
+		{Provider: "claude", Model: "mystery-1", InputTokens: 1, OutputTokens: 2, CachedTokens: 3, CacheWriteTokens: 4},
+		{Provider: "claude", Model: "mystery-1", InputTokens: 100, CostUSD: &charge},
+		{Provider: "nvidia", Model: "z-ai/glm-5.3-flash", InputTokens: 1000},
+		// Free on Groq's free tier, although it has a list price.
+		{Provider: "groq", Model: "openai/gpt-oss-20b", InputTokens: 1_000_000},
+		// Unless the provider charged for it after all.
+		{Provider: "groq", Model: "openai/gpt-oss-20b", InputTokens: 1, CostUSD: &charge},
+		// Seeded free but disabled: OpenAI gives it away only to users who share data.
+		{Provider: "openai", Model: "gpt-6-luna", InputTokens: 1_000_000},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.SpendOn(ctx, nowUTC()[:10])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 20 + 2*0.42 + 0.1; math.Abs(got.USD-want) > 1e-9 {
+		t.Errorf("spent %v, want %v", got.USD, want)
+	}
+	if want := []model.UnpricedModel{{Provider: "claude", Model: "mystery-1", InputTokens: 1, OutputTokens: 2, CachedTokens: 3, CacheWriteTokens: 4}}; !slices.Equal(got.Unpriced, want) {
+		t.Errorf("unpriced %+v, want %+v", got.Unpriced, want)
 	}
 }

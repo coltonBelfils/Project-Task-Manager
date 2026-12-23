@@ -218,8 +218,8 @@ func TestArchivedProjectRefusesEveryWrite(t *testing.T) {
 			if appCode(err) != model.ErrCodeProjectArchived {
 				t.Fatalf("want %s, got %v", model.ErrCodeProjectArchived, err)
 			}
-			if !strings.Contains(err.Error(), "ARC") || !strings.Contains(err.Error(), "--unarchive") {
-				t.Fatalf("error should name the project and the unarchive command: %v", err)
+			if !strings.Contains(err.Error(), "ARC") || !strings.Contains(err.Error(), "archived: false") {
+				t.Fatalf("error should name the project and how to unarchive it: %v", err)
 			}
 			if after := f.snapshot(t); after != before {
 				t.Fatalf("refused write changed data:\nbefore %s\nafter  %s", before, after)
@@ -264,5 +264,33 @@ func TestArchivedProjectAllowsReadsMetadataAndUnarchive(t *testing.T) {
 	}
 	if _, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "ARC", Title: fmt.Sprintf("New %d", 1)}); err != nil {
 		t.Fatalf("create after unarchive: %v", err)
+	}
+}
+
+// Releasing a dead agent's claims is housekeeping, so an archived project does not stop it (PTM-939).
+func TestGoneAgentLeavesAnArchivedProject(t *testing.T) {
+	s, ctx := setupProject(t)
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	parent := add(t, s, ctx, CreateTaskInput{Title: "parent"})
+	held := add(t, s, ctx, CreateTaskInput{Title: "held", ParentRef: parent.Key})
+	if _, err := s.StartTask(WithAgent(ctx, "alice"), "RV", held.Key, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	archived := true
+	if _, err := s.UpdateProject(ctx, "RV", UpdateProjectInput{Archived: &archived}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "alice", Gone: "its thread was archived"}); err != nil {
+		t.Fatalf("report gone: %v", err)
+	}
+	if a, err := s.GetAgent(ctx, "alice"); err == nil {
+		t.Fatalf("alice is still on the team: %+v", a)
+	}
+	for _, key := range []string{held.Key, parent.Key} {
+		if d := status(t, s, ctx, key); d.Task.Status != model.StatusTodo {
+			t.Fatalf("%s is %s, want todo", key, d.Task.Status)
+		}
 	}
 }

@@ -30,8 +30,10 @@ const (
 
 // inflightCommand is a link command that has not reported its result yet.
 type inflightCommand struct {
-	what   string
-	cancel context.CancelFunc
+	kind    string
+	what    string
+	started bool // it has its slot
+	cancel  context.CancelFunc
 }
 
 // busy names what a restart would interrupt or lose now.

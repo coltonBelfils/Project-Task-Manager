@@ -59,7 +59,6 @@ func TestWorkerTokenBoundary(t *testing.T) {
 		{http.MethodGet, "/v1/users/me/tokens"},
 		{http.MethodGet, "/v1/projects/WT/export"},
 		{http.MethodPost, "/v1/team/join"},
-		{http.MethodGet, "/v1/feedback"},
 	} {
 		rec := do(t, h, route.method, route.path, strings.NewReader(`{}`), auth(wtok))
 		wantDenied(t, route.method+" "+route.path, rec.Code, rec.Body.String())

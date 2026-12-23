@@ -853,3 +853,37 @@ func TestWorktreeToolsReadAndEdit(t *testing.T) {
 		t.Fatalf("absolute path = %q", out)
 	}
 }
+
+// A message that arrives while the run's last request is being answered is not left waiting:
+// the run goes on with it under the same handle (PTM-458, PTM-846).
+func TestOpenAIDeliverDuringLastRequestContinuesRun(t *testing.T) {
+	asked, release := make(chan struct{}), make(chan struct{})
+	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		if n == 1 {
+			close(asked)
+			<-release
+			reply(w, "", "finish", `{"outcome":"done","report":"first"}`)
+			return
+		}
+		if role, content := req.last(); n != 2 || role != "user" || content != "queued late" {
+			t.Errorf("request %d ends with %s message %q", n, role, content)
+		}
+		reply(w, "", "finish", `{"outcome":"done","report":"second"}`)
+	})
+	r := newTestRunner(srv.URL)
+	h, err := r.Launch(context.Background(), LaunchSpec{Provider: "testprov", Model: "m", Prompt: "p", RepoPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	<-asked
+	if err := r.Deliver(ctx, h, "queued late"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	st, err := r.Wait(ctx, h)
+	if err != nil || st.State != StateSucceeded || !strings.Contains(st.Excerpt, "second") || st.Usage == nil || st.Usage.Requests != 2 {
+		t.Fatalf("status = %+v, %v", st, err)
+	}
+}

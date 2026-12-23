@@ -1,8 +1,10 @@
 import { api } from './api.js';
+import { TABS } from './router.js';
 import { el, setupDialogLightDismissFallback, showToast } from './utils.js';
 
 let flagTargetKey = '';
 let splitTargetKey = '';
+let showCommands; // lists the palette's commands; set by initModals
 
 export function initModals(state, cb) {
   for (const dlg of document.querySelectorAll('dialog')) {
@@ -28,9 +30,7 @@ export function initModals(state, cb) {
       });
       e.target.reset();
       document.getElementById('dialog-project').close();
-      cb.switchProject(proj.key);
-      await cb.switchTab('tree');
-      await cb.refresh();
+      await cb.go({ project: proj.key, tab: 'tree' }, { reload: true });
       showToast(`Created project ${proj.key}`);
     } catch (err) {
       showToast(err.message, true);
@@ -61,9 +61,7 @@ export function initModals(state, cb) {
       });
       e.target.reset();
       document.getElementById('dialog-task').close();
-      cb.switchProject(projKey);
-      cb.selectTask(task.key);
-      await cb.refresh();
+      await cb.go({ project: projKey, task: task.key }, { reload: true });
       showToast(`Created ${task.key}`);
     } catch (err) {
       showToast(err.message, true);
@@ -147,12 +145,7 @@ export function initModals(state, cb) {
     activeIndex = -1;
     cmdResults.replaceChildren();
     const views = [
-      { label: 'Go to: All Projects Dashboard', fn: () => cb.switchTab('dashboard') },
-      { label: 'Go to: Needs You (User Inbox)', fn: () => cb.switchTab('inbox') },
-      { label: 'Go to: Task Outline', fn: () => cb.switchTab('tree') },
-      { label: 'Go to: Needs Update Triage', fn: () => cb.switchTab('stale') },
-      { label: 'Go to: Dependency Graph', fn: () => cb.switchTab('graph') },
-      { label: 'Go to: Notes', fn: () => cb.switchTab('notes') },
+      ...TABS.map((t) => ({ label: `Go to: ${t.palette || t.title}`, fn: () => cb.switchTab(t.id) })),
       { label: 'Action: Create New Task', fn: () => openTaskModal(state, '') },
       { label: 'Action: Create New Project', fn: () => openProjectModal() },
     ];
@@ -176,7 +169,7 @@ export function initModals(state, cb) {
             class: 'cmd-item',
             onClick: () => {
               document.getElementById('dialog-cmd').close();
-              cb.goToTask(t.key, t.project_key);
+              cb.go({ project: t.project_key, task: t.key });
             },
           }, [
             el('span', {}, [el('strong', { class: 'mono', text: t.key }), ' — ', t.title]),
@@ -193,7 +186,7 @@ export function initModals(state, cb) {
     }
   }
 
-  state._renderCmdInitial = () => renderCmdResults('');
+  showCommands = () => renderCmdResults('');
 }
 
 export function openProjectModal() {
@@ -235,11 +228,11 @@ export function openSplitModal(task) {
   document.getElementById('dialog-split').showModal();
 }
 
-export function openCommandPalette(state) {
+export function openCommandPalette() {
   const dlg = document.getElementById('dialog-cmd');
   const inp = document.getElementById('cmd-input');
   inp.value = '';
-  state._renderCmdInitial?.();
+  showCommands();
   dlg.showModal();
   inp.focus();
 }

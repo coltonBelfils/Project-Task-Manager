@@ -36,7 +36,7 @@ func (s *Store) LinkNoticeDue(ctx context.Context, addr string) (bool, error) {
 		return false, nil
 	}
 	show := false
-	err := s.withTx(ctx, func(tx *Tx) error {
+	err := s.withReadTx(ctx, func(tx *Tx) error {
 		var linked, declined sql.NullString
 		err := tx.QueryRowContext(ctx, `SELECT linked_at, declined_at FROM link_devices WHERE owner_id = ? AND addr = ?`,
 			tx.userID, addr).Scan(&linked, &declined)

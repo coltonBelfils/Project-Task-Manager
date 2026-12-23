@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 
 	"ptm/internal/model"
@@ -56,7 +58,8 @@ var (
 )
 
 // find looks a model up by its exact name, then without its context-window, date or effort
-// suffix; a provider's own price wins over a general one, and "*" is the last resort.
+// suffix; a provider's own price wins over a general one. The provider's "*:free" row then prices
+// its free variants, and "*" is the last resort.
 func (b priceBook) find(provider, name string) (model.ModelPrice, bool) {
 	name = strings.ToLower(name)
 	base, _, _ := strings.Cut(name, "[")
@@ -67,6 +70,11 @@ func (b priceBook) find(provider, name string) (model.ModelPrice, bool) {
 			if p, ok := b[priceKey{prov, n}]; ok {
 				return p, true
 			}
+		}
+	}
+	if strings.HasSuffix(name, ":free") {
+		if p, ok := b[priceKey{provider, "*:free"}]; ok {
+			return p, true
 		}
 	}
 	p, ok := b[priceKey{provider, "*"}]
@@ -106,34 +114,13 @@ func priceAttemptsTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) 
 	if err != nil {
 		return err
 	}
+	usage, err := attemptUsageTx(ctx, tx, attempts)
+	if err != nil {
+		return err
+	}
 	for i := range attempts {
 		a := &attempts[i]
-		rows, err := tx.QueryContext(ctx, `SELECT provider, model, SUM(input_tokens), SUM(output_tokens),
-			SUM(cached_tokens), SUM(cache_write_tokens), SUM(charge_usd)
-			FROM model_usage WHERE attempt_id = ? GROUP BY provider, model, charge_usd IS NULL`, a.ID)
-		if err != nil {
-			return err
-		}
-		var parts []model.UsageDelta
-		for rows.Next() {
-			var u model.UsageDelta
-			if err := rows.Scan(&u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
-				&u.CachedTokens, &u.CacheWriteTokens, &u.CostUSD); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			parts = append(parts, u)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if len(parts) == 0 && a.InputTokens+a.OutputTokens+a.CachedTokens+a.CacheWriteTokens > 0 {
-			parts = []model.UsageDelta{{Provider: a.Provider, Model: a.Model, InputTokens: a.InputTokens,
-				OutputTokens: a.OutputTokens, CachedTokens: a.CachedTokens, CacheWriteTokens: a.CacheWriteTokens}}
-		}
+		parts := usage[a.ID]
 		var total float64
 		basis := ""
 		for j := range parts {
@@ -154,6 +141,34 @@ func priceAttemptsTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) 
 		}
 	}
 	return nil
+}
+
+// attemptUsageTx reads the usage counted towards each attempt, by provider, model and whether
+// the provider charged for it, in one query.
+func attemptUsageTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) (map[int64][]model.UsageDelta, error) {
+	ids := make([]int64, len(attempts))
+	for i, a := range attempts {
+		ids[i] = a.ID
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT attempt_id, provider, model, SUM(input_tokens), SUM(output_tokens),
+		SUM(cached_tokens), SUM(cache_write_tokens), SUM(charge_usd)
+		FROM model_usage WHERE attempt_id IN (SELECT value FROM json_each(?))
+		GROUP BY attempt_id, provider, model, charge_usd IS NULL`, idList(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]model.UsageDelta{}
+	for rows.Next() {
+		var id int64
+		var u model.UsageDelta
+		if err := rows.Scan(&id, &u.Provider, &u.Model, &u.InputTokens, &u.OutputTokens,
+			&u.CachedTokens, &u.CacheWriteTokens, &u.CostUSD); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], u)
+	}
+	return out, rows.Err()
 }
 
 // ListModelPrices returns the price table the user's costs are estimated from.
@@ -223,11 +238,32 @@ func (s *Store) DeleteModelPrice(ctx context.Context, provider, name string) err
 	})
 }
 
-// SpentUSD totals the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC)
+// freeModelsTx lists the user's free models: those whose enabled profiles are all in expense
+// tier 0. A free tier may serve a model that has a list price.
+func freeModelsTx(ctx context.Context, tx *Tx) (map[priceKey]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT provider, model_slug FROM model_profiles WHERE owner_id = ? AND enabled = 1
+		GROUP BY provider, model_slug HAVING MAX(COALESCE(expense_tier, ?)) = ?`, tx.userID, model.ExpenseMax, model.ExpenseFree)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[priceKey]bool{}
+	for rows.Next() {
+		var k priceKey
+		if err := rows.Scan(&k.provider, &k.model); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
+// SpendOn totals the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC)
 // across all their projects, for the daily budget gate (PTM-468). A provider's reported charge
-// counts as itself; usage on a model with no price counts nothing, since it cannot be priced.
-func (s *Store) SpentUSD(ctx context.Context, day string) (float64, error) {
-	var total float64
+// counts as itself and a free model costs nothing. Usage that has no price is listed, since the
+// total leaves it out: unknown is not free (PTM-904).
+func (s *Store) SpendOn(ctx context.Context, day string) (model.DaySpend, error) {
+	var out model.DaySpend
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT u.provider, u.model, SUM(u.input_tokens), SUM(u.output_tokens),
 			SUM(u.cached_tokens), SUM(u.cache_write_tokens), SUM(u.charge_usd)
@@ -253,15 +289,62 @@ func (s *Store) SpentUSD(ctx context.Context, day string) (float64, error) {
 		if err != nil {
 			return err
 		}
-		for i := range parts {
-			book.costUsage(&parts[i])
-			if parts[i].CostUSD != nil {
-				total += *parts[i].CostUSD
+		free, err := freeModelsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, u := range parts {
+			if u.CostUSD == nil && free[priceKey{u.Provider, u.Model}] {
+				continue
+			}
+			book.costUsage(&u)
+			if u.CostUSD != nil {
+				out.USD += *u.CostUSD
+			} else {
+				out.Unpriced = append(out.Unpriced, unpricedModel(u))
 			}
 		}
+		sortUnpriced(out.Unpriced)
 		return nil
 	})
-	return total, err
+	return out, err
+}
+
+func unpricedModel(u model.UsageDelta) model.UnpricedModel {
+	return model.UnpricedModel{Provider: u.Provider, Model: u.Model, InputTokens: u.InputTokens,
+		OutputTokens: u.OutputTokens, CachedTokens: u.CachedTokens, CacheWriteTokens: u.CacheWriteTokens}
+}
+
+// sortUnpriced puts the models with the most tokens first.
+func sortUnpriced(ms []model.UnpricedModel) {
+	slices.SortFunc(ms, func(a, b model.UnpricedModel) int {
+		return cmp.Or(cmp.Compare(b.Tokens(), a.Tokens()), cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.Model, b.Model))
+	})
+}
+
+// unpricedModelsTx lists the models without a price in the usage of the projects where selects
+// (on projects p), with their tokens, whether or not an attempt claimed them.
+func unpricedModelsTx(ctx context.Context, tx *Tx, book priceBook, where string, args ...any) ([]model.UnpricedModel, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT u.provider, u.model, SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.cached_tokens), SUM(u.cache_write_tokens)
+		FROM model_usage u JOIN projects p ON p.id = u.project_id `+where+` AND u.charge_usd IS NULL
+		GROUP BY u.provider, u.model
+		HAVING SUM(u.input_tokens + u.output_tokens + u.cached_tokens + u.cache_write_tokens) > 0`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.UnpricedModel
+	for rows.Next() {
+		var m model.UnpricedModel
+		if err := rows.Scan(&m.Provider, &m.Model, &m.InputTokens, &m.OutputTokens, &m.CachedTokens, &m.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		if _, ok := book.find(m.Provider, m.Model); !ok {
+			out = append(out, m)
+		}
+	}
+	sortUnpriced(out)
+	return out, rows.Err()
 }
 
 // estimateMinSamples is how many finished dispatched attempts at a band its token history

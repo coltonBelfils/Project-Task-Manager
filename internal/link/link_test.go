@@ -22,6 +22,7 @@ import (
 	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 	"ptm/internal/remote"
 	"ptm/internal/store"
 )
@@ -808,7 +809,7 @@ func TestDaemonGitLifecycle(t *testing.T) {
 	w.d.mu.Lock()
 	var rem map[string]struct{}
 	if s := w.d.sessionByAgentLocked(a); s != nil {
-		rem = s.edited[canonicalRoot(wt.WorktreePath)]
+		rem = s.edited[projpath.Resolve(wt.WorktreePath)]
 	}
 	w.d.mu.Unlock()
 	if len(rem) != 0 {
@@ -1034,7 +1035,7 @@ func TestDaemonGitMergeLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt2.WorktreePath, "README.md"), []byte("merged README\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rRes, err := w.d.GitResumeMerge(ctx, a, linkgit.ResumeMergeOptions{TaskKey: confTk.Key})
+	rRes, err := w.d.GitResumeMerge(ctx, a, linkgit.ResumeMergeOptions{MergeOptions: linkgit.MergeOptions{TaskKey: confTk.Key}})
 	if err != nil {
 		t.Fatalf("GitResumeMerge: %v", err)
 	}
@@ -1294,7 +1295,7 @@ func TestRemoteLinkCommandGitLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rRes linkgit.MergeResult
-	mustCmd(model.LinkCmdGitResume, model.GitResumePayload{Agent: a, TaskKey: confTk.Key}, &rRes)
+	mustCmd(model.LinkCmdGitResume, model.GitResumePayload{GitMergePayload: model.GitMergePayload{Agent: a, TaskKey: confTk.Key}}, &rRes)
 	if rRes.Status != linkgit.MergeStatusMerged || !rRes.Pushed {
 		t.Fatalf("expected merged after git.resume, got %+v", rRes)
 	}

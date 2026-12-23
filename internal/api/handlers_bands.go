@@ -3,6 +3,8 @@ package api
 import (
 	"net/http"
 	"strconv"
+
+	"ptm/internal/httpcore"
 )
 
 // handleBandChanges lists the audit trail of band placement and starting-band changes (PTM-320).
@@ -14,7 +16,18 @@ func (s *Server) handleBandChanges(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, changes)
+	httpcore.WriteData(w, http.StatusOK, changes)
+}
+
+// handleLadderChanges lists what new default model ladders changed in the user's profiles.
+func (s *Server) handleLadderChanges(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	changes, err := s.st(r).ListLadderChanges(r.Context(), limit)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	httpcore.WriteData(w, http.StatusOK, changes)
 }
 
 // handleRecalibrateBands moves band placements and learned starting bands to follow dispatch
@@ -25,5 +38,6 @@ func (s *Server) handleRecalibrateBands(w http.ResponseWriter, r *http.Request) 
 		writeAppError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, rep)
+	s.publish(r, ChangeEvent{Source: "api", Action: "model_band"})
+	httpcore.WriteData(w, http.StatusOK, rep)
 }

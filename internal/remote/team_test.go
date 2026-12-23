@@ -15,8 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"ptm/internal/db"
-	"ptm/internal/dispatch"
+	"ptm/internal/calibrate"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -77,7 +76,7 @@ func nextStreamType(ch <-chan model.StreamLine, typ string, d time.Duration) *mo
 
 func TestTeamStream(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -165,15 +164,6 @@ func TestTeamStream(t *testing.T) {
 		t.Fatal("wake refused")
 	}
 
-	// Open streams do not hold the lock a restore needs.
-	locked := make(chan struct{})
-	go func() { app.mu.Lock(); app.mu.Unlock(); close(locked) }()
-	select {
-	case <-locked:
-	case <-time.After(3 * time.Second):
-		t.Fatal("a stream holds the database lock")
-	}
-
 	// Shutdown ends the streams promptly.
 	start := time.Now()
 	stop()
@@ -186,11 +176,11 @@ func TestTeamStreamEndsWithTheToken(t *testing.T) {
 	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
 	req, _ := http.NewRequest("GET", "/v1/team/stream?machine=pi", nil)
 	req.Header.Set("Authorization", "Bearer "+tokA)
-	u, _, err := app.authenticate(req)
+	who, err := app.auth().Authenticate(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &teamStream{app: app, req: req, user: u.ID, machine: "pi", send: func(model.StreamLine) error { return nil }, sent: map[int64]int64{}}
+	s := &teamStream{app: app, req: req, user: who.User.ID, machine: "pi", send: func(model.StreamLine) error { return nil }, sent: map[int64]int64{}}
 	if err := s.step(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +286,7 @@ func TestTeamVerifyReportRecheck(t *testing.T) {
 	if a := attempts[0]; a.VerifyAttempts != 1 {
 		t.Fatalf("verify_attempts = %d, want 1", a.VerifyAttempts)
 	}
-	if firstPass, failed, counted := dispatch.AttemptOutcome(attempts[0]); !firstPass || failed || !counted {
+	if firstPass, failed, counted := calibrate.AttemptOutcome(attempts[0]); !firstPass || failed || !counted {
 		t.Fatalf("AttemptOutcome = %v %v %v, want first-pass", firstPass, failed, counted)
 	}
 
@@ -419,7 +409,7 @@ func TestTeamMergeTurnAndTaskResolutions(t *testing.T) {
 
 func TestTeamStreamLinkCommands(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	app.linkCmdRedeliverAfter = 120 * time.Millisecond
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -579,7 +569,7 @@ func TestTeamStreamLinkCommands(t *testing.T) {
 
 func TestTeamStreamSurvivesAgentLeaving(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ptm.db")
-	app := newApp(t, path, func(c *Config) { c.JournalMode = db.JournalWAL })
+	app := newApp(t, path)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

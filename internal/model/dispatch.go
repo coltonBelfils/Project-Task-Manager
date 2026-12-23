@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 	_ "time/tzdata" // America/Los_Angeles quota resets work without a system zoneinfo
@@ -141,7 +142,6 @@ func (q QuotaEnvelope) NextReset(now time.Time) time.Time {
 const (
 	ExecScript      = "script"
 	ExecSingleAgent = "single_agent"
-	ExecMultiAgent  = "multi_agent"
 )
 
 // Risk levels of the autonomy gradient (spec §5.7).
@@ -164,12 +164,62 @@ const (
 	RunEscalating        = "escalating"
 	RunFailingOver       = "failing_over"
 	RunPausedRateLimit   = "paused_rate_limit"
-	RunCancelling        = "cancelling"
 	RunOrphaned          = "orphaned"
 	RunSucceeded         = "succeeded"
 	RunFailed            = "failed"
 	RunCancelled         = "cancelled"
 )
+
+// RunPhase says what a run waits for within its state; "" means it is being worked on (or the
+// state itself says what it waits for). An error code, by contrast, only says why a run failed.
+type RunPhase string
+
+// Dispatch run phases, each within the one state PhaseState gives.
+const (
+	// PhaseLinkUpdating: ptm-link refused the launch while it updates itself (PTM-449).
+	PhaseLinkUpdating RunPhase = "link_updating"
+	// PhaseReviewing: the checks passed, but the task has no verify_cmds, so a reviewer run
+	// reviews the change (PTM-428).
+	PhaseReviewing RunPhase = "reviewing"
+	// PhaseAwaitingReview: the user reviews that change (ReviewTaskKey) before it merges (PTM-420).
+	PhaseAwaitingReview RunPhase = "awaiting_review"
+	// PhaseMergeQueued: another branch holds the merge turn on the parent branch.
+	PhaseMergeQueued RunPhase = "merge_queued"
+)
+
+// PhaseState is the state a phase belongs to, or "" for an unknown phase.
+func PhaseState(p RunPhase) string {
+	switch p {
+	case PhaseLinkUpdating:
+		return RunQueued
+	case PhaseReviewing, PhaseAwaitingReview:
+		return RunVerifying
+	case PhaseMergeQueued:
+		return RunMerging
+	}
+	return ""
+}
+
+// RunMeta is what the orchestrator remembers about a run beyond its state. Status notes are
+// for people: nothing reads them to decide what to do.
+type RunMeta struct {
+	// ResumedOnce: the interrupted worker was resumed in place during its current turn, so the
+	// next interruption relaunches it.
+	ResumedOnce bool `json:"resumed_once,omitempty"`
+	// OfflineSince is when the run's machine was seen to have left, while it is away.
+	OfflineSince string `json:"offline_since,omitempty"`
+	// AwayTaskKey is the decision that asks the user about a machine that stays away.
+	AwayTaskKey string `json:"away_task_key,omitempty"`
+	// AwaitCommand is the link command whose result an interrupted step waits for.
+	AwaitCommand string `json:"await_command,omitempty"`
+	// MergePaused: a merge stopped on conflicts is still open in the run's worktree.
+	MergePaused bool `json:"merge_paused,omitempty"`
+	// ReviewRound counts the finishes of a worker that went to a reviewer; a reviewer run has
+	// the round it reviews.
+	ReviewRound int `json:"review_round,omitempty"`
+	// ReviewVerdict is a reviewer run's verdict.
+	ReviewVerdict string `json:"review_verdict,omitempty"`
+}
 
 // RunStateTerminal reports whether a dispatch run state is final.
 func RunStateTerminal(s string) bool {
@@ -180,7 +230,7 @@ func RunStateTerminal(s string) bool {
 func ValidRunState(s string) bool {
 	switch s {
 	case RunQueued, RunAwaitingApproval, RunLaunching, RunRunning, RunVerifying, RunMerging,
-		RunResolvingConflict, RunEscalating, RunFailingOver, RunPausedRateLimit, RunCancelling,
+		RunResolvingConflict, RunEscalating, RunFailingOver, RunPausedRateLimit,
 		RunOrphaned, RunSucceeded, RunFailed, RunCancelled:
 		return true
 	}
@@ -390,12 +440,14 @@ type MachineCapabilities struct {
 	Machine         string          `json:"machine"`
 	OS              string          `json:"os,omitempty"`
 	Arch            string          `json:"arch,omitempty"`
-	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []runner.Capabilities
+	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []RunnerCapabilities
 	Providers       json.RawMessage `json:"providers,omitempty"` // []runner.ProviderOffering
 	Repos           json.RawMessage `json:"repos,omitempty"`     // [{root_path, default_branch}]
 	MaxConcurrency  int             `json:"max_concurrency"`
 	DispatchEnabled bool            `json:"dispatch_enabled"`
 	UpdatedAt       string          `json:"updated_at,omitempty"`
+	// DisconnectedAt is when its ptm-link left; "" = it is connected.
+	DisconnectedAt string `json:"disconnected_at,omitempty"`
 }
 
 // DispatchRun is one dispatched attempt at a task.
@@ -425,19 +477,25 @@ type DispatchRun struct {
 	Move              string          `json:"move,omitempty"`
 	Purpose           string          `json:"purpose,omitempty"` // a consult's purpose: "" (diagnosis) or review
 	State             string          `json:"state"`
+	Phase             RunPhase        `json:"phase,omitempty"`
 	RiskLevel         string          `json:"risk_level"`
-	ApprovalTaskKey   string          `json:"approval_task_key,omitempty"`
-	VerifyAttempts    int             `json:"verify_attempts,omitempty"`
-	StatusNote        string          `json:"status_note,omitempty"`
-	Summary           string          `json:"summary,omitempty"`
-	ErrorCode         string          `json:"error_code,omitempty"`
-	CreatedAt         string          `json:"created_at"`
-	UpdatedAt         string          `json:"updated_at"`
-	StartedAt         string          `json:"started_at,omitempty"`
-	FinishedAt        string          `json:"finished_at,omitempty"`
+	// The for:user decisions raised for the run: may it launch, may its change merge, and how
+	// should its task go on after it failed.
+	ApprovalTaskKey string `json:"approval_task_key,omitempty"`
+	ReviewTaskKey   string `json:"review_task_key,omitempty"`
+	GiveUpTaskKey   string `json:"give_up_task_key,omitempty"`
+	VerifyAttempts  int    `json:"verify_attempts,omitempty"`
+	StatusNote      string `json:"status_note,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+	StartedAt       string `json:"started_at,omitempty"`
+	FinishedAt      string `json:"finished_at,omitempty"`
 	// ExploreFromBand is the band the run would have started at had the router not explored
 	// a lower one (PTM-407); 0 = not an exploring run.
-	ExploreFromBand int `json:"explore_from_band,omitempty"`
+	ExploreFromBand int     `json:"explore_from_band,omitempty"`
+	Meta            RunMeta `json:"meta,omitzero"`
 }
 
 // NewDispatchRun is the input for creating a run.
@@ -463,31 +521,39 @@ type NewDispatchRun struct {
 	RiskLevel         string          `json:"risk_level,omitempty"`
 	State             string          `json:"state,omitempty"` // queued (default) or awaiting_approval
 	ExploreFromBand   int             `json:"explore_from_band,omitempty"`
+	Meta              RunMeta         `json:"meta,omitzero"`
 }
 
-// DispatchRunPatch changes a run; nil fields are kept. Moving to a terminal state stamps
-// finished_at; moving to running for the first time stamps started_at.
+// DispatchRunPatch changes a run; nil fields are kept, but a new state without a phase ends the
+// phase the run was in. Moving to a terminal state stamps finished_at; moving to running for
+// the first time stamps started_at.
 type DispatchRunPatch struct {
-	State           *string `json:"state,omitempty"`
-	Machine         *string `json:"machine,omitempty"`
-	Provider        *string `json:"provider,omitempty"`
-	Model           *string `json:"model,omitempty"`
-	WorktreePath    *string `json:"worktree_path,omitempty"`
-	TaskBranch      *string `json:"task_branch,omitempty"`
-	ThreadID        *string `json:"thread_id,omitempty"`
-	ThreadURL       *string `json:"thread_url,omitempty"`
-	AgentName       *string `json:"agent_name,omitempty"`
-	ApprovalTaskKey *string `json:"approval_task_key,omitempty"`
-	VerifyAttempts  *int    `json:"verify_attempts,omitempty"`
-	StatusNote      *string `json:"status_note,omitempty"`
-	Summary         *string `json:"summary,omitempty"`
-	ErrorCode       *string `json:"error_code,omitempty"`
+	State           *string   `json:"state,omitempty"`
+	Phase           *RunPhase `json:"phase,omitempty"`
+	Machine         *string   `json:"machine,omitempty"`
+	Provider        *string   `json:"provider,omitempty"`
+	Model           *string   `json:"model,omitempty"`
+	WorktreePath    *string   `json:"worktree_path,omitempty"`
+	TaskBranch      *string   `json:"task_branch,omitempty"`
+	ThreadID        *string   `json:"thread_id,omitempty"`
+	ThreadURL       *string   `json:"thread_url,omitempty"`
+	AgentName       *string   `json:"agent_name,omitempty"`
+	ApprovalTaskKey *string   `json:"approval_task_key,omitempty"`
+	ReviewTaskKey   *string   `json:"review_task_key,omitempty"`
+	GiveUpTaskKey   *string   `json:"give_up_task_key,omitempty"`
+	VerifyAttempts  *int      `json:"verify_attempts,omitempty"`
+	StatusNote      *string   `json:"status_note,omitempty"`
+	Summary         *string   `json:"summary,omitempty"`
+	ErrorCode       *string   `json:"error_code,omitempty"`
+	// TurnFinished records that the worker reported with ptm_finish, so the end of its current
+	// turn is still to come and is not another report (Store.TakeFinishedTurn).
+	TurnFinished bool `json:"-"`
 	// ExpectState, when set, makes the update fail with CONFLICT unless the run is in that state.
 	ExpectState string `json:"expect_state,omitempty"`
-	// ExpectErrorCode, when set, makes the update fail with CONFLICT unless the run's error code
-	// is that value ("" included): a verifying run's error code says what it waits on (a review,
-	// a reviewer, a merge turn), so moving it on is a compare-and-set on both.
-	ExpectErrorCode *string `json:"expect_error_code,omitempty"`
+	// ExpectPhase, when set, does the same for the run's phase ("" included).
+	ExpectPhase *RunPhase `json:"expect_phase,omitempty"`
+	// Meta replaces the run's metadata.
+	Meta *RunMeta `json:"meta,omitempty"`
 }
 
 // LinkCommand is one queued command for a ptm-link machine, as stored and as sent down the
@@ -520,6 +586,45 @@ const (
 	LinkCmdRunnerProbe   = "runner.probe"
 )
 
+// RunStepCommands are the commands a verifying or merging dispatch run waits on. They outlive a
+// server that stops: ptm-link still reports their results, and the run continues from them.
+var RunStepCommands = []string{LinkCmdVerifyRun, LinkCmdGitMerge, LinkCmdGitResume, LinkCmdRunnerDeliver}
+
+// RunLaunchCommands are the commands a launching dispatch run waits on. They outlive a server
+// that stops too, so a worker started meanwhile is still found (PTM-975).
+var RunLaunchCommands = []string{LinkCmdGitEnsureBranches, LinkCmdGitBranch, LinkCmdRunnerLaunch}
+
+// OutlivesServer reports whether a run's command of this kind stays open when the server stops.
+func OutlivesServer(kind string) bool {
+	return slices.Contains(RunStepCommands, kind) || slices.Contains(RunLaunchCommands, kind)
+}
+
+// FinishesAlone reports whether ptm-link goes on with a command of this kind when its caller goes
+// away: it changes the repository, and an MCP client gives up long before the checks of a merge
+// end. Its result is then recorded on the task. A command that timed out is stopped all the same.
+func FinishesAlone(kind string) bool {
+	switch kind {
+	case LinkCmdGitBranch, LinkCmdGitCommit, LinkCmdGitMerge, LinkCmdGitResume, LinkCmdGitLand:
+		return true
+	}
+	return false
+}
+
+// Outcome is a finished command's stored result, as ptm-link reported it.
+func (c LinkCommand) Outcome() LinkCommandResult {
+	res := LinkCommandResult{CommandID: c.ID, OK: c.Status == CommandSucceeded, Status: c.Status, Result: c.Result, Error: c.Error, DurationMs: c.DurationMS}
+	if !res.OK {
+		var meta struct {
+			ErrorCode string `json:"error_code"`
+			Hint      string `json:"hint"`
+		}
+		if json.Unmarshal(c.Result, &meta) == nil {
+			res.ErrorCode, res.Hint = meta.ErrorCode, meta.Hint
+		}
+	}
+	return res
+}
+
 // MachineRepo summarizes one local repository checkout reported by ptm-link.
 type MachineRepo struct {
 	RootPath      string `json:"root_path"`
@@ -544,21 +649,24 @@ type LinkCapabilitiesReply struct {
 // running work before restarting into an update. It is retryable: send the command again.
 const ErrCodeLinkUpdating = "LINK_UPDATING"
 
+// ErrCodeResultRejected ends a command that ran, but whose result the server refused to store.
+const ErrCodeResultRejected = "RESULT_REJECTED"
+
+// MaxLinkResultBytes caps a command's result as stored. ptm-link shortens file lists itself, so
+// only a very large working tree's git.status comes near it.
+const MaxLinkResultBytes = 4 << 20
+
 // IsDispatchCommand reports whether kind is a dispatch command (script.run, runner.*), which a
 // machine that opted out of dispatch refuses.
 func IsDispatchCommand(kind string) bool {
 	return kind == LinkCmdScriptRun || strings.HasPrefix(kind, "runner.")
 }
 
-// RunnerHandle mirrors internal/link/runner.Handle for Pi <-> ptm-link JSON payloads.
-type RunnerHandle struct {
-	Adapter      string `json:"adapter"`
-	ExternalID   string `json:"external_id"`
-	ThreadURL    string `json:"thread_url,omitempty"`
-	WorktreePath string `json:"worktree_path,omitempty"`
-	Branch       string `json:"branch,omitempty"`
-	SessionKey   string `json:"session_key,omitempty"`
-	CancelMode   string `json:"cancel_mode"`
+// StartsDispatchedWork reports whether kind is refused by a computer that opted out of
+// dispatch: every dispatch command but those that look at or stop a run, which may have been
+// started before the user opted out (PTM-968).
+func StartsDispatchedWork(kind string) bool {
+	return IsDispatchCommand(kind) && kind != LinkCmdRunnerInspect && kind != LinkCmdRunnerCancel
 }
 
 // ScriptRunPayload configures script.run on ptm-link.
@@ -717,3 +825,18 @@ type NewDispatchRequest struct {
 	Payload     DispatchRequestPayload `json:"payload"`
 	RequestedBy string                 `json:"requested_by,omitempty"`
 }
+
+// WorkerReport is what a worker run ended with: its ptm_finish (done or escalate) or its turn ending.
+type WorkerReport struct {
+	Outcome  string // "done" (default) or "escalate"
+	Summary  string // the worker's report
+	Reason   string // why it escalated
+	Evidence string // failing command output etc., for escalation
+	InTurn   bool   // reported with ptm_finish: the worker's turn has yet to end
+}
+
+// Worker report outcomes.
+const (
+	OutcomeDone     = "done"
+	OutcomeEscalate = "escalate"
+)

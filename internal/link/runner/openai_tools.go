@@ -77,8 +77,22 @@ func within(root, p string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// resolve maps a model-supplied path to an absolute path inside the worktree.
-func (w *worktreeTools) resolve(p string) (string, error) {
+var errGitPath = errors.New(".git is off limits")
+
+// hasGitSegment reports whether any segment of a path is .git. Case is ignored: on a
+// case-insensitive disk .GIT is .git.
+func hasGitSegment(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+// lexical maps a model-supplied path to an absolute path under the worktree root by its
+// text alone. Use resolve or resolveWrite to get a path to open.
+func (w *worktreeTools) lexical(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		p = "."
@@ -93,10 +107,21 @@ func (w *worktreeTools) resolve(p string) (string, error) {
 		return "", fmt.Errorf("path %q is outside the worktree", p)
 	}
 	rel, _ := filepath.Rel(w.root, abs)
-	if first := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]; first == ".git" {
-		return "", errors.New(".git is off limits")
+	if hasGitSegment(rel) {
+		return "", errGitPath
 	}
-	// Resolve symlinks on the deepest part that exists, so a link cannot lead out.
+	return abs, nil
+}
+
+// resolve maps a model-supplied path to an absolute path inside the worktree with its
+// symlinks resolved. The model can create links with run_command, and the file tools run
+// outside the sandbox, so where a link leads is checked like the path itself.
+func (w *worktreeTools) resolve(p string) (string, error) {
+	abs, err := w.lexical(p)
+	if err != nil {
+		return "", err
+	}
+	// Resolve the deepest part that exists; what is missing below it holds no links.
 	exist := abs
 	for {
 		if _, err := os.Lstat(exist); err == nil {
@@ -114,6 +139,33 @@ func (w *worktreeTools) resolve(p string) (string, error) {
 	}
 	if !within(w.realRoot, real) {
 		return "", fmt.Errorf("path %q leads outside the worktree", p)
+	}
+	realRel, err := filepath.Rel(w.realRoot, real)
+	if err != nil {
+		return "", err
+	}
+	if hasGitSegment(realRel) {
+		return "", errGitPath
+	}
+	missing, err := filepath.Rel(exist, abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(w.root, realRel, missing), nil
+}
+
+// resolveWrite is resolve for a file about to be written: it also refuses a symlink.
+func (w *worktreeTools) resolveWrite(p string) (string, error) {
+	abs, err := w.resolve(p)
+	if err != nil {
+		return "", err
+	}
+	named, err := w.lexical(p)
+	if err != nil {
+		return "", err
+	}
+	if fi, err := os.Lstat(named); err == nil && named != w.root && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s is a symbolic link; write to %s instead", w.rel(named), w.rel(abs))
 	}
 	return abs, nil
 }
@@ -507,7 +559,7 @@ func (w *worktreeTools) writeFile(path, content string) (string, error) {
 	if len(content) > maxWriteBytes {
 		return "", fmt.Errorf("content is too large (%d bytes)", len(content))
 	}
-	abs, err := w.resolve(path)
+	abs, err := w.resolveWrite(path)
 	if err != nil {
 		return "", err
 	}
@@ -535,7 +587,7 @@ func (w *worktreeTools) editFile(path, oldText, newText string, all bool) (strin
 	if oldText == "" {
 		return "", errors.New("old_text is empty; use write_file to create a file")
 	}
-	abs, err := w.resolve(path)
+	abs, err := w.resolveWrite(path)
 	if err != nil {
 		return "", err
 	}

@@ -56,7 +56,6 @@ func TestMergePRStrategyPushesBranchAndOpensPR(t *testing.T) {
 	eng := New()
 	eng.RunGH = gh.run
 	mainDir, bareDir := newTestRepo(t, true)
-	origRemoteMain := runGit(t, bareDir, "rev-parse", "refs/heads/main")
 	origLocalMain := runGit(t, mainDir, "rev-parse", "main")
 
 	// Someone lands on origin/main meanwhile: pr mode still merges it into the task branch.
@@ -69,7 +68,7 @@ func TestMergePRStrategyPushesBranchAndOpensPR(t *testing.T) {
 	runGit(t, other, "add", "landed.txt")
 	runGit(t, other, "commit", "-m", "landed")
 	runGit(t, other, "push", "origin", "main")
-	origRemoteMain = runGit(t, bareDir, "rev-parse", "refs/heads/main")
+	origRemoteMain := runGit(t, bareDir, "rev-parse", "refs/heads/main")
 
 	turns := &fakeTurnClient{yourTurn: true}
 	verified := false
@@ -194,7 +193,7 @@ func TestMergePRStrategyConflictResumeOpensPR(t *testing.T) {
 		t.Fatalf("expected conflict, got %+v err=%v", res, err)
 	}
 	writeRepoFile(t, wt.WorktreePath, "shared.txt", "one\nours and theirs\n")
-	res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Strategy: StrategyPR, PRTitle: "PTM-73: ours"})
+	res, err = eng.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: wt.WorktreePath, Agent: "amber", Strategy: StrategyPR, PRTitle: "PTM-73: ours"}})
 	if err != nil {
 		t.Fatalf("ResumeMerge pr: %v", err)
 	}

@@ -11,20 +11,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
 	"ptm/internal/db"
-	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 // ServeFunc launches the local HTTP server and Web UI. Wired by cmd/ptm or tests.
-// fb opens the separate feedback database on first use.
-type ServeFunc func(ctx context.Context, st *store.Store, fb feedback.Opener, host string, port int, webDir string, openBrowser bool) error
+type ServeFunc func(ctx context.Context, st *store.Store, host string, port int, webDir string, openBrowser bool) error
 
 // App holds shared CLI runtime state across commands.
 type App struct {
@@ -42,9 +39,6 @@ type App struct {
 
 	conn  *sql.DB
 	store *store.Store
-
-	feedbackMu sync.Mutex
-	feedback   *feedback.Store
 }
 
 // NewApp constructs a CLI App with standard output/error streams.
@@ -82,12 +76,6 @@ func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
 
 // Close closes the underlying SQLite connection if opened.
 func (a *App) Close() {
-	a.feedbackMu.Lock()
-	if a.feedback != nil {
-		_ = a.feedback.Close()
-		a.feedback = nil
-	}
-	a.feedbackMu.Unlock()
 	if a.conn != nil {
 		_ = a.conn.Close()
 		a.conn = nil
@@ -95,32 +83,21 @@ func (a *App) Close() {
 	}
 }
 
-// ensureFeedback opens the separate feedback database (beside the main one, or
-// $PTM_FEEDBACK_DB) on first use, so commands that never touch feedback never create it.
-func (a *App) ensureFeedback() (*feedback.Store, error) {
-	a.feedbackMu.Lock()
-	defer a.feedbackMu.Unlock()
-	if a.feedback != nil {
-		return a.feedback, nil
-	}
-	mainPath, err := config.ResolveDBPath(a.DBPathFlag)
+// serverStore is ensureStore for the commands that keep running. They also bring over the reports
+// of the old feedback database, once; that failing must not keep a server down.
+func (a *App) serverStore(ctx context.Context) (*store.Store, error) {
+	st, err := a.ensureStore()
 	if err != nil {
 		return nil, err
 	}
-	path, err := config.ResolveFeedbackDBPath(mainPath)
+	dbPath, err := config.ResolveDBPath(a.DBPathFlag)
 	if err != nil {
 		return nil, err
 	}
-	fb, err := feedback.Open(path, db.Options{JournalMode: config.ResolveJournalMode()})
-	if err != nil {
-		if errors.Is(err, fs.ErrPermission) {
-			return nil, model.NewAppError(model.ErrCodeForbidden, err.Error(),
-				fmt.Sprintf("Grant read/write access to %s, or set $%s to an accessible path.", filepath.Dir(path), config.FeedbackDBEnv))
-		}
-		return nil, err
+	if _, err := st.ImportFeedback(ctx, config.OldFeedbackDBPath(dbPath), config.FeedbackProject()); err != nil {
+		fmt.Fprintf(a.ErrOut, "ptm: warning: %v\n", err)
 	}
-	a.feedback = fb
-	return fb, nil
+	return st, nil
 }
 
 func (a *App) ensureStore() (*store.Store, error) {
@@ -131,7 +108,7 @@ func (a *App) ensureStore() (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := db.OpenWithOptions(dbPath, db.Options{JournalMode: config.ResolveJournalMode()})
+	conn, err := db.Open(dbPath, db.AllowNewerSchema(config.AllowNewerSchema()))
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			return nil, model.NewAppError(
@@ -173,43 +150,22 @@ func (a *App) resolveProjectKey(ctx context.Context) (string, error) {
 	)
 }
 
-// optionalProjectKey resolves -p or cwd if available, without failing if none is detected
-// (useful when a task key like LOW-42 already identifies the project).
-func (a *App) optionalProjectKey(ctx context.Context) string {
-	if strings.TrimSpace(a.ProjectFlag) != "" {
-		return strings.TrimSpace(a.ProjectFlag)
-	}
-	st, err := a.ensureStore()
-	if err != nil {
-		return ""
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	if p, err := st.DetectProject(ctx, cwd); err == nil && p != nil {
-		return p.Key
-	}
-	return ""
-}
-
 // NewRootCmd builds the Cobra command tree.
 func (a *App) NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "ptm",
-		Short: "Project Todo Manager — SQLite-backed task & dependency manager for AI agents and humans",
-		Long: `ptm manages atomic tasks, subtasks, dependencies, references, recursive needs_update staleness,
-and user-vs-agent ownership across multiple projects in a single local SQLite database.
+		Short: "Project Todo Manager: run and administer the ptm server",
+		Long: `ptm keeps tasks, dependencies, project notes and user decisions for AI agents and people in one
+SQLite database.
 
-AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their primary interface, or run 'ptm guide' / 'ptm schema' to learn the full workflow, guardrails, and JSON output contract.`,
-		Example: `  # Register the current directory as a project
-  ptm project create "Lowlight" --key LOW --path .
+These commands run the server and administer it. The work itself happens elsewhere: agents use the
+ptm MCP tools (start with ptm_next and ptm_guide), people the web UI.`,
+		Example: `  # Serve the web UI and the MCP endpoint
+  ptm serve
+  ptm mcp --http 127.0.0.1:8080
 
-  # Check what to work on next
-  ptm next --json
-
-  # Load complete context for a task before starting
-  ptm context LOW-42 --json`,
+  # Register the current directory as a project
+  ptm project create "Lowlight" --key LOW --path .`,
 		// Validate --actor / $PTM_ACTOR for every command, reads included, so a typo is
 		// reported at once instead of at the first write (PTM-64).
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -228,55 +184,15 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 	pf.BoolVarP(&a.Quiet, "quiet", "q", false, "Minimize non-essential output")
 
 	root.AddCommand(
-		a.newProjectCmd(),
-		a.newAddCmd(),
-		a.newShowCmd(),
-		a.newContextCmd(),
-		a.newWhyBlockedCmd(),
-		a.newListCmd(),
-		a.newTreeCmd(),
-		a.newUpdateCmd(),
-		a.newMoveCmd(),
-		a.newSplitCmd(),
-		a.newStartCmd(),
-		a.newDoneCmd(),
-		a.newResolveCmd(),
-		a.newBlockCmd(),
-		a.newUnblockCmd(),
-		a.newCancelCmd(),
-		a.newReopenCmd(),
-		a.newReleaseCmd(),
-		a.newRollupCmd(),
-		a.newDeleteCmd(),
-		a.newCommentCmd(),
-		a.newNoteCmd(),
-		a.newFeedbackCmd(),
-		a.newDepCmd(),
-		a.newRefCmd(),
-		a.newFlagUpdateCmd(),
-		a.newClearUpdateCmd(),
-		a.newStaleCmd(),
-		a.newStaleRuleCmd(),
-		a.newNextCmd(),
-		a.newPrimeCmd(),
-		a.newReadyCmd(),
-		a.newUserQueueCmd(),
-		a.newSearchCmd(),
-		a.newStatusCmd(),
-		a.newLintCmd(),
-		a.newGuideCmd(),
-		a.newSchemaCmd(),
-		a.newActivityCmd(),
-		a.newCostCmd(),
-		a.newDispatchCmd(),
-		a.newInitAgentDocsCmd(),
-		a.newSetupCmd(),
-		a.newExportCmd(),
-		a.newImportCmd(),
 		a.newServeCmd(),
 		a.newMCPCmd(),
 		a.newUserCmd(),
 		a.newTokenCmd(),
+		a.newProjectCmd(),
+		a.newExportCmd(),
+		a.newImportCmd(),
+		a.newDispatchCmd(),
+		a.newPrimeCmd(), // retired and hidden
 	)
 
 	// Map unknown command / flag errors to exit code 2 cleanly.
@@ -312,7 +228,11 @@ func normalizeCLIError(err error) *model.AppError {
 	if strings.Contains(msg, "unknown command") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires at least") || strings.Contains(msg, "required flag") {
 		code = model.ErrCodeValidation
 	}
-	return model.NewAppError(code, msg, "")
+	hint := ""
+	if strings.Contains(msg, "unknown command") {
+		hint = "Work on tasks, notes and plans with the ptm MCP tools (such as ptm_next and ptm_add) or in the web UI; `ptm --help` lists the server's commands."
+	}
+	return model.NewAppError(code, msg, hint)
 }
 
 func hasJSONFlag(args []string) bool {

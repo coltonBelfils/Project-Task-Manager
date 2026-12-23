@@ -11,9 +11,9 @@ import (
 // Land statuses beyond the MergeStatus* values (hierarchical task branches, PTM-533).
 const (
 	// LandStatusNoBranch: the parent task has no integration branch; nothing to land.
-	LandStatusNoBranch = "no_branch"
+	LandStatusNoBranch = model.LandNoBranch
 	// LandStatusNothing: the integration branch has no commits its parent branch lacks.
-	LandStatusNothing = "nothing"
+	LandStatusNothing = model.LandNothing
 )
 
 // LandOptions configures Engine.Land.
@@ -22,7 +22,10 @@ type LandOptions struct {
 	// TaskKey is the parent task whose integration branch lands; Branch defaults to its
 	// DefaultBranchName.
 	TaskKey string
-	Branch  string
+	// TaskCreatedAt is when the parent task was created, "" if not known: the branch of an
+	// earlier task with the same key is not landed.
+	TaskCreatedAt string
+	Branch        string
 	// Ancestors are the parent task's own parent tasks' branches, nearest first, and
 	// BaseBranch what the outermost forks from. The branch lands in its recorded parent
 	// branch, else Ancestors[0], else BaseBranch, else the main checkout's branch.
@@ -46,6 +49,11 @@ type LandOptions struct {
 // caller reports it as work for an agent. The integration branch is deleted after it
 // lands, locally and on the remote.
 func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, error) {
+	ctx, unlock, err := e.lockRepo(ctx, opts.RepoDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := e.InspectRepo(ctx, opts.RepoDir)
 	if err != nil {
 		return nil, err
@@ -74,6 +82,13 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	result := func(status, parent string) *MergeResult {
 		return &MergeResult{Status: status, MainRoot: info.MainRoot, Branch: branch, ParentBranch: parent, Remote: remote}
 	}
+	rec, err := loadBranchRecord(info.GitCommonDir, branch)
+	if err != nil {
+		return nil, err
+	}
+	if rec.ofEarlierTask(opts.TaskKey, opts.TaskCreatedAt) {
+		return result(LandStatusNoBranch, ""), nil
+	}
 	if !e.refExists(ctx, info.MainRoot, localRef) {
 		if !hasRemote || !e.refExists(ctx, info.MainRoot, remoteRef) {
 			return result(LandStatusNoBranch, ""), nil
@@ -83,10 +98,6 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		}
 	}
 
-	rec, err := loadBranchRecord(info.GitCommonDir, branch)
-	if err != nil {
-		return nil, err
-	}
 	parent := ""
 	switch {
 	case rec != nil && rec.ParentBranch != "" && rec.ParentBranch != branch:
@@ -102,7 +113,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		return nil, newError(ErrDetachedHead, fmt.Sprintf("cannot determine where %s lands", branch), "")
 	}
 	if rec == nil || rec.ParentBranch != parent {
-		nr := BranchRecord{TaskKey: opts.TaskKey, Branch: branch, ParentBranch: parent, Remote: remote}
+		nr := BranchRecord{TaskKey: opts.TaskKey, TaskCreatedAt: opts.TaskCreatedAt, Branch: branch, ParentBranch: parent, Remote: remote}
 		if rec != nil {
 			nr.CreatedAt, nr.BaseCommit, nr.WorktreePath, nr.ManagedWorktree = rec.CreatedAt, rec.BaseCommit, rec.WorktreePath, rec.ManagedWorktree
 		}
@@ -168,7 +179,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	}
 	switch res.Status {
 	case MergeStatusConflict:
-		if _, abErr := e.ResumeMerge(ctx, ResumeMergeOptions{WorktreeDir: dir, Branch: branch, Abort: true}); abErr != nil {
+		if _, abErr := e.ResumeMerge(ctx, ResumeMergeOptions{MergeOptions: MergeOptions{WorktreeDir: dir, Branch: branch}, Abort: true}); abErr != nil {
 			return nil, abErr
 		}
 		if temp {
@@ -180,13 +191,7 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 		if temp {
 			e.removeSyncWorktree(ctx, info.MainRoot, dir)
 		}
-		if cur, err := e.revParseCommit(ctx, info.MainRoot, localRef); err == nil && cur != branchSHA {
-			if !temp {
-				_, _, _ = e.run(ctx, dir, 0, nil, "reset", "--hard", branchSHA)
-			} else {
-				_, _, _ = e.run(ctx, info.MainRoot, 0, nil, "update-ref", localRef, branchSHA, cur)
-			}
-		}
+		res.CleanupWarning = e.undoLandMerge(ctx, info.MainRoot, dir, temp, branch, parent, branchSHA, res.CommitSHA)
 	case MergeStatusMerged:
 		if temp {
 			e.deleteLandedBranch(ctx, info, branch, remote, hasRemote)
@@ -201,9 +206,48 @@ func (e *Engine) Land(ctx context.Context, opts LandOptions) (*MergeResult, erro
 	return res, nil
 }
 
+// undoLandMerge moves branch back from mergedSHA, the merge commit whose checks failed, to
+// branchSHA, where its children left it. Anything done while the checks ran is kept: when
+// the branch has moved on, or its checkout has changes the move would discard, the branch
+// stays where it is and the returned warning says so.
+func (e *Engine) undoLandMerge(ctx context.Context, mainRoot, dir string, temp bool, branch, parent, branchSHA, mergedSHA string) string {
+	localRef := "refs/heads/" + branch
+	cur, err := e.revParseCommit(ctx, mainRoot, localRef)
+	if err != nil || cur == branchSHA {
+		return ""
+	}
+	if cur != mergedSHA {
+		return fmt.Sprintf("%s moved to %s while the checks ran, so it was left there with %s merged in (merge commit %s)",
+			branch, shortID(cur), parent, shortID(mergedSHA))
+	}
+	// Someone's checkout: they may have edited files while the checks ran, or switched to
+	// another branch, which must not move. --keep moves the branch back but refuses rather
+	// than discard their changes.
+	head := ""
+	if !temp {
+		head, _, _ = e.run(ctx, dir, 0, nil, "symbolic-ref", "--quiet", "HEAD")
+	}
+	var stderr string
+	if strings.TrimSpace(head) == localRef {
+		_, stderr, err = e.run(ctx, dir, 0, nil, "reset", "--keep", branchSHA)
+	} else {
+		_, stderr, err = e.run(ctx, mainRoot, 0, nil, "update-ref", localRef, branchSHA, mergedSHA)
+	}
+	if err != nil {
+		return strings.TrimSpace(fmt.Sprintf(
+			"could not move %s back to %s after the failed checks, so it still has %s merged in (merge commit %s); uncommitted changes in %s were kept: %s",
+			branch, shortID(branchSHA), parent, shortID(cur), dir, strings.TrimSpace(stderr)))
+	}
+	return ""
+}
+
 // landCheckout is the worktree to land branch from: the one that has it checked out, or
 // a new temporary one.
 func (e *Engine) landCheckout(ctx context.Context, info *RepoInfo, branch string) (string, bool, error) {
+	info, err := e.clearMissingFor(ctx, info, branch, "")
+	if err != nil {
+		return "", false, err
+	}
 	for _, wt := range info.Worktrees {
 		if !wt.Bare && wt.Branch == branch {
 			if wt.Path == info.MainRoot {

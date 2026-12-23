@@ -1,29 +1,17 @@
 import { api } from './api.js';
 import { clearDraft } from './drafts.js';
-import { confirmStale, el, renderMarkdownDOM, showToast } from './utils.js';
+import { confirmStale } from './ask.js';
+import { runAction, scopeBar } from './ui.js';
+import { renderMarkdownDOM } from './markdown.js';
+import { el, showToast } from './utils.js';
 
 export async function renderInboxView(container, state, cb) {
-  container.replaceChildren(el('p', { class: 'muted', text: 'Loading user tasks...' }));
   const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
-  const items = await api.getUserQueue(projScope);
+  const items = await cb.load.getUserQueue(projScope);
 
   const frag = document.createDocumentFragment();
-  if (state.activeProjectKey) {
-    const scopeBar = el('div', { class: 'filter-bar' }, [
-      el('label', { class: 'checkbox-inline' }, [
-        el('input', {
-          type: 'checkbox',
-          checked: state.scopeAllProjects,
-          onChange: async (e) => {
-            state.scopeAllProjects = e.target.checked;
-            await renderInboxView(container, state, cb);
-          },
-        }),
-        `All projects (uncheck for ${state.activeProjectKey} only)`,
-      ]),
-    ]);
-    frag.append(scopeBar);
-  }
+  const scope = scopeBar(state, cb);
+  if (scope) frag.append(scope);
 
   if (!items.length) {
     frag.append(el('div', { class: 'card' }, [
@@ -45,10 +33,24 @@ export async function renderInboxView(container, state, cb) {
         item.waiting_tasks?.length
           ? el('span', { class: 'badge badge-wip', text: `Blocks ${item.waiting_tasks.length} task(s)` })
           : null,
-        el('button', { type: 'button', class: 'btn-xs', text: 'Inspect', onClick: () => cb.selectTask(item.key) }),
+        el('button', { type: 'button', class: 'btn-xs', text: 'Inspect', 'aria-label': `Inspect ${item.key}`, onClick: () => cb.selectTask(item.key) }),
       ]),
     ]);
     card.append(head);
+
+    if (item.under_block) {
+      card.append(el('p', {
+        class: 'muted',
+        text: `Its parent ${item.under_block.key} is blocked (${item.under_block.reason}). You can still answer.`,
+      }));
+    }
+
+    if (item.edited_by) {
+      card.append(el('p', {
+        class: 'muted',
+        text: `Text changed by ${item.edited_by}, ${new Date(item.edited_at).toLocaleString()}. Inspect shows the old text in the comments.`,
+      }));
+    }
 
     if (item.description) {
       const desc = el('div', { class: 'markdown-body', style: 'margin-top:8px;' });
@@ -75,19 +77,16 @@ export async function renderInboxView(container, state, cb) {
         e.preventDefault();
         const val = e.target.elements.resolution.value.trim();
         if (!val) return;
-        try {
+        await runAction(cb, async () => {
           const res = await confirmStale((ack) => api.resolveTask(item.key, val, ack));
-          if (!res) return;
+          if (!res) return; // declined: the text stays
           clearDraft(`resolve:${item.key}`);
           const unblocked = res.newly_unblocked?.length ? ` (${res.newly_unblocked.length} unblocked)` : '';
           showToast(`Resolved ${item.key}${unblocked}`);
-          await cb.refresh();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+        });
       },
     }, [
-      el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, placeholder: 'Enter your decision or completion note...' }),
+      el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, 'aria-label': `Answer to ${item.key}`, placeholder: 'Enter your decision or completion note...' }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: 'Resolve & Unblock' }),
     ]);
     card.append(form);

@@ -8,20 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
-	"ptm/internal/landing"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"ptm/docs"
-	"ptm/internal/dispatch"
+	"ptm/internal/httpcore"
+	"ptm/internal/landing"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
-const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> unless the server has a default.
+const serverInstructions = `ptm is your memory and planning partner across sessions: tasks with dependencies, project notes, and decisions only the user can make. Pass cwd=<workspace path> or project=<KEY> unless the server has a default; verbose: true replies with full tasks.
 
 Every session:
 1. ptm_next first. Follow its pinned notes and raise blocking_user decisions early.
@@ -30,22 +30,29 @@ Every session:
 
 Need the user? ptm_ask, then ptm_resolve {by_user: true} with their answer. Never answer, cancel or route around a for:user task.
 Pass your agent name as agent on every call if you have one. If ptm_next lists a team, read ptm_guide {topic: "team"} before you change code.
-Durable facts: ptm_note. Trouble with ptm itself: ptm_feedback.
-Read ptm_guide once per session; to set up ptm in a repository use ptm_guide {topic: "setup", project}.`
+Durable facts: ptm_note. Trouble with ptm: ptm_feedback.
+Read ptm_guide once per session; topic "setup" (with project) sets up a repository.`
 
 // instructions are the server instructions, with the ptm-link notice when it is due.
 func (s *Server) instructions(ctx context.Context) string {
 	if s.opts.WorkerTask != "" {
 		return workerInstructions
 	}
-	if n := s.linkNotice(ctx); n != "" {
-		return serverInstructions + "\n\n" + n
+	text := serverInstructions
+	if s.opts.FeedbackProject == "" { // then the tool is not listed
+		text = strings.Replace(text, " Trouble with ptm: ptm_feedback.", "", 1)
 	}
-	return serverInstructions
+	if n := s.linkNotice(ctx); n != "" {
+		text += "\n\n" + n
+	}
+	return text
 }
 
 // Options configures an MCP stdio Server instance.
 type Options struct {
+	// Logf, if set, receives server-side notes such as calls to hidden deprecated tools,
+	// which say whether those aliases can be retired.
+	Logf           func(format string, args ...any)
 	DefaultProject string
 	DefaultCWD     string
 	ActorRole      model.OwnerRole
@@ -54,9 +61,9 @@ type Options struct {
 	// NoWorkingDirFallback stops project auto-detection from falling back to the server
 	// process's working directory, which means nothing to a remote client.
 	NoWorkingDirFallback bool
-	// Feedback opens the separate feedback database for ptm_feedback; nil disables the tool's
-	// storage (calls fail with a clear error).
-	Feedback FeedbackOpener
+	// FeedbackProject is the key of the project where ptm_feedback becomes tasks to review.
+	// Empty turns feedback off: the tool is not listed, and calls fail with a clear error.
+	FeedbackProject string
 	// ClientAddr is the network address of the caller's computer, if known.
 	ClientAddr string
 	// LinkState reports whether ptm-link holds a connection to this server from the caller's
@@ -87,7 +94,7 @@ type Options struct {
 	// WorkerFinished, when set, hands a dispatched worker's ptm_finish to the dispatch
 	// orchestrator, which verifies, merges and completes the task (remote.App). It must return
 	// at once. nil: the report is only left as a comment on the task.
-	WorkerFinished func(runID int64, rep dispatch.Report)
+	WorkerFinished func(runID int64, rep model.WorkerReport)
 	// WorkerTokens mints a worker token (PTM-335) for one of the caller's tasks, for
 	// ptm_team {action: "worker_token"}. nil (stdio): worker tokens need the ptm server.
 	WorkerTokens func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error)
@@ -100,26 +107,13 @@ type Options struct {
 	PublicURL string
 }
 
-type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
-
-type toolEntry struct {
-	def     Tool
-	handler toolHandler
-}
-
 // Server implements the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 type Server struct {
-	store    *store.Store
-	opts     Options
-	tools    map[string]toolEntry
-	toolList []Tool
-	// legacy holds every pre-consolidation handler by its original name, so the core tools
-	// can delegate to them; hidden lists the old names that stay callable but unlisted.
-	legacy     map[string]toolEntry
-	hidden     []Tool
-	replacedBy map[string]string
-	writeMu    sync.Mutex
-	sess       session
+	store   *store.Store
+	opts    Options
+	catalog *toolCatalog
+	writeMu sync.Mutex
+	sess    session
 }
 
 // NewServer constructs an MCP Server backed by st and configured with opts.
@@ -133,40 +127,23 @@ func NewServer(st *store.Store, opts Options) *Server {
 	if opts.SeenNotes == nil {
 		opts.SeenNotes = NewSeenNotes()
 	}
-	s := &Server{
-		store: st,
-		opts:  opts,
-		tools: make(map[string]toolEntry),
-	}
+	s := &Server{store: st, opts: opts}
 	s.opts.WorkerTask = strings.TrimSpace(s.opts.WorkerTask)
 	if s.opts.WorkerTask == "" {
-		s.registerTools()
+		s.catalog = fullCatalog()
 		return s
 	}
 	if strings.TrimSpace(s.opts.WorkerAgent) == "" {
 		s.opts.WorkerAgent = "worker-" + strings.ToLower(s.opts.WorkerTask)
 	}
-	s.opts.Feedback = nil // no feedback nudges or tool in a worker's context
-	s.registerWorkerTools()
+	s.opts.FeedbackProject = "" // no feedback nudges or tool in a worker's context
+	s.catalog = workerCatalog()
 	return s
-}
-
-func (s *Server) registerTool(def Tool, handler toolHandler) {
-	if _, exists := s.tools[def.Name]; exists {
-		for i := range s.toolList {
-			if s.toolList[i].Name == def.Name {
-				s.toolList[i] = def
-			}
-		}
-	} else {
-		s.toolList = append(s.toolList, def)
-	}
-	s.tools[def.Name] = toolEntry{def: def, handler: handler}
 }
 
 // AllTools returns every callable tool: the listed core tools followed by hidden aliases.
 func (s *Server) AllTools() []Tool {
-	return append(append([]Tool{}, s.toolList...), s.hidden...)
+	return slices.Concat(s.catalog.core, s.catalog.hidden)
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes compact
@@ -327,15 +304,11 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		}
 
 	case "tools/list":
-		tools := s.toolList
-		if tools == nil {
-			tools = []Tool{}
-		}
 		return &jsonRPCResponse{
 			JSONRPC: jsonRPCVersion,
 			ID:      id,
 			Result: map[string]any{
-				"tools": tools,
+				"tools": s.listedTools(),
 			},
 		}
 
@@ -347,20 +320,20 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("invalid tools/call params: %v", err), nil)
 		}
-		entry, ok := s.tools[params.Name]
+		entry, ok := s.catalog.tools[params.Name]
 		if !ok {
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
 		started := time.Now()
 		hold := new(bool)
 		ctx = context.WithValue(ctx, holdMessagesKey{}, hold)
-		if s.opts.ClientAddr != "" && !isLoopbackAddr(s.opts.ClientAddr) {
+		if s.opts.ClientAddr != "" && !httpcore.ReachesLoopback(s.opts.ClientAddr) {
 			ctx = store.WithSkipFileRefCheck(ctx)
 		}
-		ctx, args, err := s.takeAgent(ctx, params.Name, params.Arguments)
+		ctx, args, err := s.takeAgent(ctx, params.Arguments)
 		var res any
 		if err == nil {
-			res, err = entry.handler(ctx, args)
+			res, err = entry.handler(s, ctx, args)
 		}
 		var result CallToolResult
 		rec := callRecord{Tool: params.Name, OK: err == nil}
@@ -378,7 +351,10 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		s.addFeedbackNudges(ctx, params.Name, args, rec, &result)
 		s.landAfterDone(ctx, params.Name, args, rec)
 		s.attachMessages(ctx, &result)
-		if repl, ok := s.replacedBy[params.Name]; ok {
+		if repl := entry.replacedBy; repl != "" {
+			if s.opts.Logf != nil {
+				s.opts.Logf("mcp: hidden tool %s called by %q (replaced by %s)", params.Name, s.opts.ActorName, repl)
+			}
 			result.Content = append(result.Content, ContentBlock{Type: "text",
 				Text: fmt.Sprintf("Note: %s is deprecated and hidden from tools/list; use %s instead (see ptm_guide).", params.Name, repl)})
 		}
@@ -487,14 +463,13 @@ func toolSuccessResult(data any) CallToolResult {
 }
 
 func toolErrorResult(err error) CallToolResult {
-	appErr := *toAppError(err)
-	appErr.Hint = mcpHint(appErr.Hint)
+	appErr := toAppError(err)
 	env := struct {
 		OK    bool            `json:"ok"`
 		Error *model.AppError `json:"error"`
 	}{
 		OK:    false,
-		Error: &appErr,
+		Error: appErr,
 	}
 	b, _ := json.MarshalIndent(env, "", "  ")
 	return CallToolResult{
@@ -507,11 +482,6 @@ func toolErrorResult(err error) CallToolResult {
 // HTTP, whose clients cannot be assumed to have a ptm command.
 func (s *Server) setupGuide(project string) string {
 	return docs.SetupGuide(project, s.opts.NoWorkingDirFallback)
-}
-
-func isLoopbackAddr(addr string) bool {
-	ip := net.ParseIP(strings.TrimSpace(addr))
-	return ip != nil && ip.IsLoopback()
 }
 
 func toAppError(err error) *model.AppError {
@@ -555,7 +525,7 @@ func (s *Server) resolveProjectRequired(ctx context.Context, explicitProject, ex
 	return "", model.NewAppError(
 		model.ErrCodeValidation,
 		"no active project specified or detected",
-		"Pass project (key/slug), cwd (workspace path), or all_projects=true, or call ptm_project_list to see registered projects.",
+		"Pass project (key/slug), cwd (workspace path), or all_projects=true, or call ptm_project {action: \"list\"} to see the projects.",
 	)
 }
 
@@ -563,7 +533,7 @@ var staticResources = []Resource{
 	{
 		URI:         "ptm://guide",
 		Name:        "PTM Agent Guide",
-		Description: "Comprehensive operational manual for AI agents using ptm.",
+		Description: "How agents work with ptm: the short core guide.",
 		MimeType:    "text/markdown",
 	},
 	{
@@ -582,6 +552,12 @@ var staticResources = []Resource{
 
 var resourceTemplates = []ResourceTemplate{
 	{
+		URITemplate: "ptm://guide/{topic}",
+		Name:        "PTM Agent Guide Topic",
+		Description: "One topic of the agent guide: " + strings.Join(docs.GuideTopics, ", ") + ".",
+		MimeType:    "text/markdown",
+	},
+	{
 		URITemplate: "ptm://project/{key}",
 		Name:        "PTM Project Summary",
 		Description: "Project metadata and task health counters for a project key or slug.",
@@ -595,13 +571,22 @@ var resourceTemplates = []ResourceTemplate{
 	},
 }
 
+// guideTopic is the guide text for a topic. The setup topic names project, and the steps that
+// this kind of server needs.
+func (s *Server) guideTopic(topic, project string) (string, bool) {
+	if strings.EqualFold(strings.TrimSpace(topic), "setup") {
+		return s.setupGuide(project), true
+	}
+	return docs.SelectGuideTopic(topic)
+}
+
 func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents, *jsonRPCError) {
 	switch uri {
 	case "ptm://guide":
 		return ResourceContents{
 			URI:      uri,
 			MimeType: "text/markdown",
-			Text:     docs.AgentGuide,
+			Text:     docs.GuideCore(),
 		}, nil
 
 	case "ptm://projects":
@@ -624,33 +609,8 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 
 	case "ptm://schema":
 		schema := map[string]any{
-			"enums": map[string]any{
-				"kind":              model.ValidKinds,
-				"status":            model.ValidStatuses,
-				"owner_role":        []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
-				"priority":          []int{0, 1, 2, 3},
-				"difficulty":        model.ValidDifficulties,
-				"file_scope_policy": model.ValidFileScopePolicies,
-				"relation_type":     model.ValidRelationTypes,
-				"stale_source":      []model.StaleSource{model.StaleDirect, model.StalePropagated},
-			},
-			"error_codes": []string{
-				model.ErrCodeGeneral,
-				model.ErrCodeValidation,
-				model.ErrCodeNotFound,
-				model.ErrCodeForbidden,
-				model.ErrCodeUnauthorized,
-				model.ErrCodeAccessDenied,
-				model.ErrCodeConflict,
-				model.ErrCodeCycle,
-				model.ErrCodeVersionMismatch,
-				model.ErrCodeGuardrailUserTask,
-				model.ErrCodeGuardrailStaleTask,
-				model.ErrCodeGuardrailComposite,
-				model.ErrCodeGuardrailBlocked,
-				model.ErrCodeProjectArchived,
-				model.ErrCodeRateLimited,
-			},
+			"enums":       model.SchemaEnums(),
+			"error_codes": model.ErrorCodes,
 		}
 		b, err := json.MarshalIndent(schema, "", "  ")
 		if err != nil {
@@ -661,6 +621,14 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 			MimeType: "application/json",
 			Text:     string(b),
 		}, nil
+	}
+
+	if topic, ok := strings.CutPrefix(uri, "ptm://guide/"); ok {
+		content, ok := s.guideTopic(topic, "")
+		if !ok || strings.TrimSpace(topic) == "" {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		return ResourceContents{URI: uri, MimeType: "text/markdown", Text: content}, nil
 	}
 
 	if key, ok := strings.CutPrefix(uri, "ptm://project/"); ok {
@@ -783,15 +751,12 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 
 	case "ptm_guide":
 		topic := args["topic"]
-		content, ok := docs.SelectGuideTopic(topic)
+		content, ok := s.guideTopic(topic, "")
 		if !ok {
 			return GetPromptResult{}, &jsonRPCError{
 				Code:    codeInvalidParams,
 				Message: fmt.Sprintf("unknown guide topic %q (valid: %s)", topic, strings.Join(docs.GuideTopics, ", ")),
 			}
-		}
-		if strings.EqualFold(strings.TrimSpace(topic), "setup") {
-			content = s.setupGuide("")
 		}
 		return GetPromptResult{
 			Description: "ptm agent operational guide",

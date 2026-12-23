@@ -8,20 +8,21 @@ import (
 	"net/http"
 	"strings"
 
+	"ptm/internal/httpcore"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 // Dispatch over the ptm-link channel: what a machine can run, and binding the sessions that
 // runner.launch starts to their pre-claimed agents. See
-// docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
+// docs/archive/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
 
 // serveLinkCapabilities records the capability snapshot ptm-link reports on connect and on
 // runner.probe (POST /v1/link/capabilities), and answers with the user's project roots so
 // ptm-link can report which of them it has checked out.
 func (a *App) serveLinkCapabilities(w http.ResponseWriter, r *http.Request) {
 	var in model.MachineCapabilities
-	if err := decodeBody(w, r, &in); err != nil {
+	if err := decodeLinkBody(w, r, &in); err != nil {
 		a.writeErr(w, err)
 		return
 	}
@@ -42,13 +43,13 @@ func (a *App) serveLinkCapabilities(w http.ResponseWriter, r *http.Request) {
 			out.Projects = append(out.Projects, model.LinkProject{Key: p.Key, RootPath: p.RootPath})
 		}
 	}
-	writeData(w, http.StatusOK, out)
+	httpcore.WriteData(w, http.StatusOK, out)
 }
 
-// checkDispatchAllowed refuses a dispatch command for a machine whose last snapshot says it
-// opted out, before the command waits in the queue. ptm-link refuses it too.
+// checkDispatchAllowed refuses a command that starts dispatched work on a machine whose last
+// snapshot says it opted out, before the command waits in the queue. ptm-link refuses it too.
 func checkDispatchAllowed(ctx context.Context, st *store.Store, machine, kind string) error {
-	if !model.IsDispatchCommand(kind) {
+	if !model.StartsDispatchedWork(kind) {
 		return nil
 	}
 	machines, err := st.ListMachineCapabilities(ctx)

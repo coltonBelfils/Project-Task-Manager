@@ -1,5 +1,9 @@
 import { api } from './api.js';
-import { el, relTime, renderMarkdownDOM, showToast } from './utils.js';
+import { askConfirm } from './ask.js';
+import { onProjectChange } from './state.js';
+import { button, checkbox, runAction } from './ui.js';
+import { renderMarkdownDOM } from './markdown.js';
+import { el, relTime, showToast } from './utils.js';
 
 // View state survives the re-renders that every live update triggers. An open editor keeps the
 // text typed so far in `values` and the updated_at of the copy it started from in `base`; the
@@ -9,6 +13,8 @@ const view = {
   showArchived: false,
   editors: new Map(), // note id, or "new:KEY" -> { base, values, saving }
 };
+
+onProjectChange(() => { view.query = ''; }); // open editors belong to their note and stay
 
 const NEW_NOTE = { title: '', summary: '', body: '', tags: [], file_refs: [], pinned: false };
 const splitList = (text, sep) => text.split(sep).map((s) => s.trim()).filter(Boolean);
@@ -127,25 +133,27 @@ function editorForm(id, note, project, redraw, cb) {
 }
 
 function noteCard(note, project, open, cb) {
+  const change = async (request, done) => {
+    if (!await runAction(cb, async () => {
+      await request(project, note.id, note.updated_at);
+      showToast(`Note #${note.id} ${done}`);
+    })) await cb.refresh(); // it changed: show the newer copy
+  };
+  const action = (text, onClick) => button(text, onClick, 'btn-xs', { 'aria-label': `${text} note ${note.id}` });
   const archive = async () => {
-    if (!confirm(`Archive "${note.title}"?\n\nAgents will no longer see it, and it cannot be restored from here.`)) return;
-    try {
-      await api.archiveNote(project, note.id, note.updated_at);
-      showToast(`Note #${note.id} archived`);
-    } catch (err) {
-      showToast(err.message, true);
-    }
-    await cb.refresh();
+    if (!await askConfirm({
+      title: `Archive "${note.title}"?`, message: 'Agents will no longer see it. You can restore it under Show archived.', ok: 'Archive', danger: true,
+    })) return;
+    await change(api.archiveNote, 'archived');
   };
   return el('article', { class: `card note-card ${note.pinned ? 'is-pinned' : ''} ${note.archived ? 'is-archived' : ''}`, dataset: { noteId: note.id } }, [
     el('div', { class: 'note-head' }, [
       el('h3', { text: note.title }),
       note.pinned ? el('span', { class: 'badge badge-wip', text: 'Pinned' }) : null,
       note.archived ? el('span', { class: 'badge badge-neutral', text: 'Archived' }) : null,
-      note.archived ? null : el('span', { class: 'note-actions' }, [
-        el('button', { type: 'button', class: 'btn-xs', text: 'Edit', 'aria-label': `Edit note ${note.id}`, onClick: () => open(note.id, note.updated_at) }),
-        el('button', { type: 'button', class: 'btn-xs', text: 'Archive', 'aria-label': `Archive note ${note.id}`, onClick: archive }),
-      ]),
+      el('span', { class: 'note-actions' }, note.archived
+        ? [action('Restore', () => change(api.restoreNote, 'restored'))]
+        : [action('Edit', () => open(note.id, note.updated_at)), action('Archive', archive)]),
     ]),
     el('div', { class: 'muted note-meta', title: new Date(note.updated_at).toLocaleString() },
       [`#${note.id}`, `updated ${relTime(note.updated_at)}`, (note.tags || []).join(', ')].filter(Boolean).join(' · ')),
@@ -162,7 +170,7 @@ export async function renderNotesView(container, state, cb) {
     return;
   }
   // Archived notes are always loaded, so one archived while you edit it keeps its editor.
-  const notes = await api.listNotes(project);
+  const notes = await cb.load.listNotes(project);
   const newID = `new:${project}`;
 
   const draw = () => {
@@ -195,13 +203,11 @@ export async function renderNotesView(container, state, cb) {
       value: view.query,
       onInput: (e) => { view.query = e.target.value; applyFilter(); },
     });
-    const archived = el('input', { type: 'checkbox', 'aria-label': 'Show archived notes', onChange: (e) => { view.showArchived = e.target.checked; applyFilter(); } });
-    archived.checked = view.showArchived;
     const adding = view.editors.has(newID);
     container.replaceChildren(
       el('div', { class: 'filter-bar' }, [
         filter,
-        el('label', { class: 'checkbox-inline' }, [archived, 'Show archived']),
+        checkbox('Show archived', view.showArchived, (on) => { view.showArchived = on; applyFilter(); }, { 'aria-label': 'Show archived notes' }),
         el('button', { type: 'button', class: 'btn btn-primary note-new', disabled: adding, text: '+ New Note', onClick: () => open(newID) }),
       ]),
       ...(adding ? [editorForm(newID, NEW_NOTE, project, draw, cb)] : []),

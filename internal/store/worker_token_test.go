@@ -81,8 +81,11 @@ func TestWorkerTokenRefusals(t *testing.T) {
 	if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-1", TTL: -time.Hour}); !isAppCode(err, model.ErrCodeValidation) {
 		t.Fatalf("negative TTL err = %v", err)
 	}
-	if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-1", Agent: "bad name!"}); !isAppCode(err, model.ErrCodeValidation) {
-		t.Fatalf("bad agent err = %v", err)
+	// The team refuses the same names: "user" as an agent would read as the person.
+	for _, name := range []string{"bad name!", "user", "Everyone", strings.Repeat("a", 25)} {
+		if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-1", Agent: name}); !isAppCode(err, model.ErrCodeValidation) {
+			t.Errorf("agent %q: err = %v", name, err)
+		}
 	}
 	if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-2"}); !isAppCode(err, model.ErrCodeValidation) {
 		t.Fatalf("parent task err = %v", err)
@@ -198,5 +201,17 @@ func TestWorkerTokenListed(t *testing.T) {
 	}
 	if list[1].WorkerTask != "" || list[1].WorkerAgent != "" {
 		t.Fatalf("user token listed as %+v", list[1])
+	}
+}
+
+// PTM-850: a task whose subtasks were all cancelled is a leaf again.
+func TestWorkerTokenForATaskWithCancelledSubtasks(t *testing.T) {
+	ctx := context.Background()
+	acc, local, s := workerFixture(t)
+	if _, _, err := s.CancelTask(ctx, "WK", "WK-3", "no", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.CreateWorkerToken(ctx, local, WorkerTokenInput{TaskKey: "WK-2"}); err != nil {
+		t.Fatal(err)
 	}
 }

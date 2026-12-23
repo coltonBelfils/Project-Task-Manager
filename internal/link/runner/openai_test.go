@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"ptm/internal/redact"
 )
 
 const testKey = "testkey-0123456789abcdef"
@@ -534,7 +536,7 @@ func TestClassifyAPIError(t *testing.T) {
 			if h == nil {
 				h = http.Header{}
 			}
-			e := classifyAPIError(c.status, h, []byte(c.body), now, Redact)
+			e := classifyAPIError(c.status, h, []byte(c.body), now, redact.Text)
 			if e.Category != c.cat || e.RateLimited != c.rateLimited || e.Transient != c.transient || e.RetryAfter != c.retryAfter {
 				t.Fatalf("got %+v", e)
 			}

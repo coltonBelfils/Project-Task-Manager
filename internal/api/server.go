@@ -50,7 +50,7 @@ func NewServer(st *store.Store, webFS fs.FS) *Server {
 
 // Handler returns the HTTP handler for testing or serving.
 func (s *Server) Handler() http.Handler {
-	return s.originGuard(s.authGuard(actorGuard(s.mux)))
+	return httpcore.SecurityHeaders(s.originGuard(s.authGuard(actorGuard(s.mux))))
 }
 
 // actorGuard rejects an X-PTM-Actor header other than agent or user (PTM-64); without it a

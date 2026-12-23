@@ -236,7 +236,7 @@ func (a *App) Handler() http.Handler {
 		a.writeErr(w, model.NewAppError(model.ErrCodeNotFound,
 			fmt.Sprintf("no route for %s %s", r.Method, r.URL.Path), "the MCP endpoint is POST /mcp"))
 	})
-	return a.logRequests(mux)
+	return a.logRequests(httpcore.SecurityHeaders(mux))
 }
 
 // workerScope returns the scope of the worker token a guarded request authenticated with,

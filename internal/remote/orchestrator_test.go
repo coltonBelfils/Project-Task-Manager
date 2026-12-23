@@ -45,7 +45,9 @@ func (p *linkPlayer) seen() string {
 
 // serve answers the commands on lines until the stream ends.
 func (p *linkPlayer) serve(lines <-chan model.StreamLine) {
-	h := p.app.Handler()
+	p.mu.Lock()
+	h := p.app.Handler() // a restart gives p the next server
+	p.mu.Unlock()
 	for l := range lines {
 		if l.Type != "command" || l.Command == nil {
 			continue

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -141,5 +142,47 @@ func TestHTTPErrors(t *testing.T) {
 				t.Fatalf("Allow header = %q", rec.Header().Get("Allow"))
 			}
 		})
+	}
+}
+
+// A refused request says in the log why, for which protocol version and method, and nothing of
+// what it carried (PTM-909).
+func TestHTTPRefusalsAreLogged(t *testing.T) {
+	var lines []string
+	h := NewServer(newTestStore(t), Options{Logf: func(f string, args ...any) { lines = append(lines, fmt.Sprintf(f, args...)) }}).HTTPHandler()
+	call := `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"token":"hunter2","x":"` + strings.Repeat("y", 300) + `"}}`
+	for _, c := range []struct {
+		name, body string
+		headers    map[string]string
+		status     int
+		want       []string
+	}{
+		{"newer version", call, map[string]string{"MCP-Protocol-Version": "2026-07-28"}, 400, []string{"400", `version="2026-07-28"`, `method="server/discover"`, "unsupported MCP-Protocol-Version"}},
+		{"not JSON", `{"method":"hunter2`, nil, 400, []string{"400", `version=""`, `method=""`, "parse error"}},
+		{"not JSON-RPC 2.0", `{"id":1,"method":"tools/call","params":{"token":"hunter2"}}`, nil, 400, []string{"400", `method="tools/call"`, "invalid JSON-RPC"}},
+		{"empty", "", nil, 400, []string{"400", "empty request body"}},
+		{"wrong type", call, map[string]string{"Content-Type": "text/plain"}, 415, []string{"415", "unsupported Content-Type"}},
+		{"long method", `{"method":"` + strings.Repeat("m", 5000) + `"}`, map[string]string{"MCP-Protocol-Version": "9\n" + strings.Repeat("v", 5000)}, 400, []string{"400"}},
+		{"served", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil, 200, nil},
+	} {
+		lines = nil
+		if resp := postMCP(t, h, c.body, c.headers); resp.StatusCode != c.status {
+			t.Errorf("%s: status %d, want %d", c.name, resp.StatusCode, c.status)
+		}
+		if c.want == nil {
+			if len(lines) != 0 {
+				t.Errorf("%s: logged %q", c.name, lines)
+			}
+			continue
+		}
+		if len(lines) != 1 || strings.Contains(lines[0], "hunter2") || strings.Contains(lines[0], "\n") || len(lines[0]) > 600 {
+			t.Errorf("%s: log %q", c.name, lines)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(lines[0], w) {
+				t.Errorf("%s: %q lacks %q", c.name, lines[0], w)
+			}
+		}
 	}
 }

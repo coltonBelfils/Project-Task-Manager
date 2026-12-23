@@ -33,8 +33,8 @@ func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
 		}
 		texts["guide topic "+topic] = content
 	}
-	if len(srv.replacedBy) < 30 {
-		t.Fatalf("expected the legacy aliases to be hidden, got %d", len(srv.replacedBy))
+	if len(srv.catalog.hidden) < 30 {
+		t.Fatalf("expected the legacy aliases to be hidden, got %d", len(srv.catalog.hidden))
 	}
 	listed := map[string]bool{}
 	for _, n := range coreTools {
@@ -59,7 +59,8 @@ func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
 	}
 	// The reference topic maps every hidden alias to its replacement.
 	ref, _ := docs.SelectGuideTopic("reference")
-	for old := range srv.replacedBy {
+	for _, alias := range srv.catalog.hidden {
+		old := alias.Name
 		if !strings.Contains(ref, "`"+old+"`") {
 			t.Errorf("reference topic lacks the mapping for %s", old)
 		}

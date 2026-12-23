@@ -16,11 +16,7 @@ func (s *Server) landAfterDone(ctx context.Context, name string, args json.RawMe
 	if s.opts.Lander == nil || !rec.OK {
 		return
 	}
-	tool := name
-	if repl, ok := s.replacedBy[name]; ok {
-		tool = repl
-	}
-	if tool != "ptm_done" {
+	if s.catalog.coreName(name) != "ptm_done" {
 		return
 	}
 	var in struct {

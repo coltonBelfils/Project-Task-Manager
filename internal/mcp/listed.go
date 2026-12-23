@@ -22,18 +22,38 @@ var commonParams = []string{"agent", "project", "cwd", "verbose"}
 // batchParams are the lists whose items take the same fields as the tool itself.
 var batchParams = []string{"items", "tasks"}
 
+// listing is what a server's options leave out of tools/list.
+type listing struct {
+	worker                             bool // a worker connection: nothing left out
+	noFeedback, noWorkerToken, noToken bool
+}
+
 // listedTools is what tools/list shows.
 func (s *Server) listedTools() []Tool {
-	out := make([]Tool, 0, len(s.toolList))
-	for _, t := range s.toolList {
-		if t.Name == "ptm_feedback" && s.opts.Feedback == nil {
+	l := listing{
+		worker:        s.opts.WorkerTask != "",
+		noFeedback:    s.opts.Feedback == nil,
+		noWorkerToken: s.opts.WorkerTokens == nil,
+		noToken:       s.opts.ListTokens == nil || s.opts.RevokeToken == nil,
+	}
+	if cached, ok := s.catalog.lists.Load(l); ok {
+		return cached.([]Tool)
+	}
+	out := make([]Tool, 0, len(s.catalog.core))
+	for _, t := range s.catalog.core {
+		if l.worker {
+			out = append(out, t)
+			continue
+		}
+		if t.Name == "ptm_feedback" && l.noFeedback {
 			continue
 		}
 		if t.Name == "ptm_team" {
-			t = s.withoutTokenActions(t)
+			t = l.withoutTokenActions(t)
 		}
 		out = append(out, listedTool(t))
 	}
+	s.catalog.lists.Store(l, out)
 	return out
 }
 
@@ -112,16 +132,16 @@ func withoutDescriptions(v any) any {
 
 // withoutTokenActions drops the ptm_team actions on tokens that this server cannot carry out: a
 // server on stdio has no accounts.
-func (s *Server) withoutTokenActions(t Tool) Tool {
+func (l listing) withoutTokenActions(t Tool) Tool {
 	var actions, params []string
 	reword := map[string]string{} // parameter -> the part of its description to leave out
 	desc := t.Description
-	if s.opts.WorkerTokens == nil {
+	if l.noWorkerToken {
 		actions, params = append(actions, "worker_token"), append(params, "ttl")
 		desc = strings.Replace(desc, teamWorkerTokenText, "", 1)
 		reword["name"], reword["task"] = " worker_token: worker's agent name.", ", worker_token"
 	}
-	if s.opts.ListTokens == nil || s.opts.RevokeToken == nil {
+	if l.noToken {
 		actions, params = append(actions, "tokens", "revoke_token"), append(params, "token")
 		desc = strings.Replace(desc, teamTokensText, "", 1)
 	}

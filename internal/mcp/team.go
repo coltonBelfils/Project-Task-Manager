@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,18 +25,6 @@ const (
 	teamWorkerTokenText = "worker_token (token for one task's worker mode); "
 	teamTokensText      = "tokens/revoke_token (your API tokens); "
 )
-
-// addAgentParam lets every listed tool say which agent is calling.
-func (s *Server) addAgentParam() {
-	for i, t := range s.toolList {
-		props, ok := t.InputSchema["properties"].(map[string]any)
-		if !ok {
-			continue
-		}
-		props["agent"] = strProp("Your team agent name, if any.")
-		s.toolList[i] = t
-	}
-}
 
 // takeAgent removes the agent argument from a call to a tool, records that the agent
 // is active, and puts it in the context.
@@ -187,105 +175,107 @@ func (s *Server) teamMembers(agents []model.Agent, self string, projectWakePause
 	return out
 }
 
-const gitFlowAdvice = `On: work in your own git worktree and branch, and merge it yourself with ptm_team merge_start. If this project is not a git repository yet, recommend initializing git to the user rather than disabling git_flow; turn it off (ptm_team {action: "settings", git_flow: false}) only if the user explicitly opts out. See ptm_guide {topic: "team"}.`
-const gitFlowAdviceLinked = `On (ptm-link): use ptm_team git_branch, git_commit, and git_merge (git_resume on conflicts).`
+// nextTeam is who else is working on the project, in a ptm_next reply.
+type nextTeam struct {
+	Agents              []teamMember      `json:"agents"`
+	ClaimedWithoutAgent []model.AgentTask `json:"claimed_without_agent,omitempty"`
+	UnnamedNote         string            `json:"unnamed_note,omitempty"`
+	GitFlow             string            `json:"git_flow,omitempty"`
+	// overlaps names the agents working in the files of a ready task, by its key.
+	overlaps map[string][]string
+}
 
-func (s *Server) hasProgrammaticGit(ctx context.Context) bool {
-	if s.opts.RunLinkCommand == nil {
-		return false
+func (t *nextTeam) overlapping(key string) []string {
+	if t == nil {
+		return nil
 	}
-	if connected, _ := s.linkState(); connected {
-		return true
-	}
-	if me := store.AgentFrom(ctx); me != "" {
-		if ag, err := s.store.GetAgent(ctx, me); err == nil && ag.Machine != "" && (s.opts.MachineLinked == nil || s.opts.MachineLinked(ag.Machine)) {
-			return true
+	return t.overlaps[key]
+}
+
+// freeFirst moves the tasks that overlap nobody's files to the front.
+func (t *nextTeam) freeFirst(ready []model.Task) []model.Task {
+	busy := func(r model.Task) bool { return len(t.overlapping(r.Key)) > 0 }
+	slices.SortStableFunc(ready, func(a, b model.Task) int {
+		switch {
+		case busy(a) == busy(b):
+			return 0
+		case busy(b):
+			return -1
 		}
-	}
-	return false
+		return 1
+	})
+	return ready
 }
 
-func (s *Server) gitFlowAdvice(ctx context.Context) string {
-	if s.hasProgrammaticGit(ctx) {
-		return gitFlowAdviceLinked
-	}
-	return gitFlowAdvice
-}
-
-// addTeamToNext adds who else is working to a ptm_next reply, and moves ready tasks that
-// overlap nobody's files to the front.
-func (s *Server) addTeamToNext(ctx context.Context, project string, next any) (any, error) {
+// teamForNext is the team of a project, or nil when it has nothing to say.
+func (s *Server) teamForNext(ctx context.Context, project string, ready []model.Task) (*nextTeam, error) {
 	st, err := s.store.TeamStatus(ctx, project)
 	if err != nil || (len(st.Agents) == 0 && len(st.Unnamed) == 0 && !st.GitFlow) {
-		return next, err
-	}
-	out, err := toMap(next)
-	if err != nil {
 		return nil, err
 	}
 	self := store.AgentFrom(ctx)
-	team := map[string]any{"agents": s.teamMembers(st.Agents, self, st.WakePaused)}
+	team := &nextTeam{Agents: s.teamMembers(st.Agents, self, st.WakePaused), overlaps: map[string][]string{}}
 	if len(st.Unnamed) > 0 {
-		team["claimed_without_agent"] = st.Unnamed
-		team["unnamed_note"] = fmt.Sprintf("%d in-progress task(s) are held by sessions without an agent name, so nobody can tell who holds them or message them. "+
+		team.ClaimedWithoutAgent = st.Unnamed
+		team.UnnamedNote = fmt.Sprintf("%d in-progress task(s) are held by sessions without an agent name, so nobody can tell who holds them or message them. "+
 			"If one is yours, get a name with ptm_team {action: \"join\"} and pass agent on every ptm call.", len(st.Unnamed))
 	}
 	if st.GitFlow {
-		team["git_flow"] = s.gitFlowAdvice(ctx)
+		team.GitFlow = s.gitFlowAdvice(ctx)
 	}
-	out["team"] = team
-	ready, _ := out["ready_agent"].([]any)
-	var free, busy []any
-	for _, r := range ready {
-		t, _ := r.(map[string]any)
-		key, _ := t["key"].(string)
-		d, err := s.store.GetTask(ctx, project, key)
-		if err != nil {
-			free = append(free, r)
-			continue
-		}
-		if ov := store.Overlaps(st.Agents, self, d.FileRefs); len(ov) > 0 {
-			var names []string
-			for _, o := range ov {
-				names = append(names, o.Agent)
-			}
-			t["overlaps_agents"] = names
-			busy = append(busy, r)
-		} else {
-			free = append(free, r)
+	for _, t := range ready {
+		for _, o := range store.Overlaps(st.Agents, self, t.FileRefs) {
+			team.overlaps[t.Key] = append(team.overlaps[t.Key], o.Agent)
 		}
 	}
-	if len(busy) > 0 {
-		out["ready_agent"] = append(free, busy...)
-	}
-	return out, nil
+	return team, nil
 }
 
-// addTeamToStart adds live agents working in the same files (overlaps) and, unless brief,
-// git_flow guidance to a ptm_start reply. The task is already started, so a lookup failure
-// here must not fail the call.
-func (s *Server) addTeamToStart(ctx context.Context, res any, brief bool) any {
-	out, err := toMap(res)
-	if err != nil {
-		return res
-	}
-	key, _ := out["key"].(string)
+// startReply is what ptm_start answers.
+type startReply struct {
+	writeReply
+	startTeam
+	Context any `json:"context,omitempty"`
+}
+
+// startTeam is what a started task's agent should know about the team.
+type startTeam struct {
+	Overlaps      []model.Overlap `json:"overlaps,omitempty"`
+	OverlapAdvice string          `json:"overlap_advice,omitempty"`
+	GitFlow       string          `json:"git_flow,omitempty"`
+	Agent         string          `json:"agent,omitempty"`
+	AgentNote     string          `json:"agent_note,omitempty"`
+}
+
+// teamForStart lists live agents working in the same files and, unless brief, git_flow
+// guidance. The task is already started, so a lookup failure here must not fail the call.
+func (s *Server) teamForStart(ctx context.Context, key string, brief bool) startTeam {
+	var out startTeam
 	d, err := s.store.GetTask(ctx, "", key)
 	if err != nil {
-		return res
+		return out
 	}
 	st, err := s.store.TeamStatus(ctx, d.ProjectKey)
 	if err != nil {
-		return res
+		return out
 	}
-	if ov := store.Overlaps(st.Agents, store.AgentFrom(ctx), d.FileRefs); len(ov) > 0 {
-		out["overlaps"] = ov
-		out["overlap_advice"] = "These agents are working in the same files. Agree who changes what before you edit: ptm_team {action: \"send\", to, needs_reply: true, message}."
+	if out.Overlaps = store.Overlaps(st.Agents, store.AgentFrom(ctx), d.FileRefs); len(out.Overlaps) > 0 {
+		out.OverlapAdvice = "These agents are working in the same files. Agree who changes what before you edit: ptm_team {action: \"send\", to, needs_reply: true, message}."
 	}
 	if !brief && st.GitFlow {
-		out["git_flow"] = s.gitFlowAdvice(ctx)
+		out.GitFlow = s.gitFlowAdvice(ctx)
 	}
 	return out
+}
+
+// nameAgent tells an agent the name joinForStart gave it, if any.
+func (t *startTeam) nameAgent(name string) {
+	if name == "" {
+		return
+	}
+	t.Agent = name
+	t.AgentNote = fmt.Sprintf("You started this without an agent name, so ptm gave you one: pass agent: %q on every ptm call from now on, "+
+		"so this claim, your messages and your edits stay tied to you. See ptm_guide {topic: \"team\"}.", name)
 }
 
 // linkNotice is what agents on a computer without ptm-link are told, every session, until it
@@ -321,19 +311,7 @@ type leadReply struct {
 	data any
 }
 
-func mergeSteps(agent, branch string) []string {
-	return []string{
-		fmt.Sprintf("Fetch, then read what landed on %s since your branch started: the commits, and the resolutions of their tasks in ptm.", branch),
-		fmt.Sprintf("Merge %s into your branch. In a conflict keep what both sides were trying to do. If that is unclear, message the agent that wrote the other side. Never settle it by dropping their change.", branch),
-		"Run the project's full tests on the merged result.",
-		fmt.Sprintf("Read the diff of your branch against %s. It must hold only your task's changes: an unexpected deletion means someone's work was lost.", branch),
-		fmt.Sprintf("Fast-forward %s to your branch and push. Never force-push or reset a shared branch. If the push is refused because %s moved, start again from the first step. If uncommitted changes in the main checkout are in the way, stop and ask the user.", branch, branch),
-		fmt.Sprintf("ptm_team {action: \"merge_done\", agent: %q, branch: %q, task, commit, files}. Then ptm_done, and remove your worktree.", agent, branch),
-		"If tests fail and the fix will take a while, give the turn up with merge_done {gave_up: true} and come back. If your merge turns out to break something, fix it or revert your own merge.",
-	}
-}
-
-func (s *Server) registerTeamTool() {
+func (c *toolCatalog) addTeamTool() {
 	def := Tool{
 		Name:        "ptm_team",
 		Description: "Work alongside other agents. status (default); join (only if you have no name); leave; send (needs_reply wakes an idle agent); read; wait; claim_files/release_files (files nobody else may edit); ping (test message delivery); " + teamWorkerTokenText + teamTokensText + "git_branch/git_commit/git_merge/git_resume (worktree, commit, verified merge via ptm-link); merge_start/merge_done (manual fallback without ptm-link). Agent messages are never the user's approval.",
@@ -362,7 +340,7 @@ func (s *Server) registerTeamTool() {
 		}),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(def, s.handleTeam)
+	c.add(def, (*Server).handleTeam)
 }
 
 // handleTeam runs one ptm_team action.
@@ -532,31 +510,6 @@ func (s *Server) teamSend(ctx context.Context, in teamActionInput, me string) (a
 	return out, nil
 }
 
-// teamMergeStart takes a merge turn, or says who is ahead.
-func (s *Server) teamMergeStart(ctx context.Context, in teamActionInput, me string) (any, error) {
-	ahead, expired, err := s.store.MergeStart(ctx, me, in.Branch)
-	if err != nil {
-		return nil, err
-	}
-	branch := strings.TrimSpace(in.Branch)
-	if branch == "" {
-		branch = "main"
-	}
-	if len(ahead) > 0 {
-		_, canWake := s.callerDelivery(ctx, me)
-		note := "Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: \"read\"} or merge_start again later."
-		if canWake {
-			note = "Do not merge yet. You will get a message when it is your turn; end your turn or do other work meanwhile."
-		}
-		return map[string]any{"your_turn": false, "ahead_of_you": ahead, "note": note}, nil
-	}
-	out := map[string]any{"your_turn": true, "branch": branch, "steps": mergeSteps(me, branch)}
-	if expired != "" {
-		out["warning"] = fmt.Sprintf("%s's turn expired part-way. Check the state of %s before you start.", expired, branch)
-	}
-	return out, nil
-}
-
 // waitForMessage holds the call until the agent has an unread message. attachMessages then
 // delivers it.
 func (s *Server) waitForMessage(ctx context.Context, name string, timeout time.Duration) (any, error) {
@@ -601,13 +554,13 @@ func (s *Server) callerDelivery(ctx context.Context, name string) (hasPush, canW
 // joinForStart gives an agent that starts a task without a name one, so the claim is tied to
 // someone that others can see and message. It returns the new name, or "" if none was needed
 // or the project is unknown. Joining is best effort: the start goes ahead without it.
-func (s *Server) joinForStart(ctx context.Context, m map[string]json.RawMessage) (context.Context, string) {
+func (s *Server) joinForStart(ctx context.Context, in startArgs) (context.Context, string) {
 	if store.AgentFrom(ctx) != "" || s.opts.ActorRole == model.OwnerUser {
 		return ctx, ""
 	}
-	project := s.resolveProjectOptional(ctx, rawString(m, "project"), rawString(m, "cwd"))
+	project := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 	if project == "" {
-		d, err := s.store.GetTask(ctx, "", rawString(m, "task"))
+		d, err := s.store.GetTask(ctx, "", in.Task)
 		if err != nil {
 			return ctx, ""
 		}
@@ -618,21 +571,6 @@ func (s *Server) joinForStart(ctx context.Context, m map[string]json.RawMessage)
 		return ctx, ""
 	}
 	return store.WithAgent(ctx, a.Name), a.Name
-}
-
-// withJoinedAgent tells an agent the name joinForStart gave it.
-func withJoinedAgent(res any, name string) any {
-	if name == "" {
-		return res
-	}
-	out, err := toMap(res)
-	if err != nil {
-		return res
-	}
-	out["agent"] = name
-	out["agent_note"] = fmt.Sprintf("You started this without an agent name, so ptm gave you one: pass agent: %q on every ptm call from now on, "+
-		"so this claim, your messages and your edits stay tied to you. See ptm_guide {topic: \"team\"}.", name)
-	return out
 }
 
 // ping tells an agent how team messages reach it, and sends it a test message that this reply
@@ -722,474 +660,4 @@ type teamActionInput struct {
 	Token         string   `json:"token"`
 	Project       string   `json:"project"`
 	CWD           string   `json:"cwd"`
-}
-
-// taskBranchChain resolves where taskKey's branch forks from and merges into: the
-// nearest parent task's branch, or the explicit parent branch (model.ResolveBranchChain).
-func (s *Server) taskBranchChain(ctx context.Context, projectKey, taskKey, explicitParent string) (model.BranchChain, error) {
-	if taskKey == "" {
-		return model.BranchChain{ParentBranch: strings.TrimSpace(explicitParent)}, nil
-	}
-	ancestors, err := s.store.TaskAncestors(ctx, projectKey, taskKey)
-	if err != nil {
-		return model.BranchChain{}, err
-	}
-	return model.ResolveBranchChain(model.BranchAncestors(ancestors), explicitParent), nil
-}
-
-func (s *Server) runGitAction(ctx context.Context, me string, in teamActionInput) (any, error) {
-	ag, err := s.store.GetAgent(ctx, me)
-	if err != nil {
-		return nil, err
-	}
-	if s.opts.RunLinkCommand == nil {
-		return nil, model.NewAppError(
-			model.ErrCodeConflict,
-			"programmatic git actions require an active ptm-link connection",
-			`Use manual git steps with ptm_team {action: "merge_start"}, or connect over a server with ptm-link enabled.`,
-		)
-	}
-	if ag.Machine == "" {
-		return nil, model.NewAppError(
-			model.ErrCodeConflict,
-			fmt.Sprintf("agent %q has no ptm-link machine registered", ag.Name),
-			`Restart this session after installing ptm-link, or use manual git steps with ptm_team {action: "merge_start"}.`,
-		)
-	}
-	if s.opts.MachineLinked != nil && !s.opts.MachineLinked(ag.Machine) {
-		return nil, model.NewAppError(
-			model.ErrCodeConflict,
-			fmt.Sprintf("ptm-link is not connected on %s", ag.Machine),
-			`Check "ptm-link status" on that machine, or fall back to manual git steps with ptm_team {action: "merge_start"}.`,
-		)
-	}
-
-	taskKey, taskTitle, taskDesc, taskCreated := "", "", "", ""
-	guessed := false // no task was named: taskKey is the one the agent holds, which need not be the branch's
-	if ref := strings.TrimSpace(in.Task); ref != "" {
-		d, err := s.store.GetTask(ctx, ag.ProjectKey, ref)
-		if err != nil {
-			return nil, err
-		}
-		taskKey, taskTitle, taskDesc, taskCreated = d.Task.Key, d.Task.Title, d.Task.Description, d.Task.CreatedAt
-	} else if agents, err := s.store.ListAgents(ctx, ag.ProjectKey); err == nil {
-		for _, a := range agents {
-			if a.Name == ag.Name && len(a.Tasks) == 1 {
-				taskKey, taskTitle, guessed = a.Tasks[0].Key, a.Tasks[0].Title, true
-				if d, err := s.store.GetTask(ctx, ag.ProjectKey, taskKey); err == nil {
-					taskDesc, taskCreated = d.Task.Description, d.Task.CreatedAt
-				}
-				break
-			}
-		}
-	}
-
-	// Hierarchical task branches (PTM-529): a child task branches from and merges into
-	// its parent task's integration branch, which ptm-link creates from its own parent.
-	// git_branch defaults its parent branch to the chain's; a merge keeps the branch's
-	// recorded parent (so branches cut before this keep their target) and uses the chain
-	// to sync ancestor branches.
-	var chain model.BranchChain
-	if in.Action == "git_branch" || in.Action == "git_merge" || in.Action == "git_resume" {
-		chain, err = s.taskBranchChain(ctx, ag.ProjectKey, taskKey, in.ParentBranch)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// The project's merge strategy (PTM-472): pr pushes the task branch and opens a pull
-	// request, and the task then waits on it, so it needs to know the task.
-	strategy, prTitle, prBody := model.MergeDirect, "", ""
-	if in.Action == "git_merge" || in.Action == "git_resume" {
-		if strategy, err = s.store.MergeStrategy(ctx, ag.ProjectKey); err != nil {
-			return nil, err
-		}
-		if strategy == model.MergePR {
-			if taskKey == "" && !(in.Action == "git_resume" && in.GaveUp) {
-				return nil, model.NewAppError(model.ErrCodeValidation, "this project merges through pull requests, so "+in.Action+" needs the task",
-					`Pass task: ptm_team {action: "`+in.Action+`", agent, task}.`)
-			}
-			if taskKey != "" {
-				// The pull request would block the task under its run, so refuse before opening it.
-				if err := s.store.RefuseActiveDispatch(ctx, ag.ProjectKey, taskKey); err != nil {
-					return nil, err
-				}
-			}
-			prTitle, prBody = model.PullRequestText(taskKey, taskTitle, taskDesc)
-		}
-	}
-
-	dir := strings.TrimSpace(in.Worktree)
-	if dir == "" {
-		dir = strings.TrimSpace(ag.Worktree)
-	}
-	if dir == "" {
-		if proj, err := s.store.GetProject(ctx, ag.ProjectKey); err == nil {
-			dir = strings.TrimSpace(proj.RootPath)
-		}
-	}
-
-	var kind string
-	var payload any
-	switch in.Action {
-	case "git_branch":
-		kind = model.LinkCmdGitBranch
-		payload = model.GitBranchPayload{
-			Agent:         ag.Name,
-			RepoDir:       dir,
-			TaskKey:       taskKey,
-			TaskCreatedAt: taskCreated,
-			Branch:        strings.TrimSpace(in.Branch),
-			ParentBranch:  chain.ParentBranch,
-			Ancestors:     chain.Ancestors,
-			BaseBranch:    chain.BaseBranch,
-			Fetch:         true,
-		}
-	case "git_commit":
-		kind = model.LinkCmdGitCommit
-		payload = model.GitCommitPayload{
-			Agent:       ag.Name,
-			WorktreeDir: dir,
-			Message:     strings.TrimSpace(in.Message),
-			TaskKey:     taskKey,
-			TaskTitle:   taskTitle,
-			Files:       in.Files,
-		}
-	case "git_merge", "git_resume":
-		merge := model.GitMergePayload{
-			Agent:        ag.Name,
-			WorktreeDir:  dir,
-			Branch:       strings.TrimSpace(in.Branch),
-			ParentBranch: strings.TrimSpace(in.ParentBranch),
-			Ancestors:    chain.Ancestors,
-			BaseBranch:   chain.BaseBranch,
-			TaskKey:      taskKey,
-			TaskGuessed:  guessed,
-			Strategy:     strategy,
-			PRTitle:      prTitle,
-			PRBody:       prBody,
-		}
-		kind, payload = model.LinkCmdGitMerge, merge
-		if in.Action == "git_resume" {
-			kind, payload = model.LinkCmdGitResume, model.GitResumePayload{GitMergePayload: merge, Abort: in.GaveUp}
-		}
-	}
-	rawPayload, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-
-	res, err := s.opts.RunLinkCommand(ctx, ag.Machine, model.LinkCommand{
-		Kind:       kind,
-		ProjectKey: ag.ProjectKey,
-		TaskKey:    taskKey,
-		Payload:    rawPayload,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !res.OK {
-		return nil, linkCommandAppError(res)
-	}
-	out, err := s.formatGitActionResult(ctx, ag.Name, in.Action, res.Result)
-	if err != nil {
-		return nil, err
-	}
-	if reply, ok := out.(map[string]any); ok && reply["status"] == "pr_opened" {
-		return s.awaitPullRequest(ctx, ag, taskKey, reply)
-	}
-	return out, nil
-}
-
-// awaitPullRequest blocks the task on the pull request git_merge opened (merge strategy pr,
-// PTM-472) and tells the agent what happens next.
-func (s *Server) awaitPullRequest(ctx context.Context, ag model.Agent, taskKey string, reply map[string]any) (any, error) {
-	repo, _ := reply["pr_repo"].(string)
-	number, _ := reply["pr_number"].(int)
-	url, _ := reply["pr_url"].(string)
-	if taskKey == "" {
-		reply["note"] = "Pull request opened. No task was named, so nothing waits on it: block your task on it with ptm_update {task, action: \"block\", wait_kind: \"gh_pr\", wait_target: \"" + fmt.Sprintf("%s#%d", repo, number) + "\"}."
-		return reply, nil
-	}
-	if _, err := s.store.AwaitPullRequest(store.WithAgent(ctx, ag.Name), ag.ProjectKey, taskKey, repo, number, url, "", s.opts.ActorRole, ag.Name); err != nil {
-		return nil, err
-	}
-	reply["task"] = taskKey
-	reply["task_status"] = "blocked"
-	reply["note"] = "Do not call ptm_done. " + taskKey + " now waits on this pull request and ptm marks it done when it merges. " +
-		"Record what you did now with ptm_update {task: \"" + taskKey + "\", resolution}. For review changes, commit in the same worktree and call git_merge again; it pushes to the same pull request. " +
-		"If the pull request is closed without merging, the task shows up in due_for_review."
-	if w := s.ghWaitWarning(taskKey, model.WaitGHPR); w != "" {
-		reply["warning"] = w
-	}
-	return reply, nil
-}
-
-func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
-	code := model.ErrCodeGeneral
-	switch res.ErrorCode {
-	case model.ErrCodeValidation, "INVALID_PATH", "INVALID_REF", "MISSING_AUTHOR", "NOTHING_TO_COMMIT":
-		code = model.ErrCodeValidation
-	case model.ErrCodeConflict, "DIRTY_TREE", "WORKTREE_DIRTY", "PARENT_CHECKOUT_DIRTY",
-		"BRANCH_IN_USE", "WORKTREE_MISMATCH", "MERGE_IN_PROGRESS", "MERGE_CONFLICT",
-		"DIVERGED_PARENT", "NON_FAST_FORWARD", "PUSH_REJECTED", "UNMERGED_BRANCH", "SECRET_DETECTED", "REPO_BUSY":
-		code = model.ErrCodeConflict
-	}
-	// ptm-link's error text ends with the hint, which the reply gives on its own.
-	msg := strings.TrimSpace(strings.TrimSuffix(res.Error, " (hint: "+res.Hint+")"))
-	if msg == "" {
-		msg = "git command failed"
-	}
-	if res.ErrorCode != "" && !strings.Contains(msg, res.ErrorCode) {
-		msg = res.ErrorCode + ": " + msg
-	}
-	return model.NewAppError(code, msg, res.Hint)
-}
-
-func (s *Server) formatGitActionResult(ctx context.Context, agent, action string, raw json.RawMessage) (any, error) {
-	switch action {
-	case "git_branch":
-		var wt model.WorktreeResult
-		if err := json.Unmarshal(raw, &wt); err != nil {
-			return nil, err
-		}
-		out := map[string]any{
-			"ok":            true,
-			"worktree_path": wt.WorktreePath,
-			"branch":        wt.Branch,
-			"parent_branch": wt.ParentBranch,
-			"base_commit":   wt.BaseCommit,
-		}
-		if wt.ReusedWorktree {
-			out["reused_worktree"] = true
-		}
-		if wt.ReusedBranch && !wt.ReusedWorktree {
-			out["reused_branch"] = true
-		}
-		if wt.ReusedRemote != "" {
-			out["reused_remote"] = wt.ReusedRemote
-		}
-		if wt.Warning != "" {
-			out["warning"] = wt.Warning
-		}
-		if wt.MainDirty {
-			out["main_dirty"] = true
-		}
-		var created []string
-		for _, a := range wt.Ancestors {
-			if a.Created {
-				created = append(created, a.Branch)
-			}
-		}
-		if len(created) > 0 {
-			out["created_parent_branches"] = created
-		}
-		return out, nil
-
-	case "git_commit":
-		var cr model.CommitResult
-		if err := json.Unmarshal(raw, &cr); err != nil {
-			return nil, err
-		}
-		out := map[string]any{
-			"ok":         true,
-			"branch":     cr.Branch,
-			"commit":     cr.ShortSHA,
-			"commit_sha": cr.CommitSHA,
-			"message":    cr.Message,
-			"files":      cr.Files,
-		}
-		if len(cr.Remaining) > 0 {
-			out["remaining"] = cr.Remaining
-		}
-		if cr.FilesTotal > 0 {
-			out["files_total"] = cr.FilesTotal
-		}
-		if cr.RemainingTotal > 0 {
-			out["remaining_total"] = cr.RemainingTotal
-		}
-		if len(cr.Unscanned) > 0 {
-			out["not_scanned_for_secrets"] = cr.Unscanned
-		}
-		if cr.UnscannedTotal > 0 {
-			out["not_scanned_total"] = cr.UnscannedTotal
-		}
-		return out, nil
-
-	default: // git_merge, git_resume
-		var mr model.MergeResult
-		if err := json.Unmarshal(raw, &mr); err != nil {
-			return nil, err
-		}
-		switch mr.Status {
-		case model.MergeStatusMerged:
-			out := map[string]any{
-				"ok":               true,
-				"status":           "merged",
-				"branch":           mr.Branch,
-				"parent_branch":    mr.ParentBranch,
-				"commit":           mr.ShortSHA,
-				"commit_sha":       mr.CommitSHA,
-				"pushed":           mr.Pushed,
-				"files":            mr.Files,
-				"worktree_removed": mr.Teardown != nil && mr.Teardown.WorktreeRemoved,
-				"branch_deleted":   mr.Teardown != nil && mr.Teardown.BranchDeleted,
-			}
-			if mr.FilesTotal > 0 {
-				out["files_total"] = mr.FilesTotal
-			}
-			if mr.Verify != nil && mr.Verify.Summary != "" {
-				out["verify_summary"] = mr.Verify.Summary
-			}
-			if mr.CleanupWarning != "" {
-				out["cleanup_warning"] = mr.CleanupWarning
-			}
-			return out, nil
-		case model.MergeStatusQueued:
-			_, canWake := s.callerDelivery(ctx, agent)
-			note := `Do not merge yet. This session cannot be woken after ending its turn; do other work and check ptm_team {action: "read"} or call git_merge again later.`
-			if canWake {
-				note = "Do not merge yet. You will get a message when it is your turn; end your turn or do other work meanwhile."
-			}
-			return map[string]any{
-				"ok":            true,
-				"status":        "queued",
-				"parent_branch": mr.ParentBranch,
-				"ahead_of_you":  mr.AheadOfYou,
-				"note":          note,
-			}, nil
-		case model.MergeStatusConflict:
-			return map[string]any{
-				"ok":            false,
-				"status":        "conflict",
-				"branch":        mr.Branch,
-				"parent_branch": mr.ParentBranch,
-				"worktree_path": mr.WorktreePath,
-				"conflict":      mr.Conflict,
-				"note":          `Resolve the conflicts in the worktree, then call ptm_team {action: "git_resume", agent, task} (or gave_up: true to abort).`,
-			}, nil
-		case model.MergeStatusVerifyFailed:
-			return map[string]any{
-				"ok":            false,
-				"status":        "verify_failed",
-				"branch":        mr.Branch,
-				"parent_branch": mr.ParentBranch,
-				"commit":        mr.ShortSHA,
-				"verify":        mr.Verify,
-				"note":          `Fix the failing checks, commit with ptm_team {action: "git_commit"}, and call git_merge again.`,
-			}, nil
-		case model.MergeStatusPROpened:
-			out := map[string]any{
-				"ok":            true,
-				"status":        "pr_opened",
-				"branch":        mr.Branch,
-				"parent_branch": mr.ParentBranch,
-				"commit":        mr.ShortSHA,
-				"commit_sha":    mr.CommitSHA,
-				"pushed":        mr.Pushed,
-				"files":         mr.Files,
-				"worktree_path": mr.WorktreePath,
-				"pr_number":     mr.PRNumber,
-				"pr_url":        mr.PRURL,
-				"pr_repo":       mr.PRRepo,
-			}
-			if mr.PRExisting {
-				out["pr_existing"] = true
-			}
-			if mr.FilesTotal > 0 {
-				out["files_total"] = mr.FilesTotal
-			}
-			if mr.Verify != nil && mr.Verify.Summary != "" {
-				out["verify_summary"] = mr.Verify.Summary
-			}
-			return out, nil
-		case model.MergeStatusAborted:
-			return map[string]any{
-				"ok":            true,
-				"status":        "aborted",
-				"branch":        mr.Branch,
-				"parent_branch": mr.ParentBranch,
-			}, nil
-		default:
-			var fallback map[string]any
-			if err := json.Unmarshal(raw, &fallback); err == nil {
-				return fallback, nil
-			}
-			return map[string]any{"ok": true, "status": mr.Status}, nil
-		}
-	}
-}
-
-// workerToken mints a worker token for one of the caller's leaf tasks (PTM-335). The reply
-// carries the token once, with the MCP URL a hand-set-up worker connects to.
-func (s *Server) workerToken(ctx context.Context, in teamActionInput) (any, error) {
-	if s.opts.WorkerTokens == nil {
-		return nil, model.NewAppError(model.ErrCodeValidation, "worker tokens need the ptm server",
-			"Connect to the hosted ptm server's /mcp and ask again.")
-	}
-	if strings.TrimSpace(in.Task) == "" {
-		return nil, model.NewAppError(model.ErrCodeValidation, "task is required for worker_token", "")
-	}
-	project := s.resolveProjectOptional(ctx, in.Project, in.CWD)
-	_, key, err := s.store.ResolveTaskRef(ctx, project, in.Task)
-	if err != nil {
-		return nil, err
-	}
-	ttl, err := store.ParseTTL(in.TTL)
-	if err != nil {
-		return nil, err
-	}
-	tok, err := s.opts.WorkerTokens(ctx, store.WorkerTokenInput{TaskKey: key, Agent: in.Name, TTL: ttl})
-	if err != nil {
-		return nil, err
-	}
-	path := "/mcp?worker=" + url.QueryEscape(tok.WorkerTask) + "&agent=" + url.QueryEscape(tok.WorkerAgent)
-	return map[string]any{
-		"token":      tok.Token,
-		"id":         tok.ID,
-		"prefix":     tok.Prefix,
-		"task":       tok.WorkerTask,
-		"agent":      tok.WorkerAgent,
-		"expires_at": tok.ExpiresAt,
-		"mcp_url":    strings.TrimRight(s.opts.PublicURL, "/") + path,
-		"note": "Shown only once. Give the worker this token as \"Authorization: Bearer <token>\" and the mcp_url: " +
-			"it opens only this task's ptm_task and ptm_finish, as this agent, and stops working when it expires or the task is done, cancelled or deleted. " +
-			"It is listed with your API tokens and can be revoked there by its prefix.",
-	}, nil
-}
-
-// errTokensNeedServer is the reply to tokens and revoke_token where there is no account
-// store (stdio): API tokens live on the ptm server.
-func errTokensNeedServer() error {
-	return model.NewAppError(model.ErrCodeValidation, "API tokens live on the ptm server",
-		"Connect to the hosted ptm server's /mcp and ask again.")
-}
-
-// listTokens lists the caller's API tokens, worker tokens included (PTM-496).
-func (s *Server) listTokens(ctx context.Context) (any, error) {
-	if s.opts.ListTokens == nil {
-		return nil, errTokensNeedServer()
-	}
-	toks, err := s.opts.ListTokens(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"tokens": toks, "count": len(toks),
-		"note": `Revoke one with ptm_team {action: "revoke_token", token: <id or prefix>}.`}, nil
-}
-
-// revokeToken revokes one of the caller's API tokens by ID or prefix (PTM-496).
-func (s *Server) revokeToken(ctx context.Context, ref string) (any, error) {
-	if s.opts.RevokeToken == nil {
-		return nil, errTokensNeedServer()
-	}
-	if strings.TrimSpace(ref) == "" {
-		return nil, model.NewAppError(model.ErrCodeValidation, "token is required for revoke_token",
-			`Pass the token's ID or prefix, from ptm_team {action: "tokens"}.`)
-	}
-	tok, err := s.opts.RevokeToken(ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"ok": true, "token": tok}, nil
 }

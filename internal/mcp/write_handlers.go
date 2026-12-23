@@ -31,7 +31,7 @@ type addArgs struct {
 	Verbose            bool                   `json:"verbose"`
 }
 
-func (s *Server) addTask(ctx context.Context, in addArgs) (any, error) {
+func (s *Server) addTask(ctx context.Context, in addArgs) (*writeReply, error) {
 	projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 	if projKey == "" && strings.TrimSpace(in.Parent) == "" {
 		var err error
@@ -78,30 +78,32 @@ func (s *Server) addTask(ctx context.Context, in addArgs) (any, error) {
 }
 
 type batchAddArgs struct {
-	Project string `json:"project"`
-	CWD     string `json:"cwd"`
-	Tasks   []struct {
-		TmpID              string                 `json:"tmp_id"`
-		Parent             string                 `json:"parent"`
-		Title              string                 `json:"title"`
-		Description        string                 `json:"description"`
-		AcceptanceCriteria string                 `json:"acceptance_criteria"`
-		Kind               string                 `json:"kind"`
-		OwnerRole          string                 `json:"owner_role"`
-		Priority           *int                   `json:"priority"`
-		Difficulty         string                 `json:"difficulty"`
-		FileRefs           []string               `json:"file_refs"`
-		VerifyCmds         []string               `json:"verify_cmds"`
-		FileScopePolicy    string                 `json:"file_scope_policy"`
-		Tags               []string               `json:"tags"`
-		DependsOn          []string               `json:"depends_on"`
-		Refs               []store.InlineRefInput `json:"refs"`
-		SortOrder          *float64               `json:"sort_order"`
-	} `json:"tasks"`
-	Verbose bool `json:"verbose"`
+	Project string         `json:"project"`
+	CWD     string         `json:"cwd"`
+	Tasks   []batchAddTask `json:"tasks"`
+	Verbose bool           `json:"verbose"`
 }
 
-func (s *Server) batchAdd(ctx context.Context, in batchAddArgs) (any, error) {
+type batchAddTask struct {
+	TmpID              string                 `json:"tmp_id"`
+	Parent             string                 `json:"parent"`
+	Title              string                 `json:"title"`
+	Description        string                 `json:"description"`
+	AcceptanceCriteria string                 `json:"acceptance_criteria"`
+	Kind               string                 `json:"kind"`
+	OwnerRole          string                 `json:"owner_role"`
+	Priority           *int                   `json:"priority"`
+	Difficulty         string                 `json:"difficulty"`
+	FileRefs           []string               `json:"file_refs"`
+	VerifyCmds         []string               `json:"verify_cmds"`
+	FileScopePolicy    string                 `json:"file_scope_policy"`
+	Tags               []string               `json:"tags"`
+	DependsOn          []string               `json:"depends_on"`
+	Refs               []store.InlineRefInput `json:"refs"`
+	SortOrder          *float64               `json:"sort_order"`
+}
+
+func (s *Server) batchAdd(ctx context.Context, in batchAddArgs) (*multiWriteReply, error) {
 	projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 	if err != nil {
 		return nil, err
@@ -154,7 +156,7 @@ func (s *Server) batchAdd(ctx context.Context, in batchAddArgs) (any, error) {
 	for tmp, key := range res.IDMap {
 		tmpByKey[key] = tmp
 	}
-	reply := multiWriteReply{
+	reply := &multiWriteReply{
 		Tasks:        summarizeTasks(res.Tasks, tmpByKey),
 		WriteEffects: rec.Effects(taskKeys(res.Tasks)...),
 	}
@@ -174,7 +176,7 @@ type splitArgs struct {
 	Verbose   bool                      `json:"verbose"`
 }
 
-func (s *Server) splitTask(ctx context.Context, in splitArgs) (any, error) {
+func (s *Server) splitTask(ctx context.Context, in splitArgs) (*multiWriteReply, error) {
 	var ownerPtr *model.OwnerRole
 	if in.OwnerRole != nil {
 		o := model.OwnerRole(*in.OwnerRole)
@@ -186,7 +188,7 @@ func (s *Server) splitTask(ctx context.Context, in splitArgs) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply := multiWriteReply{Tasks: summarizeTasks(children, nil)}
+	reply := &multiWriteReply{Tasks: summarizeTasks(children, nil)}
 	if parent, err := s.store.GetTask(ctx, projKey, in.Task); err == nil {
 		ps := summarizeTask(parent.Task)
 		reply.Parent = &ps
@@ -206,7 +208,7 @@ type startArgs struct {
 	Verbose  bool   `json:"verbose"`
 }
 
-func (s *Server) startTask(ctx context.Context, in startArgs) (any, error) {
+func (s *Server) startTask(ctx context.Context, in startArgs) (*writeReply, error) {
 	projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 	return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
 		t, err := s.store.StartTask(ctx, projKey, in.Task, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
@@ -221,13 +223,14 @@ type doneArgs struct {
 	Verbose bool   `json:"verbose"`
 }
 
-func (s *Server) doneTask(ctx context.Context, in doneArgs) (any, error) {
+// doneTask completes a task as the agent named actor.
+func (s *Server) doneTask(ctx context.Context, in doneArgs, actor string) (*writeReply, error) {
 	projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 	return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
 		var res model.CompleteResult
 		err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 			var err error
-			res, err = s.completeOne(ctx, projKey, in.completeArgs)
+			res, err = s.completeOne(ctx, projKey, in.completeArgs, actor)
 			return err
 		})
 		if err != nil {
@@ -248,7 +251,7 @@ type batchDoneArgs struct {
 	Verbose bool           `json:"verbose"`
 }
 
-func (s *Server) batchDone(ctx context.Context, in batchDoneArgs) (any, error) {
+func (s *Server) batchDone(ctx context.Context, in batchDoneArgs) (*multiWriteReply, error) {
 	if len(in.Items) == 0 {
 		return nil, model.NewAppError(model.ErrCodeValidation, "items is empty", "Pass at least one {task, resolution} item.")
 	}
@@ -257,7 +260,7 @@ func (s *Server) batchDone(ctx context.Context, in batchDoneArgs) (any, error) {
 	var results []model.CompleteResult
 	err := s.store.RunInTx(ctx, func(ctx context.Context) error {
 		for i, item := range in.Items {
-			res, err := s.completeOne(ctx, projKey, item)
+			res, err := s.completeOne(ctx, projKey, item, s.opts.ActorName)
 			if err != nil {
 				return itemError(i, item.Task, err)
 			}
@@ -269,7 +272,7 @@ func (s *Server) batchDone(ctx context.Context, in batchDoneArgs) (any, error) {
 		return nil, err
 	}
 	// Re-read final states: an early item's state may have changed due to a later one.
-	reply := multiWriteReply{Tasks: make([]itemSummary, 0, len(results))}
+	reply := &multiWriteReply{Tasks: make([]itemSummary, 0, len(results))}
 	var keys []string
 	for _, r := range results {
 		t := r.Task

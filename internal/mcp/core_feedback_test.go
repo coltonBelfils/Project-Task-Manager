@@ -61,9 +61,9 @@ func fbCall(t *testing.T, s *Server, name string, args map[string]any) (string, 
 func TestFeedbackToolListedWithSchema(t *testing.T) {
 	s, _, _ := newFeedbackTestServer(t)
 	var found *Tool
-	for i := range s.toolList {
-		if s.toolList[i].Name == "ptm_feedback" {
-			found = &s.toolList[i]
+	for _, tool := range s.AllTools() {
+		if tool.Name == "ptm_feedback" {
+			found = &tool
 		}
 	}
 	if found == nil {

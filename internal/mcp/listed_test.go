@@ -78,7 +78,7 @@ func TestListedToolsNameEveryParameter(t *testing.T) {
 			}
 		}
 	}
-	for _, full := range srv.toolList {
+	for _, full := range srv.catalog.core {
 		check(full.Name, "", propsOf(full.InputSchema), propsOf(view[full.Name].InputSchema))
 	}
 	if len(view) != len(coreTools) {

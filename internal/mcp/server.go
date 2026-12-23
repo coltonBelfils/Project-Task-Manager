@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"ptm/internal/landing"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"ptm/docs"
 	"ptm/internal/httpcore"
+	"ptm/internal/landing"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -106,26 +107,13 @@ type Options struct {
 	PublicURL string
 }
 
-type toolHandler func(ctx context.Context, rawArgs json.RawMessage) (any, error)
-
-type toolEntry struct {
-	def     Tool
-	handler toolHandler
-}
-
 // Server implements the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 type Server struct {
-	store    *store.Store
-	opts     Options
-	tools    map[string]toolEntry
-	toolList []Tool // the core tools' full definitions
-	listed   []Tool // what tools/list shows of them
-	// hidden lists the pre-consolidation tool names that stay callable but unlisted; they
-	// share their typed handlers with the core tools that replaced them (replacedBy).
-	hidden     []Tool
-	replacedBy map[string]string
-	writeMu    sync.Mutex
-	sess       session
+	store   *store.Store
+	opts    Options
+	catalog *toolCatalog
+	writeMu sync.Mutex
+	sess    session
 }
 
 // NewServer constructs an MCP Server backed by st and configured with opts.
@@ -139,40 +127,23 @@ func NewServer(st *store.Store, opts Options) *Server {
 	if opts.SeenNotes == nil {
 		opts.SeenNotes = NewSeenNotes()
 	}
-	s := &Server{
-		store: st,
-		opts:  opts,
-		tools: make(map[string]toolEntry),
-	}
+	s := &Server{store: st, opts: opts}
 	s.opts.WorkerTask = strings.TrimSpace(s.opts.WorkerTask)
 	if s.opts.WorkerTask == "" {
-		s.registerTools()
+		s.catalog = fullCatalog()
 		return s
 	}
 	if strings.TrimSpace(s.opts.WorkerAgent) == "" {
 		s.opts.WorkerAgent = "worker-" + strings.ToLower(s.opts.WorkerTask)
 	}
 	s.opts.Feedback = nil // no feedback nudges or tool in a worker's context
-	s.registerWorkerTools()
+	s.catalog = workerCatalog()
 	return s
-}
-
-func (s *Server) registerTool(def Tool, handler toolHandler) {
-	if _, exists := s.tools[def.Name]; exists {
-		for i := range s.toolList {
-			if s.toolList[i].Name == def.Name {
-				s.toolList[i] = def
-			}
-		}
-	} else {
-		s.toolList = append(s.toolList, def)
-	}
-	s.tools[def.Name] = toolEntry{def: def, handler: handler}
 }
 
 // AllTools returns every callable tool: the listed core tools followed by hidden aliases.
 func (s *Server) AllTools() []Tool {
-	return append(append([]Tool{}, s.toolList...), s.hidden...)
+	return slices.Concat(s.catalog.core, s.catalog.hidden)
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes compact
@@ -333,15 +304,11 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		}
 
 	case "tools/list":
-		tools := s.listed
-		if tools == nil {
-			tools = []Tool{}
-		}
 		return &jsonRPCResponse{
 			JSONRPC: jsonRPCVersion,
 			ID:      id,
 			Result: map[string]any{
-				"tools": tools,
+				"tools": s.listedTools(),
 			},
 		}
 
@@ -353,7 +320,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("invalid tools/call params: %v", err), nil)
 		}
-		entry, ok := s.tools[params.Name]
+		entry, ok := s.catalog.tools[params.Name]
 		if !ok {
 			return errorResponse(id, codeInvalidParams, fmt.Sprintf("unknown tool %q", params.Name), nil)
 		}
@@ -366,7 +333,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		ctx, args, err := s.takeAgent(ctx, params.Arguments)
 		var res any
 		if err == nil {
-			res, err = entry.handler(ctx, args)
+			res, err = entry.handler(s, ctx, args)
 		}
 		var result CallToolResult
 		rec := callRecord{Tool: params.Name, OK: err == nil}
@@ -384,7 +351,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		s.addFeedbackNudges(ctx, params.Name, args, rec, &result)
 		s.landAfterDone(ctx, params.Name, args, rec)
 		s.attachMessages(ctx, &result)
-		if repl, ok := s.replacedBy[params.Name]; ok {
+		if repl := entry.replacedBy; repl != "" {
 			if s.opts.Logf != nil {
 				s.opts.Logf("mcp: hidden tool %s called by %q (replaced by %s)", params.Name, s.opts.ActorName, repl)
 			}

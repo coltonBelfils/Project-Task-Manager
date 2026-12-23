@@ -52,23 +52,16 @@ func (s *Server) projectStatus(ctx context.Context, in scopeArgs) (any, error) {
 	return s.store.GetProject(ctx, projKey)
 }
 
-// nextReport is the session dashboard, compact unless compact is explicitly false.
-func (s *Server) nextReport(ctx context.Context, in scopeArgs, limit int, compact *bool) (any, error) {
+// nextReport is the session dashboard.
+func (s *Server) nextReport(ctx context.Context, in scopeArgs, limit int) (model.NextReport, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 	projKey, err := s.projectKeyFor(ctx, in)
 	if err != nil {
-		return nil, err
+		return model.NextReport{}, err
 	}
-	rep, err := s.store.GetNext(ctx, projKey, in.AllProjects, limit)
-	if err != nil {
-		return nil, err
-	}
-	if compact != nil && !*compact {
-		return rep, nil
-	}
-	return compactNextReport(rep), nil
+	return s.store.GetNext(ctx, projKey, in.AllProjects, limit)
 }
 
 func (s *Server) userQueue(ctx context.Context, in scopeArgs) (any, error) {

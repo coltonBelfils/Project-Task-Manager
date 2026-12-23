@@ -18,7 +18,7 @@ type FeedbackOpener func() (*feedback.Store, error)
 
 const feedbackDescription = "Tell the ptm maintainers what got in your way: extra calls, confusing parameters or errors, missing capabilities, bugs. Name the tool, what you expected and a fix."
 
-func (s *Server) registerFeedbackTool() {
+func (c *toolCatalog) addFeedbackTool() {
 	def := Tool{
 		Name:        "ptm_feedback",
 		Description: feedbackDescription,
@@ -38,7 +38,7 @@ func (s *Server) registerFeedbackTool() {
 		}, "category", "summary"),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(def, func(ctx context.Context, raw json.RawMessage) (any, error) {
+	c.add(def, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Category   string `json:"category"`
 			Summary    string `json:"summary"`
@@ -140,11 +140,8 @@ func (s *Server) normalizeFeedbackTool(name string) (string, error) {
 	if !strings.HasPrefix(name, "ptm_") {
 		name = "ptm_" + name
 	}
-	if repl, ok := s.replacedBy[name]; ok {
-		return repl, nil
-	}
-	if _, ok := s.tools[name]; ok {
-		return name, nil
+	if _, ok := s.catalog.tools[name]; ok {
+		return s.catalog.coreName(name), nil
 	}
 	return "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown tool %q", name),
 		"Name a ptm tool ("+strings.Join(coreTools, ", ")+"), or omit tool for general feedback.")
@@ -199,10 +196,7 @@ func (s *Server) addFeedbackNudges(ctx context.Context, name string, args json.R
 	if s.opts.Feedback == nil || name == "ptm_feedback" {
 		return
 	}
-	tool := name
-	if repl, ok := s.replacedBy[name]; ok {
-		tool = repl
-	}
+	tool := s.catalog.coreName(name)
 	if text := s.errorNudge(tool, rec); text != "" {
 		result.Content = append(result.Content, ContentBlock{Type: "text", Text: text})
 	}

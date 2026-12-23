@@ -21,7 +21,7 @@ var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/tools.gol
 // go test ./internal/mcp -run TestToolSchemasGolden -update-golden.
 func TestToolSchemasGolden(t *testing.T) {
 	srv := NewServer(newTestStore(t), hostedOptions("golden"))
-	got, err := json.MarshalIndent(append(slices.Clone(srv.listed), srv.hidden...), "", "  ")
+	got, err := json.MarshalIndent(slices.Concat(srv.listedTools(), srv.catalog.hidden), "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}

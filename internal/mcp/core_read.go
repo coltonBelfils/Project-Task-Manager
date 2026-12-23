@@ -8,56 +8,10 @@ import (
 	"sort"
 	"strings"
 
+	"ptm/docs"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
-
-// coreTools is the listed MCP surface, in display order. Every other registered tool stays
-// callable under its old name but is hidden from tools/list (see aliasReplacement).
-var coreTools = []string{
-	"ptm_next", "ptm_show", "ptm_find", "ptm_add", "ptm_ask", "ptm_start", "ptm_done",
-	"ptm_update", "ptm_resolve", "ptm_note", "ptm_delete", "ptm_project", "ptm_audit", "ptm_guide",
-	"ptm_team", "ptm_feedback",
-}
-
-// aliasReplacement names the core tool that replaces each hidden legacy tool.
-var aliasReplacement = map[string]string{
-	"ptm_status": "ptm_next", "ptm_user_queue": "ptm_next",
-	"ptm_context": "ptm_show", "ptm_why_blocked": "ptm_show", "ptm_dep_tree": "ptm_show",
-	"ptm_list": "ptm_find", "ptm_ready": "ptm_find", "ptm_search": "ptm_find", "ptm_tree": "ptm_find", "ptm_stale": "ptm_find",
-	"ptm_lint": "ptm_audit", "ptm_activity": "ptm_audit",
-	"ptm_project_list": "ptm_project", "ptm_project_create": "ptm_project", "ptm_project_update": "ptm_project",
-	"ptm_batch_add": "ptm_add", "ptm_split": "ptm_add",
-	"ptm_batch_done":   "ptm_done",
-	"ptm_batch_update": "ptm_update", "ptm_move": "ptm_update", "ptm_block": "ptm_update", "ptm_unblock": "ptm_update",
-	"ptm_cancel": "ptm_update", "ptm_reopen": "ptm_update", "ptm_dep_add": "ptm_update", "ptm_dep_remove": "ptm_update",
-	"ptm_ref_add": "ptm_update", "ptm_ref_remove": "ptm_update", "ptm_flag_update": "ptm_update",
-	"ptm_clear_update": "ptm_update", "ptm_comment": "ptm_update",
-}
-
-// finalizeToolSurface orders the core tools and hides every other tool as a deprecated alias.
-func (s *Server) finalizeToolSurface() {
-	rank := make(map[string]int, len(coreTools))
-	for i, n := range coreTools {
-		rank[n] = i
-	}
-	s.replacedBy = map[string]string{}
-	var listed []Tool
-	for _, t := range s.toolList {
-		if _, ok := rank[t.Name]; ok {
-			listed = append(listed, t)
-			continue
-		}
-		repl := aliasReplacement[t.Name]
-		if repl == "" {
-			repl = "ptm_guide"
-		}
-		s.replacedBy[t.Name] = repl
-		s.hidden = append(s.hidden, t)
-	}
-	sort.SliceStable(listed, func(i, j int) bool { return rank[listed[i].Name] < rank[listed[j].Name] })
-	s.toolList = listed
-}
 
 // argMap decodes tool arguments into raw fields, rejecting keys the tool's schema does not declare.
 func argMap(raw json.RawMessage, def Tool) (map[string]json.RawMessage, error) {
@@ -101,16 +55,17 @@ func rawBool(m map[string]json.RawMessage, key string) bool {
 	return v
 }
 
-func (s *Server) registerCoreReadTools() {
-	s.registerNextTool()
-	s.registerShowTool()
-	s.registerFindTool()
-	s.registerAuditTool()
-	s.registerProjectTool()
+func (c *toolCatalog) addCoreReadTools() {
+	c.addNextTool()
+	c.addShowTool()
+	c.addFindTool()
+	c.addAuditTool()
+	c.addProjectTool()
+	c.addGuideTool()
 }
 
-// registerNextTool registers ptm_next.
-func (s *Server) registerNextTool() {
+// addNextTool adds ptm_next.
+func (c *toolCatalog) addNextTool() {
 	// ptm_next: orientation.
 	nextDef := Tool{
 		Name:        "ptm_next",
@@ -126,10 +81,7 @@ func (s *Server) registerNextTool() {
 		}),
 		Annotations: roHints(),
 	}
-	s.registerTool(nextDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		if _, err := argMap(raw, nextDef); err != nil {
-			return nil, err
-		}
+	c.add(nextDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			scopeArgs
 			Section      string `json:"section"`
@@ -147,33 +99,36 @@ func (s *Server) registerNextTool() {
 		default:
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid section %q", section), "Use user, or leave section out for the overview.")
 		}
-		next, err := s.nextReport(ctx, in.scopeArgs, in.Limit, in.Compact)
+		report, err := s.nextReport(ctx, in.scopeArgs, in.Limit)
 		if err != nil {
 			return nil, err
 		}
 		if in.IncludeNotes != nil && !*in.IncludeNotes {
-			next = stripNextNotes(next)
+			report.Notes = nil
 		} else {
-			s.noteSeer(ctx).markShown(nextNotes(next))
+			s.noteSeer(ctx).markShown(report.Notes)
 		}
+		compact := in.Compact == nil || *in.Compact
 		if !in.AllProjects {
+			var team *nextTeam
 			if project := s.resolveProjectOptional(ctx, in.Project, in.CWD); project != "" {
-				if next, err = s.addTeamToNext(ctx, project, next); err != nil {
+				if team, err = s.teamForNext(ctx, project, report.ReadyAgent); err != nil {
 					return nil, err
 				}
+				report.ReadyAgent = team.freeFirst(report.ReadyAgent)
 			}
-			return s.addLinkNotice(ctx, next), nil
+			return s.addLinkNotice(ctx, shapeNext(report, team, compact)), nil
 		}
 		projects, err := s.projectStatus(ctx, scopeArgs{AllProjects: true})
 		if err != nil {
 			return nil, err
 		}
-		return s.addLinkNotice(ctx, map[string]any{"projects": projects, "next": next}), nil
+		return s.addLinkNotice(ctx, map[string]any{"projects": projects, "next": shapeNext(report, nil, compact)}), nil
 	})
 }
 
-// registerShowTool registers ptm_show.
-func (s *Server) registerShowTool() {
+// addShowTool adds ptm_show.
+func (c *toolCatalog) addShowTool() {
 	// ptm_show: one task, brief or full.
 	showDef := Tool{
 		Name:        "ptm_show",
@@ -188,10 +143,7 @@ func (s *Server) registerShowTool() {
 		}, "task"),
 		Annotations: roHints(),
 	}
-	s.registerTool(showDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		if _, err := argMap(raw, showDef); err != nil {
-			return nil, err
-		}
+	c.add(showDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			taskArgs
 			Detail       string  `json:"detail"`
@@ -247,8 +199,8 @@ func (s *Server) registerShowTool() {
 	})
 }
 
-// registerFindTool registers ptm_find.
-func (s *Server) registerFindTool() {
+// addFindTool adds ptm_find.
+func (c *toolCatalog) addFindTool() {
 	// ptm_find: list, ready, search, tree, stale.
 	findDef := Tool{
 		Name:        "ptm_find",
@@ -281,10 +233,7 @@ func (s *Server) registerFindTool() {
 		}),
 		Annotations: roHints(),
 	}
-	s.registerTool(findDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		if _, err := argMap(raw, findDef); err != nil {
-			return nil, err
-		}
+	c.add(findDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			scopeArgs
 			Query           string   `json:"query"`
@@ -354,8 +303,8 @@ func (s *Server) registerFindTool() {
 	})
 }
 
-// registerAuditTool registers ptm_audit.
-func (s *Server) registerAuditTool() {
+// addAuditTool adds ptm_audit.
+func (c *toolCatalog) addAuditTool() {
 	// ptm_audit: lint and activity.
 	auditDef := Tool{
 		Name:        "ptm_audit",
@@ -373,10 +322,7 @@ func (s *Server) registerAuditTool() {
 		}),
 		Annotations: roHints(),
 	}
-	s.registerTool(auditDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		if _, err := argMap(raw, auditDef); err != nil {
-			return nil, err
-		}
+	c.add(auditDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			scopeArgs
 			Include json.RawMessage `json:"include"`
@@ -436,8 +382,8 @@ func (s *Server) registerAuditTool() {
 	})
 }
 
-// registerProjectTool registers ptm_project.
-func (s *Server) registerProjectTool() {
+// addProjectTool adds ptm_project.
+func (c *toolCatalog) addProjectTool() {
 	// ptm_project: list, create, update.
 	projectDef := Tool{
 		Name:        "ptm_project",
@@ -459,10 +405,7 @@ func (s *Server) registerProjectTool() {
 		}),
 		Annotations: writeHints(false),
 	}
-	s.registerTool(projectDef, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		if _, err := argMap(raw, projectDef); err != nil {
-			return nil, err
-		}
+	c.add(projectDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Action          string  `json:"action"`
 			Renumber        bool    `json:"renumber"`
@@ -536,4 +479,43 @@ func (s *Server) projectLifecycle(ctx context.Context, in projectLifecycleArgs) 
 		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("confirm must be the project key %s", preview.Key), "")
 	}
 	return remove(ctx, in.Project, store.ProjectRemovalOptions{ByUser: in.ByUser}, role, name)
+}
+
+// addGuideTool adds ptm_guide.
+func (c *toolCatalog) addGuideTool() {
+	c.add(Tool{
+		Name:        "ptm_guide",
+		Description: "Return the ptm agent guide: no topic for the short core guide; \"reference\" for fields and error codes; \"setup\" (with project) to set up or refresh ptm in a repository.",
+		InputSchema: objSchema(map[string]any{
+			"topic":   strProp("Optional topic (default core).", docs.GuideTopics...),
+			"project": strProp("With topic setup: the project key to put in AGENTS.md."),
+			"cwd":     cwdProp(),
+		}),
+		Annotations: roHints(),
+	}, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
+		var in struct {
+			Topic   string `json:"topic"`
+			Project string `json:"project"`
+			CWD     string `json:"cwd"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		key := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		if p, err := s.store.GetProject(ctx, key); key != "" && err == nil {
+			key = p.Key
+		}
+		content, ok := s.guideTopic(in.Topic, key)
+		if !ok {
+			return nil, model.NewAppError(
+				model.ErrCodeValidation,
+				fmt.Sprintf("unknown guide topic %q", in.Topic),
+				fmt.Sprintf("Valid topics: %s.", strings.Join(docs.GuideTopics, ", ")),
+			)
+		}
+		return map[string]any{
+			"topic":   strings.TrimSpace(in.Topic),
+			"content": content,
+		}, nil
+	})
 }

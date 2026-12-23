@@ -90,13 +90,13 @@ type writeOutcome struct {
 }
 
 // runWrite executes fn with side-effect recording and builds the short (or verbose) reply.
-func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context.Context) (writeOutcome, error)) (any, error) {
+func (s *Server) runWrite(ctx context.Context, verbose bool, fn func(ctx context.Context) (writeOutcome, error)) (*writeReply, error) {
 	ctx, rec := store.WithEffects(ctx)
 	out, err := fn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	reply := writeReply{
+	reply := &writeReply{
 		taskSummary:  summarizeTask(out.task),
 		WriteEffects: rec.Effects(out.task.Key),
 		Warnings:     out.warnings,
@@ -348,7 +348,7 @@ type compactBlockedTask struct {
 
 type compactNext struct {
 	ProjectKey   string               `json:"project_key,omitempty"`
-	ReadyAgent   []model.CompactTask  `json:"ready_agent"`
+	ReadyAgent   []compactReadyTask   `json:"ready_agent"`
 	BlockingUser []compactUserItem    `json:"blocking_user"`
 	OtherUser    []compactUserItem    `json:"other_user"`
 	NeedsUpdate  []compactStaleTask   `json:"needs_update"`
@@ -361,6 +361,25 @@ type compactNext struct {
 	PendingTierChangesHint string                    `json:"pending_tier_changes_hint,omitempty"`
 	Summary                *model.ProjectSummary     `json:"summary,omitempty"`
 	Notes                  []model.Note              `json:"notes,omitempty"`
+	Team                   *nextTeam                 `json:"team,omitempty"`
+}
+
+// fullNext is ptm_next with compact: false.
+type fullNext struct {
+	model.NextReport
+	ReadyAgent []fullReadyTask `json:"ready_agent"`
+	Team       *nextTeam       `json:"team,omitempty"`
+}
+
+// A ready task names the agents working in its files (nextTeam.overlaps).
+type compactReadyTask struct {
+	model.CompactTask
+	OverlapsAgents []string `json:"overlaps_agents,omitempty"`
+}
+
+type fullReadyTask struct {
+	model.Task
+	OverlapsAgents []string `json:"overlaps_agents,omitempty"`
 }
 
 const maxWaitingKeys = 5
@@ -447,30 +466,6 @@ func shapeContext(d model.ContextDossier, includeNotes bool, seer noteSeer) shap
 	return out
 }
 
-// nextNotes returns the pinned notes in a ptm_next reply.
-func nextNotes(v any) []model.Note {
-	switch r := v.(type) {
-	case compactNext:
-		return r.Notes
-	case model.NextReport:
-		return r.Notes
-	}
-	return nil
-}
-
-func stripNextNotes(v any) any {
-	switch r := v.(type) {
-	case compactNext:
-		r.Notes = nil
-		return r
-	case model.NextReport:
-		r.Notes = nil
-		return r
-	default:
-		return v
-	}
-}
-
 func compactTasks(tasks []model.Task) []model.CompactTask {
 	out := make([]model.CompactTask, 0, len(tasks))
 	for _, t := range tasks {
@@ -479,10 +474,22 @@ func compactTasks(tasks []model.Task) []model.CompactTask {
 	return out
 }
 
-func compactNextReport(r model.NextReport) compactNext {
+// shapeNext is the ptm_next reply for a report and the project's team, if it has one.
+func shapeNext(r model.NextReport, team *nextTeam, compact bool) any {
+	if compact {
+		return compactNextReport(r, team)
+	}
+	out := fullNext{NextReport: r, ReadyAgent: make([]fullReadyTask, 0, len(r.ReadyAgent)), Team: team}
+	for _, t := range r.ReadyAgent {
+		out.ReadyAgent = append(out.ReadyAgent, fullReadyTask{Task: t, OverlapsAgents: team.overlapping(t.Key)})
+	}
+	return out
+}
+
+func compactNextReport(r model.NextReport, team *nextTeam) compactNext {
 	out := compactNext{
 		ProjectKey:             r.ProjectKey,
-		ReadyAgent:             compactTasks(r.ReadyAgent),
+		ReadyAgent:             make([]compactReadyTask, 0, len(r.ReadyAgent)),
 		BlockingUser:           compactUserItems(r.BlockingUser),
 		OtherUser:              compactUserItems(r.OtherUser),
 		NeedsUpdate:            make([]compactStaleTask, 0, len(r.NeedsUpdate)),
@@ -493,6 +500,10 @@ func compactNextReport(r model.NextReport) compactNext {
 		PendingTierChangesHint: r.PendingTierChangesHint,
 		Summary:                r.Summary,
 		Notes:                  r.Notes,
+		Team:                   team,
+	}
+	for _, t := range r.ReadyAgent {
+		out.ReadyAgent = append(out.ReadyAgent, compactReadyTask{CompactTask: model.CompactTaskOf(t), OverlapsAgents: team.overlapping(t.Key)})
 	}
 	for _, t := range r.NeedsUpdate {
 		out.NeedsUpdate = append(out.NeedsUpdate, compactStaleTask{CompactTask: model.CompactTaskOf(t), NeedsUpdateReason: t.NeedsUpdateReason})

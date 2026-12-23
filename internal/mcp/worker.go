@@ -16,20 +16,19 @@ import (
 // server; a worker token (PTM-335, store.CreateWorkerToken) opens only this profile.
 const workerInstructions = "You are working on one task. Call ptm_task to read it, do it, then call ptm_finish once and stop."
 
-func (s *Server) registerWorkerTools() {
-	s.registerTool(Tool{
+func (c *toolCatalog) addWorkerTools() {
+	c.add(Tool{
 		Name:        "ptm_task",
 		Description: "Claim your task and read it.",
 		InputSchema: objSchema(nil),
-	}, s.workerTask)
+	}, (*Server).workerTask)
 	finish := objSchema(map[string]any{
 		"outcome":   strProp("done, or escalate if you cannot complete the task.", "done", "escalate"),
 		"report":    strProp("What you changed and how you checked it, or why you cannot."),
 		"file_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files you changed."},
 		"evidence":  strProp("escalate: the failing command and its output."),
 	}, "outcome", "report")
-	s.registerTool(Tool{Name: "ptm_finish", Description: "End your work on the task.", InputSchema: finish}, s.workerFinish)
-	s.listed = s.toolList
+	c.add(Tool{Name: "ptm_finish", Description: "End your work on the task.", InputSchema: finish}, (*Server).workerFinish)
 }
 
 // workerTaskDetail loads the connection's task; an unknown key is an error.
@@ -121,9 +120,7 @@ func (s *Server) workerFinish(ctx context.Context, raw json.RawMessage) (any, er
 		if len(in.FileRefs) > 0 {
 			args.FileRefs = &in.FileRefs
 		}
-		// ptm_done's own handler, as the worker's agent, so completion has one implementation.
-		full := &Server{store: s.store, opts: Options{ActorRole: s.opts.ActorRole, ActorName: agent}}
-		if _, err := full.doneTask(ctx, args); err != nil {
+		if _, err := s.doneTask(ctx, args, agent); err != nil {
 			return nil, err
 		}
 	case in.Outcome == "done":

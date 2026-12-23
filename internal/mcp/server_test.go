@@ -22,7 +22,7 @@ type compactPage struct {
 	Truncated bool                `json:"truncated"`
 }
 
-func newTestStore(t *testing.T) *store.Store {
+func newTestStore(t testing.TB) *store.Store {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "mcp.db")
 	conn, err := db.Open(dbPath)

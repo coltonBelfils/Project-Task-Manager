@@ -210,33 +210,6 @@ func TestLoadRemoteClientConfig(t *testing.T) {
 	}
 }
 
-func TestLoadPrimeConfig(t *testing.T) {
-	dir := cleanEnv(t)
-	write(t, filepath.Join(dir, "prime-remote"), "https://saved\n")
-	saved := RemoteClientConfig{URL: "https://saved", TokenFile: filepath.Join(dir, "token")}
-	check := func(what string, got, want RemoteClientConfig) {
-		t.Helper()
-		if got != want {
-			t.Errorf("%s: %+v, want %+v", what, got, want)
-		}
-	}
-	check("saved", LoadPrimeConfig("", "", false), saved)
-	t.Setenv(EnvRemoteToken, "for another server")
-	check("saved, with another server's token", LoadPrimeConfig("", "", false), saved)
-	t.Setenv(EnvLegacyToken, "legacy")
-	check("saved, $PTM_TOKEN", LoadPrimeConfig("", "", false), RemoteClientConfig{URL: "https://saved", Token: "legacy"})
-	check("saved, --token-file", LoadPrimeConfig("", "/flag", false), RemoteClientConfig{URL: "https://saved", TokenFile: "/flag"})
-	if got := LoadPrimeConfig("", "", true); got.URL != "" {
-		t.Errorf("--db: %+v", got)
-	}
-	t.Setenv("PTM_DB", "/x.db")
-	if got := LoadPrimeConfig("", "", false); got.URL != "" {
-		t.Errorf("$PTM_DB: %+v", got)
-	}
-	t.Setenv(EnvRemoteURL, "https://env")
-	check("$PTM_REMOTE_URL", LoadPrimeConfig("", "", false), RemoteClientConfig{URL: "https://env", Token: "for another server"})
-}
-
 func TestLoadLinkConfig(t *testing.T) {
 	dir := cleanEnv(t)
 	c := LoadLinkConfig()

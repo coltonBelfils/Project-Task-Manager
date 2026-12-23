@@ -97,8 +97,8 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 		}
 	}
 
-	// The notice comes first, every time, for ptm prime too, until ptm-link connects or the user declines it.
-	for _, hd := range []map[string]string{from("100.64.0.1"), from("100.64.0.1"), from("100.64.0.1", "User-Agent", "ptm-prime")} {
+	// The notice comes first, every time, until ptm-link connects or the user declines it.
+	for _, hd := range []map[string]string{from("100.64.0.1"), from("100.64.0.1")} {
 		var rpc struct {
 			Result struct {
 				Content []struct {

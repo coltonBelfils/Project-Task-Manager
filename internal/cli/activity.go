@@ -68,3 +68,11 @@ func (a *App) newActivityCmd() *cobra.Command {
 	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum entries (1-200)")
 	return cmd
 }
+
+func truncateOneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if max <= 3 || len(s) <= max {
+		return s
+	}
+	return s[:max-1] + "…"
+}

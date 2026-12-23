@@ -27,7 +27,7 @@ func TestSetupOverMCP(t *testing.T) {
 		"tool":   setup(hosted, map[string]any{"project": "lowlight"}),
 		"prompt": prompt.Messages[0].Content.Text,
 	} {
-		for _, want := range []string{"<!-- ptm:start -->\n## Project Task Tracking", "passing `project: \"LOW\"`", strings.TrimSpace(docs.SkillMD), "Remove what needs a local ptm"} {
+		for _, want := range []string{"<!-- ptm:start -->\n## Project Task Tracking", "passing `project: \"LOW\"`", strings.TrimSpace(docs.SkillMD), "This ptm server is hosted"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", label, want)
 			}
@@ -39,9 +39,9 @@ func TestSetupOverMCP(t *testing.T) {
 	if text := setup(hosted, map[string]any{}); !strings.Contains(text, "passing `project: \"<KEY>\"`") {
 		t.Error("setup without a project should leave <KEY>")
 	}
-	// A local stdio server's hooks work, so it must not ask for their removal.
-	if text := setup(NewServer(st, Options{}), map[string]any{"project": "LOW"}); strings.Contains(text, "ptm prime") {
-		t.Error("local setup asks to remove ptm prime hooks")
+	// Old ptm prime hooks go everywhere; a local stdio server's own MCP entry stays.
+	if text := setup(NewServer(st, Options{}), map[string]any{"project": "LOW"}); !strings.Contains(text, "ptm prime") || strings.Contains(text, "server is hosted") {
+		t.Error("local setup must remove ptm prime hooks and keep its MCP entry")
 	}
 }
 

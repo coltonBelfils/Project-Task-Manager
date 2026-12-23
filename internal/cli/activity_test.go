@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"ptm/internal/model"
 )
@@ -47,12 +46,5 @@ func TestSchemaListsFlagsStatesAndErrorCodes(t *testing.T) {
 	}
 	if !found || len(s.GlobalFlags) == 0 || len(s.Enums["effective_state"]) != 8 || s.ErrorCodes[model.ErrCodeProjectArchived] != model.ExitGuardrail {
 		t.Fatalf("schema: activity flags ok=%v, %+v", found, s.ErrorCodes)
-	}
-}
-
-func TestPrimeSaysWhenItWasGenerated(t *testing.T) {
-	out := formatPrimeReport(model.NextReport{ProjectKey: "X"}, 5, time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC))
-	if !strings.Contains(out, "Snapshot from 2026-01-02 03:04 UTC") || !strings.Contains(out, "ptm_next") {
-		t.Fatalf("prime: %q", out)
 	}
 }

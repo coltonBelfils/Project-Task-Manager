@@ -179,29 +179,6 @@ func LoadRemoteClientConfig(flagURL, flagTokenFile string) RemoteClientConfig {
 	return c
 }
 
-// LoadPrimeConfig is LoadRemoteClientConfig for ptm prime, which also uses the server saved in
-// ~/.config/ptm/prime-remote with $PTM_TOKEN or the token beside it, unless a local database was
-// named; $PTM_REMOTE_TOKEN goes with $PTM_REMOTE_URL, which may be another server. Only
-// prime reads it, so hooks shared through a repository can use a server without redirecting
-// commands that change data (as $PTM_REMOTE_URL does).
-func LoadPrimeConfig(flagURL, flagTokenFile string, localDB bool) RemoteClientConfig {
-	c := LoadRemoteClientConfig(flagURL, flagTokenFile)
-	if c.URL != "" || localDB || env("PTM_DB") != "" {
-		return c
-	}
-	saved := file(fileServer)
-	if saved == "" {
-		return c
-	}
-	c = RemoteClientConfig{URL: saved, TokenFile: strings.TrimSpace(flagTokenFile)}
-	if c.TokenFile == "" {
-		if c.Token = env(EnvLegacyToken); c.Token == "" {
-			c.TokenFile = filepath.Join(Dir(), fileToken)
-		}
-	}
-	return c
-}
-
 // LinkConfig is what ptm-link reads from the environment and ~/.config/ptm.
 type LinkConfig struct {
 	Server, Token, Socket string

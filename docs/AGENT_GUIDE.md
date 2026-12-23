@@ -199,13 +199,6 @@ ptm dispatch plan LOW-2                 # how LOW-2 would be dispatched now; run
 ptm feedback add "ptm next is long for hooks" --category efficiency --tool ptm_next --suggestion "..."
 ptm feedback list                       # open feedback (--status all, --tool, --since 7d)
 ptm feedback promote 3 4 -p PTM         # one task from feedback 3 and 4; done task -> feedback done
-ptm prime                               # compact plain-text orientation for hooks (<= 40 lines)
-ptm prime --format antigravity          # Antigravity SessionStart hook JSON output
-ptm setup all                           # configure Antigravity, Claude Code, and Codex together
-ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, mcp_config.json
-ptm setup claude                        # register MCP, SessionStart/PreCompact hooks, AGENTS.md
-ptm setup codex                         # install skill, MCP config, AGENTS.md
-# Re-running setup without -p keeps the -p pin already in the ptm prime hooks; a different -p replaces it (both are reported).
 ptm export                              # snapshot project to deterministic .ptm/ JSONL files
 ptm import --force --dry-run            # preview: what would be created and deleted, writes nothing
 ptm import --force                      # recreate project from .ptm/ (local or --remote URL)
@@ -236,7 +229,6 @@ Exit codes:
 - `ptm_feedback` works the same on a hosted server. The feedback goes to a separate database on the server, and only its admins (and you, for your own) can read it.
 - **Setting up a repository** needs only the MCP connection: `ptm_guide {topic: "setup", project}` (or the server's setup prompt) returns the AGENTS.md section, the skill file and the steps, and you write them. Run it again to refresh them after ptm changes. Nobody needs a `ptm` command or access to the server's machine.
 - **Team messages** reach agents mid-step, and wake idle ones, on computers that run `ptm-link`: a background client with no database, which holds one connection to this server. Without it, messages still come with ptm replies. The user installs it with one command, which sets up its hooks for Claude Code, Antigravity (including T3 Code's own Antigravity profiles) and Codex in every repository. On a computer that has never run it, every `ptm_next` reply starts with a notice marked `install_link` that gives the command: tell the user. Sessions opened before the install need a restart to get its hooks. Once installed, it updates itself from the server (first finishing running dispatch work; a run left `queued` with `LINK_UPDATING` launches by itself afterwards); a notice marked `update_link` means the one there is too old to, and the user should rerun the install command once. If they don't want it there, `ptm_team {action: "settings", link_notice: false}`.
-- Session hooks are optional and only for machines that run `ptm` themselves: `ptm setup claude --remote URL` wires `ptm prime --remote URL` with `$PTM_REMOTE_TOKEN` or `$PTM_TOKEN`. To keep the URL out of a shared repo, put it in `~/.config/ptm/prime-remote` and the token in `~/.config/ptm/token`: plain `ptm prime` then uses that server (other commands ignore the file). Claude Code hooks run outside the agent's command sandbox, so local `ptm prime` can access `~/.local/share/ptm/ptm.db` directly.
 
 ### Worker mode
 

@@ -196,8 +196,8 @@ numbers the tasks from 1 without gaps.`,
 			if err != nil {
 				return err
 			}
-			return a.printRekey(res, fmt.Sprintf("Renamed project to %s (%d tasks). Hooks pinned with -p need `ptm setup <tool> -p %s`.\n%s",
-				res.Project.Key, len(res.Keys), res.Project.Key, model.StaleSummaryReminder))
+			return a.printRekey(res, fmt.Sprintf("Renamed project to %s (%d tasks).\n%s",
+				res.Project.Key, len(res.Keys), model.StaleSummaryReminder))
 		},
 	}
 	cmd.Flags().BoolVar(&renumber, "renumber", false, "Also number the tasks from 1 without gaps")

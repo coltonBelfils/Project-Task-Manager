@@ -25,7 +25,7 @@ var setupMD string
 
 // SetupGuide tells an agent how to write ptm's files into a repository using only its MCP
 // connection. project is the key to put in AGENTS.md ("" leaves <KEY> for the agent to fill
-// in). hosted adds the steps that remove hooks and config needing a local ptm command.
+// in). hosted adds the step that removes config needing a local ptm command.
 func SetupGuide(project string, hosted bool) string {
 	if project = strings.TrimSpace(project); project == "" {
 		project = "<KEY>"

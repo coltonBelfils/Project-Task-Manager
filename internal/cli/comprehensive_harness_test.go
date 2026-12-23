@@ -389,7 +389,6 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"mcp",
 		"move",
 		"next",
-		"prime",
 		"project",
 		"project archive",
 		"project create",
@@ -408,7 +407,6 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 		"schema",
 		"search",
 		"serve",
-		"setup", "setup all", "setup antigravity", "setup claude", "setup codex", // setup_test.go
 		"show",
 		"split",
 		"stale",
@@ -501,7 +499,7 @@ func TestEveryRegisteredCommandCovered(t *testing.T) {
 	var schemaNames []string
 	for _, sc := range schema.Commands {
 		fields := strings.Fields(sc.Use)
-		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "setup" || fields[0] == "feedback" || fields[0] == "stale-rule" || fields[0] == "dispatch") {
+		if len(fields) >= 2 && (fields[0] == "project" || fields[0] == "dep" || fields[0] == "ref" || fields[0] == "user" || fields[0] == "token" || fields[0] == "note" || fields[0] == "feedback" || fields[0] == "stale-rule" || fields[0] == "dispatch") {
 			schemaNames = append(schemaNames, fields[0]+" "+fields[1])
 		} else if len(fields) >= 1 {
 			schemaNames = append(schemaNames, fields[0])

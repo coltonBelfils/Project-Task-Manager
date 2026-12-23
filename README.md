@@ -309,21 +309,7 @@ On the machine with the database, `ptm dispatch` does the same: `plan`, `run`, `
 
 ## Agent Integration
 
-**Over MCP (no `ptm` command needed).** Once an agent is connected to a ptm server, tell it "set up ptm in this repository", or run the server's `ptm_setup` prompt. `ptm_guide {topic: "setup", project}` returns the `AGENTS.md` section, the skill file and the steps, and the agent writes them. Do the same to refresh a repository after ptm changes. On a hosted server the steps also remove `ptm prime` hooks and MCP entries that would need a local `ptm`.
-
-**With the CLI,** on a machine that runs `ptm` itself: configure Antigravity, Claude Code, or Codex in one command (idempotent; re-running updates the marked `AGENTS.md` section and hook/MCP config without clobbering existing settings):
-
-```sh
-ptm setup all                           # configure Antigravity, Claude Code, and Codex together
-ptm setup antigravity                   # .agents/hooks.json, .agents/skills/ptm/SKILL.md, AGENTS.md, ~/.gemini/config/mcp_config.json
-ptm setup claude                        # .mcp.json, SessionStart/PreCompact `ptm prime` hooks, AGENTS.md
-ptm setup codex                         # .codex/skills/ptm/SKILL.md, .codex/config.toml, AGENTS.md
-ptm setup claude --remote https://<host>  # hosted MCP + remote `ptm prime` hook (reads $PTM_REMOTE_TOKEN)
-# Re-running setup without -p keeps the -p pin already in the ptm prime hooks; a different -p replaces it (both are reported).
-ptm prime                               # compact <= 40-line orientation (--format antigravity for SessionStart JSON)
-```
-
-Session hooks run outside the per-command agent sandbox, so local `ptm prime` can read `~/.local/share/ptm/ptm.db` directly.
+**Over MCP (no `ptm` command needed).** Once an agent is connected to a ptm server, tell it "set up ptm in this repository", or run the server's `ptm_setup` prompt. `ptm_guide {topic: "setup", project}` returns the `AGENTS.md` section, the skill file and the steps, and the agent writes them. Do the same to refresh a repository after ptm changes. The steps also remove hooks that run the retired `ptm prime` (it does nothing now) and, on a hosted server, MCP entries that would need a local `ptm`.
 
 Or output the raw snippets manually for any repository's `AGENTS.md` or skill file:
 

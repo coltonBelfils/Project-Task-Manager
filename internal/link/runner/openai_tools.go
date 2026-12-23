@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"ptm/internal/model"
 )
 
 // worktreeTools are the tools an OpenAICompatRunner worker gets. Every path is resolved
@@ -289,7 +291,7 @@ func (f *finishCall) status(changed []string) RunStatus {
 	if f.Outcome == "done" {
 		return RunStatus{State: StateSucceeded, Excerpt: excerpt}
 	}
-	return RunStatus{State: StateFailed, Error: "the worker escalated", Excerpt: excerpt}
+	return RunStatus{State: StateFailed, Error: model.WorkerEscalatedError, Excerpt: excerpt}
 }
 
 // call runs one tool. It returns the text for the model, or a finish call that ends the run.

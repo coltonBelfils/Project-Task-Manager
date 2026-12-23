@@ -54,7 +54,7 @@ type dispatcher struct {
 
 	mu       sync.Mutex
 	sweeping map[int64]bool // users whose Tick or Reconnected is running
-	// gone is when each machine's last ptm-link stream closed. machine_capabilities keeps it
+	// gone is when each machine's last ptm-link stream closed. machines.disconnected_at keeps it
 	// across restarts (loadGone, saveGone).
 	gone map[linkMachine]time.Time
 	// goneSave makes saveGone store one machine's state at a time.
@@ -188,11 +188,11 @@ func (a *App) saveGone(ctx context.Context, mk linkMachine) error {
 // is connected yet: one stored as connected was lost when that server was killed, so it counts as
 // away from now on.
 func (a *App) loadGone(ctx context.Context) error {
-	if _, err := a.conn.ExecContext(ctx, `UPDATE machine_capabilities SET disconnected_at = ? WHERE disconnected_at = ''`,
+	if _, err := a.conn.ExecContext(ctx, `UPDATE machines SET disconnected_at = ? WHERE disconnected_at = ''`,
 		a.disp().started.Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
-	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id, machine, disconnected_at FROM machine_capabilities WHERE disconnected_at != ''`)
+	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id, name, disconnected_at FROM machines WHERE disconnected_at != ''`)
 	if err != nil {
 		return err
 	}
@@ -453,7 +453,12 @@ func (a *App) RunDispatch(ctx context.Context) {
 	rc := time.NewTicker(recal)
 	defer rc.Stop()
 	stop := a.disp().ctx.Done()
+	var pruned time.Time
 	for {
+		if now := time.Now(); now.Sub(pruned) >= pruneEvery {
+			pruned = now
+			a.pruneLinkCommands(ctx, now)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -466,6 +471,23 @@ func (a *App) RunDispatch(ctx context.Context) {
 		case <-rc.C:
 			a.recalibrate(ctx)
 		}
+	}
+}
+
+// pruneEvery is how often the server drops the text of old link commands. It does so when it
+// starts, too.
+const pruneEvery = 24 * time.Hour
+
+func (a *App) pruneLinkCommands(ctx context.Context, now time.Time) {
+	users, err := a.userIDs(ctx, `SELECT DISTINCT owner_id FROM link_commands`)
+	for _, u := range users {
+		blanked, deleted, perr := store.ForUser(a.conn, u).PruneLinkCommands(ctx, now)
+		if err = errors.Join(err, perr); blanked+deleted > 0 {
+			a.logf("link commands: dropped the text of %d and deleted %d old ones", blanked, deleted)
+		}
+	}
+	if err != nil && ctx.Err() == nil {
+		a.logf("prune link commands: %v", err)
 	}
 }
 
@@ -505,7 +527,7 @@ func (a *App) tickOnce(ctx context.Context) {
 // project in dispatch mode auto, whose ready tasks Tick starts (PTM-422).
 func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
 	return a.userIDs(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
-		UNION SELECT d.owner_id FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
+		UNION SELECT p.owner_id FROM project_settings d JOIN projects p ON p.id = d.project_id
 		WHERE d.mode = ? AND d.dispatch_paused = 0 AND p.archived = 0`,
 		model.RunSucceeded, model.RunFailed, model.RunCancelled, model.DispatchAuto)
 }

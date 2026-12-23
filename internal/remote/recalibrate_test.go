@@ -62,3 +62,31 @@ func TestServerRecalibratesPeriodically(t *testing.T) {
 		}
 	}
 }
+
+// The server prunes old link commands as soon as it runs, not a day later: a server that is
+// restarted every day would never get to it.
+func TestServerPrunesLinkCommandsWhenItStarts(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"), func(c *Config) { c.DispatchTick = time.Hour })
+	ctx := t.Context()
+	var me model.User
+	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	if _, err := st.EnqueueLinkCommand(ctx, model.LinkCommand{ID: "old", Machine: "mac", Kind: model.LinkCmdVerifyRun}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CompleteLinkCommand(ctx, "old", model.CommandSucceeded, nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.conn.Exec(`UPDATE link_commands SET finished_at = '2020-01-01T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	go app.RunDispatch(ctx)
+	for deadline := time.Now().Add(waitLimit); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := st.GetLinkCommand(ctx, "old"); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the old command is still there")
+		}
+	}
+}

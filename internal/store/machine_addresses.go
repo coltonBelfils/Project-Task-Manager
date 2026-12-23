@@ -10,9 +10,9 @@ import (
 // maxLinkAddrs caps the addresses one ptm-link connection may report.
 const maxLinkAddrs = 16
 
-// LinkSeen records that ptm-link is connected from these addresses of the user's computer.
-func (s *Store) LinkSeen(ctx context.Context, addrs []string) error {
-	now := nowUTC()
+// LinkSeen records that machine's ptm-link is connected from these addresses.
+func (s *Store) LinkSeen(ctx context.Context, machine string, addrs []string) error {
+	now, machine := nowUTC(), cleanName(machine, 128)
 	return s.withTx(ctx, func(tx *Tx) error {
 		seen := map[string]bool{}
 		for _, a := range addrs {
@@ -20,8 +20,8 @@ func (s *Store) LinkSeen(ctx context.Context, addrs []string) error {
 				continue
 			}
 			seen[a] = true
-			if _, err := tx.ExecContext(ctx, `INSERT INTO link_devices(owner_id, addr, linked_at) VALUES (?, ?, ?)
-				ON CONFLICT(owner_id, addr) DO UPDATE SET linked_at = excluded.linked_at`, tx.userID, a, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO machine_addresses(owner_id, addr, machine, linked_at) VALUES (?, ?, ?, ?)
+				ON CONFLICT(owner_id, addr) DO UPDATE SET machine = excluded.machine, linked_at = excluded.linked_at`, tx.userID, a, machine, now); err != nil {
 				return err
 			}
 		}
@@ -37,13 +37,13 @@ func (s *Store) LinkNoticeDue(ctx context.Context, addr string) (bool, error) {
 	}
 	show := false
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		var linked, declined sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT linked_at, declined_at FROM link_devices WHERE owner_id = ? AND addr = ?`,
+		var linked, declined string
+		err := tx.QueryRowContext(ctx, `SELECT linked_at, declined_at FROM machine_addresses WHERE owner_id = ? AND addr = ?`,
 			tx.userID, addr).Scan(&linked, &declined)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		show = !linked.Valid && !declined.Valid
+		show = linked == "" && declined == ""
 		return nil
 	})
 	return show, err
@@ -54,26 +54,27 @@ func (s *Store) DeclineLink(ctx context.Context, addr string, declined bool) err
 	if addr = strings.TrimSpace(addr); addr == "" {
 		return nil
 	}
-	var at any
+	at := ""
 	if declined {
 		at = nowUTC()
 	}
 	return s.withTx(ctx, func(tx *Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO link_devices(owner_id, addr, declined_at) VALUES (?, ?, ?)
+		_, err := tx.ExecContext(ctx, `INSERT INTO machine_addresses(owner_id, addr, declined_at) VALUES (?, ?, ?)
 			ON CONFLICT(owner_id, addr) DO UPDATE SET declined_at = excluded.declined_at`, tx.userID, addr, at)
 		return err
 	})
 }
 
-// LinkSeenAt is when ptm-link last connected from addr, or "" if it never has.
-func (s *Store) LinkSeenAt(ctx context.Context, addr string) (string, error) {
-	var at sql.NullString
-	err := s.withReadTx(ctx, func(tx *Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT linked_at FROM link_devices WHERE owner_id = ? AND addr = ?`, tx.userID, strings.TrimSpace(addr)).Scan(&at)
+// LinkSeenAt is the machine whose ptm-link last connected from addr, and when; at is "" if none
+// ever has. An address last seen before addresses named their machine has machine "".
+func (s *Store) LinkSeenAt(ctx context.Context, addr string) (machine, at string, err error) {
+	err = s.withReadTx(ctx, func(tx *Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT machine, linked_at FROM machine_addresses WHERE owner_id = ? AND addr = ?`,
+			tx.userID, strings.TrimSpace(addr)).Scan(&machine, &at)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return err
 	})
-	return at.String, err
+	return machine, at, err
 }

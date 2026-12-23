@@ -11,18 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 func TestAPIRequiresToken(t *testing.T) {
 	ctx := context.Background()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "auth.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "auth.db"))
 	st := store.NewLocal(conn)
 	if _, err := st.CreateProject(ctx, store.CreateProjectInput{Key: "SEC", Name: "Secret"}); err != nil {
 		t.Fatal(err)

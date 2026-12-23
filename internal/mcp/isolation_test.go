@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -48,11 +48,7 @@ type isolationFixture struct {
 func newIsolationFixture(t *testing.T) *isolationFixture {
 	t.Helper()
 	ctx := context.Background()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "isolation.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "isolation.db"))
 	if _, err := conn.Exec(`INSERT INTO users(id, handle, created_at, updated_at) VALUES (2, 'victim', 'n', 'n'), (3, 'attacker', 'n', 'n')`); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +76,7 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 	}
 
 	// Victim: VIC (with a root path) and SAME, a key the attacker also uses.
-	_, err = victim.CreateProject(ctx, store.CreateProjectInput{Key: "VIC", Slug: "victim-proj", Name: leakMarker + " project",
+	_, err := victim.CreateProject(ctx, store.CreateProjectInput{Key: "VIC", Slug: "victim-proj", Name: leakMarker + " project",
 		Description: leakMarker + " description", RootPath: f.victimRoot, ActorRole: model.OwnerAgent, ActorName: victimActor})
 	must(err)
 	_, err = victim.CreateProject(ctx, store.CreateProjectInput{Key: "SAME", Name: leakMarker + " same", ActorRole: model.OwnerAgent, ActorName: victimActor})
@@ -157,7 +153,7 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM agent_files WHERE agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY agent_id, path`,
 		`SELECT * FROM team_messages WHERE project_id IN ` + vp + ` OR to_agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY id`,
 		`SELECT * FROM merge_turns WHERE project_id IN ` + vp + ` ORDER BY id`,
-		`SELECT * FROM team_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
+		`SELECT * FROM project_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
 		`SELECT * FROM task_attempts WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 		`SELECT * FROM activity_log WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 	}

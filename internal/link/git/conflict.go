@@ -13,6 +13,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"ptm/internal/redact"
 )
 
 const (
@@ -24,13 +26,7 @@ const (
 	maxLandedCommits       = 20
 )
 
-var (
-	taskKeyPattern = regexp.MustCompile(`\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b`)
-	extraRedactREs = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
-		regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY))\s*[=:]\s*\S+`),
-	}
-)
+var taskKeyPattern = regexp.MustCompile(`\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b`)
 
 func conflictPaths(p *ConflictPacket) []string {
 	out := make([]string, len(p.Files))
@@ -408,7 +404,5 @@ func redactConflictText(s string) string {
 	for _, pat := range secretPatterns {
 		s = pat.re.ReplaceAllString(s, "[redacted]")
 	}
-	s = extraRedactREs[0].ReplaceAllString(s, "[redacted]")
-	s = extraRedactREs[1].ReplaceAllString(s, "$1=[redacted]")
-	return s
+	return redact.Text(s)
 }

@@ -62,7 +62,7 @@ func expenseSamplesTx(ctx context.Context, tx *Tx) (attempts, priced int, out []
 // project) and to each project's own profiles.
 func approvalLinesTx(ctx context.Context, tx *Tx) (global []int, byProject map[int64]int, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.archived, COALESCE(ds.approve_from_expense, ?)
-		FROM projects p LEFT JOIN dispatch_settings ds ON ds.project_id = p.id WHERE `+ownedBy,
+		FROM projects p LEFT JOIN project_settings ds ON ds.project_id = p.id AND ds.dispatch_updated_at != '' WHERE `+ownedBy,
 		model.DefaultApproveFromExpense, tx.userID)
 	if err != nil {
 		return nil, nil, err
@@ -385,9 +385,13 @@ func (s *Store) PendingExpenseTierChanges(ctx context.Context, projectKey string
 	var out []model.ExpenseTierChange
 	err := s.withReadTx(ctx, func(tx *Tx) error {
 		where, args := `AND c.status = ?`, []any{model.TierChangePending}
-		if key := strings.ToUpper(strings.TrimSpace(projectKey)); key != "" && !allProjects {
-			where += ` AND (c.project_id IS NULL OR p.key = ?)`
-			args = append(args, key)
+		if strings.TrimSpace(projectKey) != "" && !allProjects {
+			p, err := resolveProjectTx(ctx, tx, projectKey)
+			if err != nil {
+				return err
+			}
+			where += ` AND (c.project_id IS NULL OR c.project_id = ?)`
+			args = append(args, p.ID)
 		}
 		var err error
 		out, err = queryTierChangesTx(ctx, tx, where+` ORDER BY c.id`, args...)

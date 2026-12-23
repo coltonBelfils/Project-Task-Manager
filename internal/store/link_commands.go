@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 func newCommandID() string {
@@ -83,11 +84,20 @@ func (s *Store) ClaimLinkCommands(ctx context.Context, machine string, redeliver
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	const due = ` FROM link_commands
+		WHERE owner_id = ? AND machine = ? AND (status = 'queued' OR (status = 'dispatched' AND dispatched_at < ?))`
+	now := time.Now().UTC()
+	stale := now.Add(-redeliverAfter).Format(time.RFC3339Nano)
+	// Every connected machine asks a few times a second, nearly always for nothing: look first
+	// without the database's write lock.
+	waiting := false
+	if err := s.withReadTx(ctx, func(tx *Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1`+due+`)`, tx.userID, machine, stale).Scan(&waiting)
+	}); err != nil || !waiting {
+		return nil, err
+	}
 	err := s.withTx(ctx, func(tx *Tx) error {
-		now := time.Now().UTC()
-		stale := now.Add(-redeliverAfter).Format(time.RFC3339Nano)
-		rows, err := tx.QueryContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands
-			WHERE owner_id = ? AND machine = ? AND (status = 'queued' OR (status = 'dispatched' AND dispatched_at < ?))
+		rows, err := tx.QueryContext(ctx, `SELECT `+linkCommandCols+due+`
 			ORDER BY created_at, id LIMIT ?`, tx.userID, machine, stale, limit)
 		if err != nil {
 			return err
@@ -147,7 +157,7 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?,
-			payload_json = ? WHERE id = ? AND owner_id = ?`, status, res, clipRunes(Redact(errText), 4000), durationMS, now,
+			payload_json = ? WHERE id = ? AND owner_id = ?`, status, res, clipRunes(redact.Text(errText), 4000), durationMS, now,
 			string(scrubWorkerToken(c.Payload)), id, tx.userID); err != nil {
 			return err
 		}
@@ -170,7 +180,7 @@ func cleanLinkResult(result json.RawMessage) (string, error) {
 	if !json.Valid(result) {
 		return "", validationErr("result must be JSON")
 	}
-	res := Redact(string(result))
+	res := redact.Tokens(string(result))
 	if len(res) > model.MaxLinkResultBytes {
 		return "", validationErr(fmt.Sprintf("result is larger than %d MiB", model.MaxLinkResultBytes>>20))
 	}
@@ -210,7 +220,7 @@ func (s *Store) RecordLateLinkResult(ctx context.Context, id string, ok bool, re
 		if c.TaskKey == "" || comment == "" {
 			return nil
 		}
-		_, err = addCommentTx(ctx, tx, c.ProjectKey, c.TaskKey, clipRunes(Redact(comment), 4000), model.OwnerAgent, "ptm-link")
+		_, err = addCommentTx(ctx, tx, c.ProjectKey, c.TaskKey, clipRunes(redact.Text(comment), 4000), model.OwnerAgent, "ptm-link")
 		return err
 	})
 }
@@ -302,4 +312,38 @@ func (s *Store) GetLinkCommand(ctx context.Context, id string) (model.LinkComman
 		return err
 	})
 	return out, err
+}
+
+const (
+	// linkCommandTextKept is how long a finished command keeps what it said: its payload (a
+	// prompt, say), result and error.
+	linkCommandTextKept = 30 * 24 * time.Hour
+	// linkCommandsKept is how long its row is kept, which says what ran where and when.
+	linkCommandsKept = 90 * 24 * time.Hour
+)
+
+// PruneLinkCommands blanks the text of the user's commands that finished more than
+// linkCommandTextKept before now, and deletes those older than linkCommandsKept. It leaves commands
+// that have not finished, and those of a dispatch run that is still open and may read them again.
+func (s *Store) PruneLinkCommands(ctx context.Context, now time.Time) (blanked, deleted int64, err error) {
+	const old = ` WHERE owner_id = ? AND status NOT IN ('queued', 'dispatched') AND finished_at <> '' AND finished_at < ?
+		AND NOT EXISTS (SELECT 1 FROM dispatch_runs r WHERE r.id = link_commands.run_id AND r.state NOT IN ('succeeded', 'failed', 'cancelled'))`
+	before := func(age time.Duration) string { return now.Add(-age).UTC().Format(time.RFC3339Nano) }
+	err = s.withTx(ctx, func(tx *Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM link_commands`+old, tx.userID, before(linkCommandsKept))
+		if err != nil {
+			return err
+		}
+		if deleted, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE link_commands SET payload_json = '{}', result_json = '', error = ''`+old+
+			` AND (payload_json <> '{}' OR result_json <> '' OR error <> '')`, tx.userID, before(linkCommandTextKept))
+		if err != nil {
+			return err
+		}
+		blanked, err = res.RowsAffected()
+		return err
+	})
+	return blanked, deleted, err
 }

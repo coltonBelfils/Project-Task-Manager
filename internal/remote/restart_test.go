@@ -274,7 +274,7 @@ func TestTurnEndCountsWhenTheFinishWasLost(t *testing.T) {
 func TestMachineGoneSinceSurvivesARestart(t *testing.T) {
 	g := newRestartRig(t, &linkPlayer{tok: tokA, inspect: map[string]string{}})
 	stored := func() (at string) {
-		if err := g.app.conn.QueryRow(`SELECT disconnected_at FROM machine_capabilities WHERE machine = 'mac'`).Scan(&at); err != nil {
+		if err := g.app.conn.QueryRow(`SELECT disconnected_at FROM machines WHERE name = 'mac'`).Scan(&at); err != nil {
 			t.Fatal(err)
 		}
 		return at
@@ -325,7 +325,7 @@ func TestMachinesLostInACrashCountAsDisconnected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(`UPDATE machine_capabilities SET disconnected_at = ''`); err != nil { // as a crash leaves it
+	if _, err := conn.Exec(`UPDATE machines SET disconnected_at = ''`); err != nil { // as a crash leaves it
 		t.Fatal(err)
 	}
 	conn.Close()

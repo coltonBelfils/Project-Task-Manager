@@ -51,6 +51,7 @@ class Element extends Node {
     super();
     this.tagName = tag.toUpperCase();
     this.attrs = {};
+    this.style = {};
     this.dataset = new Proxy({}, {
       get: (_, k) => this.attrs[attrOf(k)],
       set: (_, k, v) => { this.attrs[attrOf(k)] = String(v); return true; },

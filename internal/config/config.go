@@ -16,13 +16,6 @@ const (
 	DefaultPort = 8787
 )
 
-// Config holds runtime configuration resolved from flags and environment variables.
-type Config struct {
-	DBPath    string
-	Actor     model.OwnerRole
-	ActorName string
-}
-
 // DefaultDBPath returns ~/.local/share/ptm/ptm.db (or PTM_DB if set).
 func DefaultDBPath() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("PTM_DB")); env != "" {

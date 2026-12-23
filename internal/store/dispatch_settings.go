@@ -60,8 +60,8 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	var paused, allowTraining int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, updated_at
-		FROM dispatch_settings WHERE project_id = ? AND owner_id = ?`, p.ID, tx.userID).Scan(
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at
+		FROM project_settings WHERE project_id = ? AND dispatch_updated_at != ''`, p.ID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
 		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &ds.ReviewBandOffset, &allowTraining, &ds.StartBandTarget, &ds.ExploreRate, &ds.ExploreDailyCap, &ds.UpdatedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -90,8 +90,8 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 func (s *Store) ListAutoDispatchProjects(ctx context.Context) ([]string, error) {
 	var out []string
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT p.key FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
-			WHERE d.owner_id = ? AND p.owner_id = d.owner_id AND p.archived = 0 AND d.mode = ? AND d.dispatch_paused = 0
+		rows, err := tx.QueryContext(ctx, `SELECT p.key FROM project_settings d JOIN projects p ON p.id = d.project_id
+			WHERE `+ownedBy+` AND p.archived = 0 AND d.mode = ? AND d.dispatch_paused = 0
 			ORDER BY p.key`, tx.userID, model.DispatchAuto)
 		if err != nil {
 			return err
@@ -204,16 +204,16 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 	return out, err
 }
 
-// saveDispatchSettingsTx upserts a project's settings row.
+// saveDispatchSettingsTx stores the dispatch half of a project's settings row.
 func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds model.DispatchSettings) error {
 	policy, err := jsonObject("autonomy_policy", ds.AutonomyPolicy)
 	if err != nil {
 		return err
 	}
 	now := nowUTC()
-	_, err = tx.ExecContext(ctx, `INSERT INTO dispatch_settings(project_id, owner_id, mode, preferred_adapter, dispatch_paused,
+	_, err = tx.ExecContext(ctx, `INSERT INTO project_settings(project_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
@@ -221,8 +221,8 @@ func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds mod
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
 			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band, review_band_offset=excluded.review_band_offset,
 			allow_training_free_tiers=excluded.allow_training_free_tiers, start_band_target=excluded.start_band_target,
-			explore_rate=excluded.explore_rate, explore_daily_cap=excluded.explore_daily_cap, updated_at=excluded.updated_at WHERE dispatch_settings.owner_id = excluded.owner_id`,
-		p.ID, tx.userID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
+			explore_rate=excluded.explore_rate, explore_daily_cap=excluded.explore_daily_cap, dispatch_updated_at=excluded.dispatch_updated_at`,
+		p.ID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
 		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, ds.ReviewBandOffset, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, ds.ExploreRate, ds.ExploreDailyCap, now)
 	return err
 }

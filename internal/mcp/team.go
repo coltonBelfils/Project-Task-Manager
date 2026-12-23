@@ -578,10 +578,10 @@ func (s *Server) joinForStart(ctx context.Context, in startArgs) (context.Contex
 func (s *Server) ping(ctx context.Context) (any, error) {
 	out := map[string]any{}
 	connected, outdated := s.linkState()
-	seen := ""
+	machine, seen := "", ""
 	if s.opts.ClientAddr != "" {
 		var err error
-		if seen, err = s.store.LinkSeenAt(ctx, s.opts.ClientAddr); err != nil {
+		if machine, seen, err = s.store.LinkSeenAt(ctx, s.opts.ClientAddr); err != nil {
 			return nil, err
 		}
 	}
@@ -591,7 +591,10 @@ func (s *Server) ping(ctx context.Context) (any, error) {
 	case connected:
 		out["link"] = "connected: ptm-link on this computer holds a connection to the server now, and keeps itself up to date."
 	case seen != "":
-		out["link"] = "not connected: ptm-link last connected from this computer at " + seen + ". The user can check it with `ptm-link status`; it may need restarting."
+		if machine != "" {
+			machine = " (" + machine + ")"
+		}
+		out["link"] = "not connected: ptm-link last connected from this computer" + machine + " at " + seen + ". The user can check it with `ptm-link status`; it may need restarting."
 	case s.opts.ClientAddr == "":
 		out["link"] = "unknown: this server cannot tell which computer you are on."
 	default:

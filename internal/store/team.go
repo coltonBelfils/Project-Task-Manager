@@ -134,7 +134,7 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 func teamSettingsTx(ctx context.Context, tx *Tx, projectID int64) (wakePaused, gitFlow bool, mergeStrategy string, err error) {
 	gitFlow = true
 	mergeStrategy = model.MergeDirect
-	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow, merge_strategy FROM team_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow, &mergeStrategy)
+	err = tx.QueryRowContext(ctx, `SELECT wake_paused, git_flow, merge_strategy FROM project_settings WHERE project_id = ?`, projectID).Scan(&wakePaused, &gitFlow, &mergeStrategy)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -191,7 +191,7 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 			changes["git_flow"] = map[string]bool{"from": g, "to": *gitFlow}
 			g = *gitFlow
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO team_settings(project_id, wake_paused, git_flow, merge_strategy) VALUES (?, ?, ?, ?)
+		if _, err = tx.ExecContext(ctx, `INSERT INTO project_settings(project_id, wake_paused, git_flow, merge_strategy) VALUES (?, ?, ?, ?)
 			ON CONFLICT(project_id) DO UPDATE SET wake_paused = excluded.wake_paused, git_flow = excluded.git_flow,
 			merge_strategy = excluded.merge_strategy`, p.ID, w, g, m); err != nil {
 			return err

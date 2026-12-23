@@ -35,29 +35,18 @@ type Advice struct {
 
 // ParseAdvice finds the last JSON object in a consult's report that looks like Advice.
 func ParseAdvice(report string) (Advice, bool) {
-	for i := strings.LastIndexByte(report, '{'); i >= 0; i = strings.LastIndexByte(report[:i], '{') {
-		for j := strings.LastIndexByte(report, '}'); j > i; j = strings.LastIndexByte(report[:j], '}') {
-			var raw map[string]json.RawMessage
-			if json.Unmarshal([]byte(report[i:j+1]), &raw) != nil {
-				continue
-			}
-			_, hasPlan := raw["plan"]
-			_, hasBand := raw["band"]
-			_, hasDiag := raw["diagnosis"]
-			if !hasPlan && !hasBand && !hasDiag {
-				break
-			}
-			var a Advice
-			if json.Unmarshal([]byte(report[i:j+1]), &a) == nil {
-				return a, true
-			}
-			break
-		}
-		if i == 0 {
-			break
-		}
+	var a Advice
+	_, ok := lastObject(report, func(raw []byte, m map[string]json.RawMessage) bool {
+		_, hasPlan := m["plan"]
+		_, hasBand := m["band"]
+		_, hasDiag := m["diagnosis"]
+		a = Advice{}
+		return (hasPlan || hasBand || hasDiag) && json.Unmarshal(raw, &a) == nil
+	})
+	if !ok {
+		return Advice{}, false
 	}
-	return Advice{}, false
+	return a, true
 }
 
 // Triage verdicts.
@@ -89,11 +78,14 @@ func containsAny(s string, signs []string) bool {
 func Triage(f Failure) string {
 	text := strings.ToLower(f.Reason + "\n" + f.Evidence)
 	if f.Trigger == TriggerWorker {
-		reason := strings.ToLower(f.Reason)
+		said := strings.ToLower(f.Reason)
+		if strings.Contains(said, model.WorkerEscalatedError) {
+			said = text // an API worker's own words are the evidence, under a fixed reason
+		}
 		switch {
-		case containsAny(reason, tooLargeSigns):
+		case containsAny(said, tooLargeSigns):
 			return TriageTooLarge
-		case containsAny(reason, unclearSigns):
+		case containsAny(said, unclearSigns):
 			return TriageUnclear
 		}
 	}

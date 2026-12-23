@@ -227,7 +227,7 @@ func pastHysteresis(tier int, weight float64) bool {
 }
 
 // RemovesApproval reports whether moving a tier from → to stops a model needing approval
-// under any of the given approval lines (dispatch_settings.approve_from_expense; above
+// under any of the given approval lines (project_settings.approve_from_expense; above
 // ExpenseMax means never). An unknown tier always needs approval.
 func RemovesApproval(from *int, to int, lines []int) bool {
 	for _, line := range lines {

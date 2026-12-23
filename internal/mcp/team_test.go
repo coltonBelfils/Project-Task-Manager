@@ -228,6 +228,12 @@ func TestTeamPing(t *testing.T) {
 	if !strings.Contains(text, "not installed") || !strings.Contains(text, `"hooks":"none`) || strings.Contains(text, "[ptm message") {
 		t.Fatalf("ping without link: %s", text)
 	}
+	if err := srv.store.LinkSeen(t.Context(), "macbook", []string{srv.opts.ClientAddr}); err != nil {
+		t.Fatal(err)
+	}
+	if text := allText(t, srv, "ptm_team", map[string]any{"action": "ping", "agent": a}); !strings.Contains(text, "last connected from this computer (macbook) at 2") {
+		t.Fatalf("ping after the link left: %s", text)
+	}
 	// The test message stays out of ptm replies for a minute (feedback #19), so that only push
 	// delivery can bring it; store.IsFreshPing's test covers the end of the hold.
 	if got := allText(t, srv, "ptm_team", map[string]any{"action": "read", "agent": a}); strings.Contains(got, "Ping:") {

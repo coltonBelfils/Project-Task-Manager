@@ -7,18 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 func newFeedbackTestServer(t *testing.T) (*Server, *store.Store) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "ptm.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "ptm.db"))
 	st := store.NewLocal(conn)
 	if _, err := st.CreateProject(context.Background(), store.CreateProjectInput{Key: "FBT", Name: "Feedback Test"}); err != nil {
 		t.Fatal(err)

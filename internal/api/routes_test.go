@@ -12,7 +12,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/store"
 )
 
@@ -183,11 +183,7 @@ func TestEveryRoute(t *testing.T) {
 
 func webServer(t *testing.T, web fstest.MapFS) (*Server, *httptest.Server) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "api.db"))
 	srv := NewServer(store.NewLocal(conn), web)
 	srv.noAuth = true
 	ts := httptest.NewServer(srv.Handler())

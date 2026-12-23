@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -42,11 +43,7 @@ func doJSON(t *testing.T, client *http.Client, method, url string, body any) (*h
 
 func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "api.db")
-	conn, err := db.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := dbtest.Open(t, dbPath)
 	st := store.NewLocal(conn)
 
 	srv := NewServer(st, nil)
@@ -275,11 +272,7 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 
 // PTM-95: canonical SSE keys, [] instead of null, and invalid needs_update is a 400.
 func TestAPIContractMismatches(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "api.db"))
 	srv := NewServer(store.NewLocal(conn), nil)
 	srv.noAuth = true
 	ts := httptest.NewServer(srv.Handler())

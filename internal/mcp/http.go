@@ -28,9 +28,14 @@ func (s *Server) HTTPHandler() http.Handler {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	var body []byte
+	refuse := func(status, code int, msg string) {
+		s.logRefusal(r, body, status, msg)
+		httpcore.WriteJSON(w, status, errorResponse(json.RawMessage("null"), code, msg, nil))
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		writeHTTPError(w, http.StatusMethodNotAllowed, codeInvalidRequest,
+		refuse(http.StatusMethodNotAllowed, codeInvalidRequest,
 			"this MCP server is stateless and JSON-only: send JSON-RPC messages with POST")
 		return
 	}
@@ -38,32 +43,36 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		mediaType, _, err := mime.ParseMediaType(ct)
 		if err != nil || mediaType != "application/json" {
-			writeHTTPError(w, http.StatusUnsupportedMediaType, codeInvalidRequest,
+			refuse(http.StatusUnsupportedMediaType, codeInvalidRequest,
 				fmt.Sprintf("unsupported Content-Type %q: use application/json", ct))
 			return
 		}
 	}
 
-	if v := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); v != "" && !slices.Contains(supportedProtocolVersions, v) {
-		writeHTTPError(w, http.StatusBadRequest, codeInvalidRequest,
-			fmt.Sprintf("unsupported MCP-Protocol-Version %q (supported: %s)", v, strings.Join(supportedProtocolVersions, ", ")))
-		return
-	}
-
+	// Read before the version is checked, so that a refusal can be logged with its method.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxHTTPBodyBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			writeHTTPError(w, http.StatusRequestEntityTooLarge, codeInvalidRequest,
+			refuse(http.StatusRequestEntityTooLarge, codeInvalidRequest,
 				fmt.Sprintf("request body exceeds %d bytes", MaxHTTPBodyBytes))
 			return
 		}
-		writeHTTPError(w, http.StatusBadRequest, codeParseError, fmt.Sprintf("read request body: %v", err))
+		refuse(http.StatusBadRequest, codeParseError, fmt.Sprintf("read request body: %v", err))
 		return
 	}
+
+	// A client that also speaks a newer revision tries that first. This answer is no error of
+	// that revision, which tells the client to go on with initialize (2026-07-28, versioning).
+	if v := protocolVersion(r); v != "" && !slices.Contains(supportedProtocolVersions, v) {
+		refuse(http.StatusBadRequest, codeInvalidRequest,
+			fmt.Sprintf("unsupported MCP-Protocol-Version %q (supported: %s)", v, strings.Join(supportedProtocolVersions, ", ")))
+		return
+	}
+
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
-		writeHTTPError(w, http.StatusBadRequest, codeInvalidRequest, "empty request body")
+		refuse(http.StatusBadRequest, codeInvalidRequest, "empty request body")
 		return
 	}
 
@@ -77,11 +86,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if body[0] == '[' {
 		var msgs []json.RawMessage
 		if err := json.Unmarshal(body, &msgs); err != nil {
-			writeHTTPError(w, http.StatusBadRequest, codeParseError, fmt.Sprintf("parse error: %v", err))
+			refuse(http.StatusBadRequest, codeParseError, fmt.Sprintf("parse error: %v", err))
 			return
 		}
 		if len(msgs) == 0 {
-			writeHTTPError(w, http.StatusBadRequest, codeInvalidRequest, "empty JSON-RPC batch")
+			refuse(http.StatusBadRequest, codeInvalidRequest, "empty JSON-RPC batch")
 			return
 		}
 		var resps []*jsonRPCResponse
@@ -107,8 +116,26 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if resp.Error != nil && (resp.Error.Code == codeParseError || resp.Error.Code == codeInvalidRequest) {
 		status = http.StatusBadRequest
+		s.logRefusal(r, body, status, resp.Error.Message)
 	}
 	httpcore.WriteJSON(w, status, resp)
+}
+
+func protocolVersion(r *http.Request) string {
+	return strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+}
+
+// logRefusal notes why a request was refused. Of the request it names only the protocol version
+// and the method: the rest is the user's.
+func (s *Server) logRefusal(r *http.Request, body []byte, status int, reason string) {
+	if s.opts.Logf == nil {
+		return
+	}
+	var msg struct {
+		Method string `json:"method"`
+	}
+	_ = json.Unmarshal(body, &msg)
+	s.opts.Logf("mcp refused %d version=%.32q method=%.64q: %.200q", status, protocolVersion(r), msg.Method, reason)
 }
 
 // processHTTPMessage handles one JSON-RPC message. It returns nil for notifications and for
@@ -123,8 +150,4 @@ func (s *Server) processHTTPMessage(ctx context.Context, msg json.RawMessage) *j
 		return nil
 	}
 	return s.processLine(ctx, msg)
-}
-
-func writeHTTPError(w http.ResponseWriter, status, code int, msg string) {
-	httpcore.WriteJSON(w, status, errorResponse(json.RawMessage("null"), code, msg, nil))
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -37,6 +38,7 @@ func newApp(t *testing.T, dbPath string, mutate ...func(*Config)) *App {
 	for _, m := range mutate {
 		m(&cfg)
 	}
+	dbtest.File(t, cfg.DBPath)
 	a, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -203,6 +205,9 @@ func TestAuthOriginHealthAndRouting(t *testing.T) {
 			rec := do(t, h, http.MethodPost, "/mcp", strings.NewReader(ping), tc.headers)
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("no security headers: %v", rec.Header())
 			}
 			if tc.status == http.StatusUnauthorized {
 				if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Bearer") {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // Bounds on the failure evidence an escalation keeps.
@@ -34,12 +35,12 @@ type EscalationInput struct {
 // release the task.
 func (s *Store) EscalateTask(ctx context.Context, project, ref string, in EscalationInput, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	// Redact before clipping, so a cut cannot leave half a credential unmatched.
-	reason := clipBytes(strings.TrimSpace(Redact(in.Reason)), escalationReasonBytes)
+	reason := clipBytes(strings.TrimSpace(redact.Text(in.Reason)), escalationReasonBytes)
 	if reason == "" {
 		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "escalate needs a reason", "Say why you cannot finish the task.")
 	}
-	command := clipBytes(strings.TrimSpace(Redact(in.Command)), escalationCommandBytes)
-	output := clipBytes(strings.TrimSpace(Redact(in.Output)), escalationOutputBytes)
+	command := clipBytes(strings.TrimSpace(redact.Text(in.Command)), escalationCommandBytes)
+	output := clipBytes(strings.TrimSpace(redact.Text(in.Output)), escalationOutputBytes)
 	files := in.Files
 	if len(files) > escalationMaxFiles {
 		files = files[:escalationMaxFiles]
@@ -171,7 +172,7 @@ func (s *Store) EscalateTask(ctx context.Context, project, ref string, in Escala
 // and reason, and closes as escalated rather than released when the orchestrator hands the task
 // on (PTM-440). A run with no attempt is left alone; another user's run is NOT_FOUND.
 func (s *Store) MarkRunEscalated(ctx context.Context, runID int64, reason string) error {
-	reason = cleanStatusNote(clipBytes(strings.TrimSpace(Redact(reason)), escalationReasonBytes))
+	reason = cleanStatusNote(clipBytes(strings.TrimSpace(redact.Text(reason)), escalationReasonBytes))
 	return s.withTx(ctx, func(tx *Tx) error {
 		if _, err := getDispatchRunTx(ctx, tx, runID); err != nil {
 			return err

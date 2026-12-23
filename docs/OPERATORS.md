@@ -62,6 +62,8 @@ Every day `~/.local/bin/ptm-backup.py` copies the database to `~/.local/share/pt
 
 To restore one, stop the services, move `ptm.db`, `ptm.db-wal` and `ptm.db-shm` out of `~/.local/share/ptm`, then `gunzip -c backups/ptm-<date>.db.gz > ptm.db` there and start the services. The backups are on the same disk as the database, so they do not protect against losing the disk.
 
+What the server keeps: a finished `ptm-link` command (a dispatched prompt, a check's output) loses its text after 30 days and its row after 90, unless its dispatch run is still open; the server looks once a day and when it starts. The activity log is kept for good: it is what a task's history is read from.
+
 ## Remote MCP over HTTP
 
 `ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can share one server.
@@ -171,6 +173,7 @@ Every `ptm serve` API request needs an API token, on every address including loo
 - The browser keeps the token in an `HttpOnly`, `SameSite=Strict` cookie for 90 days (`Secure` behind HTTPS). **Sign out** clears it, and `ptm token revoke` ends the session everywhere.
 - On a loopback bind the `Host` header must be a loopback name, which blocks DNS-rebinding attacks. Other binds (`--host`) skip this check. Use HTTPS or a private network such as Tailscale for them, because plain HTTP sends the token unencrypted.
 - Cross-site requests (`Origin` or `Sec-Fetch-Site` from another site) are rejected.
+- Every reply carries a Content-Security-Policy that lets the page load only the server's own files, run no inline script or style, and be shown in no frame (plus `nosniff` and `Referrer-Policy: same-origin`). A `--web-dir` page of your own must keep to it.
 - Writes must send `Content-Type: application/json`, so web pages can't forge them with simple form or `text/plain` posts.
 
 Tokens protect the HTTP servers. The CLI and the stdio MCP server open the database file directly as `local`, so anyone who can read that file does not need a token.

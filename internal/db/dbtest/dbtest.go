@@ -9,6 +9,8 @@ package dbtest
 
 import (
 	"database/sql"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -40,15 +42,18 @@ var template = sync.OnceValues(func() ([]byte, error) {
 	return os.ReadFile(path)
 })
 
-// Open opens a new, fully migrated database at path, which must not exist yet, and closes it
-// when the test ends.
-func Open(t testing.TB, path string) *sql.DB {
+// File writes a new, fully migrated database to path, for tests of code that opens its database
+// itself. A file that is already there is left alone.
+func File(t testing.TB, path string) {
 	t.Helper()
 	raw, err := template()
 	if err != nil {
 		t.Fatalf("migrate template db: %v", err)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return
+	}
 	if err != nil {
 		t.Fatalf("create test db: %v", err)
 	}
@@ -59,6 +64,16 @@ func Open(t testing.TB, path string) *sql.DB {
 	if err != nil {
 		t.Fatalf("write test db: %v", err)
 	}
+}
+
+// Open opens a new, fully migrated database at path, which must not exist yet, and closes it
+// when the test ends.
+func Open(t testing.TB, path string) *sql.DB {
+	t.Helper()
+	if _, err := os.Lstat(path); err == nil {
+		t.Fatalf("test db %s exists already", path)
+	}
+	File(t, path)
 	conn, err := db.Open(path)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)

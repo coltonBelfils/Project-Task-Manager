@@ -566,7 +566,7 @@ var staticResources = []Resource{
 	{
 		URI:         "ptm://guide",
 		Name:        "PTM Agent Guide",
-		Description: "Comprehensive operational manual for AI agents using ptm.",
+		Description: "How agents work with ptm: the short core guide.",
 		MimeType:    "text/markdown",
 	},
 	{
@@ -585,6 +585,12 @@ var staticResources = []Resource{
 
 var resourceTemplates = []ResourceTemplate{
 	{
+		URITemplate: "ptm://guide/{topic}",
+		Name:        "PTM Agent Guide Topic",
+		Description: "One topic of the agent guide: " + strings.Join(docs.GuideTopics, ", ") + ".",
+		MimeType:    "text/markdown",
+	},
+	{
 		URITemplate: "ptm://project/{key}",
 		Name:        "PTM Project Summary",
 		Description: "Project metadata and task health counters for a project key or slug.",
@@ -598,13 +604,22 @@ var resourceTemplates = []ResourceTemplate{
 	},
 }
 
+// guideTopic is the guide text for a topic. The setup topic names project, and the steps that
+// this kind of server needs.
+func (s *Server) guideTopic(topic, project string) (string, bool) {
+	if strings.EqualFold(strings.TrimSpace(topic), "setup") {
+		return s.setupGuide(project), true
+	}
+	return docs.SelectGuideTopic(topic)
+}
+
 func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents, *jsonRPCError) {
 	switch uri {
 	case "ptm://guide":
 		return ResourceContents{
 			URI:      uri,
 			MimeType: "text/markdown",
-			Text:     docs.AgentGuide,
+			Text:     docs.GuideCore(),
 		}, nil
 
 	case "ptm://projects":
@@ -639,6 +654,14 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 			MimeType: "application/json",
 			Text:     string(b),
 		}, nil
+	}
+
+	if topic, ok := strings.CutPrefix(uri, "ptm://guide/"); ok {
+		content, ok := s.guideTopic(topic, "")
+		if !ok || strings.TrimSpace(topic) == "" {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		return ResourceContents{URI: uri, MimeType: "text/markdown", Text: content}, nil
 	}
 
 	if key, ok := strings.CutPrefix(uri, "ptm://project/"); ok {
@@ -761,15 +784,12 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 
 	case "ptm_guide":
 		topic := args["topic"]
-		content, ok := docs.SelectGuideTopic(topic)
+		content, ok := s.guideTopic(topic, "")
 		if !ok {
 			return GetPromptResult{}, &jsonRPCError{
 				Code:    codeInvalidParams,
 				Message: fmt.Sprintf("unknown guide topic %q (valid: %s)", topic, strings.Join(docs.GuideTopics, ", ")),
 			}
-		}
-		if strings.EqualFold(strings.TrimSpace(topic), "setup") {
-			content = s.setupGuide("")
 		}
 		return GetPromptResult{
 			Description: "ptm agent operational guide",

@@ -565,20 +565,17 @@ func (s *Server) registerLegacyGuideTool() {
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
-		content, ok := docs.SelectGuideTopic(in.Topic)
+		key := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		if p, err := s.store.GetProject(ctx, key); key != "" && err == nil {
+			key = p.Key
+		}
+		content, ok := s.guideTopic(in.Topic, key)
 		if !ok {
 			return nil, model.NewAppError(
 				model.ErrCodeValidation,
 				fmt.Sprintf("unknown guide topic %q", in.Topic),
 				fmt.Sprintf("Valid topics: %s.", strings.Join(docs.GuideTopics, ", ")),
 			)
-		}
-		if strings.EqualFold(strings.TrimSpace(in.Topic), "setup") {
-			key := s.resolveProjectOptional(ctx, in.Project, in.CWD)
-			if p, err := s.store.GetProject(ctx, key); key != "" && err == nil {
-				key = p.Key
-			}
-			content = s.setupGuide(key)
 		}
 		return map[string]any{
 			"topic":   strings.TrimSpace(in.Topic),

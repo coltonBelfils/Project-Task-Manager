@@ -109,7 +109,7 @@ func TestGuideTopicsResolve(t *testing.T) {
 	if n := strings.Count(docs.GuideCore(), "\n"); n > 90 {
 		t.Errorf("core guide is %d lines; keep it short", n)
 	}
-	for _, old := range []string{"workflow", "user-tasks", "needs-update", "mcp", "json", "replanning"} {
+	for _, old := range []string{"workflow", "user-tasks", "needs-update", "mcp", "json", "replanning", "cli"} {
 		if _, ok := docs.SelectGuideTopic(old); !ok {
 			t.Errorf("older topic %q no longer resolves", old)
 		}
@@ -117,14 +117,17 @@ func TestGuideTopicsResolve(t *testing.T) {
 	if _, ok := docs.SelectGuideTopic("bogus"); ok {
 		t.Error("bogus topic resolved")
 	}
-	teamTopic, ok := docs.SelectGuideTopic("team")
+	gitTopic, ok := docs.SelectGuideTopic("git")
 	if !ok {
-		t.Fatal("team topic does not resolve")
+		t.Fatal("git topic does not resolve")
 	}
 	for _, want := range []string{"git_branch", "git_commit", "git_merge", "git_resume", "merge_start"} {
-		if !strings.Contains(teamTopic, want) {
-			t.Errorf("team topic lacks %q", want)
+		if !strings.Contains(gitTopic, want) {
+			t.Errorf("git topic lacks %q", want)
 		}
+	}
+	if team, _ := docs.SelectGuideTopic("team"); !strings.Contains(team, "`git` topic") {
+		t.Error("the team topic does not send agents to the git topic")
 	}
 }
 

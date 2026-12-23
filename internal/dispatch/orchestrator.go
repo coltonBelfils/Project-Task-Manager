@@ -15,7 +15,7 @@ import (
 )
 
 // The orchestrator drives dispatch_runs through the lifecycle of spec §5.5–5.6
-// (docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md): gate, route, pre-claim, launch,
+// (docs/archive/2026-12-10-ptm-dispatch-design.md): gate, route, pre-claim, launch,
 // then, from the harness side, checkpoint commit, zero-token verify, merge into the recorded
 // parent branch and ptm_done. It is event driven and keeps its state in dispatch_runs, so any
 // Pi process can drive a run: Dispatch starts one, WorkerFinished and RateLimited report what a

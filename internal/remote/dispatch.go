@@ -15,7 +15,7 @@ import (
 
 // Dispatch over the ptm-link channel: what a machine can run, and binding the sessions that
 // runner.launch starts to their pre-claimed agents. See
-// docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
+// docs/archive/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
 
 // serveLinkCapabilities records the capability snapshot ptm-link reports on connect and on
 // runner.probe (POST /v1/link/capabilities), and answers with the user's project roots so

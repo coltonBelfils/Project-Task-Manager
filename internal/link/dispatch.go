@@ -22,7 +22,7 @@ import (
 
 // Dispatch commands (script.run, runner.*) sent by the Pi over the team stream, and the
 // capability snapshot that tells the Pi what this machine can run. See
-// docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
+// docs/archive/2026-12-10-ptm-dispatch-design.md §5.1-5.2.
 
 const (
 	// maxDispatchWorkers bounds the long dispatch commands (script.run, runner.launch) running

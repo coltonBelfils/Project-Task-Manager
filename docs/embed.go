@@ -57,9 +57,9 @@ var GuideTopics = []string{
 	"staleness",
 	"replanning",
 	"reference",
-	"cli",
 	"remote",
 	"team",
+	"git",
 	"feedback",
 	"setup",
 	"all",
@@ -75,9 +75,9 @@ var guideSections = map[string]string{
 	"staleness":  "## Staleness",
 	"replanning": "## Replanning",
 	"reference":  "## Reference",
-	"cli":        "## CLI",
 	"remote":     "## Remote",
 	"team":       "## Team",
+	"git":        "## Git",
 	"feedback":   "## Feedback",
 
 	// Older topic names.
@@ -91,6 +91,7 @@ var guideSections = map[string]string{
 	"atomicity":    "## Replanning",
 	"json":         "## Reference",
 	"mcp":          "## Reference",
+	"cli":          "## Remote", // the commands themselves are in OPERATORS.md
 	"replies":      "## Reference",
 }
 

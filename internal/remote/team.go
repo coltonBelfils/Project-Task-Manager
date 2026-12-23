@@ -16,7 +16,7 @@ import (
 	"ptm/internal/store"
 )
 
-// The team stream and the calls ptm-link makes. See docs/superpowers/specs/2026-12-09-agent-team-design.md.
+// The team stream and the calls ptm-link makes. See docs/archive/2026-12-09-agent-team-design.md.
 
 const (
 	teamTick      = 400 * time.Millisecond // new messages

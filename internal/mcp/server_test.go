@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"ptm/docs"
 	"ptm/internal/db"
 	"ptm/internal/model"
 	"ptm/internal/store"
@@ -628,6 +629,39 @@ func TestAllToolsAndWorkflowGuardrails(t *testing.T) {
 	expectToolAppError(t, srv, "ptm_guide", map[string]any{"topic": "bogus"}, model.ErrCodeValidation)
 }
 
+// The guide resource is the short core guide; each topic has an address of its own (PTM-873).
+func TestGuideResources(t *testing.T) {
+	srv := NewServer(newTestStore(t), Options{})
+	read := func(uri string) string {
+		t.Helper()
+		rc, rpcErr := srv.readResource(t.Context(), uri)
+		if rpcErr != nil {
+			t.Fatalf("%s: %+v", uri, rpcErr)
+		}
+		if rc.URI != uri || rc.MimeType != "text/markdown" {
+			t.Errorf("%s: uri %q, type %q", uri, rc.URI, rc.MimeType)
+		}
+		return rc.Text
+	}
+	if read("ptm://guide") != docs.GuideCore() {
+		t.Error("ptm://guide is not the core guide")
+	}
+	for _, topic := range docs.GuideTopics {
+		want, _ := docs.SelectGuideTopic(topic)
+		if topic == "setup" {
+			want = srv.setupGuide("")
+		}
+		if read("ptm://guide/"+topic) != want {
+			t.Errorf("ptm://guide/%s is not that topic", topic)
+		}
+	}
+	for _, uri := range []string{"ptm://guide/bogus", "ptm://guide/"} {
+		if _, rpcErr := srv.readResource(t.Context(), uri); rpcErr == nil || rpcErr.Code != codeResourceNotFound {
+			t.Errorf("%s: %+v", uri, rpcErr)
+		}
+	}
+}
+
 func TestResourcesAndPrompts(t *testing.T) {
 	st := newTestStore(t)
 	srv := NewServer(st, Options{})
@@ -667,8 +701,8 @@ func TestResourcesAndPrompts(t *testing.T) {
 		ResourceTemplates []ResourceTemplate `json:"resourceTemplates"`
 	}
 	_ = json.Unmarshal(resps[1].Result, &rtl)
-	if len(rtl.ResourceTemplates) != 2 {
-		t.Fatalf("expected 2 resource templates, got %+v", rtl.ResourceTemplates)
+	if len(rtl.ResourceTemplates) != 3 {
+		t.Fatalf("expected 3 resource templates, got %+v", rtl.ResourceTemplates)
 	}
 
 	for idx := 2; idx <= 6; idx++ {

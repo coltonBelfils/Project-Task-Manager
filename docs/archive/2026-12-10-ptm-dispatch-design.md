@@ -8,7 +8,7 @@ Informed by resolved user decisions **PTM-261**, **PTM-262**, **PTM-263**, **PTM
 
 ## Intent & What the User Decided
 
-`ptm` currently provides cross-session task memory and multi-agent team coordination (`PTM-191` / `docs/superpowers/specs/2026-12-09-agent-team-design.md`): agents claim tasks, receive pushed messages via `ptm-link`, avoid file collisions, and coordinate merges. However, the user still has to pick which model or harness to start, open each session manually, wire branches/worktrees, monitor rate limits, and manually re-dispatch work when a session hits quota or gets stuck.
+`ptm` currently provides cross-session task memory and multi-agent team coordination (`PTM-191` / `docs/archive/2026-12-09-agent-team-design.md`): agents claim tasks, receive pushed messages via `ptm-link`, avoid file collisions, and coordinate merges. However, the user still has to pick which model or harness to start, open each session manually, wire branches/worktrees, monitor rate limits, and manually re-dispatch work when a session hits quota or gets stuck.
 
 This design turns `ptm` into an **active dispatch and execution layer** spanning the Pi server (control plane) and `ptm-link` (execution plane): `ptm` selects the cheapest reliable execution path (a deterministic zero-token script, a cloud small/fast model, a strong model, or bounded parallel workers), launches and monitors runs behind swappable harness adapters, verifies outputs independently before marking tasks done, and recovers cleanly from verify failures, rate limits, and machine disconnects.
 
@@ -638,7 +638,7 @@ Splitting `PTM-257` into 8 atomic, incremental leaves (each useful and independe
 | **D5** | Difficulty-based `Router` with `PTM-254` readiness gating, `store.Overlaps` deferral, and `provider_health` filtering (telemetry-based band learning is `PTM-320`) | `internal/dispatch/router.go`, `internal/store/dispatch.go`, `internal/store/queries.go` | `D1`, `PTM-251`, `PTM-254` | `medium` |
 | **D6** | Dispatch orchestrator driving state machine, `PTM-255` worker packets, `PTM-250` verify loop, `PTM-273` merge into `parent_branch`, `PTM-256` escalation, rate-limit WIP failover, and reconnect reconciliation | `internal/dispatch/orchestrator.go`, `internal/store/dispatch.go`, `internal/remote/dispatch.go` | `D4`, `D5`, `PTM-250`, `PTM-255`, `PTM-256`, `PTM-273` | `hard` |
 | **D7** | Shared dispatch & live operations REST/SSE API, `ptm dispatch` CLI subcommands, Web UI dispatch queue/controls/model profiles panel, and docs (`AGENT_GUIDE.md`, `README.md`) | `internal/api/handlers_dispatch.go`, `internal/api/server.go`, `internal/cli/dispatch.go`, `web/`, `docs/AGENT_GUIDE.md`, `README.md` | `D6` | `medium` |
-| **D8** | Live end-to-end validation drill in scratch repo + scratch `PTM_DB` covering `ScriptRunner`, `T3Runner`, small-model leaf, verify failure retry/escalation, merge to parent branch, and simulated rate-limit failover | `docs/superpowers/specs/2026-12-10-ptm-dispatch-design.md`, `internal/link/t3/runner.go`, `internal/dispatch/orchestrator.go` | `D7` | `medium` |
+| **D8** | Live end-to-end validation drill in scratch repo + scratch `PTM_DB` covering `ScriptRunner`, `T3Runner`, small-model leaf, verify failure retry/escalation, merge to parent branch, and simulated rate-limit failover | `docs/archive/2026-12-10-ptm-dispatch-design.md`, `internal/link/t3/runner.go`, `internal/dispatch/orchestrator.go` | `D7` | `medium` |
 
 ---
 

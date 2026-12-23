@@ -1507,9 +1507,9 @@
             "staleness",
             "replanning",
             "reference",
-            "cli",
             "remote",
             "team",
+            "git",
             "feedback",
             "setup",
             "all"

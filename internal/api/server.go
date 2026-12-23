@@ -245,6 +245,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/model-prices", s.handleDeleteModelPrice)
 	s.mux.HandleFunc("GET /api/v1/expense-tier-changes", s.handleExpenseTierChanges)
 	s.mux.HandleFunc("GET /api/v1/band-changes", s.handleBandChanges)
+	s.mux.HandleFunc("GET /api/v1/ladder-changes", s.handleLadderChanges)
 	s.mux.HandleFunc("POST /api/v1/band-changes/recalibrate", s.handleRecalibrateBands)
 	s.mux.HandleFunc("POST /api/v1/expense-tier-changes/recalibrate", s.handleRecalibrateExpenseTiers)
 	s.mux.HandleFunc("POST /api/v1/expense-tier-changes/{id}/decision", s.handleDecideExpenseTierChange)

@@ -116,9 +116,12 @@ func TestHotReadsOpenNoWriteTransaction(t *testing.T) {
 	if n, _ := c.during(list, ""); n != 0 {
 		t.Errorf("a warm ListModelProfiles made %d writes", n)
 	}
-	// A default the user is missing (a new rung) is still added.
-	if _, err := conn.ExecContext(ctx, `DELETE FROM model_profiles WHERE id = (SELECT MIN(id) FROM model_profiles)`); err != nil {
-		t.Fatal(err)
+	// A default an older ladder did not have (a new rung) is still added.
+	for _, q := range []string{`DELETE FROM model_profiles WHERE id = (SELECT MIN(id) FROM model_profiles)`,
+		`UPDATE model_ladder_state SET version = 'older'`} {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	list()
 

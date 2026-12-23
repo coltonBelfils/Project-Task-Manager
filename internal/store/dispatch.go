@@ -400,46 +400,6 @@ func defaultLadder() []model.ModelProfile {
 	return out
 }
 
-// EnsureDefaultModelProfiles seeds DefaultModelProfiles for the user. Idempotent: a seeded
-// profile the user deleted stays disabled and is not brought back.
-func (s *Store) EnsureDefaultModelProfiles(ctx context.Context) error {
-	return s.withTx(ctx, func(tx *Tx) error { return seedModelProfilesTx(ctx, tx) })
-}
-
-// seedMissingModelProfilesTx seeds only when the user has fewer default rows than the ladder.
-func seedMissingModelProfilesTx(ctx context.Context, tx *Tx) error {
-	if missing, err := missingModelProfilesTx(ctx, tx); err != nil || !missing {
-		return err
-	}
-	return seedModelProfilesTx(ctx, tx)
-}
-
-// missingModelProfilesTx reports whether the user has fewer default rows than the ladder.
-func missingModelProfilesTx(ctx context.Context, tx *Tx) (bool, error) {
-	var n int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles WHERE owner_id = ? AND source = 'default'`, tx.userID).Scan(&n)
-	return n < len(seedProfiles()), err
-}
-
-func seedModelProfilesTx(ctx context.Context, tx *Tx) error {
-	now := nowUTC()
-	for _, p := range seedProfiles() {
-		caps := "{}"
-		if len(p.Capabilities) > 0 {
-			caps = string(p.Capabilities)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO model_profiles(owner_id, project_id, band, provider, model_slug,
-			effort, options_json, locality, priority, cost_weight, capabilities_json, enabled, source, created_at, updated_at, expense_tier,
-			trains_on_data, non_commercial_only, zero_data_retention)
-			VALUES (?, NULL, ?, ?, ?, ?, '{}', 'cloud', ?, ?, ?, ?, 'default', ?, ?, ?, ?, ?, ?)`,
-			tx.userID, p.Band, p.Provider, p.ModelSlug, p.Effort, p.Priority, p.CostWeight, caps, boolInt(p.Enabled), now, now, p.ExpenseTier,
-			boolInt(p.TrainsOnData), boolInt(p.NonCommercialOnly), boolInt(p.ZeroDataRetention)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 const modelProfileCols = `mp.id, COALESCE(p.key, ''), mp.band, mp.provider, mp.model_slug, mp.effort, mp.options_json, mp.locality,
 	mp.priority, mp.cost_weight, mp.capabilities_json, mp.machine_filter, mp.enabled, mp.source, mp.created_at, mp.updated_at,
 	mp.expense_tier, mp.trains_on_data, mp.non_commercial_only, mp.zero_data_retention`
@@ -464,19 +424,18 @@ type ModelProfileFilter struct {
 }
 
 // ListModelProfiles returns profiles in ladder order (band, then project overrides, priority
-// and cost). It seeds the defaults the user does not have yet, so a new default ladder rung
-// appears without bringing back a default the user deleted (that row stays, disabled). Only
-// that seeding writes: with nothing to add, this is a read.
+// and cost). It first brings the defaults to the current ladder (syncModelLadderTx). Only that
+// writes: with the user at the current ladder, this is a read.
 func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]model.ModelProfile, error) {
-	missing := false
+	behind := false
 	if err := s.withReadTx(ctx, func(tx *Tx) (err error) {
-		missing, err = missingModelProfilesTx(ctx, tx)
+		behind, err = ladderBehindTx(ctx, tx, currentLadderVersion())
 		return err
 	}); err != nil {
 		return nil, err
 	}
-	if missing {
-		if err := s.withTx(ctx, func(tx *Tx) error { return seedMissingModelProfilesTx(ctx, tx) }); err != nil {
+	if behind {
+		if err := s.EnsureDefaultModelProfiles(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -610,6 +569,9 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 			if n, _ := res.RowsAffected(); n == 0 {
 				return notFoundErr(fmt.Sprintf("model profile %d not found", id))
 			}
+			if err := forgetLadderVersionTx(ctx, tx); err != nil { // it may have left a default's place
+				return err
+			}
 		}
 		out, err = scanModelProfile(tx.QueryRowContext(ctx, `SELECT `+modelProfileCols+` FROM model_profiles mp
 			LEFT JOIN projects p ON p.id = mp.project_id WHERE mp.id = ? AND mp.owner_id = ?`, id, tx.userID))
@@ -634,8 +596,10 @@ func (s *Store) DeleteModelProfile(ctx context.Context, id int64) error {
 			_, err = tx.ExecContext(ctx, `UPDATE model_profiles SET enabled = 0, updated_at = ? WHERE id = ? AND owner_id = ?`, nowUTC(), id, tx.userID)
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM model_profiles WHERE id = ? AND owner_id = ?`, id, tx.userID)
-		return err
+		if _, err = tx.ExecContext(ctx, `DELETE FROM model_profiles WHERE id = ? AND owner_id = ?`, id, tx.userID); err != nil {
+			return err
+		}
+		return forgetLadderVersionTx(ctx, tx) // it may have stood in a default's place
 	})
 }
 
@@ -1084,7 +1048,7 @@ func activeWorkerConflictTx(ctx context.Context, tx *Tx, t model.Task) error {
 // preferring the project's own over the global one. A nil tier means unknown: no profile, or a
 // profile without a tier. A model with no profile is not known to train on data.
 func profileTermsTx(ctx context.Context, tx *Tx, projectID int64, provider, slug, effort string) (*int, bool, error) {
-	if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
+	if err := ensureModelLadderTx(ctx, tx); err != nil {
 		return nil, false, err
 	}
 	var tier *int

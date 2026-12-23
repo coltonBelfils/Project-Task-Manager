@@ -30,6 +30,17 @@ type BandChange struct {
 	CreatedAt  string          `json:"created_at"`
 }
 
+// LadderChange is something a new default model ladder changed in the user's profiles.
+type LadderChange struct {
+	ID        int64  `json:"id"`
+	Version   string `json:"version"` // the ladder that brought it
+	Provider  string `json:"provider"`
+	ModelSlug string `json:"model_slug"`
+	Effort    string `json:"effort,omitempty"`
+	Change    string `json:"change"`
+	CreatedAt string `json:"created_at"`
+}
+
 // ProjectStartBands is one project's starting band per difficulty with the evidence for it.
 type ProjectStartBands struct {
 	ProjectKey string          `json:"project_key"`

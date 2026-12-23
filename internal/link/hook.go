@@ -14,6 +14,7 @@ import (
 
 	"ptm/internal/link/runner"
 	"ptm/internal/projpath"
+	"ptm/internal/redact"
 )
 
 // Moments in an agent's work that its hooks report, the same for every provider.
@@ -166,29 +167,11 @@ func parseHookAt(provider, project string, raw []byte, now time.Time) (req Reque
 	return req, event, req.Event != "" && req.Session != ""
 }
 
-var hookSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`ptm_(?:w_)?[0-9a-fA-F]{16,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
-	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
-	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
-	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{22,}`),
-	regexp.MustCompile(`xox[abeprs]-[0-9A-Za-z-]{10,}`),
-	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
-}
-
 func cleanHookModel(raw string) string {
 	s := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(raw)
 	s = strings.Join(strings.Fields(s), " ")
-	if s == "" {
+	if s == "" || redact.HasToken(s) {
 		return ""
-	}
-	for _, pat := range hookSecretPatterns {
-		if pat.MatchString(s) {
-			return ""
-		}
 	}
 	if r := []rune(s); len(r) > 128 {
 		s = string(r[:128])

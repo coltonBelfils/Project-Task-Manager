@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"ptm/internal/redact"
 )
 
 const (
@@ -185,7 +187,7 @@ func RunScript(ctx context.Context, s ScriptSpec) ScriptResult {
 	if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {
 		res.Err = TailExcerpt(waitErr.Error(), 240)
 	}
-	res.Output = Redact(out.String())
+	res.Output = redact.Text(out.String())
 	switch {
 	case res.OK():
 		res.Excerpt = summaryLine(res, out.String())
@@ -228,7 +230,7 @@ func failureNote(r ScriptResult, timeout time.Duration) string {
 
 // summaryLine is the one line kept for a passing run: its last non-empty output line.
 func summaryLine(r ScriptResult, out string) string {
-	lines := strings.Split(strings.TrimSpace(Redact(out)), "\n")
+	lines := strings.Split(strings.TrimSpace(redact.Text(out)), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
 	if r := []rune(last); len(r) > 200 {
 		last = string(r[:200]) + "…"

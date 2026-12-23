@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 func newCommandID() string {
@@ -147,7 +148,7 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?,
-			payload_json = ? WHERE id = ? AND owner_id = ?`, status, res, clipRunes(Redact(errText), 4000), durationMS, now,
+			payload_json = ? WHERE id = ? AND owner_id = ?`, status, res, clipRunes(redact.Text(errText), 4000), durationMS, now,
 			string(scrubWorkerToken(c.Payload)), id, tx.userID); err != nil {
 			return err
 		}
@@ -170,7 +171,7 @@ func cleanLinkResult(result json.RawMessage) (string, error) {
 	if !json.Valid(result) {
 		return "", validationErr("result must be JSON")
 	}
-	res := Redact(string(result))
+	res := redact.Tokens(string(result))
 	if len(res) > model.MaxLinkResultBytes {
 		return "", validationErr(fmt.Sprintf("result is larger than %d MiB", model.MaxLinkResultBytes>>20))
 	}
@@ -210,7 +211,7 @@ func (s *Store) RecordLateLinkResult(ctx context.Context, id string, ok bool, re
 		if c.TaskKey == "" || comment == "" {
 			return nil
 		}
-		_, err = addCommentTx(ctx, tx, c.ProjectKey, c.TaskKey, clipRunes(Redact(comment), 4000), model.OwnerAgent, "ptm-link")
+		_, err = addCommentTx(ctx, tx, c.ProjectKey, c.TaskKey, clipRunes(redact.Text(comment), 4000), model.OwnerAgent, "ptm-link")
 		return err
 	})
 }

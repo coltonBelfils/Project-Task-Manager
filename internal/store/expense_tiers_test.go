@@ -160,6 +160,15 @@ func TestExpenseTierMoveOutOfApprovalWaitsForUser(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending %+v %v", pending, err)
 	}
+	// A project's own change is found by the project's slug as well as its key.
+	if _, err := s.db.ExecContext(ctx, `UPDATE expense_tier_changes SET project_id = (SELECT id FROM projects WHERE key = 'RV') WHERE id = ?`, pending[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"rv", "review"} {
+		if got, err := s.PendingExpenseTierChanges(ctx, name, false); err != nil || len(got) != 1 {
+			t.Fatalf("pending in project %q: %+v %v", name, got, err)
+		}
+	}
 
 	// Rejected: not proposed again on the same evidence.
 	if c, err := s.DecideExpenseTierChange(ctx, pending[0].ID, false); err != nil || c.Status != model.TierChangeRejected {

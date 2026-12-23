@@ -304,3 +304,21 @@ func TestLocalCheckerReportsWhatGHSaid(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// A wait changed while its old target was being checked keeps nothing of that check.
+func TestACheckOfAWaitThatChangedMeanwhileIsDropped(t *testing.T) {
+	s, ctx := setupProject(t)
+	key := waitOn(t, s, ctx, model.WaitGHPR, "o/r#1")
+	s.SetWaitChecker(checkFunc(func(context.Context, string) (WaitOutcome, string, error) {
+		if _, err := s.db.Exec(`UPDATE tasks SET wait_target = 'o/r#2' WHERE wait_target = 'o/r#1'`); err != nil {
+			t.Error(err)
+		}
+		return WaitPending, "", errors.New("no such pull request")
+	}))
+	if _, err := s.EvaluateWaits(ctx, "RV", false); err != nil {
+		t.Fatal(err)
+	}
+	if c := waitCheckOf(t, s, key); c != nil {
+		t.Fatalf("the check of o/r#1 is shown for o/r#2: %+v", c)
+	}
+}

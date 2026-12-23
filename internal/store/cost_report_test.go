@@ -102,6 +102,8 @@ func TestCostReportListsUnpricedModels(t *testing.T) {
 		}
 	}
 	report(model.UsageDelta{Provider: "antigravity", Model: "mystery-2", InputTokens: 5, CachedTokens: 7000}) // no task
+	charge := 0.1
+	report(model.UsageDelta{Provider: "paid", Model: "mystery-3", InputTokens: 5, CostUSD: &charge}) // its cost is known
 	tk := add(t, s, ctx, CreateTaskInput{Title: "Claimed"})
 	if _, err := s.StartTask(WithAgent(ctx, "heron"), "RV", tk.Key, false, agent, "heron"); err != nil {
 		t.Fatal(err)

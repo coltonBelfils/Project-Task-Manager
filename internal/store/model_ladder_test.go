@@ -109,7 +109,7 @@ func TestLadderUpgrade(t *testing.T) {
 	tuned := ladderRow(7, "tuned", "low", 4)
 	tuned.CostWeight = 12
 	off := ladderRow(5, "off", "low", 3)
-	next := []model.ModelProfile{ladderRow(3, "same", "low", 2), ladderRow(4, "new", "low", 3), off, tuned, moved, ladderRow(6, "mine", "low", 3)}
+	next := []model.ModelProfile{ladderRow(3, "same", "low", 2), ladderRow(4, "new", "low", 3), off, tuned, moved, ladderRow(8, "mine", "low", 3)}
 
 	rows, log = syncLadder(t, s, next)
 	if p := rows["new/low"]; !p.Enabled || p.Band != 4 || p.Source != "default" {
@@ -142,6 +142,12 @@ func TestLadderUpgrade(t *testing.T) {
 	}; !slices.Equal(log, want) {
 		t.Errorf("log\n%s\nwant\n%s", strings.Join(log, "\n"), strings.Join(want, "\n"))
 	}
+
+	// Nor does it go when the ladder drops the model it once was.
+	if rows, log = syncLadder(t, s, next[:len(next)-1]); !rows["my-own/low"].Enabled || len(log) != 0 {
+		t.Errorf("without the model it was: %+v, log %q", rows["my-own/low"], log)
+	}
+	next = next[:len(next)-1]
 
 	// A second run changes nothing, not even with the version forgotten.
 	for range 2 {

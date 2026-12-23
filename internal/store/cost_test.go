@@ -255,6 +255,8 @@ func TestSpendOnListsUnpricedUsage(t *testing.T) {
 		{Provider: "nvidia", Model: "z-ai/glm-5.3-flash", InputTokens: 1000},
 		// Free on Groq's free tier, although it has a list price.
 		{Provider: "groq", Model: "openai/gpt-oss-20b", InputTokens: 1_000_000},
+		// Unless the provider charged for it after all.
+		{Provider: "groq", Model: "openai/gpt-oss-20b", InputTokens: 1, CostUSD: &charge},
 		// Seeded free but disabled: OpenAI gives it away only to users who share data.
 		{Provider: "openai", Model: "gpt-6-luna", InputTokens: 1_000_000},
 	}}); err != nil {
@@ -264,7 +266,7 @@ func TestSpendOnListsUnpricedUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := 20 + 0.42 + 0.1; math.Abs(got.USD-want) > 1e-9 {
+	if want := 20 + 2*0.42 + 0.1; math.Abs(got.USD-want) > 1e-9 {
 		t.Errorf("spent %v, want %v", got.USD, want)
 	}
 	if want := []model.UnpricedModel{{Provider: "claude", Model: "mystery-1", InputTokens: 1, OutputTokens: 2, CachedTokens: 3, CacheWriteTokens: 4}}; !slices.Equal(got.Unpriced, want) {

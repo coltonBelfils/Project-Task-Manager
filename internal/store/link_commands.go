@@ -83,11 +83,20 @@ func (s *Store) ClaimLinkCommands(ctx context.Context, machine string, redeliver
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	const due = ` FROM link_commands
+		WHERE owner_id = ? AND machine = ? AND (status = 'queued' OR (status = 'dispatched' AND dispatched_at < ?))`
+	now := time.Now().UTC()
+	stale := now.Add(-redeliverAfter).Format(time.RFC3339Nano)
+	// Every connected machine asks a few times a second, nearly always for nothing: look first
+	// without the database's write lock.
+	waiting := false
+	if err := s.withReadTx(ctx, func(tx *Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1`+due+`)`, tx.userID, machine, stale).Scan(&waiting)
+	}); err != nil || !waiting {
+		return nil, err
+	}
 	err := s.withTx(ctx, func(tx *Tx) error {
-		now := time.Now().UTC()
-		stale := now.Add(-redeliverAfter).Format(time.RFC3339Nano)
-		rows, err := tx.QueryContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands
-			WHERE owner_id = ? AND machine = ? AND (status = 'queued' OR (status = 'dispatched' AND dispatched_at < ?))
+		rows, err := tx.QueryContext(ctx, `SELECT `+linkCommandCols+due+`
 			ORDER BY created_at, id LIMIT ?`, tx.userID, machine, stale, limit)
 		if err != nil {
 			return err

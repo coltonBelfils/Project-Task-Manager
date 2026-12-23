@@ -50,7 +50,11 @@ func TestOpenAILaunchWhileRunsAreStopped(t *testing.T) {
 // resumed even while its last state is still being saved, before its leg counts as stopped.
 func TestOpenAIDeliverWhileFinishedLegIsSaved(t *testing.T) {
 	var replied atomic.Bool
+	launched, saving := make(chan struct{}), make(chan struct{})
 	srv, _ := mockAPI(t, func(n int, req gotRequest, w http.ResponseWriter) {
+		// No reply before Launch is done: its own save needs run.mu, which the leg holds while
+		// it looks at the clock below (PTM-988).
+		<-launched
 		if n == 2 && !req.hasMessage("user", "one more thing") {
 			t.Error("the resumed request lacks the message")
 		}
@@ -60,13 +64,11 @@ func TestOpenAIDeliverWhileFinishedLegIsSaved(t *testing.T) {
 	r := newTestRunner(srv.URL)
 	r.StateDir = t.TempDir()
 	var run *openaiRun
-	launched, saving := make(chan struct{}), make(chan struct{})
 	var hold sync.Once
 	r.now = func() time.Time {
 		// The first look at the clock after the reply is the leg ending: hold its save.
 		if replied.Load() {
 			hold.Do(func() {
-				<-launched
 				run.saveMu.Lock()
 				close(saving)
 			})

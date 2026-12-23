@@ -410,6 +410,31 @@ func TestDispatchHappyPathMergesIntoParentBranch(t *testing.T) {
 
 // PTM-472: with merge_strategy pr the run ends when its pull request is open; the task waits
 // blocked on the PR with the run's resolution, and completes when the PR merges.
+// The host hears of a completed task once, and only when the task really closed.
+func TestTaskCompletedHook(t *testing.T) {
+	e := newEnv(t)
+	var heard []string
+	e.o.Hooks.TaskCompleted = func(ctx context.Context, run model.DispatchRun) {
+		if got := e.taskState(run.TaskKey); got.Status != model.StatusDone {
+			t.Errorf("heard of %s while it is %s", run.TaskKey, got.Status)
+		}
+		heard = append(heard, run.TaskKey+"@"+run.Machine)
+	}
+	tk := e.task("Works", model.DifficultyMedium)
+	r := e.dispatch(tk.Key)
+	e.finished(r, model.WorkerReport{Summary: "Done."})
+	if want := tk.Key + "@" + r.Machine; len(heard) != 1 || heard[0] != want || r.Machine == "" {
+		t.Fatalf("heard %v, want %s", heard, want)
+	}
+
+	r = e.dispatch(e.task("Cannot close", model.DifficultyMedium).Key)
+	e.breakStore("complete")
+	e.finished(r, model.WorkerReport{Summary: "Done."})
+	if len(heard) != 1 {
+		t.Fatalf("heard of a task that did not close: %v", heard)
+	}
+}
+
 func TestDispatchPRStrategyBlocksTaskOnItsPullRequest(t *testing.T) {
 	e := newEnv(t)
 	pr := "pr"

@@ -543,3 +543,105 @@ func clip(s string, n int) string {
 	}
 	return s
 }
+
+// needsReview reports whether a worker's change must be reviewed before it merges: its task has
+// no verify_cmds, so verification checked only the file scope and nothing ran the change.
+func needsReview(t model.Task) bool {
+	for _, c := range t.VerifyCmds {
+		if strings.TrimSpace(c) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// reviewTitle is the title of the decision awaitReview raises for a run.
+func reviewTitle(run model.DispatchRun) string {
+	return fmt.Sprintf("Review run %d's change to %s before it merges?", run.ID, run.TaskKey)
+}
+
+// awaitReview parks a checked-in, scope-verified run whose task has no verify_cmds behind a
+// for:user review of its diff. The run stays verifying, in PhaseAwaitingReview; Tick merges
+// it once the user resolves the review and stops it if they cancel the review. notes says what
+// the automated reviewer (PTM-428) found, or why there was none; by is that reviewer's run if it
+// has yet to end.
+func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t model.Task, notes string, by int64) (model.DispatchRun, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Dispatch run %d (%s/%s %s, band %d on %s) finished %s (%s), and it passed the file-scope check. "+
+		"The task has no verify_cmds, so nothing tested the change: ptm will not merge it until you review the diff.\n\n",
+		run.ID, orDefault(run.Provider, "-"), orDefault(run.Model, "-"), orDefault(run.Effort, "default"), run.Band, run.Machine, t.Key, t.Title)
+	fmt.Fprintf(&b, "The change is committed on branch %s", run.TaskBranch)
+	if run.WorktreePath != "" {
+		fmt.Fprintf(&b, " (worktree %s on %s)", run.WorktreePath, run.Machine)
+	}
+	fmt.Fprintf(&b, ". Review it with: git diff %s...%s", run.ParentBranch, run.TaskBranch)
+	if run.ThreadURL != "" {
+		fmt.Fprintf(&b, "\nWorker thread: %s", run.ThreadURL)
+	}
+	if s := strings.TrimSpace(run.Summary); s != "" {
+		if len(s) > 2000 {
+			s = s[:2000] + "\n…[truncated]"
+		}
+		b.WriteString("\n\nThe worker's report:\n" + s)
+	}
+	if ac := strings.TrimSpace(t.AcceptanceCriteria); ac != "" {
+		b.WriteString("\n\nAcceptance criteria:\n" + ac)
+	}
+	if n := strings.TrimSpace(notes); n != "" {
+		b.WriteString("\n\nAutomated review: " + clip(n, 2500))
+	}
+	b.WriteString("\n\nResolve this to merge the change into " + run.ParentBranch + " and complete " + t.Key +
+		"; cancel it to stop the run, keep the branch, and decide what happens next.")
+	// Claim the run for the user's review before asking, so two routes to the same fallback (a
+	// reviewer's report and Tick's checkReviewer) never raise the review twice.
+	run, err := o.transition(ctx, run, Transition{To: stepAwaitingReview, Set: model.DispatchRunPatch{ReviewTaskKey: ptr("")}, By: by})
+	if err != nil {
+		return run, err
+	}
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   reviewTitle(run),
+		Context: b.String(),
+		Options: []string{"Approve: resolve this decision to merge", "Reject: cancel this decision"},
+		Blocks:  []string{t.Key},
+	})
+	if err != nil {
+		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not ask for a review: " + err.Error()})
+	}
+	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ReviewTaskKey: &key,
+		StatusNote: ptr("checks passed; no verify_cmds, so waiting for the user's review of the diff (" + key + ")")}})
+}
+
+// checkReview merges a run awaiting review once the user resolved the review, and stops it if
+// they cancelled it: the task goes back to todo and the user decides what happens next.
+func (o *Orchestrator) checkReview(ctx context.Context, run model.DispatchRun) error {
+	if run.ReviewTaskKey == "" {
+		return nil
+	}
+	rv, err := o.Store.Task(ctx, run.ProjectKey, run.ReviewTaskKey)
+	if err != nil {
+		return err
+	}
+	switch rv.Status {
+	case model.StatusDone:
+		if rv.OwnerRole != model.OwnerUser {
+			// An agent closed the review (the user had handed it to agents, PTM-521): that is
+			// not an approval, so say so on the run instead of waiting in silence.
+			return o.note(ctx, run, fmt.Sprintf("%s was completed with owner %s, not by the user, so ptm does not merge on it: set its owner back to "+
+				"User to approve the change as the user, or cancel the run", rv.Key, orDefault(string(rv.OwnerRole), "agent")))
+		}
+		t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey)
+		if err != nil {
+			return err
+		}
+		_, err = o.merge(ctx, run, t)
+		return err
+	case model.StatusCancelled:
+		reason := "the user rejected the change in review (" + rv.Key + " cancelled)"
+		if r := strings.TrimSpace(rv.Resolution); r != "" {
+			reason += ": " + r
+		}
+		_, err := o.giveUp(ctx, run, Failure{Trigger: TriggerReview, Reason: reason}, "")
+		return err
+	}
+	return nil
+}

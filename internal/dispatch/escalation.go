@@ -610,3 +610,64 @@ func (o *Orchestrator) brief(ctx context.Context, run model.DispatchRun, t model
 	}
 	return strings.TrimSpace(b.String()), nil
 }
+
+// Failure triggers (spec §5.6 capability escalation).
+const (
+	TriggerWorker = "worker_escalated"
+	TriggerVerify = "verify_exhausted"
+	TriggerScope  = "scope_rejected"
+	TriggerLaunch = "launch_failed"
+	TriggerMerge  = "merge_failed"
+	TriggerLost   = "run_lost"
+	TriggerScript = "script_failed"
+	TriggerReview = "review_rejected"
+)
+
+// Failure is why a run could not finish.
+type Failure struct {
+	Trigger  string
+	Reason   string
+	Evidence string
+}
+
+// giveUp stops automated work on the task: the run fails, the task goes back to todo, and the
+// user decides what happens next.
+func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Failure, history string) (model.DispatchRun, error) {
+	summary := fmt.Sprintf("%s: %s", f.Trigger, f.Reason)
+	run, err := o.transition(ctx, run, Transition{To: stepFailed, Set: model.DispatchRunPatch{ErrorCode: ptr(strings.ToUpper(f.Trigger)), StatusNote: &summary}})
+	if err != nil {
+		return run, err
+	}
+	if t, err := o.Store.Task(ctx, run.ProjectKey, run.TaskKey); err == nil {
+		holder := o.holder(ctx, t, run)
+		_ = o.Store.Release(ctx, run.ProjectKey, run.TaskKey, holder, "dispatch stopped: "+f.Trigger)
+		if run.AgentName != holder {
+			_ = o.Store.Release(ctx, run.ProjectKey, "", run.AgentName, "")
+		}
+	}
+	ctxText := fmt.Sprintf("Automated work on %s stopped. Run %d (%s/%s %s, band %d on %s) ended with %s.\n\nReason: %s",
+		run.TaskKey, run.ID, run.Provider, run.Model, run.Effort, run.Band, run.Machine, f.Trigger, f.Reason)
+	if f.Evidence != "" {
+		ev := f.Evidence
+		if len(ev) > 2000 {
+			ev = ev[:2000] + "\n…[truncated]"
+		}
+		ctxText += "\n\nEvidence:\n" + ev
+	}
+	if history != "" {
+		ctxText += "\n\nWhat was tried:\n" + history
+	}
+	if run.WorktreePath != "" {
+		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
+	}
+	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
+		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
+		Context: ctxText,
+		Options: []string{"Refine or split the task, then dispatch it again", "Dispatch it at a stronger band", "Take it over by hand", "Drop it"},
+		Blocks:  []string{run.TaskKey},
+	})
+	if err != nil {
+		return run, err
+	}
+	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{GiveUpTaskKey: &key}})
+}

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { layout } from '../js/graph.js';
 import { computeVisibleSet } from '../js/tree.js';
 import { renderInboxView } from '../js/inbox.js';
+import { renderCost } from '../js/dashboard.js';
 
 const node = (key, extra = {}, children = []) => ({ key, title: `Title of ${key}`, status: 'todo', owner_role: 'agent', kind: 'task', effective_state: 'ready', children, ...extra });
 const filters = (extra = {}) => ({ status: 'open', owner: '', kind: '', difficulty: '', staleOnly: false, readyOnly: false, query: '', ...extra });
@@ -55,4 +56,14 @@ test('the inbox says which blocked parent a question sits under', async () => {
   assert.equal(cards.length, 2);
   assert.match(cards[0].textContent, /A-9.*blocked.*waiting for the vendor/);
   assert.doesNotMatch(cards[1].textContent, /blocked/);
+});
+
+test('the cost panel lists the models without a price and their tokens', () => {
+  const rep = { attempts: 0, rows: [], tier_changes: [], note: 'n',
+    unpriced_models: [{ provider: 'agy', model: 'mystery-1', input_tokens: 12, output_tokens: 3, cached_tokens: 45, cache_write_tokens: 0 }] };
+  const text = renderCost(rep).textContent;
+  assert.match(text, /Models without a price/);
+  assert.match(text, /agy \/ mystery-1/);
+  assert.match(text, /45/);
+  assert.doesNotMatch(renderCost({ ...rep, attempts: 1, unpriced_models: undefined }).textContent, /without a price/);
 });

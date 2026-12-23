@@ -175,6 +175,9 @@ type Action struct {
 	// CostUnknown: the run's model has no price, so its cost cannot be checked against the
 	// daily budget. A free model is never unknown: it costs nothing.
 	CostUnknown bool
+	// UnpricedToday names today's usage that has no price and so is missing from SpentTodayUSD
+	// ("" when all of it is counted).
+	UnpricedToday string
 }
 
 // Decision is the policy's verdict on an action.
@@ -224,6 +227,10 @@ func (p *Policy) Evaluate(a Action) Decision {
 	case a.EstimatedCostUSD > 0 && a.SpentTodayUSD+a.EstimatedCostUSD > p.budgetUSD:
 		consider(ClassHighCost, fmt.Sprintf("would exceed the daily budget of $%.2f ($%.2f spent today, about $%.2f for this run)",
 			p.budgetUSD, a.SpentTodayUSD, a.EstimatedCostUSD))
+	case a.EstimatedCostUSD > 0 && a.UnpricedToday != "":
+		// Unknown is not free: with part of the day's spend unknown, the budget cannot say yes.
+		consider(ClassHighCost, fmt.Sprintf("cannot be checked against the daily budget of $%.2f: today's usage of %s has no price, so what was spent is unknown. Set a price for it (0 if it costs nothing)",
+			p.budgetUSD, a.UnpricedToday))
 	}
 	if reason == "" {
 		reason = class

@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"ptm/internal/model"
@@ -82,5 +83,49 @@ func TestCostReport(t *testing.T) {
 	all, err := s.CostReport(ctx, "", true)
 	if err != nil || all.Attempts != 4 {
 		t.Fatalf("all projects: %+v %v", all.CostRowStats, err)
+	}
+}
+
+// The report names each model without a price with its tokens, whether they came with a task's
+// telemetry, from an agent on a task or from one holding none (PTM-904).
+func TestCostReportListsUnpricedModels(t *testing.T) {
+	s, ctx := setupProject(t)
+	runAttempts(t, s, ctx, 2, "mystery-1", "", 1000)
+	runAttempts(t, s, ctx, 1, sonnet, "medium", 1000)
+	if _, err := s.JoinTeam(ctx, model.JoinRequest{Project: "RV", Name: "heron", Provider: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(u model.UsageDelta) {
+		t.Helper()
+		if _, err := s.ReportAgent(ctx, model.TeamEvent{Agent: "heron", Quiet: true, Usage: []model.UsageDelta{u}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(model.UsageDelta{Provider: "antigravity", Model: "mystery-2", InputTokens: 5, CachedTokens: 7000}) // no task
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Claimed"})
+	if _, err := s.StartTask(WithAgent(ctx, "heron"), "RV", tk.Key, false, agent, "heron"); err != nil {
+		t.Fatal(err)
+	}
+	report(model.UsageDelta{Provider: "antigravity", Model: "mystery-2", InputTokens: 6, CacheWriteTokens: 1})
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "OTH", Name: "Other"}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []model.UnpricedModel{ // most tokens first
+		{Provider: "antigravity", Model: "mystery-2", InputTokens: 11, CachedTokens: 7000, CacheWriteTokens: 1},
+		{Provider: "claude", Model: "mystery-1", OutputTokens: 2000},
+	}
+	for _, c := range []struct {
+		project string
+		all     bool
+		want    []model.UnpricedModel
+	}{{"RV", false, want}, {"", true, want}, {"OTH", false, nil}} {
+		rep, err := s.CostReport(ctx, c.project, c.all)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(rep.UnpricedModels, c.want) {
+			t.Errorf("%q all=%v: %+v, want %+v", c.project, c.all, rep.UnpricedModels, c.want)
+		}
 	}
 }

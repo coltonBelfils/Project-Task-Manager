@@ -1,5 +1,7 @@
 package model
 
+import "strings"
+
 // Cost basis: how a cost_usd was arrived at.
 const (
 	CostReported = "reported"            // what the provider charged (paid APIs)
@@ -26,10 +28,43 @@ type ModelPrice struct {
 type CostReport struct {
 	CostRowStats
 	Rows []CostRow `json:"rows"`
+	// UnpricedModels are the models with tokens but no price, most tokens first. They cover all
+	// usage here, also outside any attempt.
+	UnpricedModels []UnpricedModel `json:"unpriced_models,omitempty"`
 	// TierChanges are the latest expense tier moves that apply here, newest first.
 	TierChanges []ExpenseTierChange `json:"tier_changes"`
 	// Note says how to read the dollar figures.
 	Note string `json:"note"`
+}
+
+// UnpricedModel is a model's usage that has no price, so its cost is unknown.
+type UnpricedModel struct {
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	InputTokens      int64  `json:"input_tokens"`
+	OutputTokens     int64  `json:"output_tokens"`
+	CachedTokens     int64  `json:"cached_tokens"` // cache reads
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+}
+
+// Tokens is every token of the usage, of any class.
+func (u UnpricedModel) Tokens() int64 {
+	return u.InputTokens + u.OutputTokens + u.CachedTokens + u.CacheWriteTokens
+}
+
+// Name is the usage's "provider/model".
+func (u UnpricedModel) Name() string {
+	if name := strings.Trim(u.Provider+"/"+u.Model, "/"); name != "" {
+		return name
+	}
+	return "unknown"
+}
+
+// DaySpend is what the user's models cost on one day, and the usage that sum leaves out because
+// it has no price.
+type DaySpend struct {
+	USD      float64
+	Unpriced []UnpricedModel
 }
 
 // CostRow is one provider/model/effort group of attempts.

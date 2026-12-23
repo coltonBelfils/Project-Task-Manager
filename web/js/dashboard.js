@@ -166,8 +166,9 @@ function renderPendingTiers(changes, cb) {
 
 // renderCost shows tokens and cost per provider/model/effort with expense tiers and their
 // history (the same report as ptm_audit include:["cost"] and GET /api/v1/cost).
-function renderCost(rep) {
-  if (!rep || !rep.attempts) {
+export function renderCost(rep) {
+  const unpriced = (rep && rep.unpriced_models) || [];
+  if (!rep || (!rep.attempts && !unpriced.length)) {
     return el('p', { class: 'muted', text: 'No task attempts recorded yet, so there is no cost to show.' });
   }
   const card = el('div', { class: 'card' });
@@ -199,6 +200,20 @@ function renderCost(rep) {
     ]))),
   ]);
   card.append(el('div', { class: 'eff-scroll' }, [table]));
+  if (unpriced.length) {
+    card.append(el('h4', { text: 'Models without a price' }));
+    card.append(el('p', { class: 'muted', text: 'Their tokens (all usage here) are missing from the cost above, and a daily budget cannot count them.' }));
+    card.append(el('div', { class: 'eff-scroll' }, [el('table', { class: 'eff-table' }, [
+      el('thead', {}, [el('tr', {}, ['Provider / model', 'Input', 'Output', 'Cache read', 'Cache write'].map((h) => el('th', { text: h })))]),
+      el('tbody', {}, unpriced.map((m) => el('tr', {}, [
+        el('td', { class: 'mono', text: [m.provider, m.model].filter(Boolean).join(' / ') || 'unknown' }),
+        el('td', { text: num(m.input_tokens) }),
+        el('td', { text: num(m.output_tokens) }),
+        el('td', { text: num(m.cached_tokens) }),
+        el('td', { text: num(m.cache_write_tokens) }),
+      ]))),
+    ])]));
+  }
   if (rep.tier_changes && rep.tier_changes.length) {
     card.append(el('h4', { text: 'Expense tier history' }));
     const hist = el('table', { class: 'eff-table' }, [

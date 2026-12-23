@@ -66,7 +66,7 @@ func costTotal(s model.CostRowStats) float64 {
 func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects bool) (model.CostReport, error) {
 	rep := model.CostReport{Rows: []model.CostRow{}, Note: model.CostReportNote}
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		where := "WHERE " + ownedBy
+		where := "WHERE " + ownedBy // on projects p
 		args := []any{tx.userID}
 		var projectID int64
 		if !allProjects {
@@ -75,7 +75,7 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 				return err
 			}
 			projectID = p.ID
-			where += " AND ta.project_id = ?"
+			where += " AND p.id = ?"
 			args = append(args, p.ID)
 		} else {
 			where += " AND p.archived = 0"
@@ -87,6 +87,13 @@ func (s *Store) CostReport(ctx context.Context, projectKey string, allProjects b
 			return err
 		}
 		if err := priceAttemptsTx(ctx, tx, atts); err != nil {
+			return err
+		}
+		book, err := priceBookTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if rep.UnpricedModels, err = unpricedModelsTx(ctx, tx, book, where, args...); err != nil {
 			return err
 		}
 		groups := map[model.SlotKey]*model.CostRow{}

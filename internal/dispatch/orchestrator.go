@@ -79,8 +79,9 @@ type Store interface {
 	AutoProjects(ctx context.Context) ([]string, error)
 	// Ready lists a project's unblocked, unclaimed, up-to-date agent leaves, most urgent first.
 	Ready(ctx context.Context, project string) ([]model.Task, error)
-	// SpentUSD is the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC).
-	SpentUSD(ctx context.Context, day string) (float64, error)
+	// SpendOn is the list-price cost of the user's model usage on day (YYYY-MM-DD, UTC), and the
+	// usage it leaves out because it has no price.
+	SpendOn(ctx context.Context, day string) (model.DaySpend, error)
 	// UsageOn totals the user's token and request usage on day (YYYY-MM-DD, UTC) per
 	// provider and model, across all their projects, for quota headroom (PTM-469).
 	UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error)
@@ -393,8 +394,25 @@ func (o *Orchestrator) fillCost(ctx context.Context, act *risk.Action, settings 
 		return nil
 	}
 	act.EstimatedCostUSD = usd
-	act.SpentTodayUSD, err = o.Store.SpentUSD(ctx, o.now().UTC().Format("2006-01-02"))
-	return err
+	spend, err := o.Store.SpendOn(ctx, o.now().UTC().Format("2006-01-02"))
+	if err != nil {
+		return err
+	}
+	act.SpentTodayUSD, act.UnpricedToday = spend.USD, unpricedText(spend.Unpriced)
+	return nil
+}
+
+// unpricedText names the models with the most unpriced tokens, for the user.
+func unpricedText(ms []model.UnpricedModel) string {
+	const show = 3
+	var parts []string
+	for _, m := range ms[:min(len(ms), show)] {
+		parts = append(parts, fmt.Sprintf("%s (%d tokens)", m.Name(), m.Tokens()))
+	}
+	if n := len(ms) - show; n > 0 {
+		parts = append(parts, fmt.Sprintf("%d more", n))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // startOpts says how a new run relates to the work before it.

@@ -222,6 +222,10 @@ func TestParseAdvice(t *testing.T) {
 	if _, ok := dispatch.ParseAdvice("no json here {\"x\":1}"); ok {
 		t.Fatal("unrelated JSON parsed as advice")
 	}
+	// What only looks like advice does not hide the advice before it.
+	if a, ok := dispatch.ParseAdvice("{\"plan\":\"good\",\"band\":5} {\"plan\":[1],\"band\":\"x\"}"); !ok || a.Plan != "good" || a.Band != 5 {
+		t.Fatalf("advice before a malformed one: %+v %v", a, ok)
+	}
 }
 
 func TestFailedConsultMovesWithoutAdvice(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 	"ptm/internal/risk"
 )
 
@@ -521,7 +522,7 @@ func (s *Store) UpdateDispatchRun(ctx context.Context, id int64, patch model.Dis
 			set("status_note", cleanStatusNote(*patch.StatusNote))
 		}
 		if patch.Summary != nil {
-			set("summary", clipRunes(Redact(*patch.Summary), 4000))
+			set("summary", clipRunes(redact.Tokens(*patch.Summary), 4000)) // it can end in a JSON verdict or advice
 		}
 		if patch.VerifyAttempts != nil {
 			if *patch.VerifyAttempts < 0 {

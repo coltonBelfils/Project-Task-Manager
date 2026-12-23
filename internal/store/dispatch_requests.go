@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // dispatch_requests (PTM-396): what the user asked dispatch to do from the web UI or the CLI.
@@ -284,7 +285,7 @@ func (s *Store) CompleteDispatchRequest(ctx context.Context, id int64, resultRun
 			return err
 		}
 		state := model.RequestDone
-		errText = clipRunes(strings.TrimSpace(Redact(errText)), 2000)
+		errText = clipRunes(strings.TrimSpace(redact.Text(errText)), 2000)
 		if errText != "" {
 			state = model.RequestFailed
 		}

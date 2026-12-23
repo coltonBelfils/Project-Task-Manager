@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // OpenAICompatRunner runs a worker against any OpenAI-compatible /chat/completions API
@@ -426,7 +427,7 @@ func (c callConfig) scrub(s string) string {
 	if c.key != "" {
 		s = strings.ReplaceAll(s, c.key, "[redacted]")
 	}
-	return Redact(s)
+	return redact.Text(s)
 }
 
 // Inspect implements Runner. A rate-limited run has stopped: StateRateLimited (with

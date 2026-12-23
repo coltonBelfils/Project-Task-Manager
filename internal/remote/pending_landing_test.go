@@ -248,3 +248,63 @@ func TestLandingSurvivesARestart(t *testing.T) {
 	defer app.linkOpen(w.me.ID, "mac", nil, false)()
 	w.settle(app, w.epic.Key)
 }
+
+// Both parents wait at once, as after a restart: the upper one, though first in the list, lands
+// after the work below it.
+func TestPendingLandingStartsAtTheBottom(t *testing.T) {
+	w := newLandWorld(t)
+	mid := w.task("Middle", w.epic.Key)
+	low := w.task("Low", mid.Key)
+	w.branched(low, mid, w.epic)
+	for _, k := range []string{w.leaf.Key, low.Key} {
+		if _, err := w.st.CompleteTask(t.Context(), "LD", k, "x", false, false, false, model.OwnerUser, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.app.conn.Exec(`UPDATE integration_branches SET pending_since = '2001-02-03T04:05:06Z' WHERE task_id = ?`, w.epic.ID); err != nil {
+		t.Fatal(err)
+	}
+	if p := w.pending(); len(p) != 2 || p[0].Task != w.epic.Key {
+		t.Fatalf("pending: %+v", p)
+	}
+	defer w.app.linkOpen(w.me.ID, "mac", nil, false)()
+	w.settle(w.app, mid.Key, w.epic.Key)
+}
+
+// A landing that ptm-link cannot do is asked for again after landRetryAfter, not on each tick.
+func TestPendingLandingIsRetriedNowAndThen(t *testing.T) {
+	w := newLandWorld(t)
+	asked := make(chan struct{}, 100)
+	w.app.lander(w.me.ID).Run = func(context.Context, string, model.LinkCommand) (model.LinkCommandResult, error) {
+		asked <- struct{}{}
+		return model.LinkCommandResult{ErrorCode: "UNSUPPORTED_COMMAND"}, nil
+	}
+	defer w.app.linkOpen(w.me.ID, "mac", nil, false)()
+	if _, err := w.st.CompleteTask(t.Context(), "LD", w.leaf.Key, "x", false, false, false, model.OwnerUser, ""); err != nil {
+		t.Fatal(err)
+	}
+	ticks := func(want int) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			w.app.tickOnce(t.Context())
+			if p := w.pending(); len(p) == 1 && p[0].TriedAt > "2020" {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("not tried: %+v", w.pending())
+			}
+		}
+		for range 5 {
+			w.app.tickOnce(t.Context())
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := len(asked); n != want {
+			t.Fatalf("asked %d times, want %d", n, want)
+		}
+	}
+	ticks(1)
+	if _, err := w.app.conn.Exec(`UPDATE integration_branches SET tried_at = '2001-02-03T04:05:06Z'`); err != nil {
+		t.Fatal(err)
+	}
+	ticks(2)
+}

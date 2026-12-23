@@ -47,9 +47,6 @@ func recordIntegrationBranchesTx(ctx context.Context, tx *Tx, c model.LinkComman
 		if err != nil {
 			return err
 		}
-		if t.Status.IsTerminal() {
-			continue
-		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO integration_branches(task_id, machine, repo_dir) VALUES (?, ?, ?)
 			ON CONFLICT(task_id) DO UPDATE SET machine = excluded.machine, repo_dir = excluded.repo_dir`, t.ID, c.Machine, repo); err != nil {
 			return err

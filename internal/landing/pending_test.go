@@ -54,7 +54,10 @@ func TestPendingAndCompletionLandOnce(t *testing.T) {
 
 	l.Go(pendingRequest(mid.Key))
 	g.next(mid.Key)
-	l.Go(pendingRequest(mid.Key))  // the next tick
+	l.Go(pendingRequest(mid.Key)) // the next tick
+	if n := waiting(l); n != 0 {
+		t.Errorf("%d cascades wait behind the one that does their work", n)
+	}
 	l.Go(request(a.Key))           // the completion, late: waits its turn
 	l.Go(pendingRequest(epic.Key)) // already in line behind Middle
 	g.finish()
@@ -69,6 +72,43 @@ func TestPendingAndCompletionLandOnce(t *testing.T) {
 		t.Fatalf("%s landed twice", k)
 	default:
 	}
+}
+
+func waiting(l *Lander) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.queues["LD"].waiting)
+}
+
+// Ticks go on while another landing takes its minutes: they must not pile up in the line.
+func TestTicksDoNotQueueWhatIsInLine(t *testing.T) {
+	st := newStore(t)
+	other := mk(t, st, "Other", "")
+	b := mk(t, st, "B", other.Key)
+	epic := mk(t, st, "Epic", "")
+	mid := mk(t, st, "Middle", epic.Key)
+	a := mk(t, st, "A", mid.Key)
+	branches(t, st, "mac", other, mid, epic)
+	done(t, st, b.Key)
+	done(t, st, a.Key)
+	g, tr := newGatedRun(t), &tracked{ctx: t.Context()}
+	l := &Lander{Store: st, Run: g.run, Spawn: tr.spawn}
+	l.Go(pendingRequest(other.Key))
+	g.next(other.Key)
+	l.Go(request(a.Key))
+	for range 3 {
+		l.Go(pendingRequest(mid.Key))
+		l.Go(pendingRequest(epic.Key))
+	}
+	if n := waiting(l); n != 1 {
+		t.Errorf("%d cascades in line, want 1", n)
+	}
+	g.finish()
+	g.next(mid.Key)
+	g.finish()
+	g.next(epic.Key)
+	g.finish()
+	tr.wait(t)
 }
 
 // The tick's list may be older than the landing, and a parent between two that wait may have no

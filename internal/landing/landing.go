@@ -25,6 +25,8 @@ type RunFunc func(ctx context.Context, machine string, cmd model.LinkCommand) (m
 type Lander struct {
 	Store *store.Store
 	Run   RunFunc
+	// Linked reports whether a machine's ptm-link is connected; nil takes every one to be.
+	Linked func(machine string) bool
 	// Timeout bounds one landing cascade (verify can take minutes), not counting the wait for
 	// earlier ones; default 30 minutes.
 	Timeout time.Duration
@@ -43,8 +45,13 @@ type Lander struct {
 // Request says where to land: the machine and checkout that finished the child task.
 type Request struct {
 	Project string
-	// Task is the child task that was just completed.
+	// Task is the child task that was just completed or, with Pending, the parent task itself,
+	// which the database has as waiting to land.
 	Task    string
+	Pending bool
+	// TriedAt is when the Pending task's landing last failed, for the caller. If another try has
+	// ended since, this request is out of date.
+	TriedAt string
 	Machine string
 	Agent   string
 	RepoDir string
@@ -128,7 +135,7 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 	var out []Outcome
 	for i := 0; ; i++ {
 		// Read again each time: a landing takes minutes, and the tree may have changed.
-		ancestors, err := l.Store.TaskAncestors(ctx, req.Project, req.Task)
+		ancestors, err := l.chain(ctx, req)
 		if err != nil {
 			return out, err
 		}
@@ -136,15 +143,58 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 			return out, nil
 		}
 		anc := ancestors[i]
+		if anc.Status == model.StatusDone && req.Pending && !c.closed[anc.Key] {
+			continue // it has no branch that waits
+		}
 		if anc.Status != model.StatusDone || !c.closed[anc.Key] || l.handOver(c, anc.Key) {
 			return out, nil
 		}
-		o := l.landOne(landCtx, req, anc, model.BranchAncestors(ancestors[i+1:]), strategy)
+		branch, err := l.Store.IntegrationBranch(ctx, anc.ID)
+		if err != nil {
+			return out, err
+		}
+		if c.marked[anc.Key] && (branch == nil || branch.Since == "") {
+			continue // landed by another cascade meanwhile
+		}
+		if req.Pending && anc.Key == req.Task && branch.TriedAt != req.TriedAt {
+			return out, nil
+		}
+		at := req
+		if branch != nil { // where the branch is, which need not be where the task was completed
+			at.Machine, at.RepoDir = branch.Machine, orDefault(branch.RepoDir, req.RepoDir)
+			if at.Machine != req.Machine {
+				at.Agent = ""
+			}
+			if l.Linked != nil && !l.Linked(at.Machine) {
+				return out, l.Store.NoteLanding(ctx, anc.ID, "ptm-link on "+at.Machine+" is not connected", false)
+			}
+		}
+		o := l.landOne(landCtx, at, anc, model.BranchAncestors(ancestors[i+1:]), strategy)
+		if err := l.settle(ctx, anc, o); err != nil {
+			return append(out, o), err
+		}
 		out = append(out, o)
 		if o.Status != model.LandMerged && o.Status != model.LandNoBranch && o.Status != model.LandNothing {
 			return out, nil
 		}
 	}
+}
+
+// settle updates the mark of a parent whose landing ended with o. A bug filed for it has reopened
+// the parent, which clears the mark until the parent closes again.
+func (l *Lander) settle(ctx context.Context, anc model.Task, o Outcome) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	switch o.Status {
+	case model.LandMerged, model.LandNoBranch, model.LandNothing, model.LandPROpened:
+		return l.Store.ForgetIntegrationBranch(ctx, anc.ID)
+	case "interrupted":
+		return nil
+	}
+	if o.Bug != "" {
+		return nil
+	}
+	return l.Store.NoteLanding(ctx, anc.ID, orDefault(o.Note, "landing failed: see the comments on "+anc.Key), true)
 }
 
 func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain []model.BranchAncestor, strategy string) Outcome {
@@ -167,6 +217,9 @@ func (l *Lander) landOne(ctx context.Context, req Request, anc model.Task, chain
 	defer cancel()
 	if err == nil && !res.OK && res.ErrorCode == "UNSUPPORTED_COMMAND" {
 		o.Status, o.Note = "unsupported", "ptm-link on "+req.Machine+" is too old to land branches"
+		if b, err := l.Store.IntegrationBranch(ctx, anc.ID); err == nil && b != nil && b.Note == o.Note {
+			return o // said before
+		}
 		_, _ = l.Store.AddComment(ctx, req.Project, anc.Key, "ptm did not land "+branch+": "+o.Note+
 			". Update ptm-link there, then land it with git_merge from a worktree on "+branch+".", model.OwnerAgent, "ptm")
 		return o

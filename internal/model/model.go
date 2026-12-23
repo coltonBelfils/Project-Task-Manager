@@ -642,6 +642,8 @@ type NextReport struct {
 	// DueForReview lists blocked tasks whose review_after date has arrived: unblock them,
 	// push the date, or cancel them.
 	DueForReview []Task `json:"due_for_review"`
+	// PendingLandings are done parents whose integration branch has not landed yet.
+	PendingLandings []PendingLanding `json:"pending_landings,omitempty"`
 	// PendingTierChanges are expense tier moves waiting for the user's approve/reject
 	// (PTM-368): moving a model to a cheaper tier would stop it needing approval.
 	PendingTierChanges     []ExpenseTierChange `json:"pending_tier_changes,omitempty"`

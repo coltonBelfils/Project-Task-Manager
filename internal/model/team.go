@@ -154,6 +154,8 @@ type TeamStatus struct {
 	GitFlow    bool    `json:"git_flow"`
 	// MergeStrategy is how git_merge lands a task branch: MergeDirect or MergePR.
 	MergeStrategy string `json:"merge_strategy"`
+	// PendingLandings are done parents whose integration branch has not landed yet.
+	PendingLandings []PendingLanding `json:"pending_landings,omitempty"`
 }
 
 // Merge strategies for a project's git_merge (PTM-472).

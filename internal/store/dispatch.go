@@ -1574,6 +1574,11 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 			string(scrubWorkerToken(c.Payload)), id, tx.userID); err != nil {
 			return err
 		}
+		if status == model.CommandSucceeded {
+			if err := recordIntegrationBranchesTx(ctx, tx, c, res); err != nil {
+				return err
+			}
+		}
 		out, err = scanLinkCommand(tx.QueryRowContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands WHERE id = ? AND owner_id = ?`, id, tx.userID))
 		return err
 	})
@@ -1598,7 +1603,7 @@ func cleanLinkResult(result json.RawMessage) (string, error) {
 // RecordLateLinkResult keeps the result of a command whose caller had stopped waiting, and puts
 // comment on its task. The command stays timed out or cancelled, as its caller was told. Only the
 // first late result counts: ptm-link may send one again.
-func (s *Store) RecordLateLinkResult(ctx context.Context, id string, result json.RawMessage, comment string) error {
+func (s *Store) RecordLateLinkResult(ctx context.Context, id string, ok bool, result json.RawMessage, comment string) error {
 	res, err := cleanLinkResult(result)
 	if err != nil {
 		return err
@@ -1619,6 +1624,11 @@ func (s *Store) RecordLateLinkResult(ctx context.Context, id string, result json
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET result_json = ? WHERE id = ? AND owner_id = ?`, res, id, tx.userID); err != nil {
 			return err
+		}
+		if ok {
+			if err := recordIntegrationBranchesTx(ctx, tx, c, res); err != nil {
+				return err
+			}
 		}
 		if c.TaskKey == "" || comment == "" {
 			return nil

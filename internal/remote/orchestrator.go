@@ -163,6 +163,7 @@ func (a *App) linkChanged(user int64, machine string, connected bool) {
 		a.sweep(user, true, "reconnect "+mk.machine, func(ctx context.Context, o *dispatch.Orchestrator) error {
 			return o.Reconnected(ctx, mk.machine)
 		})
+		a.landPending(user)
 	}
 }
 
@@ -329,6 +330,57 @@ func (a *App) landAfterWait(st *store.Store, l *landing.Lander, user int64) func
 	}
 }
 
+// landRetryAfter is how long a landing that could not be done waits for its next try.
+const landRetryAfter = time.Hour
+
+// landPending lands user's done parents whose integration branch has not landed yet: whatever
+// closed them, and also after a restart (PTM-913).
+func (a *App) landPending(user int64) {
+	a.background(user, "pending landings", func(ctx context.Context, _ *dispatch.Orchestrator) error {
+		st, l := store.ForUser(a.conn, user), a.lander(user)
+		pending, err := st.PendingLandings(ctx, "", true)
+		if err != nil {
+			return err
+		}
+		// A parent waits for those below it: their cascade comes to it.
+		below := map[string]bool{}
+		for _, p := range pending {
+			up, err := st.TaskAncestors(ctx, "", p.Task)
+			if err != nil {
+				return err
+			}
+			for _, t := range up {
+				below[t.Key] = true
+			}
+		}
+		for _, p := range pending {
+			if below[p.Task] {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339Nano, p.TriedAt); err == nil && time.Since(t) < landRetryAfter {
+				continue
+			}
+			l.Go(landing.Request{Project: p.Project, Task: p.Task, Pending: true, TriedAt: p.TriedAt, Machine: p.Machine, RepoDir: p.RepoDir})
+		}
+		return nil
+	}, nil, nil)
+}
+
+// landTick starts landPending for each user with a landing to do.
+func (a *App) landTick(ctx context.Context) {
+	users, err := a.userIDs(ctx, `SELECT DISTINCT p.owner_id FROM integration_branches b JOIN tasks t ON t.id = b.task_id
+		JOIN projects p ON p.id = t.project_id WHERE b.pending_since <> ''`)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			a.logf("pending landings: %v", err)
+		}
+		return
+	}
+	for _, u := range users {
+		a.landPending(u)
+	}
+}
+
 // lander returns the one Lander that lands done parents' integration branches for user, through
 // ptm-link (PTM-533). Its work ends when the App closes.
 func (a *App) lander(user int64) *landing.Lander {
@@ -339,6 +391,7 @@ func (a *App) lander(user int64) *landing.Lander {
 		return l
 	}
 	l := &landing.Lander{Store: store.ForUser(a.conn, user), Logf: a.logf,
+		Linked: func(machine string) bool { return a.machineLinked(user, machine) },
 		Run: func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			if cmd.TimeoutSec <= 0 {
 				cmd.TimeoutSec = maxLinkCmdTimeoutSec // a land runs the whole verify gate
@@ -445,8 +498,9 @@ func (a *App) recalibrate(ctx context.Context) {
 	}
 }
 
-// tickOnce starts Tick for each user with an active dispatch run.
+// tickOnce starts Tick for each user with an active dispatch run, and the landings that wait.
 func (a *App) tickOnce(ctx context.Context) {
+	a.landTick(ctx)
 	users, err := a.dispatchUsers(ctx)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {

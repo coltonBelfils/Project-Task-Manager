@@ -829,6 +829,9 @@ func (s *Store) TeamStatus(ctx context.Context, project string) (model.TeamStatu
 		if out.WakePaused, out.GitFlow, out.MergeStrategy, err = teamSettingsTx(ctx, tx, p.ID); err != nil {
 			return err
 		}
+		if out.PendingLandings, err = pendingLandingsTx(ctx, tx, p.ID); err != nil {
+			return err
+		}
 		turns, err := mergeTurnsTx(ctx, tx, p.ID)
 		for _, t := range turns {
 			out.Merge = append(out.Merge, t.MergeTurn)

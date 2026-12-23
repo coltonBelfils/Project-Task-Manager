@@ -354,6 +354,8 @@ type compactNext struct {
 	NeedsUpdate  []compactStaleTask   `json:"needs_update"`
 	InProgress   []model.CompactTask  `json:"in_progress"`
 	DueForReview []compactBlockedTask `json:"due_for_review"`
+	// PendingLandings land by themselves; a note says what one waits for.
+	PendingLandings []model.PendingLanding `json:"pending_landings,omitempty"`
 	// PendingTierChanges wait for the user: ptm_resolve {tier_change, approve, by_user}.
 	PendingTierChanges     []model.ExpenseTierChange `json:"pending_tier_changes,omitempty"`
 	PendingTierChangesHint string                    `json:"pending_tier_changes_hint,omitempty"`
@@ -486,6 +488,7 @@ func compactNextReport(r model.NextReport) compactNext {
 		NeedsUpdate:            make([]compactStaleTask, 0, len(r.NeedsUpdate)),
 		InProgress:             compactTasks(r.InProgress),
 		DueForReview:           make([]compactBlockedTask, 0, len(r.DueForReview)),
+		PendingLandings:        r.PendingLandings,
 		PendingTierChanges:     r.PendingTierChanges,
 		PendingTierChangesHint: r.PendingTierChangesHint,
 		Summary:                r.Summary,

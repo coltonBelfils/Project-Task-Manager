@@ -129,3 +129,17 @@ func CompositeVerifyCmds(parent Task, descendants []Task) []string {
 	}
 	return out
 }
+
+// PendingLanding is a done parent task whose integration branch has not landed yet (PTM-913).
+type PendingLanding struct {
+	TaskID  int64  `json:"-"`
+	Project string `json:"-"`
+	Task    string `json:"task"`
+	Title   string `json:"title"`
+	Branch  string `json:"branch"`
+	Machine string `json:"machine"` // the ptm-link machine that has the branch
+	RepoDir string `json:"-"`
+	Since   string `json:"since"`
+	TriedAt string `json:"tried_at,omitempty"`
+	Note    string `json:"note,omitempty"` // what it waits for, or why it failed
+}

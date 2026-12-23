@@ -57,6 +57,7 @@ type CompactTask struct {
 	FileScopePolicy    model.FileScopePolicy `json:"file_scope_policy,omitempty"`
 	Tags               []string              `json:"tags,omitempty"`
 	BlockedReason      string                `json:"blocked_reason,omitempty"`
+	WaitError          string                `json:"wait_error,omitempty"` // why its external wait cannot be checked
 	NeedsUpdateReason  string                `json:"needs_update_reason,omitempty"`
 	Resolution         string                `json:"resolution,omitempty"`
 }
@@ -96,6 +97,9 @@ func Shape(d model.ContextDossier, includeNotes bool, seen func(model.Note) bool
 			VerifyCmds: t.VerifyCmds, FileScopePolicy: t.FileScopePolicy, Tags: t.Tags,
 			BlockedReason: t.BlockedReason, NeedsUpdateReason: t.NeedsUpdateReason, Resolution: t.Resolution,
 		},
+	}
+	if t.WaitCheck != nil {
+		out.Task.WaitError = t.WaitCheck.LastError
 	}
 	truncated := false
 	clip := func(s string, n int) string {

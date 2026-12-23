@@ -326,6 +326,14 @@ type Project struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// WaitCheck is how the last check of a task's external wait went (gh_pr, gh_run).
+type WaitCheck struct {
+	LastCheckedAt string `json:"last_checked_at"`
+	LastError     string `json:"last_error,omitempty"`
+	Failures      int    `json:"failures,omitempty"` // checks in a row that failed
+	FailingSince  string `json:"failing_since,omitempty"`
+}
+
 // ProjectSummary pairs a project with live task health counters.
 type ProjectSummary struct {
 	Project
@@ -374,6 +382,7 @@ type Task struct {
 	WaitKind             WaitKind        `json:"wait_kind,omitempty"`
 	WaitTarget           string          `json:"wait_target,omitempty"`
 	WaitThen             string          `json:"wait_then,omitempty"` // WaitThenDone: the cleared wait completes the task
+	WaitCheck            *WaitCheck      `json:"wait_check,omitempty"`
 	NeedsUpdate          bool            `json:"needs_update"`
 	NeedsUpdateSource    StaleSource     `json:"needs_update_source,omitempty"`
 	NeedsUpdateOriginID  *int64          `json:"needs_update_origin_id,omitempty"`

@@ -993,3 +993,19 @@ func TestNextShowsADecisionUnderABlockedEpic(t *testing.T) {
 		t.Fatalf("blocking_user = %+v", next.BlockingUser)
 	}
 }
+
+// PTM-903: ptm_show and the audit say why a wait stays blocked, in every detail level.
+func TestShowSaysWhyAWaitIsNotChecked(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	task := addTask(t, srv, map[string]any{"title": "Waits on a PR"})
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "FB", "task": task.Key, "action": "block", "wait_kind": "gh_pr", "wait_target": "o/r#9"}, nil)
+	srv.store.SetWaitChecker(store.LocalWaitChecker{RunGH: func(context.Context, ...string) ([]byte, error) {
+		return nil, errors.New("gh is signed out")
+	}})
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB"}, nil)
+	for _, detail := range []string{"brief", "full", "compact"} {
+		if got := rawTool(t, srv, "ptm_show", map[string]any{"project": "FB", "task": task.Key, "detail": detail}); !strings.Contains(got, "gh is signed out") {
+			t.Errorf("detail %s: %s", detail, got)
+		}
+	}
+}

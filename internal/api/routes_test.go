@@ -91,6 +91,7 @@ func TestEveryRoute(t *testing.T) {
 		{"POST /api/v1/expense-tier-changes/{id}/decision", "/api/v1/expense-tier-changes/999/decision", `{"approve":true}`, 404},
 		{"POST /api/v1/band-changes/recalibrate", "", "", 200},
 		{"GET /api/v1/band-changes", "/api/v1/band-changes?kind=placement&status=applied", "", 200},
+		{"GET /api/v1/ladder-changes", "/api/v1/ladder-changes?limit=5", "", 200},
 		{"PATCH /api/v1/projects/{key}/dispatch/settings", "/api/v1/projects/RT/dispatch/settings", `{"start_band_target":1.5}`, 400},
 
 		{"POST /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", `{"title":"dispatch me"}`, 201}, // RT-7

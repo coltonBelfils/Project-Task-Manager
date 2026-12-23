@@ -335,7 +335,7 @@ func (s *Store) RecalibrateIfDue(ctx context.Context) error {
 func (s *Store) RecalibrateBands(ctx context.Context) (model.BandRecalibration, error) {
 	var rep model.BandRecalibration
 	err := s.withTx(ctx, func(tx *Tx) error {
-		if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
+		if err := ensureModelLadderTx(ctx, tx); err != nil {
 			return err
 		}
 		var err error

@@ -267,7 +267,7 @@ func expenseRecalibrationDueTx(ctx context.Context, tx *Tx) (bool, error) {
 func (s *Store) RecalibrateExpenseTiers(ctx context.Context) (model.ExpenseRecalibration, error) {
 	var rep model.ExpenseRecalibration
 	err := s.withTx(ctx, func(tx *Tx) error {
-		if err := seedMissingModelProfilesTx(ctx, tx); err != nil {
+		if err := ensureModelLadderTx(ctx, tx); err != nil {
 			return err
 		}
 		var err error

@@ -246,8 +246,8 @@ func (o Store) Answer(ctx context.Context, project, key, answer string) error {
 	return err
 }
 
-func (o Store) SpentUSD(ctx context.Context, day string) (float64, error) {
-	return o.S.SpentUSD(ctx, day)
+func (o Store) SpendOn(ctx context.Context, day string) (model.DaySpend, error) {
+	return o.S.SpendOn(ctx, day)
 }
 
 func (o Store) UsageOn(ctx context.Context, day string) ([]model.UsageDelta, error) {

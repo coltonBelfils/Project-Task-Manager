@@ -226,6 +226,9 @@ func TestEvaluateBatchAndBudget(t *testing.T) {
 		{Action{Class: ClassDispatchLeaf, SpentTodayUSD: 2, EstimatedCostUSD: 3}, ClassDispatchLeaf, GateVisible},
 		{Action{Class: ClassDispatchLeaf, SpentTodayUSD: 12}, ClassDispatchLeaf, GateVisible}, // free: over budget still runs
 		{Action{Class: ClassDispatchLeaf, CostUnknown: true}, ClassHighCost, GateUserApproval},
+		// Usage nobody can price makes today's spend unknown: a run that costs money asks (PTM-904).
+		{Action{Class: ClassDispatchLeaf, EstimatedCostUSD: 1, UnpricedToday: "agy/x (5 tokens)"}, ClassHighCost, GateUserApproval},
+		{Action{Class: ClassDispatchLeaf, UnpricedToday: "agy/x (5 tokens)"}, ClassDispatchLeaf, GateVisible}, // free still runs
 		{Action{Class: ClassVerify, Shell: "go test ./..."}, ClassVerify, GateSilent},
 		{Action{Class: ClassVerify, Shell: "go test ./... && git push -f"}, ClassDestructive, GateUserApproval},
 		{Action{Class: ClassVerify}, ClassVerify, GateSilent},

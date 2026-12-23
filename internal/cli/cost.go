@@ -89,6 +89,15 @@ func (a *App) renderCostReport(rep model.CostReport) {
 		line("TOTAL", "", rep.CostRowStats, "")
 		_ = tw.Flush()
 	}
+	if len(rep.UnpricedModels) > 0 {
+		fmt.Fprintln(a.Out, "\nNo price, so missing from the cost (tokens in all usage here):")
+		tw := tabwriter.NewWriter(a.Out, 0, 4, 2, ' ', 0)
+		for _, m := range rep.UnpricedModels {
+			fmt.Fprintf(tw, "%s\t%d input, %d output, %d cache read, %d cache write\n", m.Name(),
+				m.InputTokens, m.OutputTokens, m.CachedTokens, m.CacheWriteTokens)
+		}
+		_ = tw.Flush()
+	}
 	if len(rep.TierChanges) > 0 {
 		fmt.Fprintln(a.Out, "\nExpense tier moves (newest first):")
 		tw := tabwriter.NewWriter(a.Out, 0, 4, 2, ' ', 0)

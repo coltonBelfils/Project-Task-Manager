@@ -1056,6 +1056,9 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 			return err
 		}
+		if err := loadWaitChecksTx(ctx, tx, tasks); err != nil {
+			return err
+		}
 		detail.Task = tasks[0]
 
 		children, err := queryTasksTx(ctx, tx, `

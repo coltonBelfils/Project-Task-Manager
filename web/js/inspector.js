@@ -148,6 +148,7 @@ function blockedBanner({ detail }) {
     el('strong', { text: due ? 'Blocked (due for review)' : 'Blocked' }),
     el('div', { style: 'margin-top:4px;', text: detail.blocked_reason || 'No reason given' }),
     detail.review_after ? el('div', { class: 'muted', text: `Review after ${detail.review_after}` }) : null,
+    detail.wait_check?.last_error ? el('div', { class: 'muted', text: `ptm cannot check this wait (${detail.wait_check.failures} failed): ${detail.wait_check.last_error}` }) : null,
   ]);
 }
 

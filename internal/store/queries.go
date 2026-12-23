@@ -411,6 +411,9 @@ func (s *Store) GetContext(ctx context.Context, projectKey, ref string) (model.C
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 			return err
 		}
+		if err := loadWaitChecksTx(ctx, tx, tasks); err != nil {
+			return err
+		}
 		dossier.Task = tasks[0]
 
 		// Build ancestor chain from root -> immediate parent.
@@ -887,7 +890,7 @@ func loadLintScopeTx(ctx context.Context, tx *Tx, projectKey string, allProjects
 	if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 		return nil, err
 	}
-	return tasks, nil
+	return tasks, loadWaitChecksTx(ctx, tx, tasks)
 }
 
 // lintTask returns the issues of one open task.
@@ -912,6 +915,17 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			Title:    t.Title,
 			Message:  fmt.Sprintf("Review date %s has passed (blocked: %s)", t.ReviewAfter, t.BlockedReason),
 			Hint:     fmt.Sprintf("Unblock it (`ptm unblock %s`), push the date (`ptm update %s --review-after ...`), or cancel it.", t.Key, t.Key),
+		})
+	}
+	// 0c. An external wait nobody can check: it would stay blocked in silence.
+	if w := t.WaitCheck; w != nil && w.Failures >= waitFailuresToReport {
+		issues = append(issues, model.LintIssue{
+			Severity: "warning",
+			Code:     "WAIT_UNCHECKED",
+			TaskKey:  t.Key,
+			Title:    t.Title,
+			Message:  fmt.Sprintf("Its wait for %s %s could not be checked %d times in a row since %s: %s", t.WaitKind, t.WaitTarget, w.Failures, w.FailingSince, w.LastError),
+			Hint:     "Check that gh is installed and logged in on a computer with ptm-link and that the target exists. To wait for something else, block it again with another wait_target.",
 		})
 	}
 

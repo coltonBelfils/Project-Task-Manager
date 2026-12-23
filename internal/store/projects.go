@@ -18,7 +18,7 @@ type CreateProjectInput struct {
 	Slug        string `json:"slug,omitempty"`
 	Description string `json:"description,omitempty"`
 	RootPath    string `json:"root_path,omitempty"`
-	// AllowTrainingFreeTiers sets dispatch_settings.allow_training_free_tiers; nil keeps the
+	// AllowTrainingFreeTiers sets project_settings.allow_training_free_tiers; nil keeps the
 	// default (allowed). false stores a settings row with it off.
 	AllowTrainingFreeTiers *bool           `json:"allow_training_free_tiers,omitempty"`
 	ActorRole              model.OwnerRole `json:"-"`

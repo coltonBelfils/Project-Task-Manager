@@ -168,7 +168,7 @@ func recalibratePlacementsTx(ctx context.Context, tx *Tx, samples []calibrate.Ou
 // samples and its own target, logging each change.
 func learnStartBandsTx(ctx context.Context, tx *Tx, samples []calibrate.OutcomeSample, now string) ([]int64, []model.ProjectStartBands, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.key, COALESCE(ds.start_band_target, ?)
-		FROM projects p LEFT JOIN dispatch_settings ds ON ds.project_id = p.id
+		FROM projects p LEFT JOIN project_settings ds ON ds.project_id = p.id AND ds.dispatch_updated_at != ''
 		WHERE `+ownedBy+` AND p.archived = 0 ORDER BY p.key`, model.DefaultStartBandTarget, tx.userID)
 	if err != nil {
 		return nil, nil, err

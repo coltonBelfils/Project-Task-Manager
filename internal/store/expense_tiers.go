@@ -62,7 +62,7 @@ func expenseSamplesTx(ctx context.Context, tx *Tx) (attempts, priced int, out []
 // project) and to each project's own profiles.
 func approvalLinesTx(ctx context.Context, tx *Tx) (global []int, byProject map[int64]int, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.archived, COALESCE(ds.approve_from_expense, ?)
-		FROM projects p LEFT JOIN dispatch_settings ds ON ds.project_id = p.id WHERE `+ownedBy,
+		FROM projects p LEFT JOIN project_settings ds ON ds.project_id = p.id AND ds.dispatch_updated_at != '' WHERE `+ownedBy,
 		model.DefaultApproveFromExpense, tx.userID)
 	if err != nil {
 		return nil, nil, err

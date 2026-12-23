@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 47 {
-		t.Fatalf("expected 47 migrations applied, got %d", count)
+	if count != 48 {
+		t.Fatalf("expected 48 migrations applied, got %d", count)
 	}
 }
 
@@ -1069,7 +1069,7 @@ func TestMigration017ModelLadder(t *testing.T) {
 		}
 	}
 	var approve, consult int
-	if err := conn.QueryRow(`SELECT approve_from_expense, consult_band FROM dispatch_settings WHERE project_id = 1`).Scan(&approve, &consult); err != nil || approve != 5 || consult != 6 {
+	if err := conn.QueryRow(`SELECT approve_from_expense, consult_band FROM project_settings WHERE project_id = 1`).Scan(&approve, &consult); err != nil || approve != 5 || consult != 6 {
 		t.Fatalf("settings %d %d %v", approve, consult, err)
 	}
 
@@ -1087,9 +1087,9 @@ func TestMigration017ModelLadder(t *testing.T) {
 		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, created_at, updated_at) VALUES (1, 10, 'x', 'y', '` + now + `', '` + now + `')`,
 		`INSERT INTO model_profiles(owner_id, band, provider, model_slug, effort, created_at, updated_at) VALUES (1, 1, 'x', 'y', 'turbo', '` + now + `', '` + now + `')`,
 		`INSERT INTO dispatch_runs(owner_id, project_id, task_id, band, created_at, updated_at) VALUES (1, 1, 1, 10, '` + now + `', '` + now + `')`,
-		`UPDATE dispatch_settings SET approve_from_expense = 0`,
-		`UPDATE dispatch_settings SET consult_band = 10`,
-		`UPDATE dispatch_settings SET allow_training_free_tiers = 2`,
+		`UPDATE project_settings SET approve_from_expense = 0`,
+		`UPDATE project_settings SET consult_band = 10`,
+		`UPDATE project_settings SET allow_training_free_tiers = 2`,
 		`UPDATE model_profiles SET trains_on_data = 2`,
 	}
 	for _, q := range bad {
@@ -1276,7 +1276,7 @@ func TestMigration022AllowTraining(t *testing.T) {
 		t.Fatalf("Open (apply migration 22): %v", err)
 	}
 	defer conn.Close()
-	if err := conn.QueryRow(`SELECT allow_training_free_tiers FROM dispatch_settings`).Scan(&allow); err != nil || allow != 1 {
+	if err := conn.QueryRow(`SELECT allow_training_free_tiers FROM project_settings`).Scan(&allow); err != nil || allow != 1 {
 		t.Fatalf("after: %d %v", allow, err)
 	}
 }

@@ -157,7 +157,7 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM agent_files WHERE agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY agent_id, path`,
 		`SELECT * FROM team_messages WHERE project_id IN ` + vp + ` OR to_agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY id`,
 		`SELECT * FROM merge_turns WHERE project_id IN ` + vp + ` ORDER BY id`,
-		`SELECT * FROM team_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
+		`SELECT * FROM project_settings WHERE project_id IN ` + vp + ` ORDER BY project_id`,
 		`SELECT * FROM task_attempts WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 		`SELECT * FROM activity_log WHERE project_id IN ` + vp + ` OR task_id IN ` + vt + ` ORDER BY id`,
 	}

@@ -8,7 +8,7 @@ import (
 	_ "time/tzdata" // America/Los_Angeles quota resets work without a system zoneinfo
 )
 
-// Dispatch modes (dispatch_settings.mode). manual is the safe default: nothing runs unless the
+// Dispatch modes (project_settings.mode). manual is the safe default: nothing runs unless the
 // user starts it.
 const (
 	DispatchManual     = "manual"

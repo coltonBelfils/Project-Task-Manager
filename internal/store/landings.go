@@ -58,7 +58,7 @@ func recordIntegrationBranchesTx(ctx context.Context, tx *Tx, c model.LinkComman
 
 const integrationBranchSelect = `SELECT t.id, p.key, t.key, t.title, b.machine, b.repo_dir, b.pending_since, b.tried_at, b.note
 	FROM integration_branches b JOIN tasks t ON t.id = b.task_id JOIN projects p ON p.id = t.project_id
-	LEFT JOIN team_settings s ON s.project_id = p.id
+	LEFT JOIN project_settings s ON s.project_id = p.id
 	WHERE p.owner_id = ?`
 
 func queryIntegrationBranchesTx(ctx context.Context, tx *Tx, where string, args ...any) ([]model.PendingLanding, error) {

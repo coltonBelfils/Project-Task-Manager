@@ -527,7 +527,7 @@ func (a *App) tickOnce(ctx context.Context) {
 // project in dispatch mode auto, whose ready tasks Tick starts (PTM-422).
 func (a *App) dispatchUsers(ctx context.Context) ([]int64, error) {
 	return a.userIDs(ctx, `SELECT owner_id FROM dispatch_runs WHERE state NOT IN (?, ?, ?)
-		UNION SELECT d.owner_id FROM dispatch_settings d JOIN projects p ON p.id = d.project_id
+		UNION SELECT p.owner_id FROM project_settings d JOIN projects p ON p.id = d.project_id
 		WHERE d.mode = ? AND d.dispatch_paused = 0 AND p.archived = 0`,
 		model.RunSucceeded, model.RunFailed, model.RunCancelled, model.DispatchAuto)
 }

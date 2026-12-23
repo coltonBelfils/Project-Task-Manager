@@ -35,6 +35,12 @@ func TestAbandonedClaims(t *testing.T) {
 	start("", "The user's own")
 	parent := start("", "Now a parent")
 	child := add(t, s, ctx, CreateTaskInput{Title: "Child", ParentRef: parent.Key})
+	if _, err := s.StartTask(WithAgent(ctx, live), "RV", child.Key, false, agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if st := status(t, s, ctx, parent.Key).Status; st != model.StatusInProgress {
+		t.Fatalf("the parent is %s", st)
+	}
 	add(t, s, ctx, CreateTaskInput{Title: "Ready"})
 	if err := s.LeaveTeam(ctx, gone); err != nil {
 		t.Fatal(err)

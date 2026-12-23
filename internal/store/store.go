@@ -361,7 +361,8 @@ const taskSelectCols = `
 	t.rolled_up_into_id, COALESCE(roll.key, ''),
 	t.sort_order, t.version, t.created_at, t.updated_at, COALESCE(t.completed_at, ''),
 	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.name, NULLIF(tc.holder, ''), '') ELSE '' END,
-	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.last_active_at, NULLIF(tc.claimed_at, ''), '') ELSE '' END
+	CASE WHEN t.status = 'in_progress' THEN COALESCE(ca.last_active_at, NULLIF(tc.claimed_at, ''), '') ELSE '' END,
+	ca.id IS NOT NULL
 `
 
 // ownedBy is the SQL predicate restricting projects (alias p) to the transaction's principal;
@@ -396,7 +397,7 @@ func scanTask(sc rowScanner) (model.Task, error) {
 		&t.NeedsUpdateOriginKey, &t.NeedsUpdateReason, &t.NeedsUpdateAt,
 		&rolledUpIntoID, &t.RolledUpIntoKey,
 		&t.SortOrder, &t.Version, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
-		&t.ClaimedBy, &t.ClaimedLastActive,
+		&t.ClaimedBy, &t.ClaimedLastActive, &t.ClaimLive,
 	)
 	if err != nil {
 		return model.Task{}, err

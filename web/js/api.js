@@ -83,6 +83,7 @@ export function readsWith(signal) {
     dispatchSettings: (projKey) => get(`/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/settings`),
     dispatchMachines: () => get('/api/v1/dispatch/machines'),
     dispatchModels: (projKey = '') => get(`/api/v1/dispatch/models${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
+    getTaskActivity: (key, limit = 100) => get(`/api/v1/activity?limit=${limit}&task=${encodeURIComponent(key)}`),
     getActivity: (projKey = '', limit = 25) => get(`/api/v1/activity?limit=${limit}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
   };
 }

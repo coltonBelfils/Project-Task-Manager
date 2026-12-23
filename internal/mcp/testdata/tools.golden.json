@@ -1565,14 +1565,14 @@
           "type": "string"
         },
         "commit": {
-          "description": "merge_done: the commit the branch is now at.",
+          "description": "merge_done: the branch's new head.",
           "type": "string"
         },
         "cwd": {
           "type": "string"
         },
         "files": {
-          "description": "claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths.",
+          "description": "Repository-relative paths: claim_files, release_files (none: all), merge_done, git_commit (none: edits by edit tool only).",
           "items": {
             "type": "string"
           },
@@ -1583,11 +1583,11 @@
           "type": "boolean"
         },
         "git_flow": {
-          "description": "settings: the worktree and merge workflow (default on; false only when the user opts out).",
+          "description": "settings: the worktree and merge workflow (default on; false only if the user opts out).",
           "type": "boolean"
         },
         "link_notice": {
-          "description": "settings: false stops the ptm-link install notice for this computer. Only when the user asks.",
+          "description": "settings: false stops the ptm-link install notice here. Only if the user asks.",
           "type": "boolean"
         },
         "merge_strategy": {

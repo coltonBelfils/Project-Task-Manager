@@ -364,6 +364,9 @@ func (a *App) renderNextReport(r model.NextReport) {
 	if len(r.InProgress) > 0 {
 		fmt.Fprintln(a.Out, "IN PROGRESS:")
 		a.renderTaskList(r.InProgress)
+		if r.Summary != nil && r.Summary.AbandonedClaims > 0 {
+			fmt.Fprintf(a.Out, "  (%d with nobody working on it for days: see ptm lint)\n", r.Summary.AbandonedClaims)
+		}
 		fmt.Fprintln(a.Out)
 	}
 	if len(r.DueForReview) > 0 {

@@ -575,6 +575,13 @@ func TestTeamProgrammaticGitActionsAndSlimAdvice(t *testing.T) {
 	if !reflect.DeepEqual(commitResp["not_scanned_for_secrets"], []any{"logo.png"}) {
 		t.Errorf("git_commit does not name the file it did not scan: %+v", commitResp)
 	}
+	// A failed commit's hint reaches the agent once: ptm-link repeats it in the error text (PTM-901).
+	nextReply = model.LinkCommandResult{ErrorCode: "VALIDATION_ERROR", Hint: `pass files: ["a.go"]`, Error: `no files named (hint: pass files: ["a.go"])`}
+	failed := expectToolAppError(t, srv, "ptm_team", map[string]any{"action": "git_commit", "agent": ag.Name}, model.ErrCodeValidation)
+	if failed.Hint != `pass files: ["a.go"]` || failed.Message != "VALIDATION_ERROR: no files named" {
+		t.Errorf("git_commit without files = %+v", failed)
+	}
+	seenCmds = seenCmds[:len(seenCmds)-1]
 	var sentCommit model.GitCommitPayload
 	_ = json.Unmarshal(seenCmds[len(seenCmds)-1].Payload, &sentCommit)
 	if sentCommit.TaskKey != tk.Key || sentCommit.TaskTitle != tk.Title {

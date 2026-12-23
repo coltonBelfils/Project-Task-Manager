@@ -198,6 +198,14 @@ const tests = {
     await page.until(`${$(draft('parent:AA-1'))}.value === ''`);
   },
 
+  async 'shows what an update replaced in the task history'() {
+    await page.click('#inspector-body summary', 'History');
+    await page.until(`${text('#inspector-body')}.includes('task updated: tags')`);
+    assert.ok(await page.eval(`${text('#inspector-body')}.includes('First task')`), 'the old title');
+    cli('update', 'AA-1', '--desc', 'A plan');
+    await page.until(`${text('#inspector-body')}.includes('task updated: description')`); // still open after the refresh
+  },
+
   async 'blocks, unblocks and cancels from the inspector'() {
     await page.click('#inspector-body button', 'Block');
     await page.answer(false);

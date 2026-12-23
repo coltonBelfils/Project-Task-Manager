@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -132,7 +133,7 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 	rawPaths := opts.Files
 	if !explicitMode {
 		if len(opts.AgentFiles) == 0 {
-			return nil, newError(ErrValidation, "files or agent_files is required (blind git add -A is not permitted)", "")
+			return nil, noFilesError(st)
 		}
 		rawPaths = opts.AgentFiles
 	}
@@ -266,6 +267,29 @@ func (e *Engine) Commit(ctx context.Context, opts CommitOptions) (*CommitResult,
 		Remaining:    postSt.ChangedPaths(),
 		Unscanned:    unscanned,
 	}, nil
+}
+
+// maxNamedFiles is how many changed files a commit without any files is told about.
+const maxNamedFiles = 20
+
+// noFilesError refuses a commit whose files nobody named, with the list to choose from. ptm-link
+// knows only the files an agent changed with its edit tools: a file written by a shell command is
+// not on that list (PTM-901), and committing everything could take in another agent's work.
+func noFilesError(st *TreeStatus) error {
+	changed := st.ChangedPaths()
+	if len(changed) == 0 {
+		return newError(ErrNothingToCommit, "the worktree has no changes to commit", "")
+	}
+	hint := "pass the ones that are yours: files: "
+	if len(changed) > maxNamedFiles {
+		hint = fmt.Sprintf("pass the ones that are yours (%d of %d changed files shown; a directory works too): files: ", maxNamedFiles, len(changed))
+		changed = changed[:maxNamedFiles]
+	}
+	list, err := json.Marshal(changed)
+	if err != nil {
+		return err
+	}
+	return newError(ErrValidation, "no files named, and ptm-link saw no edits of yours here (it sees edit tools, not shell commands)", hint+string(list))
 }
 
 func (e *Engine) resolveScopedCommitFiles(

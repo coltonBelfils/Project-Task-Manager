@@ -182,7 +182,8 @@ func TestFailedLandingIsPendingAgainAfterItsBug(t *testing.T) {
 	}
 }
 
-// An old ptm-link is asked again now and then, but the task says so once.
+// An old ptm-link is asked again now and then, but the task says so once. A tick whose list is
+// older than the last try does not ask at all.
 func TestUnsupportedLandingStaysPending(t *testing.T) {
 	st := newStore(t)
 	epic := mk(t, st, "Epic", "")
@@ -191,9 +192,16 @@ func TestUnsupportedLandingStaysPending(t *testing.T) {
 	done(t, st, a.Key)
 	f := &fakeRun{errs: map[string]string{epic.Key: "UNSUPPORTED_COMMAND"}}
 	l := &Lander{Store: st, Run: f.run}
-	for range 2 {
-		if _, err := l.AfterDone(t.Context(), pendingRequest(epic.Key)); err != nil {
+	req := pendingRequest(epic.Key)
+	for i, want := range []int{1, 1, 2} {
+		if i == 2 {
+			req.TriedAt = pending(t, st)[0].TriedAt
+		}
+		if _, err := l.AfterDone(t.Context(), req); err != nil {
 			t.Fatal(err)
+		}
+		if len(f.cmds) != want {
+			t.Fatalf("after request %d: asked %d times, want %d", i+1, len(f.cmds), want)
 		}
 	}
 	if p := pending(t, st); len(p) != 1 || !strings.Contains(p[0].Note, "too old") || p[0].TriedAt == "" {

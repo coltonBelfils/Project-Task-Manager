@@ -360,7 +360,7 @@ func (a *App) landPending(user int64) {
 			if t, err := time.Parse(time.RFC3339Nano, p.TriedAt); err == nil && time.Since(t) < landRetryAfter {
 				continue
 			}
-			l.Go(landing.Request{Project: p.Project, Task: p.Task, Pending: true, Machine: p.Machine, RepoDir: p.RepoDir})
+			l.Go(landing.Request{Project: p.Project, Task: p.Task, Pending: true, TriedAt: p.TriedAt, Machine: p.Machine, RepoDir: p.RepoDir})
 		}
 		return nil
 	}, nil, nil)

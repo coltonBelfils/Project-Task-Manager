@@ -49,6 +49,9 @@ type Request struct {
 	// which the database has as waiting to land.
 	Task    string
 	Pending bool
+	// TriedAt is when the Pending task's landing last failed, for the caller. If another try has
+	// ended since, this request is out of date.
+	TriedAt string
 	Machine string
 	Agent   string
 	RepoDir string
@@ -152,6 +155,9 @@ func (l *Lander) cascade(ctx context.Context, c *cascade) ([]Outcome, error) {
 		}
 		if c.marked[anc.Key] && (branch == nil || branch.Since == "") {
 			continue // landed by another cascade meanwhile
+		}
+		if req.Pending && anc.Key == req.Task && branch.TriedAt != req.TriedAt {
+			return out, nil
 		}
 		at := req
 		if branch != nil { // where the branch is, which need not be where the task was completed

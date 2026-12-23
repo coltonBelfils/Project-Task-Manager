@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -39,10 +40,9 @@ func newCLITestEnv(t *testing.T) *cliTestEnv {
 	t.Setenv("PTM_DB", "")
 	t.Setenv("PTM_ACTOR", "")
 	t.Setenv("PTM_ACTOR_NAME", "")
-	return &cliTestEnv{
-		t:      t,
-		dbPath: filepath.Join(t.TempDir(), "ptm.db"),
-	}
+	path := filepath.Join(t.TempDir(), "ptm.db")
+	dbtest.File(t, path)
+	return &cliTestEnv{t: t, dbPath: path}
 }
 
 func (e *cliTestEnv) run(args ...string) (int, jsonEnvelope, string, string) {

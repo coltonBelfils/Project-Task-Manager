@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -35,11 +35,7 @@ func (f *fakeRun) run(_ context.Context, _ string, cmd model.LinkCommand) (model
 
 func newStore(t *testing.T) *store.Store {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "t.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "t.db"))
 	st := store.NewLocal(conn)
 	if _, err := st.CreateProject(context.Background(), store.CreateProjectInput{Key: "LD", Name: "Land", RootPath: "/repo"}); err != nil {
 		t.Fatal(err)

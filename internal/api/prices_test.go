@@ -6,16 +6,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/store"
 )
 
 func TestModelPricesAPI(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "api.db"))
 	srv := NewServer(store.NewLocal(conn), nil)
 	srv.noAuth = true
 	ts := httptest.NewServer(srv.Handler())

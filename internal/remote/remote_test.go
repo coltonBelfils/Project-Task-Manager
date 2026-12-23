@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -37,6 +38,7 @@ func newApp(t *testing.T, dbPath string, mutate ...func(*Config)) *App {
 	for _, m := range mutate {
 		m(&cfg)
 	}
+	dbtest.File(t, cfg.DBPath)
 	a, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)

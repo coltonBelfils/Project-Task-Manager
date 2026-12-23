@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"ptm/docs"
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -25,11 +25,7 @@ type compactPage struct {
 func newTestStore(t testing.TB) *store.Store {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "mcp.db")
-	conn, err := db.Open(dbPath)
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, dbPath)
 	return store.NewLocal(conn)
 }
 

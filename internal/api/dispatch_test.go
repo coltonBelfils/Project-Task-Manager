@@ -11,18 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 func newDispatchAPI(t *testing.T) (*httptest.Server, *Server, *store.Store) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "api.db"))
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
 	srv.noAuth = true
@@ -282,11 +278,7 @@ func TestTeamRemoveRefusedForARunsAgent(t *testing.T) {
 
 // A missing approve is an error, not a rejection in the user's name (PTM-928).
 func TestExpenseTierDecisionNeedsAnAnswer(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "tiers.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "tiers.db"))
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
 	srv.noAuth = true
@@ -379,11 +371,7 @@ func TestDispatchModelsRefusesABadBand(t *testing.T) {
 
 // PTM-851: open pages hear about price, band and expense tier changes.
 func TestModelSettingChangesArePublished(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "changes.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "changes.db"))
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
 	srv.noAuth = true

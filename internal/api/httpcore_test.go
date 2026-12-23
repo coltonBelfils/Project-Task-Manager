@@ -8,17 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/store"
 )
 
 // An internal error can name files, tables or queries: the server logs it, and the client only
 // learns that it happened.
 func TestInternalErrorsStayOnTheServer(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "err.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "err.db"))
 	srv := NewServer(store.NewLocal(conn), nil)
 	srv.noAuth = true
 	_ = conn.Close() // every query fails from now on
@@ -49,11 +46,7 @@ func TestResponsesAreNotCached(t *testing.T) {
 // Any client can claim to be behind an HTTPS proxy. Only a proxy on this computer, or one the
 // user said to trust, is believed.
 func TestLoginCookieBelievesOnlyTrustedProxies(t *testing.T) {
-	conn, err := db.Open(filepath.Join(t.TempDir(), "cookie.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "cookie.db"))
 	acc := store.NewAccounts(conn)
 	admin, err := acc.UserByID(t.Context(), store.LocalUserID)
 	if err != nil {

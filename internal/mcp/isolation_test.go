@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -48,11 +48,7 @@ type isolationFixture struct {
 func newIsolationFixture(t *testing.T) *isolationFixture {
 	t.Helper()
 	ctx := context.Background()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "isolation.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "isolation.db"))
 	if _, err := conn.Exec(`INSERT INTO users(id, handle, created_at, updated_at) VALUES (2, 'victim', 'n', 'n'), (3, 'attacker', 'n', 'n')`); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +76,7 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 	}
 
 	// Victim: VIC (with a root path) and SAME, a key the attacker also uses.
-	_, err = victim.CreateProject(ctx, store.CreateProjectInput{Key: "VIC", Slug: "victim-proj", Name: leakMarker + " project",
+	_, err := victim.CreateProject(ctx, store.CreateProjectInput{Key: "VIC", Slug: "victim-proj", Name: leakMarker + " project",
 		Description: leakMarker + " description", RootPath: f.victimRoot, ActorRole: model.OwnerAgent, ActorName: victimActor})
 	must(err)
 	_, err = victim.CreateProject(ctx, store.CreateProjectInput{Key: "SAME", Name: leakMarker + " same", ActorRole: model.OwnerAgent, ActorName: victimActor})

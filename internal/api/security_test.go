@@ -9,18 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
 func newTestAPI(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "sec.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "sec.db"))
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
 	srv.noAuth = true

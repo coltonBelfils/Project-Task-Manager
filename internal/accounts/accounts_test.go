@@ -13,7 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -28,11 +28,7 @@ func code(err error) string {
 
 func TestLocal(t *testing.T) {
 	ctx := t.Context()
-	conn, err := db.Open(filepath.Join(t.TempDir(), "accounts.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dbtest.Open(t, filepath.Join(t.TempDir(), "accounts.db"))
 	admin := NewLocal(conn, store.LocalUserID)
 	if me, err := admin.Me(ctx); err != nil || me.ID != store.LocalUserID || !me.IsAdmin {
 		t.Fatalf("Me = %+v, %v", me, err)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ptm/internal/db"
+	"ptm/internal/db/dbtest"
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
@@ -83,6 +84,7 @@ func newWorld(t *testing.T, opts ...func(*Daemon)) *world {
 	t.Helper()
 	tok, _ := store.GenerateToken()
 	dir := t.TempDir()
+	dbtest.File(t, filepath.Join(dir, "ptm.db"))
 	app, err := remote.New(remote.Config{DBPath: filepath.Join(dir, "ptm.db"), Bootstrap: &remote.Bootstrap{Handle: "admin", TokenSHA256: store.HashToken(tok)}})
 	if err != nil {
 		t.Fatal(err)

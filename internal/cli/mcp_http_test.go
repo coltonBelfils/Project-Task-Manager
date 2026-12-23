@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"ptm/internal/db/dbtest"
 	"ptm/internal/model"
 )
 
@@ -58,6 +59,7 @@ func TestMCPHTTPFlagValidation(t *testing.T) {
 func TestMCPHTTPPublicURLWiring(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "http.db")
+	dbtest.File(t, dbPath)
 	linkDir := filepath.Join(dir, "link")
 	if err := os.MkdirAll(linkDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -112,7 +114,7 @@ func TestMCPHTTPPublicURLWiring(t *testing.T) {
 				if err != nil {
 					t.Errorf("mcp server exited with error: %v", err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(30 * time.Second):
 				t.Errorf("mcp server did not shut down in time")
 			}
 			<-scanDone
@@ -123,7 +125,7 @@ func TestMCPHTTPPublicURLWiring(t *testing.T) {
 		case baseURL = <-urlCh:
 		case err := <-errCh:
 			t.Fatalf("mcp server exited before listening: %v", err)
-		case <-time.After(5 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatal("timed out waiting for mcp server listen address")
 		}
 

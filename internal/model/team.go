@@ -281,12 +281,12 @@ type WakeReply struct {
 
 // StreamLine is one line of the team stream.
 type StreamLine struct {
-	Type    string       `json:"type"` // agents, message, ping, update, command
+	Type    string       `json:"type"` // agents, message, ping, update, command, command_stop
 	Update  *LinkBuild   `json:"update,omitempty"`
 	Agents  []Agent      `json:"agents,omitempty"`
 	Agent   string       `json:"agent,omitempty"`
 	Message *TeamMessage `json:"message,omitempty"`
-	Command *LinkCommand `json:"command,omitempty"`
+	Command *LinkCommand `json:"command,omitempty"` // of command_stop: only its id
 }
 
 // LinkBuild is the ptm-link program the server hands out for one OS and architecture.

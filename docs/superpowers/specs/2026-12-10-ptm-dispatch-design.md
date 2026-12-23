@@ -184,7 +184,7 @@ type LinkCommand struct {
 **Flow & Delivery Guarantees:**
 
 1. Any Pi process (`ptm-web` or `ptm-mcp`) inserts a row into `link_commands` with `status = 'queued'`, scoped by `(owner_id, machine)`.
-2. `serveTeamStream`'s 400 ms `collect` tick queries queued commands for that authenticated `user` and `machine`, atomically transitions them to `dispatched` (`dispatched_at = now`), and emits `{"type":"command","command":{...}}` down the NDJSON stream.
+2. `serveTeamStream`'s 400 ms `collect` tick queries queued commands for that authenticated `user` and `machine`, atomically transitions them to `dispatched` (`dispatched_at = now`), and emits `{"type":"command","command":{...}}` down the NDJSON stream. A command that timed out, or whose caller went away, is followed by `{"type":"command_stop","command":{"id":...}}`; git commands whose caller only went away finish, and their result becomes a comment on the task (PTM-918).
 3. On stream reconnect, any command stuck in `dispatched` older than `30s` (or not yet acknowledged locally by `ptm-link`) is re-sent or reconciled; `ptm-link` deduplicates executed `command.ID`s in memory (bounded LRU) and re-posts cached results if needed, making dispatch **at-least-once delivery with idempotent execution**.
 4. `ptm-link` executes each command asynchronously in a bounded worker goroutine (so a 10-minute `go test` or `t3 thread start` never stalls the stream reader or 45 s keep-alive) and posts compact output to `POST /v1/link/command-result`:
    ```json

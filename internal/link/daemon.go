@@ -73,7 +73,8 @@ type Daemon struct {
 	edits    []localEdit
 	online   bool
 
-	cmdMu sync.Mutex
+	launchMu sync.Mutex // guards the file of launches (see launches.go); taken after cmdMu
+	cmdMu    sync.Mutex
 	// inflight and draining are guarded by cmdMu (see drain.go).
 	inflight    map[string]inflightCommand
 	draining    bool
@@ -335,6 +336,10 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 	case "command":
 		if l.Command != nil {
 			d.dispatchCommandLocked(ctx, *l.Command)
+		}
+	case "command_stop":
+		if l.Command != nil {
+			d.stopCommand(l.Command.ID)
 		}
 	}
 }

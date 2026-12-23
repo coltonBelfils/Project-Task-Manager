@@ -68,7 +68,8 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 		go d.postCommandResult(ctx, cached)
 		return
 	}
-	if d.draining && longDispatchCommand(cmd.Kind) {
+	// A launch that has begun before is answered from the record of launches, also now.
+	if d.draining && longDispatchCommand(cmd.Kind) && !d.launches().known(id) {
 		d.cmdMu.Unlock()
 		// Not cached: nothing ran, so the same command may be sent again.
 		go d.postCommandResult(ctx, model.LinkCommandResult{CommandID: id, Status: model.CommandFailed,
@@ -81,7 +82,7 @@ func (d *Daemon) dispatchCommandLocked(ctx context.Context, cmd model.LinkComman
 		d.inflight = map[string]inflightCommand{}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	d.inflight[id] = inflightCommand{what: strings.TrimSpace(cmd.Kind + " " + cmd.TaskKey), cancel: cancel}
+	d.inflight[id] = inflightCommand{kind: cmd.Kind, what: strings.TrimSpace(cmd.Kind + " " + cmd.TaskKey), cancel: cancel}
 	d.cmdOrder = append(d.cmdOrder, id)
 	d.pruneCommandCacheLocked()
 	sem := d.cmdSem
@@ -135,16 +136,20 @@ func (d *Daemon) executeAndReportCommand(ctx, runCtx context.Context, sem chan s
 		delete(d.inflight, cmd.ID)
 		d.cmdMu.Unlock()
 	}()
+	started := false
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
+		started = d.markStarted(runCtx, cmd.ID)
 	case <-runCtx.Done():
+	}
+	if !started {
 		res := model.LinkCommandResult{
 			CommandID: cmd.ID,
 			OK:        false,
 			Status:    model.CommandCancelled,
 			ErrorCode: "CANCELLED",
-			Error:     "daemon stopped before command started",
+			Error:     "it was stopped before it started",
 		}
 		d.finishCommandCache(cmd.ID, res)
 		if ctx.Err() == nil {
@@ -156,6 +161,30 @@ func (d *Daemon) executeAndReportCommand(ctx, runCtx context.Context, sem chan s
 	res := d.runCommand(runCtx, cmd)
 	d.finishCommandCache(cmd.ID, res)
 	d.postCommandResult(ctx, res)
+}
+
+// markStarted notes that a command has its slot. It reports false if it was stopped before.
+func (d *Daemon) markStarted(runCtx context.Context, id string) bool {
+	d.cmdMu.Lock()
+	defer d.cmdMu.Unlock()
+	if runCtx.Err() != nil {
+		return false
+	}
+	c := d.inflight[id]
+	c.started = true
+	d.inflight[id] = c
+	return true
+}
+
+// stopCommand stops a command nobody waits for any more (PTM-918). A merge still ends well once
+// it has begun to push. A launch that has begun is left to finish: its worker may exist already,
+// and the server stops it by the handle the launch returns.
+func (d *Daemon) stopCommand(id string) {
+	d.cmdMu.Lock()
+	defer d.cmdMu.Unlock()
+	if c, ok := d.inflight[id]; ok && !(c.started && c.kind == model.LinkCmdRunnerLaunch) {
+		c.cancel()
+	}
 }
 
 // postCommandResult reports a command's result, trying again when the server cannot be reached

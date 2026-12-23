@@ -271,7 +271,7 @@ func (d *Daemon) executeDispatch(ctx context.Context, cmd model.LinkCommand) (an
 		if spec.RepoPath == "" && spec.WorktreePath == "" {
 			spec.RepoPath = d.projectRepo(spec.ProjectKey)
 		}
-		h, err := r.Launch(ctx, spec)
+		h, err := d.launches().once(cmd.ID, func() (runner.Handle, error) { return r.Launch(ctx, spec) })
 		if err != nil {
 			return nil, runnerError(err)
 		}

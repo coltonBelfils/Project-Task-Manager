@@ -258,7 +258,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 		return rc.Flush()
 	}
 
-	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, wakeCh: wakeCh, sent: map[int64]int64{}, head: -1}
+	s := &teamStream{app: a, req: r, user: principal(ctx).ID, machine: machine, send: send, wakeCh: wakeCh, sent: map[int64]int64{}, stops: -1, stopped: map[string]bool{}, head: -1}
 	if goos != "" {
 		s.build = "ptm-link-" + goos + "-" + arch
 	}
@@ -296,6 +296,8 @@ type teamStream struct {
 	last                  []model.Agent
 	started               bool
 	sent                  map[int64]int64 // agent ID -> newest message sent on this connection
+	stops                 int64           // App.cmdStops when stopped commands were last read
+	stopped               map[string]bool // commands ptm-link was told to stop on this connection
 	build, offered        string          // the ptm-link program for this client, and the hash last offered
 	agentsAt, pingAt, swp time.Time
 }
@@ -341,6 +343,20 @@ func (s *teamStream) collect(ctx context.Context) ([]model.StreamLine, error) {
 		for i := range cmds {
 			c := cmds[i]
 			lines = append(lines, model.StreamLine{Type: "command", Command: &c})
+		}
+		// After the commands: one can end while it is being sent.
+		if n := a.cmdStops.Load(); n != s.stops {
+			ids, err := st.StoppedLinkCommands(ctx, s.machine, now.Add(-linkCmdStopWindow))
+			if err != nil {
+				return nil, err
+			}
+			s.stops = n
+			for _, id := range ids {
+				if !s.stopped[id] {
+					s.stopped[id] = true
+					lines = append(lines, model.StreamLine{Type: "command_stop", Command: &model.LinkCommand{ID: id}})
+				}
+			}
 		}
 		if len(cmds) == teamBatch && s.wakeCh != nil {
 			select {

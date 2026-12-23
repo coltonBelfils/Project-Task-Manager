@@ -300,6 +300,8 @@ Several agents can work in one project at once. ptm tells you who they are, stop
 
 **Long file lists.** `git_commit`, `git_merge` and `git_resume` name at most 200 files; `files_total` (and `remaining_total`) then says how many there were. If one of them fails with `RESULT_REJECTED`, the command did run on that machine and only its report was refused: check the branch and its parent before you repeat it.
 
+**A git call that ends without an answer.** If your client gives up on `git_merge` (or another `git_*` call) before it answers, ptm-link goes on, and a comment on the task then says how it ended: look there before you call it again. If ptm itself reports `timed out`, ptm-link was told to stop, and a merge that had not begun to push does not land.
+
 **Merge notices.** When a merge lands (`merge_done` with a `commit`, or `git_merge`/`git_resume` reaching `merged`), ptm tells every other agent on the team with one broadcast naming the merging agent, task, target branch, commit and files. You send nothing yourself and wait for no answer: the notice has no `needs_reply` and wakes nobody, and a merge given up (`gave_up`) sends none. When you get one for the branch you work from, merge it into your branch before your own merge.
 
 You are responsible for not breaking or erasing anyone else's work in your merge. If it turns out that you did, fix it or revert your own merge. Merging is not deploying.

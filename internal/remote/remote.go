@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ptm/internal/config"
@@ -99,6 +100,7 @@ type App struct {
 	// cmdMu coordinates instant stream wakes and command result waiters.
 	cmdMu                 sync.Mutex
 	cmdWake               map[linkMachine][]chan struct{}
+	cmdStops              atomic.Int64 // counts commands that ended without their result; see stopLinkCommands
 	cmdWaiters            map[string]*linkCmdWaiter
 	linkCmdRedeliverAfter time.Duration
 	// builds caches the hashes of the published ptm-link programs.

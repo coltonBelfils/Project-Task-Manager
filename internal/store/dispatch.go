@@ -1564,15 +1564,9 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 			out = c
 			return nil
 		}
-		res := ""
-		if len(strings.TrimSpace(string(result))) > 0 {
-			if !json.Valid(result) {
-				return validationErr("result must be JSON")
-			}
-			res = Redact(string(result))
-			if len(res) > model.MaxLinkResultBytes {
-				return validationErr(fmt.Sprintf("result is larger than %d MiB", model.MaxLinkResultBytes>>20))
-			}
+		res, err := cleanLinkResult(result)
+		if err != nil {
+			return err
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET status = ?, result_json = ?, error = ?, duration_ms = ?, finished_at = ?,
@@ -1582,6 +1576,81 @@ func (s *Store) CompleteLinkCommand(ctx context.Context, id, status string, resu
 		}
 		out, err = scanLinkCommand(tx.QueryRowContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands WHERE id = ? AND owner_id = ?`, id, tx.userID))
 		return err
+	})
+	return out, err
+}
+
+// cleanLinkResult is a command's result as it is stored: redacted JSON, or "" for none.
+func cleanLinkResult(result json.RawMessage) (string, error) {
+	if len(strings.TrimSpace(string(result))) == 0 {
+		return "", nil
+	}
+	if !json.Valid(result) {
+		return "", validationErr("result must be JSON")
+	}
+	res := Redact(string(result))
+	if len(res) > model.MaxLinkResultBytes {
+		return "", validationErr(fmt.Sprintf("result is larger than %d MiB", model.MaxLinkResultBytes>>20))
+	}
+	return res, nil
+}
+
+// RecordLateLinkResult keeps the result of a command whose caller had stopped waiting, and puts
+// comment on its task. The command stays timed out or cancelled, as its caller was told. Only the
+// first late result counts: ptm-link may send one again.
+func (s *Store) RecordLateLinkResult(ctx context.Context, id string, result json.RawMessage, comment string) error {
+	res, err := cleanLinkResult(result)
+	if err != nil {
+		return err
+	}
+	if res == "" {
+		res = "{}"
+	}
+	return s.withTx(ctx, func(tx *Tx) error {
+		c, err := scanLinkCommand(tx.QueryRowContext(ctx, `SELECT `+linkCommandCols+` FROM link_commands WHERE id = ? AND owner_id = ?`, id, tx.userID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return notFoundErr(fmt.Sprintf("link command %s not found", id))
+		}
+		if err != nil {
+			return err
+		}
+		if (c.Status != model.CommandTimedOut && c.Status != model.CommandCancelled) || len(c.Result) > 0 {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE link_commands SET result_json = ? WHERE id = ? AND owner_id = ?`, res, id, tx.userID); err != nil {
+			return err
+		}
+		if c.TaskKey == "" || comment == "" {
+			return nil
+		}
+		_, err = addCommentTx(ctx, tx, c.ProjectKey, c.TaskKey, clipRunes(Redact(comment), 4000), model.OwnerAgent, "ptm-link")
+		return err
+	})
+}
+
+// StoppedLinkCommands lists the commands sent to machine that ended since then without their
+// result, because their caller timed out or went away, and that ptm-link should stop.
+func (s *Store) StoppedLinkCommands(ctx context.Context, machine string, since time.Time) ([]string, error) {
+	var out []string
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		out = nil
+		rows, err := tx.QueryContext(ctx, `SELECT id, kind, status FROM link_commands
+			WHERE owner_id = ? AND machine = ? AND status IN ('timed_out', 'cancelled') AND dispatched_at <> '' AND finished_at > ?
+			ORDER BY finished_at, id`, tx.userID, machine, since.UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, kind, status string
+			if err := rows.Scan(&id, &kind, &status); err != nil {
+				return err
+			}
+			if status == model.CommandTimedOut || !model.FinishesAlone(kind) {
+				out = append(out, id)
+			}
+		}
+		return rows.Err()
 	})
 	return out, err
 }

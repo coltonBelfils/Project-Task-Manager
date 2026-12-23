@@ -600,6 +600,17 @@ func OutlivesServer(kind string) bool {
 	return slices.Contains(RunStepCommands, kind) || slices.Contains(RunLaunchCommands, kind)
 }
 
+// FinishesAlone reports whether ptm-link goes on with a command of this kind when its caller goes
+// away: it changes the repository, and an MCP client gives up long before the checks of a merge
+// end. Its result is then recorded on the task. A command that timed out is stopped all the same.
+func FinishesAlone(kind string) bool {
+	switch kind {
+	case LinkCmdGitBranch, LinkCmdGitCommit, LinkCmdGitMerge, LinkCmdGitResume, LinkCmdGitLand:
+		return true
+	}
+	return false
+}
+
 // Outcome is a finished command's stored result, as ptm-link reported it.
 func (c LinkCommand) Outcome() LinkCommandResult {
 	res := LinkCommandResult{CommandID: c.ID, OK: c.Status == CommandSucceeded, Status: c.Status, Result: c.Result, Error: c.Error, DurationMs: c.DurationMS}

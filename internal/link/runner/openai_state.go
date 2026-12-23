@@ -116,10 +116,11 @@ func (r *OpenAICompatRunner) save(run *openaiRun) {
 	if err != nil {
 		return
 	}
-	_ = writeFileAtomic(path, b)
+	_ = WriteFileAtomic(path, b)
 }
 
-func writeFileAtomic(path string, b []byte) error {
+// WriteFileAtomic replaces path, which only the user may read, making its folder if needed.
+func WriteFileAtomic(path string, b []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

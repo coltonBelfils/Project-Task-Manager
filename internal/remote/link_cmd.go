@@ -22,6 +22,9 @@ const (
 	defaultLongLinkCmdTimeoutSec = 300
 	maxLinkCmdTimeoutSec         = 1800
 	linkCmdFallbackPollInterval  = 150 * time.Millisecond
+	// linkCmdStopWindow is how long after a command ended a ptm-link that connects again is still
+	// told to stop it. It is longer than any command may take there.
+	linkCmdStopWindow = time.Hour
 )
 
 type linkCmdWaiter struct {
@@ -175,6 +178,7 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandTimedOut, nil,
 				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
 				int64(timeout/time.Millisecond))
+			a.stopLinkCommands(userID, machine)
 			return model.LinkCommandResult{}, model.NewAppError(
 				model.ErrCodeGeneral,
 				fmt.Sprintf("%s on %s timed out after %s", enqueued.Kind, machine, timeout),
@@ -187,9 +191,62 @@ func (a *App) RunLinkCommand(ctx context.Context, userID int64, machine string, 
 				return model.LinkCommandResult{}, ctx.Err()
 			}
 			a.completeCommandBestEffort(userID, enqueued.ID, model.CommandCancelled, nil, "caller cancelled", 0)
+			a.stopLinkCommands(userID, machine)
 			return model.LinkCommandResult{}, ctx.Err()
 		}
 	}
+}
+
+// stopLinkCommands has machine's streams look for commands that ended without their result, so
+// that ptm-link stops them (PTM-918).
+func (a *App) stopLinkCommands(userID int64, machine string) {
+	a.cmdStops.Add(1)
+	a.wakeLinkStreams(userID, machine)
+}
+
+// lateResultText says on the task how a command ended whose caller had stopped waiting.
+func lateResultText(cmd model.LinkCommand, res model.LinkCommandResult) string {
+	head := fmt.Sprintf("%s on %s ended after its caller had stopped waiting: ", cmd.Kind, cmd.Machine)
+	if !res.OK {
+		return head + "it failed: " + orDefault(res.Error, "no reason given")
+	}
+	switch cmd.Kind {
+	case model.LinkCmdGitBranch:
+		var r model.WorktreeResult
+		_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+		return head + fmt.Sprintf("the worktree %s on %s is ready.", r.WorktreePath, r.Branch)
+	case model.LinkCmdGitCommit:
+		var r model.CommitResult
+		_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+		return head + fmt.Sprintf("committed %s on %s.", r.ShortSHA, r.Branch)
+	}
+	var r model.MergeResult
+	_ = json.Unmarshal(payloadOrEmpty(res.Result), &r)
+	switch r.Status {
+	case model.MergeStatusMerged:
+		where := "not pushed: there is no remote"
+		if r.Pushed {
+			where = "pushed"
+		}
+		text := head + fmt.Sprintf("%s is merged, %s at %s (%s).", r.Branch, r.ParentBranch, r.ShortSHA, where)
+		if r.CleanupWarning != "" {
+			text += " Warning: " + r.CleanupWarning
+		}
+		return text
+	case model.MergeStatusPROpened:
+		return head + fmt.Sprintf("the pull request %s is open. Call git_merge again so that the task waits on it.", r.PRURL)
+	case model.MergeStatusConflict:
+		return head + fmt.Sprintf("merging %s into %s stopped at a conflict. Call git_resume to see it.", r.ParentBranch, r.Branch)
+	case model.MergeStatusVerifyFailed:
+		text := head + r.Branch + " was not merged, its checks failed."
+		if r.Verify != nil {
+			text += "\n\n" + r.Verify.Summary
+		}
+		return text
+	case model.MergeStatusQueued:
+		return head + r.Branch + " was not merged, another agent has the merge turn."
+	}
+	return head + orDefault(r.Status, "done") + "."
 }
 
 func (a *App) completeCommandBestEffort(userID int64, cmdID, status string, result json.RawMessage, errText string, durationMs int64) {
@@ -263,6 +320,12 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 		a.stopStrayWorker(user.ID, stored, in)
 	} else if err := bindLaunchedSession(r.Context(), st, stored, in); err != nil {
 		a.logf("%v", err)
+	}
+	if unheard := stored.Status == model.CommandTimedOut || stored.Status == model.CommandCancelled; unheard && model.FinishesAlone(stored.Kind) &&
+		(in.Status == model.CommandSucceeded || in.Status == model.CommandFailed) {
+		if err := st.RecordLateLinkResult(r.Context(), stored.ID, storedResult, lateResultText(stored, in)); err != nil {
+			a.logf("late result of %s %s: %v", stored.Kind, stored.ID, err)
+		}
 	}
 	a.notifyCmdWaiter(user.ID, in)
 	httpcore.WriteData(w, http.StatusOK, map[string]any{"ok": true})

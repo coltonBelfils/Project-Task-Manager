@@ -269,7 +269,7 @@ func (e *Engine) Merge(ctx context.Context, opts MergeOptions) (*MergeResult, er
 			break
 		}
 	}
-	return e.finishMerge(ctx, mc, opts, turn, p)
+	return e.finishMerge(context.WithoutCancel(ctx), mc, opts, turn, p)
 }
 
 // landedMerge recognizes a merge that an earlier try landed and whose result was lost: that
@@ -547,7 +547,8 @@ func (e *Engine) recordMergedHead(ctx context.Context, mc *mergeContext, targetS
 
 // publishToParent pushes the merged branch to the remote parent branch (non-force) and
 // fast-forwards the local parent branch. retry means the parent moved meanwhile and
-// canRetry allows another attempt.
+// canRetry allows another attempt. It is the last point where a cancelled ctx stops the merge:
+// a push that has begun may land whatever happens to git, so from there the merge finishes.
 func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *mergeTurn, p *mergeProgress, hasRemote, canRetry bool) (bool, error) {
 	if err := e.ensureParentCheckoutClean(ctx, mc.info.MainRoot, mc.parentBranch); err != nil {
 		turn.release(ctx)
@@ -563,6 +564,11 @@ func (e *Engine) publishToParent(ctx context.Context, mc *mergeContext, turn *me
 			return false, newError(ErrNonFastForward, fmt.Sprintf("local %s moved and %s cannot fast-forward", mc.parentBranch, mc.branch), "merge again against the updated parent branch")
 		}
 	}
+	if ctx.Err() != nil {
+		turn.release(ctx)
+		return false, ctx.Err()
+	}
+	ctx = context.WithoutCancel(ctx)
 	if hasRemote {
 		p.pushAttempts++
 		// The merged commit, not the branch, which may have gone on while the checks ran.

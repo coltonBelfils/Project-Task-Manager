@@ -3057,41 +3057,45 @@ func (s *Store) SplitTaskRich(ctx context.Context, projectKey, ref string, items
 
 // AddComment appends a comment to a task.
 func (s *Store) AddComment(ctx context.Context, projectKey, ref, body string, authorRole model.OwnerRole, authorName string) (model.Comment, error) {
+	var out model.Comment
+	err := s.withTx(ctx, func(tx *Tx) (err error) {
+		out, err = addCommentTx(ctx, tx, projectKey, ref, body, authorRole, authorName)
+		return err
+	})
+	return out, err
+}
+
+func addCommentTx(ctx context.Context, tx *Tx, projectKey, ref, body string, authorRole model.OwnerRole, authorName string) (model.Comment, error) {
 	clean := strings.TrimSpace(body)
 	if clean == "" {
 		return model.Comment{}, model.NewAppError(model.ErrCodeValidation, "comment body cannot be empty", "")
 	}
 	roleStr, nameStr := normalizeActor(authorRole, authorName)
-	var out model.Comment
-
-	err := s.withTx(ctx, func(tx *Tx) error {
-		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
-		if err != nil {
-			return err
-		}
-		now := nowUTC()
-		res, err := tx.ExecContext(ctx, `
-			INSERT INTO task_comments(task_id, author_user_id, author_role, author_name, body, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)
-		`, t.ID, tx.userID, roleStr, nameStr, clean, now)
-		if err != nil {
-			return err
-		}
-		id, _ := res.LastInsertId()
-		out = model.Comment{
-			ID:         id,
-			TaskID:     t.ID,
-			TaskKey:    t.Key,
-			AuthorRole: model.OwnerRole(roleStr),
-			AuthorName: nameStr,
-			Body:       clean,
-			CreatedAt:  now,
-		}
-		return logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "comment_added", map[string]any{
-			"key": t.Key,
-		})
+	t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
+	if err != nil {
+		return model.Comment{}, err
+	}
+	now := nowUTC()
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO task_comments(task_id, author_user_id, author_role, author_name, body, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, t.ID, tx.userID, roleStr, nameStr, clean, now)
+	if err != nil {
+		return model.Comment{}, err
+	}
+	id, _ := res.LastInsertId()
+	out := model.Comment{
+		ID:         id,
+		TaskID:     t.ID,
+		TaskKey:    t.Key,
+		AuthorRole: model.OwnerRole(roleStr),
+		AuthorName: nameStr,
+		Body:       clean,
+		CreatedAt:  now,
+	}
+	return out, logActivityTx(ctx, tx, t.ProjectID, &t.ID, roleStr, nameStr, "comment_added", map[string]any{
+		"key": t.Key,
 	})
-	return out, err
 }
 
 // ListActivity returns recent activity events for a project (or across all projects).

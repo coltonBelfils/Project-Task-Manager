@@ -71,24 +71,17 @@ func TestActorParsingAndResolution(t *testing.T) {
 	}
 }
 
-func TestResolveFeedbackDBPath(t *testing.T) {
-	t.Setenv(FeedbackDBEnv, "")
-	cases := map[string]string{
+func TestOldFeedbackDBPath(t *testing.T) {
+	for in, want := range map[string]string{
 		"/data/ptm/ptm.db":          "/data/ptm/ptm-feedback.db",
 		"/data/ptm/scratch.sqlite":  "/data/ptm/scratch-feedback.db",
 		"/data/ptm/noext":           "/data/ptm/noext-feedback.db",
 		"/data/ptm/ptm.db?mode=rwc": "/data/ptm/ptm-feedback.db",
-		":memory:":                  ":memory:",
-		"file:x?mode=memory":        ":memory:",
-	}
-	for in, want := range cases {
-		got, err := ResolveFeedbackDBPath(in)
-		if err != nil || got != want {
-			t.Errorf("ResolveFeedbackDBPath(%q) = %q, %v; want %q", in, got, err, want)
+		":memory:":                  "",
+		"file:x?mode=memory":        "",
+	} {
+		if got := OldFeedbackDBPath(in); got != want {
+			t.Errorf("OldFeedbackDBPath(%q) = %q, want %q", in, got, want)
 		}
-	}
-	t.Setenv(FeedbackDBEnv, "/elsewhere/fb.db")
-	if got, _ := ResolveFeedbackDBPath("/data/ptm/ptm.db"); got != "/elsewhere/fb.db" {
-		t.Errorf("env override: got %q", got)
 	}
 }

@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 45 {
-		t.Fatalf("expected 45 migrations applied, got %d", count)
+	if count != 46 {
+		t.Fatalf("expected 46 migrations applied, got %d", count)
 	}
 }
 
@@ -291,7 +291,7 @@ func TestEnsureDBDirEdgeCasesAndSandboxSimulation(t *testing.T) {
 
 	// Also verify openDB succeeds when DB file is actually openable despite stat(dir) returning EPERM.
 	realDBPath := filepath.Join(t.TempDir(), "openable.db")
-	connFallback, err := openDB(realDBPath, mainMigrations, func(string, os.FileMode) (error, error) {
+	connFallback, err := openDB(realDBPath, func(string, os.FileMode) (error, error) {
 		return &os.PathError{Op: "stat", Path: filepath.Dir(realDBPath), Err: syscall.EPERM}, nil
 	})
 	if err != nil {

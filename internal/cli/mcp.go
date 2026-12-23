@@ -71,7 +71,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				if noAuth || len(allowOrigins) > 0 || publicURL != "" || trustProxy {
 					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --allow-origin, --public-url and --trust-proxy require --http", "")
 				}
-				st, err := a.ensureStore()
+				st, err := a.serverStore(ctx)
 				if err != nil {
 					return err
 				}

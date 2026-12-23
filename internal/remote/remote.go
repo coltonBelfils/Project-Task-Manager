@@ -20,7 +20,6 @@ import (
 
 	"ptm/internal/config"
 	"ptm/internal/db"
-	"ptm/internal/feedback"
 	"ptm/internal/httpcore"
 	"ptm/internal/mcp"
 	"ptm/internal/model"
@@ -38,9 +37,6 @@ type Bootstrap struct {
 // Config configures a remote App.
 type Config struct {
 	DBPath string
-	// FeedbackDBPath is the separate database for agent feedback about ptm; empty means
-	// $PTM_FEEDBACK_DB or "<name>-feedback.db" beside DBPath (config.ResolveFeedbackDBPath).
-	FeedbackDBPath string
 	// AllowNewerSchema opens databases that a newer ptm migrated (PTM_ALLOW_NEWER_SCHEMA).
 	AllowNewerSchema bool
 	// Bootstrap, if set, is applied every time the database is opened.
@@ -89,9 +85,6 @@ type App struct {
 	// for concurrent use, and once Close has closed it every query returns an error.
 	conn     *sql.DB
 	accounts *store.Accounts
-
-	feedbackMu sync.Mutex
-	feedback   *feedback.Store
 
 	// links counts the open ptm-link streams by user, computer address, and machine name.
 	linksMu      sync.Mutex
@@ -143,13 +136,6 @@ func New(cfg Config) (*App, error) {
 		}
 		cfg.Bootstrap = &Bootstrap{Handle: h, TokenSHA256: sum}
 	}
-	if strings.TrimSpace(cfg.FeedbackDBPath) == "" {
-		p, err := config.ResolveFeedbackDBPath(cfg.DBPath)
-		if err != nil {
-			return nil, fmt.Errorf("remote: feedback database path: %w", err)
-		}
-		cfg.FeedbackDBPath = p
-	}
 	a := &App{cfg: cfg}
 	if err := a.open(); err != nil {
 		return nil, err
@@ -167,6 +153,9 @@ func (a *App) open() error {
 	if err := applyBootstrap(context.Background(), accounts, a.cfg.Bootstrap); err != nil {
 		_ = conn.Close()
 		return err
+	}
+	if _, err := store.NewLocal(conn).ImportFeedback(context.Background(), config.OldFeedbackDBPath(a.cfg.DBPath), config.FeedbackProject()); err != nil {
+		a.logf("warning: %v", err)
 	}
 	a.conn, a.accounts = conn, accounts
 	if err := a.loadGone(context.Background()); err != nil {
@@ -190,12 +179,6 @@ func applyBootstrap(ctx context.Context, accounts *store.Accounts, b *Bootstrap)
 // get errors from the database. Closing again does nothing.
 func (a *App) Close() error {
 	a.stopDispatch()
-	a.feedbackMu.Lock()
-	if a.feedback != nil {
-		_ = a.feedback.Close()
-		a.feedback = nil
-	}
-	a.feedbackMu.Unlock()
 	return a.conn.Close()
 }
 
@@ -217,10 +200,6 @@ func (a *App) Close() error {
 //	POST   /v1/team/join, event, wake       what ptm-link reports and asks
 //	POST   /v1/link/command-result          a finished link command (git.*, verify.run, wait.gh, script.run, runner.*)
 //	POST   /v1/link/capabilities            a ptm-link machine's adapters, repos and dispatch opt-out
-//	GET    /v1/feedback                     agent feedback (admins: everyone's; ?status=all|open|...)
-//	GET    /v1/feedback/{id}                one piece of feedback
-//	PATCH  /v1/feedback/{id}                triage: status, triage_note, task_ref, duplicate_of
-//	GET    /v1/admin/feedback-db            gzip snapshot of the separate feedback database (admin)
 //	GET    /v1/admin/db                     gzip snapshot of the whole database (admin)
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -252,10 +231,6 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /v1/team/task-resolutions", a.guard(teamCall(a, teamTaskResolutions)))
 	mux.Handle("POST /v1/link/command-result", a.guard(a.serveLinkCommandResult))
 	mux.Handle("POST /v1/link/capabilities", a.guard(a.serveLinkCapabilities))
-	mux.Handle("GET /v1/feedback", a.guard(a.serveListFeedback))
-	mux.Handle("GET /v1/feedback/{id}", a.guard(a.serveGetFeedback))
-	mux.Handle("PATCH /v1/feedback/{id}", a.guard(a.serveTriageFeedback))
-	mux.Handle("GET /v1/admin/feedback-db", a.guard(a.serveFeedbackBackup))
 	mux.Handle("GET /v1/admin/db", a.guard(a.serveBackup))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		a.writeErr(w, model.NewAppError(model.ErrCodeNotFound,

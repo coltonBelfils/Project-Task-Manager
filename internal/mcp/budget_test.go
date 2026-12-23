@@ -24,7 +24,7 @@ func TestTokenBudget(t *testing.T) {
 		}
 	}
 
-	// No root_path and no feedback database: temp paths and nudges would vary the sizes.
+	// No root_path and no feedback project: temp paths and nudges would vary the sizes.
 	srv := NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "budget-agent"})
 	mustToolJSON(t, srv, "ptm_project_create", map[string]any{"key": "FB", "name": "Budget"}, nil)
 

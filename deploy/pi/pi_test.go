@@ -69,9 +69,9 @@ func damage(t *testing.T, path string) {
 	}
 }
 
-func backups(t *testing.T, dir, name string) []string {
+func backups(t *testing.T, dir string) []string {
 	t.Helper()
-	m, err := filepath.Glob(filepath.Join(dir, "backups", name+"-[0-9]*.db.gz"))
+	m, err := filepath.Glob(filepath.Join(dir, "backups", "ptm-[0-9]*.db.gz"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestBackupCanBeRestored(t *testing.T) {
 	if out, code := backup(t, dir); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	files := backups(t, dir, "ptm")
+	files := backups(t, dir)
 	if len(files) != 1 {
 		t.Fatalf("backups = %v", files)
 	}
@@ -126,19 +126,15 @@ func TestBackupCanBeRestored(t *testing.T) {
 func TestCorruptBackupIsReportedAndKeepsTheLastGoodOne(t *testing.T) {
 	dir := t.TempDir()
 	makeDB(t, filepath.Join(dir, "ptm.db"))
-	makeDB(t, filepath.Join(dir, "ptm-feedback.db"))
 	if out, code := backup(t, dir); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	good := backups(t, dir, "ptm")
+	good := backups(t, dir)
 	// The last good backup is older than the 14 days backups are kept.
 	old := time.Now().Add(-20 * 24 * time.Hour)
 	aged := filepath.Join(dir, "backups", "ptm-"+old.Format("20060102-150405")+".db.gz")
 	if err := os.Rename(good[0], aged); err != nil {
 		t.Fatal(err)
-	}
-	for _, f := range backups(t, dir, "ptm-feedback") {
-		os.Remove(f)
 	}
 
 	damage(t, filepath.Join(dir, "ptm.db"))
@@ -146,11 +142,8 @@ func TestCorruptBackupIsReportedAndKeepsTheLastGoodOne(t *testing.T) {
 	if code == 0 || !strings.Contains(out, "ptm.db") || !strings.Contains(out, "FAILED") {
 		t.Errorf("a corrupt backup must be reported: exit %d: %s", code, out)
 	}
-	if got := backups(t, dir, "ptm"); len(got) != 1 || got[0] != aged {
+	if got := backups(t, dir); len(got) != 1 || got[0] != aged {
 		t.Errorf("only the last good backup should be there, got %v", got)
-	}
-	if got := backups(t, dir, "ptm-feedback"); len(got) != 1 {
-		t.Errorf("the other database must still be backed up, got %v", got)
 	}
 
 	out, code = backup(t, dir, "--status")

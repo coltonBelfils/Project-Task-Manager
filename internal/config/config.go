@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,30 +43,17 @@ func ResolveDBPath(flagPath string) (string, error) {
 	return DefaultDBPath()
 }
 
-// FeedbackDBEnv names the environment variable that overrides the feedback database path.
-const FeedbackDBEnv = "PTM_FEEDBACK_DB"
-
-// ResolveFeedbackDBPath returns where agent feedback about ptm itself is stored. Feedback is
-// kept in its own SQLite file, apart from the projects and tasks in the main database:
-// $PTM_FEEDBACK_DB when set, otherwise "<name>-feedback.db" beside the main database
-// (ptm.db -> ptm-feedback.db). An in-memory or URI main database gets an in-memory one.
-func ResolveFeedbackDBPath(mainDBPath string) (string, error) {
-	if env := strings.TrimSpace(os.Getenv(FeedbackDBEnv)); env != "" {
-		return projpath.ExpandHome(env)
-	}
-	p := strings.TrimSpace(mainDBPath)
+// OldFeedbackDBPath is where feedback about ptm was stored until it moved into the main database
+// (PTM-936): "<name>-feedback.db" beside that one (ptm.db -> ptm-feedback.db). It is empty for an
+// in-memory or URI main database, which had none.
+func OldFeedbackDBPath(mainDBPath string) string {
+	p, _, _ := strings.Cut(strings.TrimSpace(mainDBPath), "?")
 	if p == "" || p == ":memory:" || strings.HasPrefix(p, "file:") {
-		return ":memory:", nil
-	}
-	if i := strings.IndexByte(p, '?'); i >= 0 {
-		p = p[:i]
+		return ""
 	}
 	base := filepath.Base(p)
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	if stem == "" {
-		stem = base
-	}
-	return filepath.Join(filepath.Dir(p), stem+"-feedback.db"), nil
+	stem := cmp.Or(strings.TrimSuffix(base, filepath.Ext(base)), base)
+	return filepath.Join(filepath.Dir(p), stem+"-feedback.db")
 }
 
 // ParseActorRole trims/lowercases a raw actor role string and validates it.

@@ -116,18 +116,56 @@ func (s *Store) CountFeedbackSince(ctx context.Context, since time.Time) (n int,
 	return n, err
 }
 
-// fileFeedbackTx makes a task of every report that has none yet, if an admin has the receiving
-// project. It is the one place that writes into a project of another user.
-func fileFeedbackTx(ctx context.Context, tx *Tx, receiver, now string) error {
-	var projectID, taskNum int64
-	var projectKey string
-	err := tx.QueryRowContext(ctx, `SELECT p.id, p.key, p.next_task_num FROM projects p JOIN users u ON u.id = p.owner_id
+// feedbackInbox is the project that receives feedback.
+type feedbackInbox struct {
+	projectID, ownerID int64
+	key                string
+	nextNum            int64
+}
+
+// feedbackInboxTx finds the project with key receiver of the oldest admin who has it; nil if there
+// is none.
+func feedbackInboxTx(ctx context.Context, tx *Tx, receiver string) (*feedbackInbox, error) {
+	var b feedbackInbox
+	err := tx.QueryRowContext(ctx, `SELECT p.id, p.owner_id, p.key, p.next_task_num FROM projects p JOIN users u ON u.id = p.owner_id
 		WHERE p.key = ? COLLATE NOCASE AND p.archived = 0 AND u.is_admin = 1 AND u.disabled_at IS NULL
-		ORDER BY u.id LIMIT 1`, strings.TrimSpace(receiver)).Scan(&projectID, &projectKey, &taskNum)
+		ORDER BY u.id LIMIT 1`, strings.TrimSpace(receiver)).Scan(&b.projectID, &b.ownerID, &b.key, &b.nextNum)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
-	if err != nil {
+	return &b, err
+}
+
+// fileTx makes a report a task that waits for review. It is the one place that writes into a
+// project of another user.
+func (b *feedbackInbox) fileTx(ctx context.Context, tx *Tx, feedbackID int64, in model.NewFeedback, now string) (taskID int64, err error) {
+	key := fmt.Sprintf("%s-%d", b.key, b.nextNum)
+	if taskID, err = insertNewTaskTx(ctx, tx, b.projectID, b.nextNum, key, nil, feedbackTask(in), now); err != nil {
+		return 0, err
+	}
+	b.nextNum++
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE tasks SET status = 'cancelled', review = 'pending' WHERE id = ?`, []any{taskID}},
+		{`UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?`, []any{b.nextNum, now, b.projectID}},
+		{`UPDATE feedback SET task_id = ? WHERE id = ?`, []any{taskID, feedbackID}},
+	} {
+		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+			return 0, err
+		}
+	}
+	if err := setTaskTagsTx(ctx, tx, b.projectID, taskID, []string{"feedback", in.Category}); err != nil {
+		return 0, err
+	}
+	return taskID, logActivityTx(ctx, tx, b.projectID, &taskID, in.AuthorRole, in.AuthorName, "feedback_received", map[string]any{"key": key})
+}
+
+// fileFeedbackTx makes a task of every report that has none yet, if there is a receiving project.
+func fileFeedbackTx(ctx context.Context, tx *Tx, receiver, now string) error {
+	box, err := feedbackInboxTx(ctx, tx, receiver)
+	if err != nil || box == nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, author_role, author_name, client_name, client_version, project_key, category, tool, severity,
@@ -154,25 +192,7 @@ func fileFeedbackTx(ctx context.Context, tx *Tx, receiver, now string) error {
 		return err
 	}
 	for _, r := range open {
-		key := fmt.Sprintf("%s-%d", projectKey, taskNum)
-		taskID, err := insertNewTaskTx(ctx, tx, projectID, taskNum, key, nil, feedbackTask(r.in), now)
-		if err != nil {
-			return err
-		}
-		taskNum++
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET status = 'cancelled', review = 'pending' WHERE id = ?`, taskID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE projects SET next_task_num = ?, updated_at = ? WHERE id = ?`, taskNum, now, projectID); err != nil {
-			return err
-		}
-		if err := setTaskTagsTx(ctx, tx, projectID, taskID, []string{"feedback", r.in.Category}); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE feedback SET task_id = ? WHERE id = ?`, taskID, r.id); err != nil {
-			return err
-		}
-		if err := logActivityTx(ctx, tx, projectID, &taskID, r.in.AuthorRole, r.in.AuthorName, "feedback_received", map[string]any{"key": key}); err != nil {
+		if _, err := box.fileTx(ctx, tx, r.id, r.in, now); err != nil {
 			return err
 		}
 	}

@@ -11,13 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/spf13/cobra"
 
 	"ptm/internal/config"
 	"ptm/internal/db"
-	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -41,9 +39,6 @@ type App struct {
 
 	conn  *sql.DB
 	store *store.Store
-
-	feedbackMu sync.Mutex
-	feedback   *feedback.Store
 }
 
 // NewApp constructs a CLI App with standard output/error streams.
@@ -81,12 +76,6 @@ func Execute(args []string, out, errOut io.Writer, serveFn ServeFunc) int {
 
 // Close closes the underlying SQLite connection if opened.
 func (a *App) Close() {
-	a.feedbackMu.Lock()
-	if a.feedback != nil {
-		_ = a.feedback.Close()
-		a.feedback = nil
-	}
-	a.feedbackMu.Unlock()
 	if a.conn != nil {
 		_ = a.conn.Close()
 		a.conn = nil
@@ -94,32 +83,21 @@ func (a *App) Close() {
 	}
 }
 
-// ensureFeedback opens the separate feedback database (beside the main one, or
-// $PTM_FEEDBACK_DB) on first use, so commands that never touch feedback never create it.
-func (a *App) ensureFeedback() (*feedback.Store, error) {
-	a.feedbackMu.Lock()
-	defer a.feedbackMu.Unlock()
-	if a.feedback != nil {
-		return a.feedback, nil
-	}
-	mainPath, err := config.ResolveDBPath(a.DBPathFlag)
+// serverStore is ensureStore for the commands that keep running. They also bring over the reports
+// of the old feedback database, once; that failing must not keep a server down.
+func (a *App) serverStore(ctx context.Context) (*store.Store, error) {
+	st, err := a.ensureStore()
 	if err != nil {
 		return nil, err
 	}
-	path, err := config.ResolveFeedbackDBPath(mainPath)
+	dbPath, err := config.ResolveDBPath(a.DBPathFlag)
 	if err != nil {
 		return nil, err
 	}
-	fb, err := feedback.Open(path, db.AllowNewerSchema(config.AllowNewerSchema()))
-	if err != nil {
-		if errors.Is(err, fs.ErrPermission) {
-			return nil, model.NewAppError(model.ErrCodeForbidden, err.Error(),
-				fmt.Sprintf("Grant read/write access to %s, or set $%s to an accessible path.", filepath.Dir(path), config.FeedbackDBEnv))
-		}
-		return nil, err
+	if _, err := st.ImportFeedback(ctx, config.OldFeedbackDBPath(dbPath), config.FeedbackProject()); err != nil {
+		fmt.Fprintf(a.ErrOut, "ptm: warning: %v\n", err)
 	}
-	a.feedback = fb
-	return fb, nil
+	return st, nil
 }
 
 func (a *App) ensureStore() (*store.Store, error) {
@@ -214,7 +192,6 @@ ptm MCP tools (start with ptm_next and ptm_guide), people the web UI.`,
 		a.newExportCmd(),
 		a.newImportCmd(),
 		a.newDispatchCmd(),
-		a.newFeedbackCmd(),
 		a.newPrimeCmd(), // retired and hidden
 	)
 

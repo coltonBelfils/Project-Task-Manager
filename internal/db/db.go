@@ -21,16 +21,6 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
-// MigrationSet is an ordered set of NNN_name.sql migrations in Dir of FS. The main ptm
-// database uses the embedded set in this package; other databases (such as the separate
-// feedback database) bring their own and open with OpenSet.
-type MigrationSet struct {
-	FS  fs.FS
-	Dir string
-}
-
-var mainMigrations = MigrationSet{FS: migrationsFS, Dir: "migrations"}
-
 // Option changes how a database is opened.
 type Option func(*options)
 
@@ -43,16 +33,10 @@ func AllowNewerSchema(allow bool) Option { return func(o *options) { o.allowNewe
 // and applies any pending embedded migrations. WAL needs shared memory between processes on one
 // host, so the database must live on a local filesystem.
 func Open(dbPath string, opts ...Option) (*sql.DB, error) {
-	return openDB(dbPath, mainMigrations, ensureDBDir, opts...)
+	return openDB(dbPath, ensureDBDir, opts...)
 }
 
-// OpenSet opens (or creates) a SQLite database configured like the main ptm database and
-// applies the given migration set to it instead of the main schema.
-func OpenSet(dbPath string, set MigrationSet, opts ...Option) (*sql.DB, error) {
-	return openDB(dbPath, set, ensureDBDir, opts...)
-}
-
-func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMode) (error, error), opts ...Option) (*sql.DB, error) {
+func openDB(dbPath string, ensureDirFn func(string, os.FileMode) (error, error), opts ...Option) (*sql.DB, error) {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
@@ -95,7 +79,7 @@ func openDB(dbPath string, set MigrationSet, ensureDirFn func(string, os.FileMod
 	if err := applyPragmas(conn); err != nil {
 		return fail("", err)
 	}
-	if err := migrateWithBackup(conn, set, dbPath, 0, o.allowNewerSchema); err != nil {
+	if err := migrateWithBackup(conn, dbPath, 0, o.allowNewerSchema); err != nil {
 		return fail("", err)
 	}
 	return conn, nil
@@ -267,15 +251,11 @@ const maxMigrationBackups = 5
 
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
-	return migrateWithBackup(conn, mainMigrations, "", maxVersion, false)
+	return migrateWithBackup(conn, "", maxVersion, false)
 }
 
 func loadMigrations() ([]migrationFile, error) {
-	return loadMigrationSet(mainMigrations)
-}
-
-func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
-	entries, err := fs.ReadDir(set.FS, set.Dir)
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		return nil, fmt.Errorf("read migrations: %w", err)
 	}
@@ -290,7 +270,7 @@ func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid migration filename %q: %w", e.Name(), err)
 		}
-		content, err := fs.ReadFile(set.FS, path.Join(set.Dir, e.Name()))
+		content, err := fs.ReadFile(migrationsFS, path.Join("migrations", e.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("read migration %s: %w", e.Name(), err)
 		}
@@ -306,12 +286,12 @@ func loadMigrationSet(set MigrationSet) ([]migrationFile, error) {
 	return migrations, nil
 }
 
-func migrateWithBackup(conn *sql.DB, set MigrationSet, dbPath string, maxVersion int, allowNewer bool) error {
+func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int, allowNewer bool) error {
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
 
-	migrations, err := loadMigrationSet(set)
+	migrations, err := loadMigrations()
 	if err != nil {
 		return err
 	}

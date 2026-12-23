@@ -13,7 +13,6 @@ import (
 // Over stdio, ptm_feedback becomes a task to review in $PTM_FEEDBACK_PROJECT and creates no
 // second database.
 func TestMCPStdioFeedbackBecomesATask(t *testing.T) {
-	t.Setenv("PTM_FEEDBACK_DB", "")
 	t.Setenv("PTM_FEEDBACK_PROJECT", "TOOL")
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Lowlight", "--key", "LOW")

@@ -32,3 +32,6 @@ CREATE TABLE feedback (
 CREATE INDEX idx_feedback_user ON feedback(user_id, status, created_at);
 CREATE INDEX idx_feedback_status ON feedback(status, created_at);
 CREATE INDEX idx_feedback_tool ON feedback(tool, category);
+-- The user who linked task_ref, whose tasks it names: task keys are unique per user only
+-- (PTM-828). 0 on links made before this column; those are taken to be the author's.
+ALTER TABLE feedback ADD COLUMN task_user_id INTEGER NOT NULL DEFAULT 0;

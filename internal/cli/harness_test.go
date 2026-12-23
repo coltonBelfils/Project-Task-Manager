@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"ptm/internal/db"
-	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -38,7 +37,6 @@ type cliTestEnv struct {
 func newCLITestEnv(t *testing.T) *cliTestEnv {
 	t.Helper()
 	t.Setenv("PTM_DB", "")
-	t.Setenv("PTM_FEEDBACK_DB", "")
 	t.Setenv("PTM_ACTOR", "")
 	t.Setenv("PTM_ACTOR_NAME", "")
 	return &cliTestEnv{
@@ -137,18 +135,4 @@ func addTask(t *testing.T, s *store.Store, in store.CreateTaskInput) model.Task 
 		t.Fatal(err)
 	}
 	return tk
-}
-
-// addFeedback stores feedback as ptm_feedback would.
-func (e *cliTestEnv) addFeedback(in feedback.Input) {
-	e.t.Helper()
-	fb, err := feedback.Open(filepath.Join(filepath.Dir(e.dbPath), "ptm-feedback.db"))
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	defer fb.Close()
-	in.UserID, in.UserHandle, in.AuthorRole = e.store().UserID(), "local", "agent"
-	if _, _, err := fb.Add(e.t.Context(), in); err != nil {
-		e.t.Fatal(err)
-	}
 }

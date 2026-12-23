@@ -27,7 +27,6 @@ func TestOnlyServerAndOperatorCommands(t *testing.T) {
 		"dispatch", "dispatch cancel", "dispatch machines", "dispatch models", "dispatch plan", "dispatch redirect",
 		"dispatch requests", "dispatch retry", "dispatch run", "dispatch runs", "dispatch settings",
 		"export",
-		"feedback", "feedback list", "feedback promote", "feedback set-status", "feedback show",
 		"import",
 		"mcp",
 		"project", "project create", "project list",
@@ -236,7 +235,11 @@ func TestProjectOfTheWorkingDirectory(t *testing.T) {
 		if code != model.ExitOK {
 			t.Fatalf("%v: %s %s", args, stdout, stderr)
 		}
-		return fbData[model.DispatchSettings](t, e).ProjectKey
+		var settings model.DispatchSettings
+		if err := json.Unmarshal(e.Data, &settings); err != nil {
+			t.Fatal(err)
+		}
+		return settings.ProjectKey
 	}
 	t.Chdir(sub)
 	if got := project(); got != "ALPHA" {

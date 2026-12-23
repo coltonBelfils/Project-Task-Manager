@@ -54,7 +54,3 @@ func (a *App) serveBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = zw.Close()
 }
-
-func validation(format string, args ...any) error {
-	return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf(format, args...), "")
-}

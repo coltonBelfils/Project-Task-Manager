@@ -126,18 +126,7 @@ func (a *App) newSchemaCmd() *cobra.Command {
 				"commands":     cmds,
 				"global_flags": flagSchemas(root.PersistentFlags()),
 				"error_codes":  errorCodes, // code -> exit code
-				"enums": map[string]any{
-					"kind":              model.ValidKinds,
-					"status":            model.ValidStatuses,
-					"effective_state":   model.ValidEffectiveStates,
-					"owner_role":        []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
-					"priority":          []int{0, 1, 2, 3},
-					"difficulty":        model.ValidDifficulties,
-					"file_scope_policy": model.ValidFileScopePolicies,
-					"relation_type":     model.ValidRelationTypes,
-					"stale_source":      []model.StaleSource{model.StaleDirect, model.StalePropagated},
-					"wait_kind":         model.ValidWaitKinds,
-				},
+				"enums":        model.SchemaEnums(),
 				"exit_codes": map[int]string{
 					model.ExitOK:         "success",
 					model.ExitGeneral:    "internal/general error",

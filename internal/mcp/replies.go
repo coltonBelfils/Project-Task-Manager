@@ -128,7 +128,7 @@ func placementWarnings(t model.Task, eff model.WriteEffects) []string {
 	if own > 0 {
 		return nil
 	}
-	return []string{fmt.Sprintf("%s is blocked only by dependencies inherited from its ancestors: %s. Run ptm_why_blocked for the full chain.", t.Key, strings.Join(inherited, ", "))}
+	return []string{fmt.Sprintf("%s is blocked only by dependencies inherited from its ancestors: %s. ptm_show {detail: \"full\"} has the full chain.", t.Key, strings.Join(inherited, ", "))}
 }
 
 // multiWriteReply is used by tools that create or change several named tasks at once.

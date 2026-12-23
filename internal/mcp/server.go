@@ -559,7 +559,7 @@ func (s *Server) resolveProjectRequired(ctx context.Context, explicitProject, ex
 	return "", model.NewAppError(
 		model.ErrCodeValidation,
 		"no active project specified or detected",
-		"Pass project (key/slug), cwd (workspace path), or all_projects=true, or call ptm_project_list to see registered projects.",
+		"Pass project (key/slug), cwd (workspace path), or all_projects=true, or call ptm_project {action: \"list\"} to see the projects.",
 	)
 }
 
@@ -628,33 +628,8 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 
 	case "ptm://schema":
 		schema := map[string]any{
-			"enums": map[string]any{
-				"kind":              model.ValidKinds,
-				"status":            model.ValidStatuses,
-				"owner_role":        []model.OwnerRole{model.OwnerAgent, model.OwnerUser},
-				"priority":          []int{0, 1, 2, 3},
-				"difficulty":        model.ValidDifficulties,
-				"file_scope_policy": model.ValidFileScopePolicies,
-				"relation_type":     model.ValidRelationTypes,
-				"stale_source":      []model.StaleSource{model.StaleDirect, model.StalePropagated},
-			},
-			"error_codes": []string{
-				model.ErrCodeGeneral,
-				model.ErrCodeValidation,
-				model.ErrCodeNotFound,
-				model.ErrCodeForbidden,
-				model.ErrCodeUnauthorized,
-				model.ErrCodeAccessDenied,
-				model.ErrCodeConflict,
-				model.ErrCodeCycle,
-				model.ErrCodeVersionMismatch,
-				model.ErrCodeGuardrailUserTask,
-				model.ErrCodeGuardrailStaleTask,
-				model.ErrCodeGuardrailComposite,
-				model.ErrCodeGuardrailBlocked,
-				model.ErrCodeProjectArchived,
-				model.ErrCodeRateLimited,
-			},
+			"enums":       model.SchemaEnums(),
+			"error_codes": model.ErrorCodes,
 		}
 		b, err := json.MarshalIndent(schema, "", "  ")
 		if err != nil {

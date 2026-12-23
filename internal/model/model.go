@@ -915,6 +915,22 @@ var ErrorCodes = []string{
 	ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived, ErrCodeRateLimited,
 }
 
+// SchemaEnums are the values that ptm's fields accept, for `ptm schema` and ptm://schema.
+func SchemaEnums() map[string]any {
+	return map[string]any{
+		"kind":              ValidKinds,
+		"status":            ValidStatuses,
+		"effective_state":   ValidEffectiveStates,
+		"owner_role":        []OwnerRole{OwnerAgent, OwnerUser},
+		"priority":          []int{0, 1, 2, 3},
+		"difficulty":        ValidDifficulties,
+		"file_scope_policy": ValidFileScopePolicies,
+		"relation_type":     ValidRelationTypes,
+		"stale_source":      []StaleSource{StaleDirect, StalePropagated},
+		"wait_kind":         ValidWaitKinds,
+	}
+}
+
 func NewAppError(code, message, hint string) *AppError {
 	return &AppError{Code: code, Message: message, Hint: hint}
 }

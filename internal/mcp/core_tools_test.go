@@ -870,13 +870,15 @@ func TestVerifyCmdsAndFileScopePolicyMCP(t *testing.T) {
 		t.Fatalf("ptm_find did not include %s", splitReply.Tasks[1].Key)
 	}
 
-	// 4. ptm://schema resource includes file_scope_policy enum.
+	// 4. ptm://schema has the enums of `ptm schema`.
 	res, rpcErr := srv.readResource(t.Context(), "ptm://schema")
 	if rpcErr != nil {
 		t.Fatalf("readResource ptm://schema: %v", rpcErr)
 	}
-	if !strings.Contains(res.Text, `"file_scope_policy"`) {
-		t.Fatalf("ptm://schema missing file_scope_policy enum: %s", res.Text)
+	for _, enum := range []string{"file_scope_policy", "effective_state", "wait_kind"} {
+		if !strings.Contains(res.Text, `"`+enum+`"`) {
+			t.Errorf("ptm://schema has no %s enum: %s", enum, res.Text)
+		}
 	}
 }
 

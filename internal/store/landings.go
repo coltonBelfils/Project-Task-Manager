@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // Integration branches of parent tasks (PTM-913). ptm-link makes them; the row remembers where,
@@ -131,7 +132,7 @@ func (s *Store) ForgetIntegrationBranch(ctx context.Context, taskID int64) error
 
 // NoteLanding says why a pending landing has not happened. tried marks an attempt that failed.
 func (s *Store) NoteLanding(ctx context.Context, taskID int64, note string, tried bool) error {
-	note = clipRunes(Redact(strings.TrimSpace(note)), 1000)
+	note = clipRunes(redact.Text(strings.TrimSpace(note)), 1000)
 	return s.withTx(ctx, func(tx *Tx) error {
 		l, err := queryIntegrationBranchesTx(ctx, tx, ` AND t.id = ? AND b.pending_since <> ''`, taskID)
 		if err != nil || len(l) == 0 || (!tried && l[0].Note == note) {

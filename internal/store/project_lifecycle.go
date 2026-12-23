@@ -373,7 +373,7 @@ func rewriteKeyMentionsTx(ctx context.Context, tx *Tx, keys map[string]string) (
 		{"task_comments", "task_id IN " + ownTasks, "body"},
 		{"task_references", "from_task_id IN " + ownTasks, "note"},
 		{"task_invalidation_rules", "target_task_id IN " + ownTasks, "reason"},
-		{"notes", "project_id IN (SELECT id FROM projects WHERE owner_id = ?)", "title body"},
+		{"notes", "project_id IN (SELECT id FROM projects WHERE owner_id = ?)", "title summary body"},
 	}
 	type change struct {
 		rowid int64

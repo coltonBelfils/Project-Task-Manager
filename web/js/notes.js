@@ -1,8 +1,9 @@
 import { api } from './api.js';
 import { askConfirm } from './ask.js';
 import { onProjectChange } from './state.js';
-import { checkbox, runAction } from './ui.js';
-import { el, relTime, renderMarkdownDOM, showToast } from './utils.js';
+import { button, checkbox, runAction } from './ui.js';
+import { renderMarkdownDOM } from './markdown.js';
+import { el, relTime, showToast } from './utils.js';
 
 // View state survives the re-renders that every live update triggers. An open editor keeps the
 // text typed so far in `values` and the updated_at of the copy it started from in `base`; the
@@ -132,24 +133,27 @@ function editorForm(id, note, project, redraw, cb) {
 }
 
 function noteCard(note, project, open, cb) {
+  const change = async (request, done) => {
+    if (!await runAction(cb, async () => {
+      await request(project, note.id, note.updated_at);
+      showToast(`Note #${note.id} ${done}`);
+    })) await cb.refresh(); // it changed: show the newer copy
+  };
+  const action = (text, onClick) => button(text, onClick, 'btn-xs', { 'aria-label': `${text} note ${note.id}` });
   const archive = async () => {
     if (!await askConfirm({
-      title: `Archive "${note.title}"?`, message: 'Agents will no longer see it, and it cannot be restored from here.', ok: 'Archive', danger: true,
+      title: `Archive "${note.title}"?`, message: 'Agents will no longer see it. You can restore it under Show archived.', ok: 'Archive', danger: true,
     })) return;
-    if (!await runAction(cb, async () => {
-      await api.archiveNote(project, note.id, note.updated_at);
-      showToast(`Note #${note.id} archived`);
-    })) await cb.refresh(); // it changed: show the newer copy
+    await change(api.archiveNote, 'archived');
   };
   return el('article', { class: `card note-card ${note.pinned ? 'is-pinned' : ''} ${note.archived ? 'is-archived' : ''}`, dataset: { noteId: note.id } }, [
     el('div', { class: 'note-head' }, [
       el('h3', { text: note.title }),
       note.pinned ? el('span', { class: 'badge badge-wip', text: 'Pinned' }) : null,
       note.archived ? el('span', { class: 'badge badge-neutral', text: 'Archived' }) : null,
-      note.archived ? null : el('span', { class: 'note-actions' }, [
-        el('button', { type: 'button', class: 'btn-xs', text: 'Edit', 'aria-label': `Edit note ${note.id}`, onClick: () => open(note.id, note.updated_at) }),
-        el('button', { type: 'button', class: 'btn-xs', text: 'Archive', 'aria-label': `Archive note ${note.id}`, onClick: archive }),
-      ]),
+      el('span', { class: 'note-actions' }, note.archived
+        ? [action('Restore', () => change(api.restoreNote, 'restored'))]
+        : [action('Edit', () => open(note.id, note.updated_at)), action('Archive', archive)]),
     ]),
     el('div', { class: 'muted note-meta', title: new Date(note.updated_at).toLocaleString() },
       [`#${note.id}`, `updated ${relTime(note.updated_at)}`, (note.tags || []).join(', ')].filter(Boolean).join(' · ')),

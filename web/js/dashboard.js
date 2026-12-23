@@ -1,6 +1,6 @@
 import { api } from './api.js';
 import { askConfirm } from './ask.js';
-import { fmtDuration, runAction, taskLink, tier } from './ui.js';
+import { appLink, fmtDuration, rowClick, runAction, taskLink, tier } from './ui.js';
 import { el, relTime, showToast } from './utils.js';
 
 export async function renderDashboard(container, state, cb) {
@@ -25,12 +25,13 @@ export async function renderDashboard(container, state, cb) {
 
   const grid = el('div', { class: 'card-grid' });
   for (const p of projects) {
+    const open = () => cb.go({ project: p.key, tab: 'tree' });
     const card = el('div', {
       class: 'card proj-card',
-      onClick: () => cb.go({ project: p.key, tab: 'tree' }),
+      onClick: rowClick(open),
     }, [
       el('div', { class: 'proj-card-head' }, [
-        el('strong', { text: p.name }),
+        appLink({ tab: 'tree', project: p.key }, p.name, open, { class: 'proj-card-name' }),
         el('span', { class: 'proj-key', text: p.key }),
       ]),
       p.root_path ? el('div', { class: 'muted mono', text: p.root_path }) : null,

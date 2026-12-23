@@ -73,20 +73,27 @@ func (s *Server) handleUpdateNote(w http.ResponseWriter, r *http.Request) {
 	s.writeNote(w, r, http.StatusOK, "note_updated", n, err)
 }
 
-func (s *Server) handleArchiveNote(w http.ResponseWriter, r *http.Request) {
-	id, err := noteID(r)
-	if err != nil {
-		writeAppError(w, err)
-		return
+// handleArchiveNote archives a note, or restores an archived one.
+func (s *Server) handleArchiveNote(archive bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := noteID(r)
+		if err != nil {
+			writeAppError(w, err)
+			return
+		}
+		var body noteBody
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAppError(w, err)
+			return
+		}
+		role, name := actorFromRequest(r)
+		write, action := s.st(r).ArchiveNoteAt, "note_archived"
+		if !archive {
+			write, action = s.st(r).RestoreNoteAt, "note_restored"
+		}
+		n, err := write(r.Context(), r.PathValue("key"), id, body.ExpectedUpdatedAt, role, name)
+		s.writeNote(w, r, http.StatusOK, action, n, err)
 	}
-	var body noteBody
-	if err := decodeJSON(w, r, &body); err != nil {
-		writeAppError(w, err)
-		return
-	}
-	role, name := actorFromRequest(r)
-	n, err := s.st(r).ArchiveNoteAt(r.Context(), r.PathValue("key"), id, body.ExpectedUpdatedAt, role, name)
-	s.writeNote(w, r, http.StatusOK, "note_archived", n, err)
 }
 
 // writeNote answers a note write and tells the other open pages about it.

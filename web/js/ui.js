@@ -58,18 +58,37 @@ export function scopeBar(state, cb) {
     checkbox(`All projects (uncheck for ${state.activeProjectKey} only)`, state.scopeAllProjects, (all) => cb.go({ all }), { 'aria-label': 'All projects' }));
 }
 
-// A link that opens a task beside the current page, or in a new tab like any other link.
-export function taskLink(key, state, cb, text = key, attrs = {}) {
+// A link within the app: open() runs without loading the page, but the link can still be opened in
+// a new tab like any other.
+export function appLink(route, text, open, attrs = {}) {
   return el('a', {
-    href: formatRoute({ ...routeOf(state), task: key }),
+    href: formatRoute(route),
     text,
     onClick: (e) => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
       e.preventDefault();
-      cb.selectTask(key);
+      open();
     },
     ...attrs,
   });
+}
+
+// A link that opens a task beside the current page.
+export const taskLink = (key, state, cb, text = key, attrs = {}) =>
+  appLink({ ...routeOf(state), task: key }, text, () => cb.selectTask(key), attrs);
+
+// Makes a click anywhere on a row or card do what its main link does. That link is what the
+// keyboard reaches; the row's other links and buttons keep their own action.
+export const rowClick = (open) => (e) => { if (!e.target.closest('a, button')) open(); };
+
+// A row about a task that opens it. before and after are what it shows around the key and title.
+export function taskRow(task, state, cb, { before = [], after = [], cls = '', done = false, ...attrs } = {}) {
+  return el('div', { class: `tree-row ${cls}`, onClick: rowClick(() => cb.selectTask(task.key)), ...attrs }, [
+    ...before,
+    el('span', { class: 'tree-key', text: task.key }),
+    taskLink(task.key, state, cb, task.title, { class: `tree-title ${done ? 'done' : ''}` }),
+    ...after,
+  ]);
 }
 
 // Runs an API action, then refreshes. An error becomes a toast; true means the action worked.

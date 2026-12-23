@@ -2,7 +2,8 @@ import { api } from './api.js';
 import { clearDraft } from './drafts.js';
 import { confirmStale } from './ask.js';
 import { runAction, scopeBar } from './ui.js';
-import { el, renderMarkdownDOM, showToast } from './utils.js';
+import { renderMarkdownDOM } from './markdown.js';
+import { el, showToast } from './utils.js';
 
 export async function renderInboxView(container, state, cb) {
   const projScope = state.scopeAllProjects ? '' : (state.activeProjectKey || '');
@@ -32,7 +33,7 @@ export async function renderInboxView(container, state, cb) {
         item.waiting_tasks?.length
           ? el('span', { class: 'badge badge-wip', text: `Blocks ${item.waiting_tasks.length} task(s)` })
           : null,
-        el('button', { type: 'button', class: 'btn-xs', text: 'Inspect', onClick: () => cb.selectTask(item.key) }),
+        el('button', { type: 'button', class: 'btn-xs', text: 'Inspect', 'aria-label': `Inspect ${item.key}`, onClick: () => cb.selectTask(item.key) }),
       ]),
     ]);
     card.append(head);
@@ -85,7 +86,7 @@ export async function renderInboxView(container, state, cb) {
         });
       },
     }, [
-      el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, placeholder: 'Enter your decision or completion note...' }),
+      el('input', { name: 'resolution', dataset: { draft: `resolve:${item.key}` }, 'aria-label': `Answer to ${item.key}`, placeholder: 'Enter your decision or completion note...' }),
       el('button', { type: 'submit', class: 'btn btn-primary', text: 'Resolve & Unblock' }),
     ]);
     card.append(form);

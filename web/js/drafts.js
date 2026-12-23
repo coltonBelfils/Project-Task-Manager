@@ -1,6 +1,6 @@
 // Live updates re-render views while someone may be typing. Editable fields carry a
-// data-draft id; swapKeepingDrafts replaces the content and puts unsaved input, focus and
-// the caret back into the fields with the same id. A field that also has data-draft-keep gets its
+// data-draft id; swapKeepingDrafts replaces the content and puts unsaved input back into the
+// fields with the same id, and focus and caret back where they were. A field that also has data-draft-keep gets its
 // unsaved input back after its view was left and opened again.
 
 let swapping = false;
@@ -27,7 +27,29 @@ function fill(n, value) {
 
 export const isDirty = (field) => current(field) !== saved(field);
 
-const fieldId = (n) => n.dataset?.draft || n.getAttribute?.('aria-label') || '';
+// What stays the same about something focusable when its view is rendered again.
+const FOCUSABLE = '[data-draft], [aria-label], [href], button, summary';
+const focusId = (n) => n.dataset?.draft || n.getAttribute?.('aria-label') || n.getAttribute?.('href')
+  || (['BUTTON', 'SUMMARY'].includes(n.tagName) ? n.textContent : '');
+const sameFocus = (root, id) => [...root.querySelectorAll(FOCUSABLE)].filter((n) => focusId(n) === id);
+
+// Where the focus is in root, for restoreFocus after root was rendered again. Null when it is not
+// there, or on something that cannot be told apart.
+export function markFocus(root) {
+  const n = document.activeElement;
+  const id = n && root.contains(n) && focusId(n);
+  return id ? { id, nth: sameFocus(root, id).indexOf(n), start: n.selectionStart, end: n.selectionEnd } : null;
+}
+
+export function restoreFocus(root, mark) {
+  if (!mark) return;
+  const same = sameFocus(root, mark.id);
+  const again = same[mark.nth] || same[0];
+  again?.focus({ preventScroll: true });
+  if (again && typeof mark.start === 'number') {
+    try { again.setSelectionRange(mark.start, mark.end); } catch { /* not a text field */ }
+  }
+}
 
 const kept = new Map(); // drafts of data-draft-keep fields that are not on the page now
 
@@ -40,10 +62,7 @@ export function swapKeepingDrafts(root, content) {
     drafts.set(n.dataset.draft, { value: current(n), base: saved(n), conflict: 'conflict' in n.dataset });
     if ('draftKeep' in n.dataset) keep.add(n.dataset.draft);
   }
-  const active = root.contains(document.activeElement) ? document.activeElement : null;
-  const focus = active && fieldId(active)
-    ? { id: fieldId(active), start: active.selectionStart, end: active.selectionEnd }
-    : null;
+  const focus = markFocus(root);
 
   swapping = true;
   try {
@@ -66,13 +85,7 @@ export function swapKeepingDrafts(root, content) {
   kept.clear();
   for (const id of keep) kept.set(id, drafts.get(id));
 
-  if (focus) {
-    const again = [...root.querySelectorAll('[data-draft], [aria-label]')].find((n) => fieldId(n) === focus.id);
-    again?.focus({ preventScroll: true });
-    if (again && typeof focus.start === 'number') {
-      try { again.setSelectionRange(focus.start, focus.end); } catch { /* not a text field */ }
-    }
-  }
+  restoreFocus(root, focus);
   return conflicts;
 }
 

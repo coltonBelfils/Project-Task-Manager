@@ -1,8 +1,9 @@
 import { api, readsWith } from './api.js';
-import { askConfirm, askText, confirmStale } from './ask.js';
+import { askBlock, askConfirm, askText, confirmStale } from './ask.js';
 import { clearDraft, isDirty, isSwapping, swapKeepingDrafts } from './drafts.js';
 import { button, select, taskLink } from './ui.js';
-import { el, makeTaskBadges, relTime, renderMarkdownDOM, showToast } from './utils.js';
+import { renderMarkdownDOM } from './markdown.js';
+import { el, makeTaskBadges, relTime, showToast } from './utils.js';
 
 const KINDS = ['task', 'decision', 'question', 'bug', 'chore', 'epic'];
 const PRIORITIES = [['0', 'P0 Critical'], ['1', 'P1 High'], ['2', 'P2 Medium'], ['3', 'P3 Low']];
@@ -117,7 +118,7 @@ function taskEditing(detail, cb) {
   return { draftId, act, update, saveOnBlur, addForm };
 }
 
-const closeButton = (cb) => el('button', { type: 'button', class: 'icon-btn', text: '✕', title: 'Close inspector', onClick: () => cb.closeTask() });
+const closeButton = (cb) => el('button', { type: 'button', class: 'icon-btn', text: '✕', title: 'Close inspector', 'aria-label': 'Close inspector', onClick: () => cb.closeTask() });
 
 const headRow = (...children) => el('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;' }, children);
 
@@ -131,6 +132,7 @@ function header({ detail, cb, draftId, saveOnBlur, update }) {
       el('input', {
         type: 'text',
         value: detail.title,
+        'aria-label': 'Title',
         style: 'font-weight:600;font-size:15px;',
         dataset: { draft: draftId('title') },
         onBlur: saveOnBlur((val) => val.trim() && update({ title: val.trim() })),
@@ -209,8 +211,8 @@ function actions({ detail, cb, act }) {
     });
   };
   const block = async () => {
-    const reason = await askText({ title: `Block ${key}`, label: 'What is it waiting for?', required: true, ok: 'Block' });
-    if (reason) await act(() => api.blockTask(key, reason));
+    const wait = await askBlock(key);
+    if (wait) await act(() => api.blockTask(key, wait));
   };
   const cancel = async () => {
     const reason = await askText({
@@ -313,17 +315,18 @@ function description(ctx) {
 function descriptionText(detail) {
   return [
     el('div', { class: 'markdown-body' }, renderMarkdownDOM(detail.description)),
-    detail.acceptance_criteria ? el('div', { class: 'muted', style: 'margin-top:6px;', text: `Acceptance: ${detail.acceptance_criteria}` }) : null,
+    detail.acceptance_criteria ? el('h4', { text: 'Acceptance criteria' }) : null,
+    detail.acceptance_criteria ? el('div', { class: 'markdown-body' }, renderMarkdownDOM(detail.acceptance_criteria)) : null,
     detail.resolution ? el('div', { style: 'margin-top:8px;padding:8px;border-radius:6px;background:var(--done-soft);' }, [
-      el('strong', { text: 'Resolution: ' }),
-      detail.resolution,
+      el('h4', { text: 'Resolution' }),
+      el('div', { class: 'markdown-body' }, renderMarkdownDOM(detail.resolution)),
     ]) : null,
   ].filter(Boolean);
 }
 
 function descriptionEditor({ detail, state, draftId, act, update }) {
-  const text = el('textarea', { rows: 4, placeholder: 'Markdown description...', text: detail.description || '', dataset: { draft: draftId('description') } });
-  const acceptance = el('textarea', { rows: 3, placeholder: 'Acceptance criteria...', style: 'margin-top:6px;', text: detail.acceptance_criteria || '', dataset: { draft: draftId('acceptance') } });
+  const text = el('textarea', { rows: 4, placeholder: 'Markdown description...', 'aria-label': 'Description', text: detail.description || '', dataset: { draft: draftId('description') } });
+  const acceptance = el('textarea', { rows: 3, placeholder: 'Acceptance criteria...', 'aria-label': 'Acceptance criteria', style: 'margin-top:6px;', text: detail.acceptance_criteria || '', dataset: { draft: draftId('acceptance') } });
   // On failure the editor stays open with the text in it.
   const save = () => act(async () => {
     const payload = {};
@@ -343,10 +346,10 @@ function filesAndTags({ detail, draftId, update, saveOnBlur }) {
   const files = detail.file_refs || [];
   return el('div', { class: 'inspector-section' }, [
     el('h3', { text: 'Files & Tags' }),
-    el('label', { class: 'muted', text: 'File refs (one per line)' }),
-    el('textarea', { rows: Math.max(2, files.length), text: files.join('\n'), dataset: { draft: draftId('file_refs') }, onBlur: saveList('file_refs', '\n') }),
-    el('label', { class: 'muted', style: 'margin-top:6px;display:block;', text: 'Tags (comma-separated)' }),
-    el('input', { type: 'text', value: (detail.tags || []).join(', '), dataset: { draft: draftId('tags') }, onBlur: saveList('tags', ',') }),
+    el('label', { class: 'muted' }, ['File refs (one per line)',
+      el('textarea', { rows: Math.max(2, files.length), text: files.join('\n'), dataset: { draft: draftId('file_refs') }, onBlur: saveList('file_refs', '\n') })]),
+    el('label', { class: 'muted', style: 'margin-top:6px;display:block;' }, ['Tags (comma-separated)',
+      el('input', { type: 'text', value: (detail.tags || []).join(', '), dataset: { draft: draftId('tags') }, onBlur: saveList('tags', ',') })]),
   ]);
 }
 
@@ -373,7 +376,7 @@ function subtasks({ detail, cb }) {
 // A chip that opens another task, with a button that removes the link to it.
 const linkChip = ({ state, cb, act }, key, text, removeTitle, remove, attrs = {}) => el('span', { class: 'chip', ...attrs }, [
   taskLink(key, state, cb, text),
-  button('×', () => act(remove), '', { title: removeTitle }),
+  button('×', () => act(remove), '', { title: removeTitle, 'aria-label': `${removeTitle} ${key}` }),
 ]);
 
 function relations(ctx) {
@@ -385,7 +388,7 @@ function relations(ctx) {
     el('div', { class: 'chip-list' }, (detail.dependencies || []).map((d) =>
       linkChip(ctx, d.key, `${d.key} (${d.status})`, 'Remove dependency', () => api.removeDep(detail.key, d.key)))),
     addForm([
-      el('input', { name: 'dep', dataset: { draft: draftId('dep') }, placeholder: 'Add dependency key (e.g. LOW-5)' }),
+      el('input', { name: 'dep', dataset: { draft: draftId('dep') }, 'aria-label': 'Depends on', placeholder: 'Add dependency key (e.g. LOW-5)' }),
     ], '+ Dep', 'btn-xs', ({ dep }) => api.addDep(detail.key, dep)),
     detail.dependents?.length ? el('div', { class: 'chip-list', style: 'margin-top:8px;' }, [
       el('span', { class: 'muted', text: 'Blocks:' }),
@@ -397,8 +400,8 @@ function relations(ctx) {
       ...backRefs.map((r) => button(`${r.from_key} (${r.relation_type})`, () => cb.selectTask(r.from_key), 'chip')),
     ]) : null,
     addForm([
-      el('input', { name: 'to', dataset: { draft: draftId('ref') }, placeholder: 'Reference key (e.g. LOW-9)' }),
-      select(RELATIONS, 'related', null, { name: 'type', style: 'width:auto;', dataset: { draft: draftId('ref_type') } }),
+      el('input', { name: 'to', dataset: { draft: draftId('ref') }, 'aria-label': 'Reference to', placeholder: 'Reference key (e.g. LOW-9)' }),
+      select(RELATIONS, 'related', null, { name: 'type', 'aria-label': 'Kind of reference', style: 'width:auto;', dataset: { draft: draftId('ref_type') } }),
     ], '+ Ref', 'btn-xs', ({ to, type }) => api.addRef(detail.key, to, type, '')),
   ]);
 }
@@ -414,8 +417,8 @@ function staleRules(ctx) {
       ...(detail.makes_stale || []).map((r) => chip(`Makes ${r.target_key} stale when done`, r.target_key, r)),
     ]),
     addForm([
-      el('input', { name: 'when', dataset: { draft: draftId('rule_when') }, placeholder: 'Needs update when this is done (e.g. LOW-5)' }),
-      el('input', { name: 'reason', dataset: { draft: draftId('rule_reason') }, placeholder: 'Why (optional)' }),
+      el('input', { name: 'when', dataset: { draft: draftId('rule_when') }, 'aria-label': 'Stale when this task is done', placeholder: 'Needs update when this is done (e.g. LOW-5)' }),
+      el('input', { name: 'reason', dataset: { draft: draftId('rule_reason') }, 'aria-label': 'Why it goes stale', placeholder: 'Why (optional)' }),
     ], '+ Rule', 'btn-xs', ({ when, reason }) => api.addStaleRule(detail.key, when, reason)),
   ]);
 }
@@ -429,10 +432,10 @@ function comments({ detail, draftId, addForm }) {
         el('span', { class: `badge ${c.author_role === 'user' ? 'badge-user' : 'badge-agent'}`, text: c.author_name || c.author_role }),
         el('span', { class: 'muted', text: relTime(c.created_at) }),
       ),
-      el('div', { style: 'margin-top:4px;', text: c.body }),
+      el('div', { class: 'markdown-body', style: 'margin-top:4px;' }, renderMarkdownDOM(c.body)),
     ])),
     addForm([
-      el('input', { name: 'body', dataset: { draft: draftId('comment') }, placeholder: 'Add comment...' }),
+      el('input', { name: 'body', dataset: { draft: draftId('comment') }, 'aria-label': 'Comment', placeholder: 'Add comment...' }),
     ], 'Post', 'btn', ({ body }) => api.addComment(detail.key, body)),
   ]);
 }

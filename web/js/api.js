@@ -99,7 +99,7 @@ export const api = {
   resolveTask: (key, resolution, ackStale = false) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/resolve`, { resolution, by_user: true, ack_stale: ackStale }),
   addStaleRule: (key, when, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/invalidation-rules`, { when, reason }),
   removeStaleRule: (key, when) => request('DELETE', `/api/v1/tasks/${encodeURIComponent(key)}/invalidation-rules/${encodeURIComponent(when)}`),
-  blockTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/block`, { reason }),
+  blockTask: (key, block) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/block`, block), // { reason, wait_kind, wait_target }
   unblockTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/unblock`, {}),
   cancelTask: (key, reason) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/cancel`, { reason }),
   reopenTask: (key) => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/reopen`, {}),
@@ -115,6 +115,7 @@ export const api = {
   addNote: (key, note) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes`, note),
   updateNote: (key, id, patch) => request('PATCH', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}`, patch),
   archiveNote: (key, id, expected_updated_at) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}/archive`, { expected_updated_at }),
+  restoreNote: (key, id, expected_updated_at) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}/restore`, { expected_updated_at }),
   triageFeedback: (id, body) => request('PATCH', `/api/v1/feedback/${encodeURIComponent(id)}`, body),
   promoteFeedback: (ids, project, title) => request('POST', '/api/v1/feedback/promote', { ids, project, title }),
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),

@@ -12,7 +12,8 @@ import { renderNotesView } from './notes.js';
 import { renderFeedbackView } from './feedback.js';
 import { renderTeamView } from './team.js';
 import { renderDispatchView } from './dispatch.js';
-import { swapKeepingDrafts } from './drafts.js';
+import { markFocus, restoreFocus, swapKeepingDrafts } from './drafts.js';
+import { taskRow } from './ui.js';
 import { openInspector, closeInspector } from './inspector.js';
 import {
   initModals,
@@ -42,20 +43,41 @@ const SUBTITLES = {
   feedback: () => 'What agents say would make ptm better, grouped by tool',
 };
 
+const mainContent = document.getElementById('main-content');
+const drawer = document.getElementById('inspector-drawer');
+
 // What the views can ask of the app. Each render also gets cb.load: the API's reads, cancelled
 // when that render is no longer wanted.
 const cb = {
   go,
   refresh: () => refresh(),
   redraw: renderMain, // the page only, for a change of its own settings
-  selectTask: (key) => go({ task: key }),
-  closeTask: () => go({ task: '' }),
+  selectTask,
+  closeTask,
   switchTab: (tab) => go({ tab }),
   openNewTask: (parentKey = '') => openTaskModal(state, parentKey),
   openProjectModal: () => openProjectModal(),
   openFlagUpdate: (task) => openFlagUpdateModal(task),
   openSplit: (task) => openSplitModal(task),
 };
+
+// Opening a task moves the focus to it, and closing it moves the focus back to what opened it.
+let openedFrom = null;
+
+function selectTask(key) {
+  openedFrom = markFocus(mainContent) || openedFrom;
+  const opened = go({ task: key });
+  drawer.focus({ preventScroll: true });
+  return opened;
+}
+
+function closeTask() {
+  const inside = drawer.contains(document.activeElement);
+  const closed = go({ task: '' });
+  if (inside) restoreFocus(mainContent, openedFrom);
+  openedFrom = null;
+  return closed;
+}
 
 // Makes the address bar match the page.
 function syncAddress(replace) {
@@ -202,18 +224,16 @@ async function renderMain() {
     if (!signal.aborted) reportLoadError(err);
     return;
   }
-  if (!signal.aborted) swapKeepingDrafts(document.getElementById('main-content'), container);
+  if (!signal.aborted) swapKeepingDrafts(mainContent, container);
 }
 
 async function renderSearch(container, query, scope, { load }) {
   const hits = await load.search(query, scope);
   container.append(el('div', { class: 'tree-list' }, hits.length
-    ? hits.map((t) => el('div', { class: 'tree-row', onClick: () => cb.selectTask(t.key) }, [
-      el('span', { class: `status-dot ${t.status}` }),
-      el('span', { class: 'tree-key', text: t.key }),
-      el('span', { class: 'tree-title', text: t.title }),
-      el('span', { class: 'badge badge-neutral', text: t.status }),
-    ]))
+    ? hits.map((t) => taskRow(t, state, cb, {
+      before: [el('span', { class: `status-dot ${t.status}` })],
+      after: [el('span', { class: 'badge badge-neutral', text: t.status })],
+    }))
     : el('p', { class: 'muted', text: 'No matching tasks found.' })));
 }
 

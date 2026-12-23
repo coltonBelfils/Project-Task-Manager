@@ -289,15 +289,19 @@ func (s *Server) handleResolveTask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBlockTask(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	var body struct {
-		Reason      string `json:"reason"`
-		ReviewAfter string `json:"review_after"`
+		Reason      string         `json:"reason"`
+		ReviewAfter string         `json:"review_after"`
+		WaitKind    model.WaitKind `json:"wait_kind"`
+		WaitTarget  string         `json:"wait_target"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeAppError(w, err)
 		return
 	}
 	role, name := actorFromRequest(r)
-	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{Reason: body.Reason, ReviewAfter: body.ReviewAfter}, role, name)
+	t, err := s.st(r).BlockTaskWithOptions(r.Context(), "", key, store.BlockOptions{
+		Reason: body.Reason, ReviewAfter: body.ReviewAfter, WaitKind: body.WaitKind, WaitTarget: body.WaitTarget,
+	}, role, name)
 	if err != nil {
 		writeAppError(w, err)
 		return

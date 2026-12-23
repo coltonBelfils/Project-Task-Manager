@@ -102,8 +102,17 @@ func TestWaitingCountsSurviveARestart(t *testing.T) {
 	}
 	w.until("the reports arrive", func() bool { n, _ := total(); return n >= 111 })
 	w.socket = socket
-	w.claude("two", "SessionStart", "")
-	w.until("the counts of the session that joins arrive", func() bool { n, _ := total(); return n >= 1111 })
+	// A hook gives up quickly when ptm-link is slow to answer, as on a loaded machine; the counts
+	// then wait for the session's next one.
+	var hooked time.Time
+	w.until("the counts of the session that joins arrive", func() bool {
+		if time.Since(hooked) > 2*time.Second {
+			w.claude("two", "SessionStart", "")
+			hooked = time.Now()
+		}
+		n, _ := total()
+		return n >= 1111
+	})
 	w.until("nothing is left on disk", func() bool { _, err := os.Stat(waiting); return os.IsNotExist(err) })
 	stop()
 	if n, requests := total(); n != 1111 || requests != 4 {

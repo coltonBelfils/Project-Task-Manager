@@ -19,7 +19,7 @@ import (
 // TestEveryRoute calls every registered route at least once, in an order that builds its own
 // data, and fails when a route in server.go is not in the list.
 func TestEveryRoute(t *testing.T) {
-	ts, _, _ := newFeedbackAPI(t)
+	ts, _ := newFeedbackAPI(t)
 	steps := []struct {
 		route, path, body string
 		want              int
@@ -147,11 +147,8 @@ func TestEveryRoute(t *testing.T) {
 		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{}`, 200},
 		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/999/restore", `{}`, 404},
 
-		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
 		{"GET /api/v1/feedback", "", "", 200},
-		{"GET /api/v1/feedback/{id}", "/api/v1/feedback/1", "", 200},
-		{"PATCH /api/v1/feedback/{id}", "/api/v1/feedback/1", `{"status":"acknowledged"}`, 200},
-		{"POST /api/v1/feedback/promote", "", `{"ids":[1],"project":"RT"}`, 201},
+		{"POST /api/v1/tasks/{key}/review", "/api/v1/tasks/RT-1/review", `{"accept":true}`, 400},
 		{"POST /api/v1/login", "", `{"token":"ptm_wrong"}`, 401},
 		{"POST /api/v1/logout", "", `{}`, 200},
 		{"GET /api/v1/nope", "", "", 404},

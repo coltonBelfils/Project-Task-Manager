@@ -40,7 +40,7 @@ const SUBTITLES = {
   dashboard: () => `${state.projects.length} project(s)`,
   inbox: () => 'Tasks and decisions waiting on user input',
   stale: () => 'Stale subtrees grouped by originating root',
-  feedback: () => 'What agents say would make ptm better, grouped by tool',
+  feedback: () => 'What agents say would make ptm better, waiting for you to accept or reject',
 };
 
 const mainContent = document.getElementById('main-content');

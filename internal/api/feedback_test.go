@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,30 +11,23 @@ import (
 	"testing"
 
 	"ptm/internal/db"
-	"ptm/internal/feedback"
+	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
-func newFeedbackAPI(t *testing.T) (*httptest.Server, *store.Store, *feedback.Store) {
+func newFeedbackAPI(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
-	dir := t.TempDir()
-	conn, err := db.Open(filepath.Join(dir, "ptm.db"))
+	conn, err := db.Open(filepath.Join(t.TempDir(), "ptm.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	fb, err := feedback.Open(filepath.Join(dir, "ptm-feedback.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = fb.Close() })
 	st := store.NewLocal(conn)
 	srv := NewServer(st, nil)
 	srv.noAuth = true
-	srv.SetFeedback(func() (*feedback.Store, error) { return fb, nil })
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, st, fb
+	return ts, st
 }
 
 // fbReq sends a same-origin request and decodes the {ok, data|error} envelope.
@@ -63,87 +57,65 @@ func fbReq(t *testing.T, ts *httptest.Server, method, path, body string) (int, j
 	return resp.StatusCode, env.Data, code
 }
 
-func TestFeedbackAPIRoutes(t *testing.T) {
-	ts, _, _ := newFeedbackAPI(t)
-	if status, _, _ := fbReq(t, ts, "POST", "/api/v1/projects", `{"key":"PTM","name":"ptm"}`); status != http.StatusCreated {
-		t.Fatalf("project: %d", status)
+func TestReviewingFeedback(t *testing.T) {
+	ts, st := newFeedbackAPI(t)
+	if status, _, code := fbReq(t, ts, "POST", "/api/v1/projects", `{"key":"PTM","name":"ptm"}`); status != http.StatusCreated {
+		t.Fatal(status, code)
 	}
-
-	status, data, _ := fbReq(t, ts, "POST", "/api/v1/feedback", `{"category":"ergonomics","summary":"graph is slow","tool":"ptm_find"}`)
-	if status != http.StatusCreated || !strings.Contains(string(data), `"client_name":"ptm-web"`) {
-		t.Fatalf("add: %d %s", status, data)
-	}
-	if status, data, _ = fbReq(t, ts, "POST", "/api/v1/feedback", `{"category":"ergonomics","summary":"Graph is slow","tool":"ptm_find"}`); status != http.StatusOK || !strings.Contains(string(data), `"count":2`) {
-		t.Fatalf("duplicate: %d %s", status, data)
-	}
-	fbReq(t, ts, "POST", "/api/v1/feedback", `{"category":"docs","summary":"guide"}`)
-
-	var list []feedback.Entry
-	_, data, _ = fbReq(t, ts, "GET", "/api/v1/feedback?category=docs", "")
-	_ = json.Unmarshal(data, &list)
-	if len(list) != 1 || list[0].Summary != "guide" {
-		t.Fatalf("filtered list: %s", data)
-	}
-
-	if status, data, _ = fbReq(t, ts, "PATCH", "/api/v1/feedback/2", `{"status":"wont_fix","triage_note":"no"}`); status != http.StatusOK || !strings.Contains(string(data), `"wont_fix"`) {
-		t.Fatalf("triage: %d %s", status, data)
-	}
-	_, data, _ = fbReq(t, ts, "GET", "/api/v1/feedback", "")
-	_ = json.Unmarshal(data, &list)
-	if len(list) != 1 {
-		t.Fatalf("default list should be open only... got %s", data)
-	}
-	_, data, _ = fbReq(t, ts, "GET", "/api/v1/feedback?status=all&limit=1", "")
-	_ = json.Unmarshal(data, &list)
-	if len(list) != 1 {
-		t.Fatalf("limit: %s", data)
-	}
-
-	status, data, _ = fbReq(t, ts, "POST", "/api/v1/feedback/promote", `{"ids":[1],"project":"PTM"}`)
-	if status != http.StatusCreated || !strings.Contains(string(data), `"key":"PTM-1"`) {
-		t.Fatalf("promote: %d %s", status, data)
-	}
-	if status, data, _ = fbReq(t, ts, "GET", "/api/v1/feedback/1", ""); status != http.StatusOK || !strings.Contains(string(data), `"task_ref":"PTM-1"`) {
-		t.Fatalf("get: %d %s", status, data)
-	}
-
-	for _, c := range []struct {
-		method, path, body string
-		status             int
-		code               string
-	}{
-		{"GET", "/api/v1/feedback/99", "", http.StatusNotFound, "NOT_FOUND"},
-		{"GET", "/api/v1/feedback/x", "", http.StatusBadRequest, "VALIDATION_ERROR"},
-		{"GET", "/api/v1/feedback?status=closed", "", http.StatusBadRequest, "VALIDATION_ERROR"},
-		{"POST", "/api/v1/feedback", `{"summary":"no category"}`, http.StatusBadRequest, "VALIDATION_ERROR"},
-		{"PATCH", "/api/v1/feedback/1", `{}`, http.StatusBadRequest, "VALIDATION_ERROR"},
-		{"POST", "/api/v1/feedback/promote", `{"ids":[1],"project":"PTM"}`, http.StatusConflict, "CONFLICT"},
-		{"POST", "/api/v1/feedback/promote", `{"ids":[3],"project":"NOPE"}`, http.StatusNotFound, "NOT_FOUND"},
+	for _, in := range []model.NewFeedback{
+		{Category: "bug", Severity: "high", Tool: "ptm_find", Summary: "loses rows", Details: "On page two.", Context: json.RawMessage(`{"calls":[{"tool":"ptm_find"}]}`)},
+		{Category: "bug", Severity: "high", Tool: "ptm_find", Summary: "loses rows"},
+		{Category: "docs", Summary: "unclear"},
 	} {
-		if status, data, code := fbReq(t, ts, c.method, c.path, c.body); status != c.status || code != c.code {
-			t.Errorf("%s %s: want %d %s, got %d %s %s", c.method, c.path, c.status, c.code, status, code, data)
+		if _, _, err := st.AddFeedback(context.Background(), "PTM", in); err != nil {
+			t.Fatal(err)
 		}
 	}
-}
+	list := func() (reports []model.FeedbackReport) {
+		t.Helper()
+		status, data, code := fbReq(t, ts, "GET", "/api/v1/feedback", "")
+		if status != http.StatusOK || json.Unmarshal(data, &reports) != nil {
+			t.Fatalf("list: %d %s %s", status, code, data)
+		}
+		return reports
+	}
+	reports := list()
+	if len(reports) != 2 {
+		t.Fatalf("reports: %+v", reports)
+	}
+	if r := reports[0]; r.TaskKey != "PTM-1" || r.Count != 2 || r.Severity != "high" || r.Category != "bug" || r.Details != "On page two." ||
+		r.Reporter != "local" || !strings.Contains(string(r.Context), "ptm_find") {
+		t.Fatalf("first report: %+v", r)
+	}
 
-func TestFeedbackAPIGuardsAndDisabled(t *testing.T) {
-	ts, _, _ := newFeedbackAPI(t)
-	body := `{"category":"docs","summary":"x"}`
-	if code := send(t, ts, "POST", "/api/v1/feedback", body, map[string]string{"Content-Type": "application/json", "Origin": "https://evil.example"}); code != http.StatusForbidden {
-		t.Fatalf("cross-origin feedback write: want 403, got %d", code)
+	review := func(key, body, actor string, want int) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", ts.URL+"/api/v1/tasks/"+key+"/review", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if actor != "" {
+			req.Header.Set("X-PTM-Actor", actor)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("review %s %s as %q: %d %s", key, body, actor, resp.StatusCode, raw)
+		}
 	}
-	if code := send(t, ts, "POST", "/api/v1/feedback", body, map[string]string{"Content-Type": "text/plain"}); code != http.StatusUnsupportedMediaType {
-		t.Fatalf("text/plain feedback write: want 415, got %d", code)
+	review("PTM-1", `{"accept":true}`, "agent", http.StatusUnprocessableEntity)
+	review("PTM-1", `{}`, "", http.StatusBadRequest)
+	review("PTM-2", `{"accept":false}`, "", http.StatusBadRequest)
+	review("PTM-99", `{"accept":true}`, "", http.StatusNotFound)
+	review("PTM-1", `{"accept":true}`, "", http.StatusOK)
+	review("PTM-2", `{"accept":false,"reason":"it says so"}`, "", http.StatusOK)
+	review("PTM-2", `{"accept":true}`, "", http.StatusBadRequest)
+	if left := list(); len(left) != 0 {
+		t.Fatalf("still waiting: %+v", left)
 	}
-	if code := send(t, ts, "GET", "/api/v1/feedback", "", map[string]string{"Host": "attacker.example:8787"}); code != http.StatusForbidden {
-		t.Fatalf("rebinding read: want 403, got %d", code)
-	}
-	if code := send(t, ts, "PATCH", "/api/v1/feedback/1", `{"status":"done"}`, map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}); code != http.StatusForbidden {
-		t.Fatalf("cross-site triage: want 403, got %d", code)
-	}
-
-	plain, _ := newTestAPI(t) // no feedback database wired
-	if status, _, code := fbReq(t, plain, "GET", "/api/v1/feedback", ""); status != http.StatusInternalServerError || code != "INTERNAL_ERROR" {
-		t.Fatalf("disabled: %d %s", status, code)
+	if _, data, _ := fbReq(t, ts, "GET", "/api/v1/projects/PTM/tasks?ready=1", ""); !strings.Contains(string(data), "loses rows") || strings.Contains(string(data), "unclear") {
+		t.Fatalf("ready tasks: %s", data)
 	}
 }

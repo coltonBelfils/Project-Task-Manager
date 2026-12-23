@@ -55,6 +55,26 @@ type Feedback struct {
 	Count   int    `json:"count"`
 }
 
+// FeedbackReport is a stored report as the user reviews it.
+type FeedbackReport struct {
+	Feedback
+	Reporter      string          `json:"reporter"` // handle of the user whose agent sent it
+	AuthorName    string          `json:"author_name,omitempty"`
+	ClientName    string          `json:"client_name,omitempty"`
+	ClientVersion string          `json:"client_version,omitempty"`
+	ProjectKey    string          `json:"project_key,omitempty"` // where the reporter was working
+	Category      string          `json:"category"`
+	Tool          string          `json:"tool,omitempty"`
+	Severity      string          `json:"severity"`
+	Summary       string          `json:"summary"`
+	Details       string          `json:"details,omitempty"`
+	Suggestion    string          `json:"suggestion,omitempty"`
+	Example       string          `json:"example,omitempty"`
+	Context       json.RawMessage `json:"context,omitempty"`
+	CreatedAt     string          `json:"created_at"`
+	UpdatedAt     string          `json:"updated_at"`
+}
+
 // HasStatus reports whether a list filtered by s keeps t. A task in review has only that status:
 // the stored one is a placeholder.
 func (t Task) HasStatus(s Status) bool {

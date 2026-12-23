@@ -17,7 +17,6 @@ import (
 	"syscall"
 
 	"ptm/internal/config"
-	"ptm/internal/feedback"
 	"ptm/internal/httpcore"
 	"ptm/internal/listen"
 	"ptm/internal/model"
@@ -34,12 +33,6 @@ type Server struct {
 	auth        httpcore.Auth
 	proxy       httpcore.Proxy
 	noAuth      bool // tests only: run every request as store's user
-	feedback    feedback.Opener
-}
-
-// SetFeedback wires the separate feedback database behind /api/v1/feedback.
-func (s *Server) SetFeedback(fb feedback.Opener) {
-	s.feedback = fb
 }
 
 // NewServer constructs an HTTP Server without starting a background listener.
@@ -106,14 +99,13 @@ func (s *Server) Broadcaster() *Broadcaster {
 }
 
 // Serve runs the HTTP server with SSE background polling and graceful SIGINT/SIGTERM shutdown.
-func Serve(ctx context.Context, st *store.Store, fb feedback.Opener, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
+func Serve(ctx context.Context, st *store.Store, embeddedFS fs.FS, host string, port int, webDir string, openBrowser bool) error {
 	var assets fs.FS = embeddedFS
 	if strings.TrimSpace(webDir) != "" {
 		assets = os.DirFS(webDir)
 	}
 
 	srv := NewServer(st, assets)
-	srv.SetFeedback(fb)
 	if !httpcore.IsLoopbackHost(strings.Trim(host, "[]")) {
 		srv.AllowAnyHost()
 	}
@@ -219,6 +211,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/unblock", s.handleUnblockTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/reopen", s.handleReopenTask)
+	s.mux.HandleFunc("POST /api/v1/tasks/{key}/review", s.handleReviewTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/move", s.handleMoveTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/split", s.handleSplitTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{key}/comments", s.handleAddComment)
@@ -271,12 +264,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/team", s.handleGetTeam)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/team/{action}", s.handleTeamAction)
 
-	// Agent feedback about ptm (separate database)
+	// Agent feedback about ptm that waits for review
 	s.mux.HandleFunc("GET /api/v1/feedback", s.handleListFeedback)
-	s.mux.HandleFunc("POST /api/v1/feedback", s.handleAddFeedback)
-	s.mux.HandleFunc("POST /api/v1/feedback/promote", s.handlePromoteFeedback)
-	s.mux.HandleFunc("GET /api/v1/feedback/{id}", s.handleGetFeedback)
-	s.mux.HandleFunc("PATCH /api/v1/feedback/{id}", s.handleTriageFeedback)
 
 	// Static Web UI + SPA fallback (and JSON 404 for unknown /api/ paths across all methods)
 	s.mux.HandleFunc("/", s.handleStatic)

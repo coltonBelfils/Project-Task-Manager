@@ -32,14 +32,14 @@ test('a comment touches only its task and the activity list', () => {
   assert.equal(scopeOf(api('comment_added', 'AA-1'), on('dashboard')).view, true);
 });
 
-test('notes, team, dispatch and feedback changes touch their own page', () => {
+test('notes, team and dispatch changes touch their own page', () => {
   for (const [action, tab] of [['note_added', 'notes'], ['team_send', 'team'], ['dispatch_request', 'dispatch']]) {
     assert.deepEqual(scopeOf(api(action, 'AA'), on(tab)), { ...none, view: true }, action);
     assert.deepEqual(scopeOf(api(action, 'BB'), on(tab)), none, `${action} in another project`);
     assert.deepEqual(scopeOf(api(action, 'AA'), on('tree')), none, `${action} elsewhere`);
   }
-  assert.deepEqual(scopeOf(api('feedback_updated'), on('feedback')), { ...none, view: true });
-  assert.deepEqual(scopeOf(api('feedback_updated'), on('tree')), none);
+  // The review list is made of tasks.
+  for (const action of ['task_reviewed', 'task_deleted']) assert.equal(scopeOf(api(action, 'AA-1'), on('feedback')).view, true, action);
   assert.deepEqual(scopeOf(api('model_profile'), on('dispatch')), { ...none, view: true });
 });
 

@@ -10,7 +10,7 @@ function matches(node, f) {
       || node.effective_state === 'blocked_by_deps'
       || node.effective_state === 'blocked_external';
     if (!isBlocked) return false;
-  } else if (f.status !== 'open' && f.status !== 'all' && node.status !== f.status) {
+  } else if (f.status !== 'open' && f.status !== 'all' && (node.review ? 'in_review' : node.status) !== f.status) {
     return false;
   }
   if (f.owner && node.owner_role !== f.owner) return false;
@@ -59,7 +59,7 @@ export async function renderTreeView(container, state, cb) {
   const only = (name, label) => checkbox(label, state.filters[name], (on) => { state.filters[name] = on; drawList(); });
   bar.append(
     filter('status', 'Status', [['open', 'Open tasks'], ['all', 'All statuses'], ['todo', 'Todo'], ['in_progress', 'In Progress'],
-      ['blocked', 'Blocked'], ['done', 'Done'], ['cancelled', 'Cancelled']]),
+      ['blocked', 'Blocked'], ['done', 'Done'], ['cancelled', 'Cancelled'], ['in_review', 'In Review']]),
     filter('owner', 'Owner', [['', 'All owners'], ['agent', 'Agent only'], ['user', 'User only']]),
     filter('kind', 'Kind', [['', 'All kinds'], ['task', 'Task'], ['decision', 'Decision'], ['question', 'Question'], ['bug', 'Bug'],
       ['chore', 'Chore'], ['epic', 'Epic']]),

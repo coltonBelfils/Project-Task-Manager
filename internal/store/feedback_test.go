@@ -277,3 +277,56 @@ func TestTreeStatusFilterKnowsReview(t *testing.T) {
 		}
 	}
 }
+
+// The review list is the receiving project's owner's; an admin also sees what has no task yet.
+func TestFeedbackToReview(t *testing.T) {
+	_, s, other := twoOwners(t)
+	ctx := context.Background()
+	if _, err := s.db.Exec(`UPDATE users SET is_admin = (id = ?)`, s.UserID()); err != nil {
+		t.Fatal(err)
+	}
+	add := func(st *Store, summary string) {
+		t.Helper()
+		if _, _, err := st.AddFeedback(ctx, "PTM", model.NewFeedback{Category: "docs", Summary: summary}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summaries := func(st *Store) string {
+		t.Helper()
+		list, err := st.FeedbackToReview(ctx, "PTM")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range list {
+			out = append(out, r.TaskKey+":"+r.Summary)
+		}
+		return strings.Join(out, " ")
+	}
+	add(other, "early")
+	if got := summaries(s); got != ":early" {
+		t.Fatalf("without a receiving project: %q", got)
+	}
+	if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "PTM", Name: "ptm"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := summaries(other); got != "" {
+		t.Fatalf("a reporter's list: %q", got)
+	}
+	if got := summaries(s); got != "PTM-1:early" {
+		t.Fatalf("once the project exists: %q", got)
+	}
+	add(s, "late")
+	if got := summaries(s); got != "PTM-1:early PTM-2:late" {
+		t.Fatalf("admin's list: %q", got)
+	}
+	if got := summaries(other); got != "" {
+		t.Fatalf("the reporter's list: %q", got)
+	}
+	if _, err := s.ReviewTask(ctx, "", "PTM-1", true, "", model.OwnerUser, "me"); err != nil {
+		t.Fatal(err)
+	}
+	if got := summaries(s); got != "PTM-2:late" {
+		t.Fatalf("after accepting one: %q", got)
+	}
+}

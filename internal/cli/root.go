@@ -23,8 +23,7 @@ import (
 )
 
 // ServeFunc launches the local HTTP server and Web UI. Wired by cmd/ptm or tests.
-// fb opens the separate feedback database on first use.
-type ServeFunc func(ctx context.Context, st *store.Store, fb feedback.Opener, host string, port int, webDir string, openBrowser bool) error
+type ServeFunc func(ctx context.Context, st *store.Store, host string, port int, webDir string, openBrowser bool) error
 
 // App holds shared CLI runtime state across commands.
 type App struct {

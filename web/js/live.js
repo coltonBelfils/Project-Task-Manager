@@ -12,7 +12,6 @@ export function scopeOf(ev, state) {
   if (source !== 'api') return ALL;
   const ownPage = (...tabs) => ({ ...NONE, view: tabs.includes(tab) });
 
-  if (action === 'feedback_updated') return ownPage('feedback');
   if (action === 'model_profile') return ownPage('dispatch', 'dashboard');
   if (action === 'comment_added') return { ...NONE, view: tab === 'dashboard', task: key === state.selectedTaskKey };
   if (action !== 'team_release-task') { // that one changes a task
@@ -23,7 +22,7 @@ export function scopeOf(ev, state) {
   // Tasks of different projects can depend on each other, so a change to any task may show on any
   // page that lists tasks.
   if (/^(task|tasks|dep|ref|stale_rule|project|flagged|cleared|team)_/.test(action)) {
-    return { projects: true, view: tab !== 'notes' && tab !== 'feedback', task: true };
+    return { projects: true, view: tab !== 'notes', task: true };
   }
   return ALL;
 }

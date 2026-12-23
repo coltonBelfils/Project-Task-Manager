@@ -8,7 +8,7 @@ import (
 
 // Posts on the team page carry the user's authority, so an agent may not make them.
 func TestTeamPageRefusesAgents(t *testing.T) {
-	ts, _, _ := newFeedbackAPI(t)
+	ts, _ := newFeedbackAPI(t)
 	if code, _, e := fbReq(t, ts, "POST", "/api/v1/projects", `{"key":"TM","name":"Team"}`); code != 201 {
 		t.Fatal(code, e)
 	}

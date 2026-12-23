@@ -2,6 +2,7 @@ import { api, readsWith } from './api.js';
 import { askBlock, askConfirm, askText, confirmStale } from './ask.js';
 import { clearDraft, isDirty, isSwapping, swapKeepingDrafts } from './drafts.js';
 import { button, select, taskLink } from './ui.js';
+import { reviewTask } from './feedback.js';
 import { renderMarkdownDOM } from './markdown.js';
 import { el, makeTaskBadges, relTime, showToast } from './utils.js';
 
@@ -256,6 +257,18 @@ function actions({ detail, cb, act }) {
       showToast(`These depend on ${key} and may need another look: ${res.dependents.map((d) => d.key).join(', ')}`);
     }
   });
+
+  if (detail.review) {
+    const reject = async () => {
+      const reason = await askText({ title: `Reject ${key}`, label: 'Why?', required: true, ok: 'Reject', danger: true });
+      if (reason !== null) await reviewTask(key, false, reason, cb);
+    };
+    return el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;' }, [
+      button('Accept', () => reviewTask(key, true, '', cb), 'btn btn-primary'),
+      button('Reject', reject),
+      button('Delete', remove, 'btn btn-danger'),
+    ]);
+  }
 
   return el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;' }, [
     detail.status === 'todo' && detail.is_leaf ? button('Start', () => act(() => confirmStale((ack) => api.startTask(key, ack)))) : null,

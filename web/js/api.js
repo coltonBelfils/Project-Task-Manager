@@ -64,11 +64,7 @@ export function readsWith(signal) {
     getStale: (projKey = '') => get(`/api/v1/stale${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
     search: (q, projKey = '') => get(`/api/v1/search?q=${encodeURIComponent(q)}${projKey ? `&project=${encodeURIComponent(projKey)}` : ''}`),
     listNotes: (key) => get(`/api/v1/projects/${encodeURIComponent(key)}/notes?archived=1`),
-    listFeedback: (f = {}) => {
-      const q = new URLSearchParams();
-      for (const [k, v] of Object.entries(f)) if (v) q.set(k, v);
-      return get(`/api/v1/feedback${q.toString() ? `?${q}` : ''}`);
-    },
+    listFeedback: () => get('/api/v1/feedback'),
     getTeam: (key) => get(`/api/v1/projects/${encodeURIComponent(key)}/team`),
     getEfficiency: (projKey = '') => get(`/api/v1/efficiency${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
     getCostReport: (projKey = '') => get(`/api/v1/cost${projKey ? `?project=${encodeURIComponent(projKey)}` : ''}`),
@@ -116,8 +112,7 @@ export const api = {
   updateNote: (key, id, patch) => request('PATCH', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}`, patch),
   archiveNote: (key, id, expected_updated_at) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}/archive`, { expected_updated_at }),
   restoreNote: (key, id, expected_updated_at) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/notes/${id}/restore`, { expected_updated_at }),
-  triageFeedback: (id, body) => request('PATCH', `/api/v1/feedback/${encodeURIComponent(id)}`, body),
-  promoteFeedback: (ids, project, title) => request('POST', '/api/v1/feedback/promote', { ids, project, title }),
+  reviewTask: (key, accept, reason = '') => request('POST', `/api/v1/tasks/${encodeURIComponent(key)}/review`, { accept, reason }),
   teamAction: (key, action, body) => request('POST', `/api/v1/projects/${encodeURIComponent(key)}/team/${action}`, body),
   decideTierChange: (id, approve) => request('POST', `/api/v1/expense-tier-changes/${encodeURIComponent(id)}/decision`, { approve }),
   dispatchRuns: (projKey, body) => request('POST', `/api/v1/projects/${encodeURIComponent(projKey)}/dispatch/runs`, body),

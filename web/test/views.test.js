@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { layout } from '../js/graph.js';
 import { computeVisibleSet } from '../js/tree.js';
 import { renderInboxView } from '../js/inbox.js';
+import { renderFeedbackView } from '../js/feedback.js';
 import { renderCost } from '../js/dashboard.js';
 
 const node = (key, extra = {}, children = []) => ({ key, title: `Title of ${key}`, status: 'todo', owner_role: 'agent', kind: 'task', effective_state: 'ready', children, ...extra });
@@ -19,6 +20,8 @@ test('the tree shows matching tasks and the parents above them', () => {
   assert.deepEqual(visible(tree), ['A-1', 'A-2', 'A-3', 'A-5', 'A-6']);
   assert.deepEqual(visible(tree, { status: 'all' }).length, 6);
   assert.deepEqual(visible(tree, { status: 'cancelled' }), ['A-1', 'A-4']);
+  assert.deepEqual(visible([node('A-7', { status: 'cancelled', review: 'pending' }), ...tree], { status: 'in_review' }), ['A-7']);
+  assert.deepEqual(visible([node('A-7', { status: 'cancelled', review: 'pending' }), ...tree], { status: 'cancelled' }), ['A-1', 'A-4']);
   assert.deepEqual(visible(tree, { status: 'blocked' }), ['A-5', 'A-6'], 'waiting on a dependency counts as blocked');
   assert.deepEqual(visible(tree, { readyOnly: true }), ['A-1', 'A-2', 'A-3']);
   for (const only of [{ owner: 'user' }, { kind: 'decision' }, { difficulty: 'hard' }, { staleOnly: true }, { query: 'a-5' }, { query: 'OF A-5' }]) {
@@ -66,4 +69,24 @@ test('the cost panel lists the models without a price and their tokens', () => {
   assert.match(text, /agy \/ mystery-1/);
   assert.match(text, /45/);
   assert.doesNotMatch(renderCost({ ...rep, attempts: 1, unpriced_models: undefined }).textContent, /without a price/);
+});
+
+test('the feedback page shows what a report says, and offers a review only where there is a task', async () => {
+  const report = (id, extra = {}) => ({ id, task: `PTM-${id}`, category: 'docs', severity: 'low', count: 1, summary: `Summary ${id}`, reporter: 'alice', created_at: '2026-12-23T10:00:00Z', ...extra });
+  const render = async (reports) => {
+    const container = document.createElement('div');
+    await renderFeedbackView(container, { projects: [] }, { load: { listFeedback: async () => reports } });
+    return container;
+  };
+  const page = await render([
+    report(1),
+    report(2, { tool: 'ptm_find', category: 'bug', severity: 'high', count: 3, details: 'On page two.', suggestion: 'Sort it.', context: { calls: ['ptm_find'] } }),
+    report(3, { task: undefined }),
+  ]);
+  const [first, second, , general] = page.childNodes; // the most reported tool comes first
+  assert.match(first.textContent, /ptm_find.*3×/);
+  for (const want of ['PTM-2', 'bug', 'high', 'Reported 3×', 'Summary 2', 'alice', 'On page two.', 'Sort it.', 'calls']) assert.ok(second.textContent.includes(want), want);
+  assert.match(general.textContent, /Summary 1/);
+  assert.equal(page.querySelectorAll('input').length, 2, 'the report without a task has no review form');
+  assert.match((await render([])).textContent, /Nothing to review/);
 });

@@ -60,6 +60,53 @@ func (s *Store) AddFeedback(ctx context.Context, receiver string, in model.NewFe
 	return fb, repeated, err
 }
 
+// FeedbackToReview lists the reports whose task waits for the user's review, oldest first. An
+// admin also gets the ones without a task: those that receiver does not exist for.
+func (s *Store) FeedbackToReview(ctx context.Context, receiver string) ([]model.FeedbackReport, error) {
+	out := []model.FeedbackReport{}
+	read := func(tx *Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT f.id, COALESCE(t.key, ''), f.count, u.handle, f.author_name, f.client_name, f.client_version,
+			f.project_key, f.category, f.tool, f.severity, f.summary, f.details, f.suggestion, f.example, f.context, f.created_at, f.updated_at
+			FROM feedback f JOIN users u ON u.id = f.user_id
+			LEFT JOIN tasks t ON t.id = f.task_id LEFT JOIN projects p ON p.id = t.project_id
+			WHERE (p.owner_id = ? AND t.review = 'pending')
+			   OR (t.id IS NULL AND EXISTS (SELECT 1 FROM users me WHERE me.id = ? AND me.is_admin = 1))
+			ORDER BY f.id`, tx.userID, tx.userID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out = out[:0]
+		for rows.Next() {
+			var r model.FeedbackReport
+			var sessionContext string
+			if err := rows.Scan(&r.ID, &r.TaskKey, &r.Count, &r.Reporter, &r.AuthorName, &r.ClientName, &r.ClientVersion,
+				&r.ProjectKey, &r.Category, &r.Tool, &r.Severity, &r.Summary, &r.Details, &r.Suggestion, &r.Example,
+				&sessionContext, &r.CreatedAt, &r.UpdatedAt); err != nil {
+				return err
+			}
+			if sessionContext != "{}" {
+				r.Context = json.RawMessage(sessionContext)
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	}
+	if err := s.withReadTx(ctx, read); err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(out, func(r model.FeedbackReport) bool { return r.TaskKey == "" }) {
+		return out, nil
+	}
+	err := s.withTx(ctx, func(tx *Tx) error { // the project may exist by now
+		if err := fileFeedbackTx(ctx, tx, receiver, nowUTC()); err != nil {
+			return err
+		}
+		return read(tx)
+	})
+	return out, err
+}
+
 // CountFeedbackSince is how many reports the user added at or after since (rate limiting).
 func (s *Store) CountFeedbackSince(ctx context.Context, since time.Time) (n int, err error) {
 	err = s.withReadTx(ctx, func(tx *Tx) error {

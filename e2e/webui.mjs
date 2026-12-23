@@ -18,7 +18,7 @@ if (!CHROME) throw new Error('Chromium not found; set CHROME=/path/to/chrome');
 const dir = mkdtempSync(join(tmpdir(), 'ptm-e2e-'));
 // Drop every inherited PTM_* variable so a test can never reach a real or remote database.
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PTM_')));
-Object.assign(env, { HOME: dir, PTM_DB: join(dir, 'ptm.db'), PTM_FEEDBACK_DB: join(dir, 'feedback.db') });
+Object.assign(env, { HOME: dir, PTM_DB: join(dir, 'ptm.db') });
 const cli = (...args) => {
   const out = JSON.parse(execFileSync(PTM, [...args, '--json'], { env, cwd: dir, encoding: 'utf8' }));
   return out.data;
@@ -474,24 +474,43 @@ const tests = {
     await page.eval('restoreFetch()');
   },
 
-  async 'keeps an unsaved triage note across pages'() {
-    await page.eval(`fetch('/api/v1/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: '{"category":"bug","summary":"Confusing reply","tool":"ptm_add"}' }).then((r) => { if (!r.ok) throw new Error(r.status); })`);
+  async 'reviews agent feedback'() {
+    cli('project', 'create', 'ptm itself', '--key', 'PTM');
+    const report = (summary, fields = {}) => mcp('ptm_feedback', { category: 'bug', severity: 'high', summary, tool: 'ptm_add', ...fields });
+    await report('Confusing reply', { details: 'It said nothing' });
+    await report('Confusing reply');
+    await report('Too chatty');
+    await report('Third report');
     await page.click(tab('feedback'));
-    await page.until(`${text('.feedback-card')}.includes('Confusing reply')`);
-    const id = (await page.eval(text('.feedback-card .mono'))).slice(1);
-    const note = `[aria-label="Triage note for feedback ${id}"]`;
-    const status = `[aria-label="Status of feedback ${id}"]`;
-    await page.fill(note, 'look at the');
-    await page.eval(`${$(status)}.value = 'planned'`);
-    await add('AA', 'Unrelated change');
+    const shows = (...parts) => page.until(`${JSON.stringify(parts)}.every((p) => ${text('#main-content')}.includes(p))`, `page with ${parts}`);
+    await shows('PTM-1', 'Confusing reply', 'It said nothing', 'bug', 'high', 'Reported 2×', 'Captured context', 'Too chatty');
+
+    // A reason being typed survives other pages and live changes.
+    const reason = '[aria-label="Reason for PTM-2"]';
+    await page.fill(reason, 'as intended');
+    await page.click(tab('dashboard'));
+    await shows('To Review: 3');
+    await page.click(tab('feedback'));
+    await page.until(`${$(reason)}?.value === 'as intended'`);
+
+    await page.click('[aria-label="Accept PTM-1"]');
+    await page.until(`!${text('#main-content')}.includes('Confusing reply')`);
+    await page.click('[aria-label="Reject PTM-2"]');
+    await page.until(`!${text('#main-content')}.includes('Too chatty')`);
+    assert.equal((await show('PTM-1')).effective_state, 'ready');
+    const rejected = await show('PTM-2');
+    assert.deepEqual([rejected.status, rejected.resolution], ['cancelled', 'as intended']);
+
+    // The task beside the page offers the same review.
+    await page.click('.feedback-title');
+    await page.until(`${text('#inspector-drawer')}.includes('In review')`);
+    await page.click('#inspector-drawer button', 'Accept');
+    await shows('Nothing to review');
+
+    await page.click('.proj-btn', 'PTM');
     await page.click(tab('tree'));
-    await page.until(`${text('.tree-list')}.includes('Unrelated change')`);
-    await page.click(tab('feedback'));
-    await page.until(`${$(note)}?.value === 'look at the' && ${$(status)}.value === 'planned'`);
-    await page.click('.feedback-card [type=submit]');
-    await page.until(`${text('.feedback-card')}.includes('Note: look at the')`);
-    assert.equal(await page.eval(`${$(status)}.selectedOptions[0].defaultSelected`), true, 'saved, not a draft');
+    await page.until(`${text('.tree-list')}.includes('Confusing reply') && ${text('.tree-list')}.includes('Third report') && !${text('.tree-list')}.includes('Too chatty')`);
+    await page.click('.proj-btn', 'AA');
   },
 
   async 'has an address for every page, and Back and Forward follow them'() {

@@ -75,7 +75,7 @@ The tool list is small because every session pays for it: `ptm_next`, `ptm_show`
 - `ptm serve` serves plain HTML, CSS and JavaScript with no build step, and updates live. It has the task list, tree and dependency graph, decisions, notes, the agent team page, dispatch, and dashboards for efficiency and cost. Every page and open task has its own address.
 
 **Feedback about ptm**
-- Agents report what cost them extra calls or confused them with `ptm_feedback`. Each report becomes a task in the `PTM` project that no agent works on until you accept it.
+- Agents report what cost them extra calls or confused them with `ptm_feedback`. Each report becomes a task in the `PTM` project that no agent works on until you accept it on the web UI's Agent Feedback page or tell an agent your answer.
 
 ## Security in short
 

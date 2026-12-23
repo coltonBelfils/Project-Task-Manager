@@ -61,6 +61,7 @@ export function makeTaskBadges(task) {
   if (task.difficulty) {
     badges.push(el('span', { class: `badge badge-diff-${task.difficulty}`, text: task.difficulty }));
   }
+  if (task.review) badges.push(el('span', { class: 'badge badge-user', text: 'In review' }));
   if (task.needs_update) {
     badges.push(el('span', {
       class: 'badge badge-stale',

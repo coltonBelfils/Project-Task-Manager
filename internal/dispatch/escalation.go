@@ -89,11 +89,14 @@ func containsAny(s string, signs []string) bool {
 func Triage(f Failure) string {
 	text := strings.ToLower(f.Reason + "\n" + f.Evidence)
 	if f.Trigger == TriggerWorker {
-		reason := strings.ToLower(f.Reason)
+		said := strings.ToLower(f.Reason)
+		if strings.Contains(said, model.WorkerEscalatedError) {
+			said = text // an API worker's own words are the evidence, under a fixed reason
+		}
 		switch {
-		case containsAny(reason, tooLargeSigns):
+		case containsAny(said, tooLargeSigns):
 			return TriageTooLarge
-		case containsAny(reason, unclearSigns):
+		case containsAny(said, unclearSigns):
 			return TriageUnclear
 		}
 	}

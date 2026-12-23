@@ -325,6 +325,38 @@ func (e *env) approveAsUser(w model.DispatchRun, d model.Task) {
 	}
 }
 
+// A reviewer whose launch fails hands the change on before launchReviewer returns: the worker's
+// note names the reviewer that runs, not the worker itself.
+func TestWorkerNoteNamesTheReviewerAfterAFailedLaunch(t *testing.T) {
+	e := newEnv(t)
+	tk := e.unverifiedTask("Reword the README")
+	w := e.dispatchAt(tk.Key, 3)
+	ps, err := e.o.Store.Profiles(e.ctx, "DSP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range ps {
+		if p.Band == 5 {
+			e.link.launchErr[p.ModelSlug] = "the checkout is broken"
+		}
+	}
+	for _, p := range ps {
+		if p.Band > 5 && e.link.launchErr[p.ModelSlug] != "" {
+			if err := e.st.DeleteModelProfile(e.ctx, p.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	w = e.finished(w, model.WorkerReport{Summary: "Reworded."})
+	rv := e.reviewerOf(w)
+	if len(e.reviewers(tk.Key)) < 2 || model.RunStateTerminal(rv.State) {
+		t.Fatalf("no second reviewer runs: %+v", e.reviewers(tk.Key))
+	}
+	if want := fmt.Sprintf("reviewer run %d ", rv.ID); !strings.Contains(w.StatusNote, want) {
+		t.Fatalf("worker %d's note lacks %q: %q", w.ID, want, w.StatusNote)
+	}
+}
+
 // PTM-521: a reviewer that ends without a verdict hands the change to a reviewer one band
 // higher, whose brief carries what the first found, before the user ever sees it; that
 // reviewer's approval merges.

@@ -226,6 +226,14 @@ func (s *Store) ListModelProfiles(ctx context.Context, f ModelProfileFilter) ([]
 	return out, err
 }
 
+// profileSlotErr names the refusal of a second profile for one provider, model and effort.
+func profileSlotErr(err error, hint string) error {
+	if strings.Contains(err.Error(), "UNIQUE") {
+		return model.NewAppError(model.ErrCodeConflict, "a profile for this provider, model and effort already exists", hint)
+	}
+	return err
+}
+
 // SaveModelProfile creates a profile (ID 0) or updates one. User-only.
 func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (model.ModelProfile, error) {
 	var out model.ModelProfile
@@ -293,10 +301,7 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, now, m.ExpenseTier,
 				boolInt(m.TrainsOnData), boolInt(m.NonCommercialOnly), boolInt(m.ZeroDataRetention))
 			if err != nil {
-				if strings.Contains(err.Error(), "UNIQUE") {
-					return model.NewAppError(model.ErrCodeConflict, "a profile for this provider, model and effort already exists", "Update it by id instead.")
-				}
-				return err
+				return profileSlotErr(err, "Update it by id instead.")
 			}
 			id, _ = res.LastInsertId()
 		} else {
@@ -308,7 +313,7 @@ func (s *Store) SaveModelProfile(ctx context.Context, m model.ModelProfile) (mod
 				cleanName(m.MachineFilter, 128), boolInt(m.Enabled), now, m.ExpenseTier,
 				boolInt(m.TrainsOnData), boolInt(m.NonCommercialOnly), boolInt(m.ZeroDataRetention), id, tx.userID)
 			if err != nil {
-				return err
+				return profileSlotErr(err, "Change or remove that profile instead.")
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
 				return notFoundErr(fmt.Sprintf("model profile %d not found", id))

@@ -255,8 +255,8 @@ func (o *Orchestrator) launchReviewer(ctx context.Context, worker model.Dispatch
 		o.withdrawConsults(ctx, cur, 0, "dispatch run "+itoa(cur.ID)+" is "+stepOf(cur).String())
 		return cur, nil
 	}
-	if model.RunStateTerminal(rv.State) {
-		return cur, nil
+	if model.RunStateTerminal(rv.State) || !isReview(rv) {
+		return cur, nil // a failed launch gave the worker back; the next reviewer wrote the note
 	}
 	return o.transition(ctx, cur, Transition{Set: withNote(fmt.Sprintf(
 		"checks passed; no verify_cmds, so reviewer run %d (%s/%s, band %d) reviews the diff", rv.ID, rv.Provider, rv.Model, rv.Band))})

@@ -416,14 +416,14 @@ func projectConflictError(ctx context.Context, tx *Tx, excludeID int64, key, slu
 		}
 	}
 	if field == "" {
-		return model.NewAppError(model.ErrCodeConflict, "a project with that key, slug or root_path already exists", "Choose a distinct --key, --slug, or --path.")
+		return model.NewAppError(model.ErrCodeConflict, "a project with that key, slug or root_path already exists", "Choose a distinct key, slug or root_path.")
 	}
-	hint := "Choose a distinct --key, --slug, or --path."
+	hint := "Choose a distinct key, slug or root_path."
 	state := ""
 	if archived != 0 {
 		state = " (archived)"
 		if field == "root_path" {
-			hint = fmt.Sprintf("Clear its path with `ptm project update %s --path \"\"` or unarchive it.", otherKey)
+			hint = fmt.Sprintf("Clear its path with ptm_project {action: \"update\", project: %q, root_path: \"\"} or unarchive it.", otherKey)
 		}
 	}
 	return model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("project %s%s already uses this %s", otherKey, state, field), hint)

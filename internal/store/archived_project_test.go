@@ -218,8 +218,8 @@ func TestArchivedProjectRefusesEveryWrite(t *testing.T) {
 			if appCode(err) != model.ErrCodeProjectArchived {
 				t.Fatalf("want %s, got %v", model.ErrCodeProjectArchived, err)
 			}
-			if !strings.Contains(err.Error(), "ARC") || !strings.Contains(err.Error(), "--unarchive") {
-				t.Fatalf("error should name the project and the unarchive command: %v", err)
+			if !strings.Contains(err.Error(), "ARC") || !strings.Contains(err.Error(), "archived: false") {
+				t.Fatalf("error should name the project and how to unarchive it: %v", err)
 			}
 			if after := f.snapshot(t); after != before {
 				t.Fatalf("refused write changed data:\nbefore %s\nafter  %s", before, after)

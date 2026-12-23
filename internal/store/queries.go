@@ -869,7 +869,7 @@ func (c *inheritedBlocks) issues() []model.LintIssue {
 			Title:    g.viaTitle,
 			Message: fmt.Sprintf("%s depends on %s, so %d leaf task(s) under it are blocked only by where they sit: %s%s",
 				g.via, g.dep, len(g.leaves), strings.Join(sample, ", "), more),
-			Hint: fmt.Sprintf("Fine if intended. Otherwise move unrelated leaves out from under %s (`ptm move`), or put the dependency on the specific subtasks that need %s. `ptm why-blocked <id>` shows the chain.", g.via, g.dep),
+			Hint: fmt.Sprintf("Fine if intended. Otherwise move unrelated leaves out from under %s (ptm_update {task, parent}), or put the dependency on the specific subtasks that need %s. ptm_show {task, detail: \"full\"} shows the chain.", g.via, g.dep),
 		})
 	}
 	return issues
@@ -941,7 +941,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			TaskKey:  t.Key,
 			Title:    t.Title,
 			Message:  fmt.Sprintf("Blocked (%s) with no review date, so nothing will bring it back up", t.BlockedReason),
-			Hint:     fmt.Sprintf("Set one (`ptm update %s --review-after YYYY-MM-DD`), or replace the block with a dependency on the work it waits for.", t.Key),
+			Hint:     fmt.Sprintf("Set one (ptm_update {task: %q, review_after: \"YYYY-MM-DD\"}), or replace the block with a dependency on the work it waits for.", t.Key),
 		})
 	}
 	if t.Status == model.StatusBlocked && t.ReviewAfter != "" && t.ReviewAfter <= Today() {
@@ -951,7 +951,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			TaskKey:  t.Key,
 			Title:    t.Title,
 			Message:  fmt.Sprintf("Review date %s has passed (blocked: %s)", t.ReviewAfter, t.BlockedReason),
-			Hint:     fmt.Sprintf("Unblock it (`ptm unblock %s`), push the date (`ptm update %s --review-after ...`), or cancel it.", t.Key, t.Key),
+			Hint:     fmt.Sprintf("Unblock it (ptm_update {task: %q, action: \"unblock\"}), push the date (ptm_update {task: %q, review_after: \"YYYY-MM-DD\"}), or cancel it.", t.Key, t.Key),
 		})
 	}
 	// 0c. An external wait nobody can check: it would stay blocked in silence.
@@ -975,7 +975,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 				TaskKey:  t.Key,
 				Title:    t.Title,
 				Message:  fmt.Sprintf("Depends on cancelled task %s (%s)", b.Key, b.Title),
-				Hint:     fmt.Sprintf("Remove dependency (`ptm dep rm %s --on %s`) or reopen %s.", t.Key, b.Key, b.Key),
+				Hint:     fmt.Sprintf("Remove the dependency (ptm_update {task: %q, remove_deps: [%q]}) or reopen %s.", t.Key, b.Key, b.Key),
 			})
 		}
 	}
@@ -988,7 +988,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			TaskKey:  t.Key,
 			Title:    t.Title,
 			Message:  fmt.Sprintf("Task is in_progress while flagged needs_update: %s", t.NeedsUpdateReason),
-			Hint:     fmt.Sprintf("Review and refresh spec (`ptm update %s --clear-update`).", t.Key),
+			Hint:     fmt.Sprintf("Review and refresh spec (ptm_update {task: %q, clear_stale: true}).", t.Key),
 		})
 	}
 
@@ -1000,7 +1000,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			TaskKey:  t.Key,
 			Title:    t.Title,
 			Message:  fmt.Sprintf("Leaf task has large scope (%d description chars, %d file refs)", len(t.Description), len(t.FileRefs)),
-			Hint:     fmt.Sprintf("Consider breaking into smaller subtasks with `ptm split %s --into ...`.", t.Key),
+			Hint:     fmt.Sprintf("Consider breaking into smaller subtasks with ptm_add {split: %q, tasks}.", t.Key),
 		})
 	}
 
@@ -1024,7 +1024,7 @@ func lintTask(t model.Task, now time.Time) []model.LintIssue {
 			TaskKey:  t.Key,
 			Title:    t.Title,
 			Message:  "User decision/question has no description context or options",
-			Hint:     fmt.Sprintf("Add options or context with `ptm update %s --desc \"...\"` so the user can decide quickly.", t.Key),
+			Hint:     fmt.Sprintf("Add options or context with ptm_update {task: %q, description} so the user can decide quickly.", t.Key),
 		})
 	}
 
@@ -1081,7 +1081,7 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 				Code:     "DEPENDENCY_CYCLE",
 				TaskKey:  cycle[0],
 				Message:  "Tasks wait on each other in a cycle: " + strings.Join(cycle, " -> "),
-				Hint:     "Remove one dependency in the cycle with `ptm dep rm`.",
+				Hint:     "Remove one dependency in the cycle with ptm_update {task, remove_deps}.",
 			})
 		}
 
@@ -1104,7 +1104,7 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 					TaskKey:  t.Key,
 					Title:    t.Title,
 					Message:  fmt.Sprintf("In progress, held by %s, who is not on the team, with no activity for %d days", t.ClaimedBy, int(now.Sub(last).Hours()/24)),
-					Hint:     fmt.Sprintf("If nobody works on it, give it back with `ptm release %s`; if it is finished, complete it.", t.Key),
+					Hint:     fmt.Sprintf("If nobody works on it, give it back with ptm_update {task: %q, action: \"release\"}; if it is finished, complete it.", t.Key),
 				})
 			}
 		}

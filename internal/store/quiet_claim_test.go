@@ -95,7 +95,7 @@ func TestAbandonedClaims(t *testing.T) {
 			found = append(found, is)
 		}
 	}
-	if len(found) != 1 || found[0].TaskKey != left.Key || !strings.Contains(found[0].Message, gone) || !strings.Contains(found[0].Message, "3 days") || !strings.Contains(found[0].Hint, "ptm release "+left.Key) {
+	if len(found) != 1 || found[0].TaskKey != left.Key || !strings.Contains(found[0].Message, gone) || !strings.Contains(found[0].Message, "3 days") || !strings.Contains(found[0].Hint, `ptm_update {task: "`+left.Key+`", action: "release"}`) {
 		t.Errorf("lint: %+v", found)
 	}
 }

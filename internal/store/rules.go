@@ -74,7 +74,7 @@ func (s *Store) AddInvalidationRule(ctx context.Context, projectKey, targetRef s
 		}
 		if when.Status.IsTerminal() {
 			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already %s, so the rule would not fire", when.Key, when.Status),
-				fmt.Sprintf("Flag %s now with `ptm flag-update %s --reason \"...\"` if its plan is out of date.", target.Key, target.Key))
+				fmt.Sprintf("Flag %s now with ptm_update {task: %q, flag_stale: \"what changed\"} if its plan is out of date.", target.Key, target.Key))
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO task_invalidation_rules(when_task_id, target_task_id, reason, include_done, cascade_dependents, created_at)

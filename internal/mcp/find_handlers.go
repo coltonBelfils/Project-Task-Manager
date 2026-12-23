@@ -296,9 +296,6 @@ func (s *Server) lintReport(ctx context.Context, in lintArgs) (any, error) {
 	if issues == nil {
 		issues = []model.LintIssue{}
 	}
-	for i := range issues {
-		issues[i].Hint = mcpHint(issues[i].Hint)
-	}
 	return issues, nil
 }
 

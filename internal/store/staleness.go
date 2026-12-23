@@ -15,7 +15,7 @@ import (
 func (s *Store) FlagNeedsUpdate(ctx context.Context, projectKey, ref, reason string, includeDone, cascadeDependents bool, actorRole model.OwnerRole, actorName string) (model.FlagUpdateResult, error) {
 	cleanReason := strings.TrimSpace(reason)
 	if cleanReason == "" {
-		return model.FlagUpdateResult{}, model.NewAppError(model.ErrCodeValidation, "a reason is required when flagging needs_update", "Pass --reason \"...\" explaining what code change invalidated this task.")
+		return model.FlagUpdateResult{}, model.NewAppError(model.ErrCodeValidation, "a reason is required when flagging needs_update", "Say what code change invalidated this task, such as flag_stale: \"what changed\".")
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var out model.FlagUpdateResult

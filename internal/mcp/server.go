@@ -496,14 +496,13 @@ func toolSuccessResult(data any) CallToolResult {
 }
 
 func toolErrorResult(err error) CallToolResult {
-	appErr := *toAppError(err)
-	appErr.Hint = mcpHint(appErr.Hint)
+	appErr := toAppError(err)
 	env := struct {
 		OK    bool            `json:"ok"`
 		Error *model.AppError `json:"error"`
 	}{
 		OK:    false,
-		Error: &appErr,
+		Error: appErr,
 	}
 	b, _ := json.MarshalIndent(env, "", "  ")
 	return CallToolResult{

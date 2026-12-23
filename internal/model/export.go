@@ -152,7 +152,7 @@ type ImportSkip struct {
 }
 
 // StaleSummaryReminder follows operations that change task keys or counts wholesale.
-const StaleSummaryReminder = "Session summaries printed before this are out of date; run ptm next (ptm_next) for the current state."
+const StaleSummaryReminder = "Session summaries printed before this are out of date; call ptm_next for the current state."
 
 // ProjectRemoval reports what deleting or resetting a project removed (or, in a dry run, would).
 type ProjectRemoval struct {

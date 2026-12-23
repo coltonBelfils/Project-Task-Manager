@@ -146,7 +146,7 @@ func TestArchivedProjectRefusesWritesCLI(t *testing.T) {
 		{"-p", "AR", "note", "add", "A note"},
 	} {
 		code, env, raw := runCLI(t, dbPath, append([]string{"--json"}, args...)...)
-		if code != model.ExitGuardrail || env.Error == nil || env.Error.Code != model.ErrCodeProjectArchived || !strings.Contains(env.Error.Hint, "--unarchive") {
+		if code != model.ExitGuardrail || env.Error == nil || env.Error.Code != model.ErrCodeProjectArchived || !strings.Contains(env.Error.Hint, "archived: false") {
 			t.Fatalf("%v: want exit 5 PROJECT_ARCHIVED with unarchive hint, got code=%d %s", args, code, raw)
 		}
 	}

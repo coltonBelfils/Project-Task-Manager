@@ -242,7 +242,7 @@ func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Proj
 		return model.Project{}, model.NewAppError(
 			model.ErrCodeNotFound,
 			fmt.Sprintf("project %q not found", keyOrSlug),
-			"Run `ptm project list` to see available projects or `ptm project create` to register one.",
+			`List the projects with ptm_project {action: "list"}, or register one with ptm_project {action: "create", key, name}.`,
 		)
 	}
 	if err != nil {
@@ -262,7 +262,7 @@ func ensureWritableProject(p model.Project) error {
 	return model.NewAppError(
 		model.ErrCodeProjectArchived,
 		fmt.Sprintf("project %s is archived and read-only", p.Key),
-		fmt.Sprintf("Unarchive it first: `ptm project archive %s --unarchive` (MCP: ptm_project {action: \"update\", project: %q, archived: false}).", p.Key, p.Key),
+		fmt.Sprintf("Unarchive it first: ptm_project {action: \"update\", project: %q, archived: false}.", p.Key),
 	)
 }
 
@@ -343,7 +343,7 @@ func resolveTaskTx(ctx context.Context, tx *Tx, projectKey, ref string) (model.T
 		return model.Task{}, model.NewAppError(
 			model.ErrCodeNotFound,
 			fmt.Sprintf("task %q not found", ref),
-			"Run `ptm list` or `ptm search` to find valid task keys.",
+			"Find valid task keys with ptm_find.",
 		)
 	}
 	if err != nil {

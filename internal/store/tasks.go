@@ -15,6 +15,12 @@ import (
 	"ptm/internal/model"
 )
 
+// Parts of hints: each takes a task key.
+const (
+	resolveHint = "ptm_resolve {task: %q, resolution, by_user: true}"
+	reopenHint  = "ptm_update {task: %q, action: \"reopen\"}"
+)
+
 // InlineRefInput defines a non-blocking reference attached during task creation, update, batch add, or split.
 type InlineRefInput struct {
 	To           string             `json:"to"`
@@ -370,7 +376,7 @@ func addCreateDependenciesTx(ctx context.Context, tx *Tx, projKey string, taskID
 			return model.NewAppError(
 				model.ErrCodeValidation,
 				fmt.Sprintf("cannot depend on cancelled task %s", depTask.Key),
-				"Reopen the prerequisite task first or remove it from --depends-on.",
+				"Reopen the prerequisite task first or leave it out of depends_on.",
 			)
 		}
 		if err := validateCombinedGraphTx(ctx, tx, &[2]int64{taskID, depTask.ID}, nil); err != nil {
@@ -1395,7 +1401,7 @@ func checkTaskUpdateAllowed(t model.Task, in UpdateTaskInput) error {
 		return model.NewAppError(
 			model.ErrCodeGuardrailUserTask,
 			fmt.Sprintf("%s is assigned to user and cannot be reassigned to %s by an agent", t.Key, *in.OwnerRole),
-			"Only the user (--actor user) can reassign a for:user task.",
+			"Only the user can reassign a for:user task.",
 		)
 	}
 	return nil
@@ -1468,7 +1474,7 @@ func applyTaskUpdateFields(t *model.Task, in UpdateTaskInput) error {
 		if d != "" && t.Status != model.StatusBlocked {
 			return model.NewAppError(model.ErrCodeValidation,
 				fmt.Sprintf("%s is %s; review_after only applies to blocked tasks", t.Key, t.Status),
-				"Block it with a reason and review date (`ptm block "+t.Key+" --reason ... --review-after YYYY-MM-DD`), or add a dependency on the work it waits for.")
+				fmt.Sprintf("Block it with a reason and review date (ptm_update {task: %q, action: \"block\", reason, review_after}), or add a dependency on the work it waits for.", t.Key))
 		}
 		t.ReviewAfter = d
 	}
@@ -1669,28 +1675,28 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 			return model.NewAppError(
 				model.ErrCodeGuardrailComposite,
 				fmt.Sprintf("%s is a composite parent with %d open child task(s)", t.Key, t.ChildrenOpen),
-				fmt.Sprintf("Run `ptm ready --under %s` or `ptm tree %s` to pick an actionable leaf subtask.", t.Key, t.Key),
+				fmt.Sprintf("Pick an actionable leaf subtask: ptm_find {ready: true, parent: %q}.", t.Key),
 			)
 		}
 		if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {
 			return model.NewAppError(
 				model.ErrCodeGuardrailUserTask,
 				fmt.Sprintf("%s is assigned to user (%s)", t.Key, t.Kind),
-				"Present this task/question to the user. Once answered, record it with `ptm resolve "+t.Key+" --by-user --resolution \"...\"`.",
+				fmt.Sprintf("Present this task/question to the user. Once answered, record it with "+resolveHint+".", t.Key),
 			)
 		}
 		if t.NeedsUpdate && !ackStale {
 			return model.NewAppError(
 				model.ErrCodeGuardrailStaleTask,
 				fmt.Sprintf("%s is marked needs_update (%s)", t.Key, t.NeedsUpdateReason),
-				"Review and update the task spec first (`ptm update "+t.Key+" --clear-update`), or pass --ack-stale.",
+				fmt.Sprintf("Review and update the task spec first (ptm_update {task: %q, clear_stale: true}), or pass ack_stale: true.", t.Key),
 			)
 		}
 		if t.Status == model.StatusDone || t.Status == model.StatusCancelled {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already %s", t.Key, t.Status), "Reopen it first with `ptm reopen "+t.Key+"`.")
+			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is already %s", t.Key, t.Status), fmt.Sprintf("Reopen it first with "+reopenHint+".", t.Key))
 		}
 		if t.EffectiveState == model.EffectiveBlockedExternal {
-			return model.NewAppError(model.ErrCodeGuardrailBlocked, fmt.Sprintf("%s is blocked externally", t.Key), "Unblock it first with `ptm unblock`.")
+			return model.NewAppError(model.ErrCodeGuardrailBlocked, fmt.Sprintf("%s is blocked externally", t.Key), fmt.Sprintf("Unblock it first with ptm_update {task: %q, action: \"unblock\"}.", t.Key))
 		}
 		if len(t.BlockingDeps) > 0 {
 			var keys []string
@@ -1700,7 +1706,7 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 			return model.NewAppError(
 				model.ErrCodeGuardrailBlocked,
 				fmt.Sprintf("%s is blocked by unfinished dependencies: %s", t.Key, strings.Join(keys, ", ")),
-				"Complete blocking tasks first (or inspect them with `ptm context "+t.Key+"`).",
+				fmt.Sprintf("Complete blocking tasks first (or inspect them with ptm_show {task: %q, detail: \"full\"}).", t.Key),
 			)
 		}
 
@@ -1744,7 +1750,7 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 		return model.NewAppError(
 			model.ErrCodeGuardrailUserTask,
 			fmt.Sprintf("%s is assigned to user and cannot be completed autonomously by an agent", t.Key),
-			"Present this task/question to the user and record their answer via `ptm resolve "+t.Key+" --by-user --resolution \"...\"`.",
+			fmt.Sprintf("Present this task/question to the user and record their answer with "+resolveHint+".", t.Key),
 		)
 	}
 
@@ -1752,7 +1758,7 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 		return model.NewAppError(
 			model.ErrCodeGuardrailStaleTask,
 			fmt.Sprintf("%s is marked needs_update (%s)", t.Key, t.NeedsUpdateReason),
-			"Review and update the task spec first (`ptm update "+t.Key+" --clear-update`), or pass --ack-stale.",
+			fmt.Sprintf("Review and update the task spec first (ptm_update {task: %q, clear_stale: true}), or pass ack_stale: true.", t.Key),
 		)
 	}
 
@@ -1766,7 +1772,7 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 		return model.NewAppError(
 			model.ErrCodeGuardrailBlocked,
 			fmt.Sprintf("%s is blocked externally and cannot be completed", t.Key),
-			"Unblock it first with `ptm unblock`.",
+			fmt.Sprintf("Unblock it first with ptm_update {task: %q, action: \"unblock\"}.", t.Key),
 		)
 	}
 
@@ -1774,7 +1780,7 @@ func checkCompletableTx(ctx context.Context, tx *Tx, t model.Task, actorRole mod
 		return model.NewAppError(
 			model.ErrCodeGuardrailComposite,
 			fmt.Sprintf("%s still has %d open child task(s)", t.Key, t.ChildrenOpen),
-			"Complete all child subtasks first, or pass --complete-children to mark the whole subtree done.",
+			"Complete all child subtasks first, or pass complete_children: true to mark the whole subtree done.",
 		)
 	}
 
@@ -1969,7 +1975,7 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			return model.NewAppError(
 				model.ErrCodeValidation,
 				fmt.Sprintf("%s is cancelled and cannot be completed", t.Key),
-				"Reopen it first with `ptm reopen "+t.Key+"`.",
+				fmt.Sprintf("Reopen it first with "+reopenHint+".", t.Key),
 			)
 		}
 		if t.Status == model.StatusDone && t.OwnerRole == model.OwnerUser {
@@ -1990,7 +1996,7 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 			return model.NewAppError(
 				model.ErrCodeValidation,
 				fmt.Sprintf("%s is already done", t.Key),
-				"Reopen it first with `ptm reopen "+t.Key+"` or update resolution with `ptm update "+t.Key+" --resolution \"...\"`.",
+				fmt.Sprintf("Reopen it first with "+reopenHint+", or change its resolution with ptm_update {task: %q, resolution}.", t.Key, t.Key),
 			)
 		}
 
@@ -2370,7 +2376,7 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 			return model.NewAppError(
 				model.ErrCodeGuardrailUserTask,
 				fmt.Sprintf("%s is assigned to user and cannot be cancelled autonomously by an agent", t.Key),
-				"Present this task to the user or pass --actor user.",
+				"Present this task to the user; only they can change it.",
 			)
 		}
 		if t.Status.IsTerminal() {
@@ -2682,7 +2688,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 			return model.NewAppError(
 				model.ErrCodeGuardrailUserTask,
 				fmt.Sprintf("%s is assigned to user and cannot be deleted autonomously by an agent", t.Key),
-				"Present this task to the user or pass --actor user.",
+				"Present this task to the user; only they can change it.",
 			)
 		}
 		var childCount int
@@ -2693,7 +2699,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 			return model.NewAppError(
 				model.ErrCodeGuardrailComposite,
 				fmt.Sprintf("%s has %d child subtask(s)", t.Key, childCount),
-				"Pass --cascade to delete the entire subtree, or move/delete children first.",
+				"Pass cascade: true to delete the entire subtree, or move/delete children first.",
 			)
 		}
 
@@ -2727,7 +2733,7 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 			return model.NewAppError(
 				model.ErrCodeConflict,
 				fmt.Sprintf("%s has open dependents that would lose this dependency: %s", t.Key, strings.Join(keys, ", ")),
-				"Cancel it instead (they stay recorded and get flagged), remove the dependencies first, or pass --force (force: true) to delete anyway.",
+				"Cancel it instead (they stay recorded and get flagged), remove the dependencies first, or pass force: true to delete anyway.",
 			)
 		}
 
@@ -2858,7 +2864,7 @@ func (s *Store) SplitTask(ctx context.Context, projectKey, ref string, titles []
 		}
 	}
 	if len(items) < 2 {
-		return nil, model.NewAppError(model.ErrCodeValidation, "split requires at least 2 subtask titles", "Pass multiple --into \"...\" flags.")
+		return nil, model.NewAppError(model.ErrCodeValidation, "split requires at least 2 subtask titles", "Give at least two tasks.")
 	}
 	return s.SplitTaskRich(ctx, projectKey, ref, items, chain, ownerOverride, actorRole, actorName)
 }
@@ -3732,14 +3738,14 @@ func validateSubtreeForCompletionTx(ctx context.Context, tx *Tx, rootID int64, d
 			return model.NewAppError(
 				model.ErrCodeGuardrailUserTask,
 				fmt.Sprintf("cannot complete subtree: child %s is assigned to user", d.Key),
-				"Present user tasks to the user or resolve them via `ptm resolve "+d.Key+" --by-user --resolution \"...\"`.",
+				fmt.Sprintf("Present user tasks to the user and record their answer with "+resolveHint+".", d.Key),
 			)
 		}
 		if d.NeedsUpdate && !ackStale {
 			return model.NewAppError(
 				model.ErrCodeGuardrailStaleTask,
 				fmt.Sprintf("cannot complete subtree: child %s is marked needs_update (%s)", d.Key, d.NeedsUpdateReason),
-				"Refresh/clear stale child tasks first, or pass --ack-stale.",
+				"Refresh/clear stale child tasks first, or pass ack_stale: true.",
 			)
 		}
 		if d.Status == model.StatusBlocked || d.EffectiveState == model.EffectiveBlockedExternal {
@@ -3783,7 +3789,7 @@ func ensureNoUserOwnedInIDsTx(ctx context.Context, tx *Tx, ids []int64, parentKe
 	return model.NewAppError(
 		model.ErrCodeGuardrailUserTask,
 		fmt.Sprintf("cannot %s %s because descendant %s is assigned to user", action, parentKey, userKey),
-		"Present user tasks to the user or pass --actor user.",
+		"Present user tasks to the user; only they can change them.",
 	)
 }
 

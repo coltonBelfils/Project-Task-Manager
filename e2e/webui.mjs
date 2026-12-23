@@ -475,7 +475,8 @@ const tests = {
   },
 
   async 'keeps an unsaved triage note across pages'() {
-    await mcp('ptm_feedback', { category: 'bug', summary: 'Confusing reply', tool: 'ptm_add' });
+    await page.eval(`fetch('/api/v1/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: '{"category":"bug","summary":"Confusing reply","tool":"ptm_add"}' }).then((r) => { if (!r.ok) throw new Error(r.status); })`);
     await page.click(tab('feedback'));
     await page.until(`${text('.feedback-card')}.includes('Confusing reply')`);
     const id = (await page.eval(text('.feedback-card .mono'))).slice(1);

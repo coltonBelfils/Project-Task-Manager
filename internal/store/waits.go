@@ -464,7 +464,7 @@ func (s *Store) EvaluateWaits(ctx context.Context, projectKey string, allProject
 // (review fixes pushed) keeps the task waiting on it.
 func (s *Store) AwaitPullRequest(ctx context.Context, project, task, repo string, number int, url, resolution string, actorRole model.OwnerRole, actorName string) (model.Task, error) {
 	if strings.TrimSpace(repo) == "" || number <= 0 {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, "a pull request needs owner/repo and a number", "")
+		return model.Task{}, validationErr("a pull request needs owner/repo and a number")
 	}
 	reason := fmt.Sprintf("Waiting for pull request %s to merge; ptm marks the task done when it does", strings.TrimSpace(url))
 	if strings.TrimSpace(url) == "" {

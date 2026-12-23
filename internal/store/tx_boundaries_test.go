@@ -294,6 +294,16 @@ func TestWriteVersionCountsCommittedWrites(t *testing.T) {
 	})
 	step("a grouped write", true)
 
+	acc := NewAccounts(s.DB())
+	admin, err := acc.UserByID(ctx, s.UserID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acc.CreateUser(ctx, admin, CreateUserInput{Handle: "carol"}); err != nil {
+		t.Fatal(err)
+	}
+	step("a write to the accounts", true)
+
 	unrelated, _ := setupProject(t)
 	before := unrelated.WriteVersion()
 	add(t, s, ctx, CreateTaskInput{Title: "D"})

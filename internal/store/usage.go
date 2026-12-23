@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"strings"
 
 	"ptm/internal/model"
 )
@@ -16,16 +15,16 @@ const maxUsageEntries = 64
 
 func validateUsage(usage []model.UsageDelta) error {
 	if len(usage) > maxUsageEntries {
-		return model.NewAppError(model.ErrCodeValidation, "too many usage entries", "")
+		return validationErr("too many usage entries")
 	}
 	for _, u := range usage {
 		for _, v := range []int64{u.InputTokens, u.OutputTokens, u.CachedTokens, u.CacheWriteTokens, u.Requests} {
 			if v < 0 {
-				return model.NewAppError(model.ErrCodeValidation, "usage counts cannot be negative", "")
+				return validationErr("usage counts cannot be negative")
 			}
 		}
 		if c := u.CostUSD; c != nil && (*c < 0 || math.IsNaN(*c) || math.IsInf(*c, 0)) {
-			return model.NewAppError(model.ErrCodeValidation, "usage cost cannot be negative", "")
+			return validationErr("usage cost cannot be negative")
 		}
 	}
 	return nil
@@ -162,11 +161,6 @@ func modelUsageTx(ctx context.Context, tx *Tx, projectID int64) ([]model.UsageDe
 	return out, nil
 }
 
-// cleanEffort normalizes a reasoning-effort label (low, medium, high, xhigh, ...).
-func cleanEffort(s string) string {
-	return clipRunes(strings.ToLower(cleanStatusNote(s)), 16)
-}
-
 // RecordDispatchRunUsage records the token usage a hookless run's worker reported through
 // runner.inspect (PTM-438): an OpenAI-compatible API worker has no agent hooks to report it.
 // usage is the run's running total; only its growth since the last snapshot stored on the run
@@ -226,9 +220,9 @@ func (s *Store) RecordDispatchRunUsage(ctx context.Context, runID int64, usage m
 			return err
 		}
 
-		prov := cleanProvider(orStr(usage.Provider, run.Provider))
-		mod := cleanModel(orStr(usage.Model, run.Model))
-		effort := cleanEffort(orStr(usage.Effort, run.Effort))
+		prov := cleanProvider(nonEmptyOr(usage.Provider, run.Provider))
+		mod := cleanModel(nonEmptyOr(usage.Model, run.Model))
+		effort := cleanEffort(nonEmptyOr(usage.Effort, run.Effort))
 		// The run's attempt: the one stamped with the run, else the run agent's open one.
 		var attempt any
 		var attemptID int64
@@ -258,13 +252,6 @@ func (s *Store) RecordDispatchRunUsage(ctx context.Context, runID int64, usage m
 		}
 		return addModelUsageTx(ctx, tx, projectID, run.TaskID, attempt, run.AgentName, now[:len("2006-01-02")], prov, mod, effort, delta, now)
 	})
-}
-
-func orStr(s, def string) string {
-	if strings.TrimSpace(s) == "" {
-		return def
-	}
-	return s
 }
 
 // UsageOn totals the user's model usage on day (YYYY-MM-DD, UTC) per provider and model,

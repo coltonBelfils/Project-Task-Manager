@@ -61,7 +61,7 @@ func (s *Store) CreateProject(ctx context.Context, in CreateProjectInput) (model
 	if strings.TrimSpace(in.RootPath) != "" {
 		canonRoot, err = projpath.CanonicalPath(in.RootPath)
 		if err != nil {
-			return model.Project{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
+			return model.Project{}, validationErr(fmt.Sprintf("invalid root_path: %v", err))
 		}
 		rootPath = canonRoot
 	}
@@ -256,7 +256,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 		if in.Name != nil {
 			name := strings.TrimSpace(*in.Name)
 			if name == "" {
-				return model.NewAppError(model.ErrCodeValidation, "project name cannot be empty", "")
+				return validationErr("project name cannot be empty")
 			}
 			p.Name = name
 		}
@@ -281,7 +281,7 @@ func (s *Store) UpdateProject(ctx context.Context, keyOrSlug string, in UpdatePr
 			} else {
 				canon, err := projpath.CanonicalPath(*in.RootPath)
 				if err != nil {
-					return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid root_path: %v", err), "")
+					return validationErr(fmt.Sprintf("invalid root_path: %v", err))
 				}
 				p.RootPath = canon
 				rootVal = canon

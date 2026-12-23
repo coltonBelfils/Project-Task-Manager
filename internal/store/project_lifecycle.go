@@ -128,7 +128,7 @@ func (s *Store) RenameProject(ctx context.Context, keyOrSlug, newKey string, ren
 			return err
 		}
 		if p.Key == newKey && !renumber {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("project is already called %s", newKey), "")
+			return validationErr(fmt.Sprintf("project is already called %s", newKey))
 		}
 		now := nowUTC()
 		if _, err := tx.ExecContext(ctx, `UPDATE projects SET key = ?, updated_at = ? WHERE id = ?`, newKey, now, p.ID); err != nil {
@@ -273,7 +273,7 @@ func resolveDestinationTx(ctx context.Context, tx *Tx, srcID int64, destKey stri
 		return dest, err
 	}
 	if dest.ID == srcID {
-		return dest, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("already in project %s", dest.Key), "")
+		return dest, validationErr(fmt.Sprintf("already in project %s", dest.Key))
 	}
 	return dest, ensureWritableProject(dest)
 }

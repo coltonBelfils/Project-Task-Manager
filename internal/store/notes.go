@@ -199,7 +199,7 @@ func (s *Store) UpdateNote(ctx context.Context, projectKey string, id int64, in 
 		var args []any
 		if in.Title != nil {
 			if strings.TrimSpace(*in.Title) == "" {
-				return model.NewAppError(model.ErrCodeValidation, "a note needs a title", "")
+				return validationErr("a note needs a title")
 			}
 			sets, args = append(sets, "title = ?"), append(args, strings.TrimSpace(*in.Title))
 		}

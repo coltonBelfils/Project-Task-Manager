@@ -1,14 +1,10 @@
 package store
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -332,7 +328,7 @@ func importTargetFor(exp model.ProjectExport, opts ImportOptions) (importTarget,
 	}
 	name := strings.TrimSpace(exp.Project.Name)
 	if name == "" {
-		return importTarget{}, model.NewAppError(model.ErrCodeValidation, "export project name is required", "")
+		return importTarget{}, validationErr("export project name is required")
 	}
 	slug := strings.TrimSpace(exp.Project.Slug)
 	if slug == "" {
@@ -524,24 +520,24 @@ func (im *projectImporter) insertTasks(ctx context.Context, tx *Tx) error {
 			kind = model.KindTask
 		}
 		if !kind.Valid() {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid kind %q", t.Key, t.Kind), "")
+			return validationErr(fmt.Sprintf("task %s: invalid kind %q", t.Key, t.Kind))
 		}
 		status := t.Status
 		if status == "" {
 			status = model.StatusTodo
 		}
 		if !status.Valid() {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid status %q", t.Key, t.Status), "")
+			return validationErr(fmt.Sprintf("task %s: invalid status %q", t.Key, t.Status))
 		}
 		owner := t.OwnerRole
 		if owner == "" {
 			owner = model.OwnerAgent
 		}
 		if !owner.Valid() {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid owner_role %q", t.Key, t.OwnerRole), "")
+			return validationErr(fmt.Sprintf("task %s: invalid owner_role %q", t.Key, t.OwnerRole))
 		}
 		if !t.Priority.Valid() {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s: invalid priority %d", t.Key, t.Priority), "")
+			return validationErr(fmt.Sprintf("task %s: invalid priority %d", t.Key, t.Priority))
 		}
 		diff, err := model.NormalizeDifficulty(string(t.Difficulty))
 		if err != nil {
@@ -607,7 +603,7 @@ func (im *projectImporter) wireTaskLinks(ctx context.Context, tx *Tx) error {
 		if t.ParentKey != "" {
 			pid, ok := im.keyToID[strings.ToUpper(t.ParentKey)]
 			if !ok {
-				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("task %s references missing parent %s", t.Key, t.ParentKey), "")
+				return validationErr(fmt.Sprintf("task %s references missing parent %s", t.Key, t.ParentKey))
 			}
 			parentID = pid
 		}
@@ -715,7 +711,7 @@ func (im *projectImporter) insertReferences(ctx context.Context, tx *Tx) error {
 			rt = model.RelRelated
 		}
 		if !rt.Valid() {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid relation_type %q on %s -> %s", r.RelationType, r.From, r.To), "")
+			return validationErr(fmt.Sprintf("invalid relation_type %q on %s -> %s", r.RelationType, r.From, r.To))
 		}
 		if err := im.insertLink(ctx, tx, &im.counts.References, "reference", r.From, r.To, `
 			INSERT OR IGNORE INTO task_references(from_task_id, to_task_id, relation_type, note, created_at) VALUES (?, ?, ?, ?, ?)
@@ -840,121 +836,4 @@ func countProjectContentsTx(ctx context.Context, tx *Tx, projectID int64) (model
 		}
 	}
 	return rp, nil
-}
-
-func nonEmptyOr(s, fallback string) string {
-	if strings.TrimSpace(s) != "" {
-		return s
-	}
-	return fallback
-}
-
-func nullStr(s string) any {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	return s
-}
-
-// WriteExportDir writes a deterministic, diff-friendly JSONL export to dir:
-// project.json plus tasks.jsonl, dependencies.jsonl, references.jsonl, comments.jsonl, notes.jsonl, and stale_rules.jsonl.
-func WriteExportDir(dir string, exp model.ProjectExport) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	projBytes, err := json.MarshalIndent(exp.Project, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "project.json"), append(projBytes, '\n'), 0o644); err != nil {
-		return err
-	}
-	if err := writeJSONL(filepath.Join(dir, "tasks.jsonl"), exp.Tasks); err != nil {
-		return err
-	}
-	if err := writeJSONL(filepath.Join(dir, "dependencies.jsonl"), exp.Dependencies); err != nil {
-		return err
-	}
-	if err := writeJSONL(filepath.Join(dir, "references.jsonl"), exp.References); err != nil {
-		return err
-	}
-	if err := writeJSONL(filepath.Join(dir, "comments.jsonl"), exp.Comments); err != nil {
-		return err
-	}
-	if err := writeJSONL(filepath.Join(dir, "notes.jsonl"), exp.Notes); err != nil {
-		return err
-	}
-	return writeJSONL(filepath.Join(dir, "stale_rules.jsonl"), exp.StaleRules)
-}
-
-func writeJSONL[T any](path string, items []T) error {
-	var buf bytes.Buffer
-	for _, it := range items {
-		b, err := json.Marshal(it)
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
-}
-
-// ReadExportDir reads a project export directory created by WriteExportDir.
-func ReadExportDir(dir string) (model.ProjectExport, error) {
-	var exp model.ProjectExport
-	projBytes, err := os.ReadFile(filepath.Join(dir, "project.json"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return model.ProjectExport{}, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("missing %s", filepath.Join(dir, "project.json")), "Run `ptm export` first or pass --dir.")
-		}
-		return model.ProjectExport{}, err
-	}
-	if err := json.Unmarshal(projBytes, &exp.Project); err != nil {
-		return model.ProjectExport{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid project.json: %v", err), "")
-	}
-	if exp.Tasks, err = readJSONL[model.ExportTask](filepath.Join(dir, "tasks.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	if exp.Dependencies, err = readJSONL[model.ExportDependency](filepath.Join(dir, "dependencies.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	if exp.References, err = readJSONL[model.ExportReference](filepath.Join(dir, "references.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	if exp.Comments, err = readJSONL[model.ExportComment](filepath.Join(dir, "comments.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	if exp.Notes, err = readJSONL[model.ExportNote](filepath.Join(dir, "notes.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	if exp.StaleRules, err = readJSONL[model.ExportStaleRule](filepath.Join(dir, "stale_rules.jsonl")); err != nil {
-		return model.ProjectExport{}, err
-	}
-	return exp, nil
-}
-
-func readJSONL[T any](path string) ([]T, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []T{}, nil
-		}
-		return nil, err
-	}
-	out := []T{}
-	lineNo := 0
-	for line := range bytes.Lines(b) {
-		lineNo++
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
-		}
-		var item T
-		if err := json.Unmarshal(line, &item); err != nil {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s line %d: %v", filepath.Base(path), lineNo, err), "")
-		}
-		out = append(out, item)
-	}
-	return out, nil
 }

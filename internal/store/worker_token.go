@@ -54,21 +54,6 @@ func DefaultWorkerAgent(taskKey string) string {
 	return "worker-" + strings.ToLower(strings.TrimSpace(taskKey))
 }
 
-func normalizeWorkerAgent(name string) (string, error) {
-	name = strings.ToLower(strings.TrimSpace(name))
-	bad := name == "" || len(name) > 24
-	for _, c := range name {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-			bad = true
-		}
-	}
-	if bad {
-		return "", model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid agent name %q", name),
-			"Use up to 24 letters, digits or dashes, or leave it out for worker-<task>.")
-	}
-	return name, nil
-}
-
 func generateWorkerToken() (string, error) {
 	b := make([]byte, tokenRandomBytes)
 	if _, err := rand.Read(b); err != nil {
@@ -81,7 +66,7 @@ func generateWorkerToken() (string, error) {
 // returned only here.
 func (a *Accounts) CreateWorkerToken(ctx context.Context, actor model.User, in WorkerTokenInput) (model.NewAPIToken, error) {
 	if in.TTL < 0 {
-		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "token lifetime must be positive", "")
+		return model.NewAPIToken{}, validationErr("token lifetime must be positive")
 	}
 	if in.TTL == 0 {
 		in.TTL = DefaultWorkerTokenTTL
@@ -105,7 +90,7 @@ func (a *Accounts) CreateWorkerToken(ctx context.Context, actor model.User, in W
 			return err
 		}
 		if user.Disabled {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("user %q is disabled", user.Handle), "")
+			return validationErr(fmt.Sprintf("user %q is disabled", user.Handle))
 		}
 		var taskID int64
 		var taskKey, status string
@@ -115,35 +100,36 @@ func (a *Accounts) CreateWorkerToken(ctx context.Context, actor model.User, in W
 			FROM tasks t JOIN projects p ON p.id = t.project_id
 			WHERE p.owner_id = ? AND UPPER(t.key) = ?`, actor.ID, key).Scan(&taskID, &taskKey, &status, &children)
 		if errors.Is(err, sql.ErrNoRows) {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("task %q not found", in.TaskKey), "")
+			return notFoundErr(fmt.Sprintf("task %q not found", in.TaskKey))
 		}
 		if err != nil {
 			return err
 		}
 		if children > 0 {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s has subtasks; a worker works on one leaf task", taskKey), "")
+			return validationErr(fmt.Sprintf("%s has subtasks; a worker works on one leaf task", taskKey))
 		}
 		if status == string(model.StatusDone) || status == string(model.StatusCancelled) {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s is %s", taskKey, status), "")
+			return validationErr(fmt.Sprintf("%s is %s", taskKey, status))
 		}
-		agent := DefaultWorkerAgent(taskKey)
-		if strings.TrimSpace(in.Agent) != "" {
-			if agent, err = normalizeWorkerAgent(in.Agent); err != nil {
-				return err
-			}
+		agent, err := agentName(in.Agent, "Use up to 24 letters, digits or dashes, or leave it out for worker-<task>.")
+		if err != nil {
+			return err
+		}
+		if agent == "" {
+			agent = DefaultWorkerAgent(taskKey)
 		}
 		var runID any
 		if in.RunID != 0 {
 			var state string
 			err := tx.QueryRowContext(ctx, `SELECT state FROM dispatch_runs WHERE id = ? AND task_id = ?`, in.RunID, taskID).Scan(&state)
 			if errors.Is(err, sql.ErrNoRows) {
-				return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("run %d of %s not found", in.RunID, taskKey), "")
+				return notFoundErr(fmt.Sprintf("run %d of %s not found", in.RunID, taskKey))
 			}
 			if err != nil {
 				return err
 			}
-			if runEnded(state) {
-				return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("run %d has ended (%s)", in.RunID, state), "")
+			if model.RunStateTerminal(state) {
+				return validationErr(fmt.Sprintf("run %d has ended (%s)", in.RunID, state))
 			}
 			runID = in.RunID
 		}
@@ -172,10 +158,6 @@ func (a *Accounts) CreateWorkerToken(ctx context.Context, actor model.User, in W
 	}
 	out.Token = token
 	return out, nil
-}
-
-func runEnded(state string) bool {
-	return state == "succeeded" || state == "failed" || state == "cancelled"
 }
 
 // AuthenticateScoped resolves a bearer token to its active user and, for a worker token, its
@@ -217,7 +199,7 @@ func (a *Accounts) AuthenticateScoped(ctx context.Context, token string) (model.
 		if taskKey == "" || taskStatus == string(model.StatusDone) || taskStatus == string(model.StatusCancelled) {
 			return model.User{}, nil, errUnauthorized()
 		}
-		if runID.Valid && (runState == "" || runEnded(runState)) {
+		if runID.Valid && (runState == "" || model.RunStateTerminal(runState)) {
 			return model.User{}, nil, errUnauthorized()
 		}
 		scope = &WorkerScope{TaskID: taskID.Int64, TaskKey: taskKey, RunID: runID.Int64, Agent: agent}

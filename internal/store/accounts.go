@@ -27,13 +27,13 @@ import (
 // Lookups a user is not allowed to make fail as NOT_FOUND rather than FORBIDDEN where the
 // difference would reveal whether another account exists.
 type Accounts struct {
-	db  *sql.DB
+	core
 	now func() time.Time
 }
 
 // NewAccounts returns the account service for db.
 func NewAccounts(db *sql.DB) *Accounts {
-	return &Accounts{db: db, now: time.Now}
+	return &Accounts{core: newCore(db), now: time.Now}
 }
 
 const (
@@ -106,7 +106,7 @@ func errAdminOnly() error {
 }
 
 func errUserNotFound(handle string) error {
-	return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("user %q not found", handle), "")
+	return notFoundErr(fmt.Sprintf("user %q not found", handle))
 }
 
 func (a *Accounts) nowString() string {
@@ -133,7 +133,7 @@ type queryRower interface {
 func userByIDTx(ctx context.Context, q queryRower, id int64) (model.User, error) {
 	u, err := scanUser(q.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
-		return model.User{}, model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("user %d not found", id), "")
+		return model.User{}, notFoundErr(fmt.Sprintf("user %d not found", id))
 	}
 	return u, err
 }
@@ -235,24 +235,24 @@ func (a *Accounts) CreateUser(ctx context.Context, actor model.User, in CreateUs
 		return model.User{}, err
 	}
 	if reservedHandles[handle] {
-		return model.User{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("user handle %q is reserved", handle), "")
+		return model.User{}, validationErr(fmt.Sprintf("user handle %q is reserved", handle))
 	}
-	return a.insertUser(ctx, a.db, handle, strings.TrimSpace(in.DisplayName), in.Admin)
+	var out model.User
+	err = a.withTx(ctx, func(tx *sql.Tx) (err error) {
+		out, err = a.insertUser(ctx, tx, handle, strings.TrimSpace(in.DisplayName), in.Admin)
+		return err
+	})
+	return out, err
 }
 
-type execQuerier interface {
-	queryRower
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
-func (a *Accounts) insertUser(ctx context.Context, q execQuerier, handle, displayName string, admin bool) (model.User, error) {
-	if _, err := userByHandleTx(ctx, q, handle); err == nil {
+func (a *Accounts) insertUser(ctx context.Context, tx *sql.Tx, handle, displayName string, admin bool) (model.User, error) {
+	if _, err := userByHandleTx(ctx, tx, handle); err == nil {
 		return model.User{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("user %q already exists", handle), "")
 	} else if !isAppCode(err, model.ErrCodeNotFound) {
 		return model.User{}, err
 	}
 	now := a.nowString()
-	res, err := q.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO users(handle, display_name, is_admin, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
 		handle, displayName, boolInt(admin), now, now)
 	if err != nil {
@@ -262,14 +262,7 @@ func (a *Accounts) insertUser(ctx context.Context, q execQuerier, handle, displa
 	if err != nil {
 		return model.User{}, err
 	}
-	return userByIDTx(ctx, q, id)
-}
-
-func boolInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
+	return userByIDTx(ctx, tx, id)
 }
 
 // UpdateUserInput changes a user. Nil fields are left unchanged.
@@ -347,10 +340,10 @@ func (a *Accounts) CreateToken(ctx context.Context, actor model.User, handle str
 		return a.CreateWorkerToken(ctx, actor, WorkerTokenInput{TaskKey: in.WorkerTask, Agent: in.WorkerAgent, Name: in.Name, TTL: in.TTL})
 	}
 	if strings.TrimSpace(in.WorkerAgent) != "" {
-		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "an agent name needs a worker task", "")
+		return model.NewAPIToken{}, validationErr("an agent name needs a worker task")
 	}
 	if in.TTL < 0 {
-		return model.NewAPIToken{}, model.NewAppError(model.ErrCodeValidation, "token lifetime must be positive", "")
+		return model.NewAPIToken{}, validationErr("token lifetime must be positive")
 	}
 	token, err := GenerateToken()
 	if err != nil {
@@ -363,7 +356,7 @@ func (a *Accounts) CreateToken(ctx context.Context, actor model.User, handle str
 			return err
 		}
 		if target.Disabled {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("user %q is disabled", target.Handle), "")
+			return validationErr(fmt.Sprintf("user %q is disabled", target.Handle))
 		}
 		var expires any
 		if in.TTL > 0 {
@@ -383,8 +376,8 @@ func (a *Accounts) CreateToken(ctx context.Context, actor model.User, handle str
 	return out, nil
 }
 
-func (a *Accounts) insertToken(ctx context.Context, q execQuerier, userID int64, name, hash, prefix string, expires any) (int64, error) {
-	res, err := q.ExecContext(ctx, `
+func (a *Accounts) insertToken(ctx context.Context, tx *sql.Tx, userID int64, name, hash, prefix string, expires any) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO api_tokens(user_id, name, token_hash, token_prefix, created_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?)`, userID, name, hash, prefix, a.nowString(), expires)
 	if err != nil {
@@ -443,7 +436,7 @@ func (a *Accounts) ListTokens(ctx context.Context, actor model.User, handle stri
 func (a *Accounts) RevokeToken(ctx context.Context, actor model.User, handle, ref string) (model.APIToken, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return model.APIToken{}, model.NewAppError(model.ErrCodeValidation, "token ID or prefix is required", "")
+		return model.APIToken{}, validationErr("token ID or prefix is required")
 	}
 	var out model.APIToken
 	err := a.withTx(ctx, func(tx *sql.Tx) error {
@@ -494,7 +487,7 @@ func (a *Accounts) EnsureBootstrapAdmin(ctx context.Context, handle, tokenHash s
 		return model.User{}, err
 	}
 	if h == MeHandle {
-		return model.User{}, model.NewAppError(model.ErrCodeValidation, `"me" cannot be a user handle`, "")
+		return model.User{}, validationErr(`"me" cannot be a user handle`)
 	}
 	tokenHash = strings.ToLower(strings.TrimSpace(tokenHash))
 	if !ValidTokenHash(tokenHash) {
@@ -530,15 +523,7 @@ func (a *Accounts) EnsureBootstrapAdmin(ctx context.Context, handle, tokenHash s
 }
 
 func (a *Accounts) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return a.tx(ctx, nil, fn)
 }
 
 // ParseTTL parses a token lifetime: a Go duration ("720h", "90m") or a whole number of days

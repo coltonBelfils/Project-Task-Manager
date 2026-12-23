@@ -395,3 +395,94 @@ func reconcileInheritedStalenessTx(ctx context.Context, tx *Tx, taskID int64, ol
 	}
 	return nil
 }
+
+func promoteOrphanedStaleOriginsTx(ctx context.Context, tx *Tx, deletedIDs []int64) error {
+	if len(deletedIDs) == 0 {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		UPDATE tasks
+		SET needs_update_source = 'direct', needs_update_origin_id = id
+		WHERE needs_update = 1
+		  AND needs_update_origin_id IN (SELECT value FROM json_each(?1))
+		  AND id NOT IN (SELECT value FROM json_each(?1))
+	`, idList(deletedIDs))
+	return err
+}
+
+// flagSubtreeTx flags rootID and its descendants as needs_update. When originID equals
+// rootID the root is flagged 'direct'; otherwise (a cascaded dependent) the root and its
+// descendants are 'propagated' from originID. Cancelled tasks are never flagged, done
+// descendants only with includeDone, and existing 'direct' flags are never overwritten.
+func flagSubtreeTx(ctx context.Context, tx *Tx, rootID, originID int64, reason string, includeDone bool, actorRole, actorName string) (model.FlagUpdateResult, error) {
+	root, err := scanTaskByQuery(ctx, tx, `SELECT `+taskSelectCols+taskFromJoins+` WHERE t.id = ?`, rootID)
+	if err != nil {
+		return model.FlagUpdateResult{}, err
+	}
+	now := nowUTC()
+	res := model.FlagUpdateResult{RootKey: root.Key}
+
+	flagOne := func(id int64, key string, status model.Status, nu bool, src string, direct bool) error {
+		if status == model.StatusCancelled || (status == model.StatusDone && !includeDone && id != originID) {
+			return nil
+		}
+		if nu && src == string(model.StaleDirect) && id != originID {
+			res.AlreadyDirectKeys = append(res.AlreadyDirectKeys, key)
+			return nil
+		}
+		source := string(model.StalePropagated)
+		if direct {
+			source = string(model.StaleDirect)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE tasks
+			SET needs_update = 1, needs_update_source = ?, needs_update_origin_id = ?,
+			    needs_update_reason = ?, needs_update_at = ?, version = version + 1, updated_at = ?
+			WHERE id = ?
+		`, source, originID, reason, now, now, id); err != nil {
+			return err
+		}
+		res.FlaggedKeys = append(res.FlaggedKeys, key)
+		return nil
+	}
+
+	rootSrc := ""
+	if root.NeedsUpdateSource != "" {
+		rootSrc = string(root.NeedsUpdateSource)
+	}
+	if err := flagOne(root.ID, root.Key, root.Status, root.NeedsUpdate, rootSrc, rootID == originID); err != nil {
+		return model.FlagUpdateResult{}, err
+	}
+
+	descIDs, err := getDescendantIDsTx(ctx, tx, root.ID, true)
+	if err != nil {
+		return model.FlagUpdateResult{}, err
+	}
+	for _, cid := range descIDs {
+		var cKey, cStatus string
+		var cNU int
+		var cSrc sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT key, status, needs_update, needs_update_source FROM tasks WHERE id = ?`, cid).Scan(&cKey, &cStatus, &cNU, &cSrc); err != nil {
+			return model.FlagUpdateResult{}, err
+		}
+		if err := flagOne(cid, cKey, model.Status(cStatus), cNU != 0, cSrc.String, false); err != nil {
+			return model.FlagUpdateResult{}, err
+		}
+	}
+
+	allSub := append([]int64{root.ID}, descIDs...)
+	impacted, err := findImpactedDependentsForSetTx(ctx, tx, allSub)
+	if err != nil {
+		return model.FlagUpdateResult{}, err
+	}
+	res.ImpactedDependents = impacted
+
+	if err := logActivityTx(ctx, tx, root.ProjectID, &root.ID, actorRole, actorName, "flagged_needs_update", map[string]any{
+		"key":           root.Key,
+		"reason":        reason,
+		"flagged_count": len(res.FlaggedKeys),
+	}); err != nil {
+		return model.FlagUpdateResult{}, err
+	}
+	return res, nil
+}

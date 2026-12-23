@@ -28,13 +28,6 @@ type EscalationInput struct {
 	Difficulty model.Difficulty // raise the task to this difficulty; "" keeps it
 }
 
-func clipBytes(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return strings.ToValidUTF8(s[:n], "")
-}
-
 // EscalateTask records why a started task needs a stronger model, optionally raises its
 // difficulty, tells the team, and hands the task back to todo. A task with an active dispatch
 // run keeps its claim: the orchestrator decides the next move. The caller must be allowed to
@@ -52,7 +45,7 @@ func (s *Store) EscalateTask(ctx context.Context, project, ref string, in Escala
 		files = files[:escalationMaxFiles]
 	}
 	if in.Difficulty != "" && !in.Difficulty.Valid() {
-		return model.Task{}, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid difficulty %q", in.Difficulty), "")
+		return model.Task{}, validationErr(fmt.Sprintf("invalid difficulty %q", in.Difficulty))
 	}
 	roleStr, nameStr := normalizeActor(actorRole, actorName)
 	var key string
@@ -97,7 +90,7 @@ func (s *Store) EscalateTask(ctx context.Context, project, ref string, in Escala
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE task_attempts SET escalated = 1, escalation_reason = ?, updated_at = ? WHERE id = ?`,
-			cleanEscalationReason(reason), now, attemptID); err != nil {
+			cleanStatusNote(reason), now, attemptID); err != nil {
 			return err
 		}
 		if !dispatched {
@@ -178,7 +171,7 @@ func (s *Store) EscalateTask(ctx context.Context, project, ref string, in Escala
 // and reason, and closes as escalated rather than released when the orchestrator hands the task
 // on (PTM-440). A run with no attempt is left alone; another user's run is NOT_FOUND.
 func (s *Store) MarkRunEscalated(ctx context.Context, runID int64, reason string) error {
-	reason = cleanEscalationReason(clipBytes(strings.TrimSpace(Redact(reason)), escalationReasonBytes))
+	reason = cleanStatusNote(clipBytes(strings.TrimSpace(Redact(reason)), escalationReasonBytes))
 	return s.withTx(ctx, func(tx *Tx) error {
 		if _, err := getDispatchRunTx(ctx, tx, runID); err != nil {
 			return err

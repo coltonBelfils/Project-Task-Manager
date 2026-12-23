@@ -26,7 +26,7 @@ web UI, ptm dispatch ──► ptm serve (REST + SSE)        writes dispatch_req
 | Router | `internal/dispatch/router.go` | Picks band, model and machine for a task |
 | Calibration | `internal/calibrate` | Moves models between bands and expense tiers by outcome |
 | Risk policy | `internal/risk` | Classifies actions `R0` to `R3`, and shell commands as safe, destructive or deploy |
-| Storage | `internal/store/dispatch.go`, `internal/orchstore` | Runs, settings, profiles, provider health, link commands |
+| Storage | `internal/store` (`dispatch*.go`, `link_commands.go`), `internal/orchstore` | Runs, settings, profiles, provider health, link commands |
 | Server wiring | `internal/remote` | Ticks, hook events, requests from the web UI, the command channel |
 | Runners | `internal/link/runner`, `internal/link/t3` | `script`, `openai_compat` and `t3` adapters |
 | Verify and git | `internal/link/verify`, `internal/link/git` | Checks in a sandbox; branches, checkpoints, merges |

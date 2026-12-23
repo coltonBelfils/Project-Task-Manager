@@ -36,7 +36,7 @@ func (s *Store) RollupTask(ctx context.Context, projectKey, ref, summary string,
 			return err
 		}
 		if len(descIDs) == 0 {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s has no subtasks to roll up", t.Key), "")
+			return validationErr(fmt.Sprintf("%s has no subtasks to roll up", t.Key))
 		}
 
 		rows, err := tx.QueryContext(ctx, `

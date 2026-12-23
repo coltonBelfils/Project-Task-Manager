@@ -90,10 +90,3 @@ func noteReviewDetail(action string, before, after *model.Note) string {
 	show("After", after)
 	return b.String()
 }
-
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return clipBytes(s, n) + "…"
-}

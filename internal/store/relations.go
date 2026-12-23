@@ -112,7 +112,7 @@ func (s *Store) RemoveDependency(ctx context.Context, projectKey, taskRef, depen
 			return err
 		}
 		if affected == 0 {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key), "")
+			return notFoundErr(fmt.Sprintf("dependency %s -> %s not found", t.Key, dep.Key))
 		}
 		taskKey = t.Key
 		depKey = dep.Key
@@ -219,7 +219,7 @@ func (s *Store) AddReference(ctx context.Context, projectKey, fromRef, toRef str
 			return err
 		}
 		if fromTask.ID == toTask.ID {
-			return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot reference itself", fromTask.Key), "")
+			return validationErr(fmt.Sprintf("%s cannot reference itself", fromTask.Key))
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -270,7 +270,7 @@ func (s *Store) RemoveReference(ctx context.Context, projectKey, fromRef, toRef 
 		}
 		affected, _ := res.RowsAffected()
 		if affected == 0 {
-			return model.NewAppError(model.ErrCodeNotFound, fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key), "")
+			return notFoundErr(fmt.Sprintf("reference %s -> %s not found", fromTask.Key, toTask.Key))
 		}
 		fromKey = fromTask.Key
 		toKey = toTask.Key

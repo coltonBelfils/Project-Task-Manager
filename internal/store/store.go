@@ -6,13 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
-	"weak"
 
 	"ptm/internal/model"
 )
@@ -25,13 +21,11 @@ const LocalUserID int64 = 1
 // principal: every project and task it resolves, lists or creates belongs to that user. There
 // is no unscoped Store; account administration lives in Accounts.
 type Store struct {
-	db          *sql.DB
+	core
 	userID      int64
 	waitChecker WaitChecker
 	// waitDeadline bounds one EvaluateWaits; waitRecheck is how long a check is not repeated.
 	waitDeadline, waitRecheck time.Duration
-	// writes counts the committed write transactions of every Store on db (WriteVersion).
-	writes *atomic.Int64
 	// afterWaitDone, when set, is told of each task a cleared wait completed (PTM-534).
 	afterWaitDone func(project, task string)
 }
@@ -46,88 +40,13 @@ func ForUser(db *sql.DB, userID int64) *Store {
 	if userID <= 0 {
 		panic(fmt.Sprintf("store.ForUser: invalid user id %d", userID))
 	}
-	return &Store{db: db, userID: userID, writes: writesOf(db), waitChecker: LocalWaitChecker{},
+	return &Store{core: newCore(db), userID: userID, waitChecker: LocalWaitChecker{},
 		waitDeadline: 8 * time.Second, waitRecheck: time.Minute}
-}
-
-// dbWrites holds the write counter of each open database handle. Stores are made per request,
-// so the counter belongs to the handle they share. An entry goes when its handle does.
-var dbWrites sync.Map // weak.Pointer[sql.DB] -> *atomic.Int64
-
-func writesOf(db *sql.DB) *atomic.Int64 {
-	key := weak.Make(db)
-	if n, ok := dbWrites.Load(key); ok {
-		return n.(*atomic.Int64)
-	}
-	n, loaded := dbWrites.LoadOrStore(key, new(atomic.Int64))
-	if !loaded && db != nil {
-		runtime.AddCleanup(db, func(key weak.Pointer[sql.DB]) { dbWrites.Delete(key) }, key)
-	}
-	return n.(*atomic.Int64)
-}
-
-// WriteVersion moves each time a store transaction that could write is committed through this
-// process's database handle, whichever user's Store made it. DataVersion is its counterpart
-// for other connections: SQLite's data_version never moves for a connection's own commits. A
-// cache of what the store returned is current while neither has moved. Writes made straight on
-// the handle (Accounts, database administration) are not counted.
-func (s *Store) WriteVersion() int64 {
-	return s.writes.Load()
 }
 
 // UserID returns the principal this Store acts as.
 func (s *Store) UserID() int64 {
 	return s.userID
-}
-
-// Tx is a store transaction bound to the principal. Every resolver, listing and write inside
-// the store package receives a *Tx, so ownership scoping and attribution travel with the
-// transaction and cannot be skipped by a caller.
-type Tx struct {
-	*sql.Tx
-	userID int64
-	// ruleFlagged collects the tasks flagged by completion rules in this transaction.
-	ruleFlagged []string
-	// graph caches loadGraphTx until the next write.
-	graph *graphSnapshot
-}
-
-// ExecContext runs a write, which makes the cached task graph out of date.
-func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	tx.graph = nil
-	return tx.Tx.ExecContext(ctx, query, args...)
-}
-
-// jsonList encodes values for "IN (SELECT value FROM json_each(?))", which takes a list of any
-// length as one parameter instead of hitting SQLite's variable limit.
-func jsonList[T any](values []T) string {
-	if len(values) == 0 {
-		return "[]"
-	}
-	b, _ := json.Marshal(values) // ids and keys always encode
-	return string(b)
-}
-
-func idList(ids []int64) string { return jsonList(ids) }
-
-// UserID returns the principal the transaction acts as.
-func (tx *Tx) UserID() int64 {
-	return tx.userID
-}
-
-// DB returns the underlying *sql.DB handle.
-func (s *Store) DB() *sql.DB {
-	return s.db
-}
-
-// DataVersion returns SQLite's PRAGMA data_version, which increments whenever
-// another connection commits changes to the database.
-func (s *Store) DataVersion(ctx context.Context) (int64, error) {
-	var v int64
-	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version;`).Scan(&v); err != nil {
-		return 0, err
-	}
-	return v, nil
 }
 
 func nowUTC() string {
@@ -140,80 +59,6 @@ func normalizeActor(role model.OwnerRole, name string) (string, string) {
 		r = string(model.OwnerAgent)
 	}
 	return r, strings.TrimSpace(name)
-}
-
-// withTx runs fn in a write transaction. The DSN sets _txlock=immediate, so the write lock
-// is taken at BEGIN and concurrent writers in other processes wait out busy_timeout instead
-// of failing with SQLITE_BUSY when a deferred read lock cannot be upgraded.
-func (s *Store) withTx(ctx context.Context, fn func(*Tx) error) error {
-	return s.runTx(ctx, nil, fn)
-}
-
-// withReadTx runs fn in a deferred (read) transaction for a consistent snapshot without
-// taking the write lock.
-func (s *Store) withReadTx(ctx context.Context, fn func(*Tx) error) error {
-	return s.runTx(ctx, &sql.TxOptions{ReadOnly: true}, fn)
-}
-
-// sharedTxKey carries an outer write transaction in a context so that store calls made
-// with that context join it instead of opening their own (see RunInTx).
-type sharedTxKey struct{}
-
-func (s *Store) runTx(ctx context.Context, opts *sql.TxOptions, fn func(*Tx) error) error {
-	if tx, ok := ctx.Value(sharedTxKey{}).(*Tx); ok && tx != nil {
-		// Join the caller's transaction; it owns commit and rollback.
-		if tx.userID != s.userID {
-			return fmt.Errorf("store: cannot join a transaction of user %d as user %d", tx.userID, s.userID)
-		}
-		return fn(tx)
-	}
-	sqlTx, err := s.db.BeginTx(ctx, opts)
-	if err != nil {
-		return err
-	}
-	tx := &Tx{Tx: sqlTx, userID: s.userID}
-	rec := effectsRecorderFrom(ctx)
-	var before effectsSnapshot
-	if rec != nil && opts == nil {
-		if before, err = snapshotForEffectsTx(ctx, tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	var after effectsSnapshot
-	if rec != nil && opts == nil {
-		if after, err = snapshotForEffectsTx(ctx, tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if opts == nil {
-		s.writes.Add(1)
-	}
-	if rec != nil && opts == nil {
-		rec.add(diffEffects(before, after))
-	}
-	return nil
-}
-
-// RunInTx runs fn inside a single write transaction. Store methods called with the context
-// passed to fn join that transaction, so a sequence of ordinary store calls (each with its own
-// guardrails) commits or rolls back as one unit.
-func (s *Store) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
-	return s.withTx(ctx, func(tx *Tx) error {
-		return fn(context.WithValue(ctx, sharedTxKey{}, tx))
-	})
-}
-
-type rowScanner interface {
-	Scan(dest ...any) error
 }
 
 func resolveProjectTx(ctx context.Context, tx *Tx, keyOrSlug string) (model.Project, error) {
@@ -588,4 +433,12 @@ func marshalStringList(items []string) string {
 	}
 	b, _ := json.Marshal(clean)
 	return string(b)
+}
+
+func validationErr(msg string) error {
+	return model.NewAppError(model.ErrCodeValidation, msg, "")
+}
+
+func notFoundErr(msg string) error {
+	return model.NewAppError(model.ErrCodeNotFound, msg, "")
 }

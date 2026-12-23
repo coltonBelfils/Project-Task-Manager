@@ -34,6 +34,38 @@ func CanonicalPath(p string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
+// Resolve returns p as an absolute path with symlinks resolved, as far down as it exists: a file
+// or directory that is not there yet, or no longer, still compares equal however it is named.
+func Resolve(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real
+		}
+	}
+}
+
 // DetectProjectFromCWD walks up from cwd looking for a .ptm-project marker file
 // or the deepest project whose RootPath is a prefix of cwd.
 func DetectProjectFromCWD(cwd string, projects []model.Project) *model.Project {

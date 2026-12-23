@@ -164,7 +164,6 @@ const (
 	RunEscalating        = "escalating"
 	RunFailingOver       = "failing_over"
 	RunPausedRateLimit   = "paused_rate_limit"
-	RunCancelling        = "cancelling"
 	RunOrphaned          = "orphaned"
 	RunSucceeded         = "succeeded"
 	RunFailed            = "failed"
@@ -231,7 +230,7 @@ func RunStateTerminal(s string) bool {
 func ValidRunState(s string) bool {
 	switch s {
 	case RunQueued, RunAwaitingApproval, RunLaunching, RunRunning, RunVerifying, RunMerging,
-		RunResolvingConflict, RunEscalating, RunFailingOver, RunPausedRateLimit, RunCancelling,
+		RunResolvingConflict, RunEscalating, RunFailingOver, RunPausedRateLimit,
 		RunOrphaned, RunSucceeded, RunFailed, RunCancelled:
 		return true
 	}

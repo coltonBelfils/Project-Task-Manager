@@ -14,6 +14,7 @@ import (
 	"ptm/internal/dispatch"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 	"ptm/internal/store"
 )
 
@@ -119,7 +120,7 @@ func TestDispatchCommandsOverLink(t *testing.T) {
 	}
 	var repos []model.MachineRepo
 	_ = json.Unmarshal(probed.Repos, &repos)
-	if len(repos) != 1 || repos[0].ProjectKey != "TM" || repos[0].RootPath != canonicalRoot(w.repo) {
+	if len(repos) != 1 || repos[0].ProjectKey != "TM" || repos[0].RootPath != projpath.Resolve(w.repo) {
 		t.Fatalf("probe repos: %s", probed.Repos)
 	}
 
@@ -168,7 +169,7 @@ func TestDispatchCommandsOverLink(t *testing.T) {
 	fake.mu.Lock()
 	spec := fake.launched[0]
 	fake.mu.Unlock()
-	if spec.RepoPath != canonicalRoot(w.repo) || spec.TaskKey != tk.Key || spec.RunID != run.ID || spec.ProjectKey != "TM" {
+	if spec.RepoPath != projpath.Resolve(w.repo) || spec.TaskKey != tk.Key || spec.RunID != run.ID || spec.ProjectKey != "TM" {
 		t.Fatalf("launch spec: %+v", spec)
 	}
 	// The worker MCP path is resolved against the server ptm-link is connected to (PTM-494),

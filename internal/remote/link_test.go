@@ -170,9 +170,6 @@ func TestLinkInstallerAndNotice(t *testing.T) {
 		}
 	}()
 	for _, a := range []string{"100.64.0.3", "fd7a::3", "127.0.0.1"} {
-		if _, err := app.conn.Exec(`UPDATE link_devices SET noticed_at = NULL`); err != nil {
-			t.Fatal(err)
-		}
 		if strings.Contains(next(from(a)), "install_link") {
 			t.Fatalf("notice on %s, which runs ptm-link", a)
 		}

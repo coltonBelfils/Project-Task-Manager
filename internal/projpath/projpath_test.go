@@ -86,3 +86,30 @@ func TestCanonicalPathAndDetectProjectFromCWD(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{
+		"":                            "",
+		" " + link + "/ ":             real,
+		filepath.Join(link, "a/b.go"): filepath.Join(real, "a", "b.go"), // not there yet
+		link + "/x/../y":              filepath.Join(real, "y"),
+		"no-such-file":                Resolve(wd) + "/no-such-file",
+		"/no-such-dir/x":              "/no-such-dir/x",
+	} {
+		if got := Resolve(in); got != want {
+			t.Errorf("Resolve(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

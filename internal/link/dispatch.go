@@ -16,6 +16,7 @@ import (
 	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 	"ptm/internal/risk"
 )
 
@@ -403,7 +404,7 @@ func (d *Daemon) knownRepos() []model.MachineRepo {
 	seen := map[string]bool{}
 	var out []model.MachineRepo
 	add := func(root, project string) {
-		root = canonicalRoot(root)
+		root = projpath.Resolve(root)
 		if root == "" || project == "" || seen[root] {
 			return
 		}

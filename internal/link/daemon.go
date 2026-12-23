@@ -22,6 +22,7 @@ import (
 	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 const (
@@ -1082,9 +1083,9 @@ func (d *Daemon) edit(ctx context.Context, s *session, files []FileRef) Reply {
 	for _, f := range files {
 		d.edits = append(d.edits, localEdit{s.name, f, now})
 		if f.Path != "" {
-			root := canonicalRoot(f.Root)
+			root := projpath.Resolve(f.Root)
 			if root == "" {
-				root = canonicalRoot(s.root)
+				root = projpath.Resolve(s.root)
 			}
 			if root != "" {
 				if s.edited == nil {
@@ -1404,20 +1405,6 @@ func (d *Daemon) gitEngine() *linkgit.Engine {
 	return linkgit.New()
 }
 
-func canonicalRoot(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
-	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
-	}
-	return p
-}
-
 func (d *Daemon) sessionByAgentLocked(agent string) *session {
 	if agent == "" {
 		return nil
@@ -1436,9 +1423,9 @@ func (d *Daemon) SessionEditedFiles(agent, worktree string) []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s := d.sessionByAgentLocked(agent)
-	key := canonicalRoot(worktree)
+	key := projpath.Resolve(worktree)
 	if key == "" && s != nil {
-		key = canonicalRoot(s.root)
+		key = projpath.Resolve(s.root)
 	}
 	if s != nil && key != "" && len(s.edited[key]) > 0 {
 		out := make([]string, 0, len(s.edited[key]))
@@ -1456,7 +1443,7 @@ func (d *Daemon) SessionEditedFiles(agent, worktree string) []string {
 		if a.Name != agent {
 			continue
 		}
-		if key != "" && a.Worktree != "" && canonicalRoot(a.Worktree) != key {
+		if key != "" && a.Worktree != "" && projpath.Resolve(a.Worktree) != key {
 			continue
 		}
 		for _, f := range a.Files {
@@ -1487,9 +1474,9 @@ func (d *Daemon) ClearEditedFiles(agent, worktree string, paths []string) {
 	if s == nil || s.edited == nil {
 		return
 	}
-	key := canonicalRoot(worktree)
+	key := projpath.Resolve(worktree)
 	if key == "" {
-		key = canonicalRoot(s.root)
+		key = projpath.Resolve(s.root)
 	}
 	if key == "" {
 		return
@@ -1593,7 +1580,7 @@ func (d *Daemon) GitTeardown(ctx context.Context, agent string, opts linkgit.Tea
 				opts.RepoDir = s.root
 			}
 		}
-		if opts.WorktreePath == "" && opts.Branch == "" && s.root != "" && s.repo != "" && canonicalRoot(s.root) != canonicalRoot(s.repo) {
+		if opts.WorktreePath == "" && opts.Branch == "" && s.root != "" && s.repo != "" && projpath.Resolve(s.root) != projpath.Resolve(s.repo) {
 			opts.WorktreePath = s.root
 		}
 	}
@@ -1697,7 +1684,7 @@ func (d *Daemon) afterWorktreeRemoved(ctx context.Context, agent string, res *li
 	}
 	var joinReq *model.JoinRequest
 	d.mu.Lock()
-	if s := d.sessionByAgentLocked(agent); s != nil && canonicalRoot(s.root) == canonicalRoot(res.WorktreePath) {
+	if s := d.sessionByAgentLocked(agent); s != nil && projpath.Resolve(s.root) == projpath.Resolve(res.WorktreePath) {
 		s.root = res.MainRoot
 		s.target.Dir = res.MainRoot
 		if strings.TrimSpace(d.Client.Server) != "" && s.key != "" {

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"ptm/internal/projpath"
 )
 
 // CommitOptions configures Engine.Commit.
@@ -375,8 +377,8 @@ func cleanRepoRelPath(root, raw string) (string, error) {
 		return "", newError(ErrInvalidPath, fmt.Sprintf("glob patterns are not permitted in commit scope: %q", raw), "")
 	}
 	if filepath.IsAbs(p) {
-		cp := canonicalPath(p)
-		cRoot := canonicalPath(root)
+		cp := projpath.Resolve(p)
+		cRoot := projpath.Resolve(root)
 		rel, err := filepath.Rel(cRoot, cp)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return "", newError(ErrInvalidPath, fmt.Sprintf("path %q is outside repository root %s", raw, root), "")

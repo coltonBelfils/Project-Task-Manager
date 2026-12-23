@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"ptm/internal/link/runner"
 )
 
 var rateLimitedCategories = map[string]bool{
@@ -24,12 +26,11 @@ var rateLimitedCategories = map[string]bool{
 }
 
 var (
-	identSlugPattern    = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
-	cleanCatPattern     = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
-	rateLimitProseMatch = regexp.MustCompile(`(?i)(rate[\s_-]*limit|too many requests|\b429\b|\b529\b|overloaded|quota|token (?:limit|budget|pool)|usage limit|hit your limit|out of (?:tokens|credits|usage)|credit balance|billing|resource[_\s-]*exhausted|capacity reached)`)
-	overloadedMatch     = regexp.MustCompile(`(?i)(overloaded|\b529\b)`)
-	billingMatch        = regexp.MustCompile(`(?i)(billing|credit balance|out of credits)`)
-	quotaMatch          = regexp.MustCompile(`(?i)(quota|token (?:limit|budget|pool)|usage limit|hit your limit|out of (?:tokens|usage)|resource[_\s-]*exhausted)`)
+	identSlugPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
+	cleanCatPattern  = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
+	overloadedMatch  = regexp.MustCompile(`(?i)(overloaded|\b529\b)`)
+	billingMatch     = regexp.MustCompile(`(?i)(billing|credit balance|out of credits)`)
+	quotaMatch       = regexp.MustCompile(`(?i)(quota|token (?:limit|budget|pool)|usage limit|hit your limit|out of (?:tokens|usage)|resource[_\s-]*exhausted)`)
 )
 
 // classifyFailure turns a provider failure hook payload into whether the agent is rate/token
@@ -62,7 +63,7 @@ func classifyFailure(provider, ended, errField, errType, errMsg string, errDetai
 	switch {
 	case rateLimitedCategories[norm]:
 		rateLimited = true
-	case rateLimitProseMatch.MatchString(rawText):
+	case runner.SaysRateLimited(rawText):
 		rateLimited = true
 		if norm == "" || norm == "unknown" || norm == "server_error" || norm == "error" {
 			switch {

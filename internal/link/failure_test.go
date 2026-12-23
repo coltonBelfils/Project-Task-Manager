@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ptm/internal/link/runner"
 )
 
 func TestClassifyFailureAndParseHook(t *testing.T) {
@@ -162,5 +164,25 @@ func TestParseResumeAtStrategies(t *testing.T) {
 				t.Fatalf("parseResumeAt(%q) = %s, want %s", tc.input, got.UTC().Format(time.RFC3339), tc.want)
 			}
 		})
+	}
+}
+
+// Hooks and T3's thread errors are read by the same rule (PTM-861).
+func TestSaysRateLimited(t *testing.T) {
+	for text, want := range map[string]bool{
+		"HTTP 429":                          true,
+		"Rate-limit exceeded":               true,
+		"You hit your limit, resets 5pm":    true,
+		"model is overloaded (529)":         true,
+		"RESOURCE_EXHAUSTED: quota":         true,
+		"Your credit balance is too low":    true,
+		"token budget used up":              true,
+		"line 14290: syntax error":          false,
+		"the test failed: unlimited values": false,
+		"":                                  false,
+	} {
+		if got := runner.SaysRateLimited(text); got != want {
+			t.Errorf("SaysRateLimited(%q) = %v", text, got)
+		}
 	}
 }

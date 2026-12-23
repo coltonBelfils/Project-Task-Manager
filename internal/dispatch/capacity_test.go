@@ -144,7 +144,6 @@ func TestMachineLoadCountsExecutingRunsOfEveryProject(t *testing.T) {
 		{model.RunFailingOver, "", false},
 		{model.RunAwaitingApproval, "", false},
 		{model.RunQueued, "", true},
-		{model.RunCancelling, "", true},
 	} {
 		set(state, tc.state, tc.phase)
 		state = tc.state

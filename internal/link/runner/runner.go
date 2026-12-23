@@ -29,11 +29,6 @@ type (
 const (
 	AdapterScript       = model.AdapterScript
 	AdapterT3           = model.AdapterT3
-	AdapterClaudeCLI    = model.AdapterClaudeCLI
-	AdapterAgyCLI       = model.AdapterAgyCLI
-	AdapterCodexCLI     = model.AdapterCodexCLI
-	AdapterLocalLLM     = model.AdapterLocalLLM
-	AdapterPTMNative    = model.AdapterPTMNative
 	AdapterOpenAICompat = model.AdapterOpenAICompat
 )
 

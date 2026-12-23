@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"ptm/internal/projpath"
 )
 
 const (
@@ -221,38 +223,6 @@ func literalPaths(paths ...string) []string {
 	return out
 }
 
-// canonicalPath normalizes p to an absolute symlink-resolved path even when leaf
-// directories do not exist yet.
-func canonicalPath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		return real
-	}
-	cur := abs
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if real, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				real = filepath.Join(real, tail[i])
-			}
-			return real
-		}
-	}
-}
-
 // WorktreeInfo describes one checkout in `git worktree list --porcelain`.
 type WorktreeInfo struct {
 	Path     string `json:"path"`
@@ -283,7 +253,7 @@ func (e *Engine) InspectRepo(ctx context.Context, dir string) (*RepoInfo, error)
 	if strings.TrimSpace(dir) == "" {
 		return nil, newError(ErrValidation, "repository directory is required", "")
 	}
-	canonDir := canonicalPath(dir)
+	canonDir := projpath.Resolve(dir)
 
 	out, stderr, err := e.run(ctx, canonDir, 0, nil, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
 	if err != nil {
@@ -310,7 +280,7 @@ func (e *Engine) InspectRepo(ctx context.Context, dir string) (*RepoInfo, error)
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(canonDir, p)
 		}
-		return canonicalPath(p)
+		return projpath.Resolve(p)
 	}
 
 	checkoutRoot := resolve(lines[0])
@@ -387,7 +357,7 @@ func parseWorktreeList(out string) []WorktreeInfo {
 		}
 		if path, ok := strings.CutPrefix(line, "worktree "); ok {
 			flush()
-			cur = &WorktreeInfo{Path: canonicalPath(path)}
+			cur = &WorktreeInfo{Path: projpath.Resolve(path)}
 			continue
 		}
 		if cur == nil {

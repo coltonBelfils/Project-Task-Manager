@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // Hierarchical task branches (PTM-532): before a child task lands in its parent task's
@@ -145,7 +146,7 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 	if _, stderr, err := e.run(ctx, info.MainRoot, 0, nil, "worktree", "add", "--", dir, branch); err != nil {
 		return "", false, &Error{Code: ErrGitCommand, Message: fmt.Sprintf("failed to create a sync worktree for %q", branch), Stderr: stderr, Err: err}
 	}
-	return canonicalPath(dir), true, nil
+	return projpath.Resolve(dir), true, nil
 }
 
 // checkSyncPathFree refuses to replace what is at dir if somebody may be using it: a worktree
@@ -153,7 +154,7 @@ func (e *Engine) syncCheckout(ctx context.Context, info *RepoInfo, branch string
 // checkout with a merge in progress.
 func (e *Engine) checkSyncPathFree(ctx context.Context, worktrees []WorktreeInfo, dir string) error {
 	hint := "finish the work there, then remove it with git worktree remove"
-	canon := canonicalPath(dir)
+	canon := projpath.Resolve(dir)
 	for _, wt := range worktrees {
 		if wt.Path == canon {
 			return newError(ErrWorktreeMismatch, fmt.Sprintf("%s, where the branch would be synced, is a worktree of %s", dir, cmp.Or(wt.Branch, "a detached commit")), hint)
@@ -172,7 +173,7 @@ func (e *Engine) removeSyncWorktree(ctx context.Context, mainRoot, dir string) {
 		}
 		_ = os.RemoveAll(dir)
 		if common, err := e.commonDir(ctx, mainRoot); err == nil {
-			_ = forgetWorktree(common, canonicalPath(dir))
+			_ = forgetWorktree(common, projpath.Resolve(dir))
 		}
 	}
 }

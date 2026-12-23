@@ -1,7 +1,6 @@
 package git
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"ptm/internal/ghcli"
 )
 
 // The pull-request merge strategy (PTM-472): for a repository whose parent branch is
@@ -118,18 +119,7 @@ func (e *Engine) gh(ctx context.Context, dir string, args ...string) ([]byte, er
 	defer cancel()
 	run := e.RunGH
 	if run == nil {
-		run = func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-			var stderr bytes.Buffer
-			cmd := exec.CommandContext(ctx, "gh", args...)
-			cmd.Dir = dir
-			cmd.Stderr = &stderr
-			cmd.Env = append(cmd.Environ(), "GH_PROMPT_DISABLED=1", "NO_COLOR=1")
-			out, err := cmd.Output()
-			if err != nil && stderr.Len() > 0 {
-				return out, &Error{Code: ErrPRFailed, Message: "gh " + strings.Join(args[:2], " ") + " failed", Stderr: strings.TrimSpace(stderr.String()), Err: err}
-			}
-			return out, err
-		}
+		run = ghcli.Run
 	}
 	out, err := run(runCtx, dir, args...)
 	if err == nil {
@@ -143,5 +133,10 @@ func (e *Engine) gh(ctx context.Context, dir string, args ...string) ([]byte, er
 	if errors.As(err, &ge) {
 		return nil, err
 	}
-	return nil, &Error{Code: ErrPRFailed, Message: "gh " + strings.Join(args[:2], " ") + " failed", Err: err}
+	failed := &Error{Code: ErrPRFailed, Message: "gh " + strings.Join(args[:2], " ") + " failed", Err: err}
+	var cli *ghcli.Error
+	if errors.As(err, &cli) {
+		failed.Stderr = cli.Stderr
+	}
+	return nil, failed
 }

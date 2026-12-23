@@ -22,6 +22,7 @@ import (
 	"ptm/internal/link/runner"
 	linkverify "ptm/internal/link/verify"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 	"ptm/internal/remote"
 	"ptm/internal/store"
 )
@@ -808,7 +809,7 @@ func TestDaemonGitLifecycle(t *testing.T) {
 	w.d.mu.Lock()
 	var rem map[string]struct{}
 	if s := w.d.sessionByAgentLocked(a); s != nil {
-		rem = s.edited[canonicalRoot(wt.WorktreePath)]
+		rem = s.edited[projpath.Resolve(wt.WorktreePath)]
 	}
 	w.d.mu.Unlock()
 	if len(rem) != 0 {

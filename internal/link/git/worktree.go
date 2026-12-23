@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // DefaultBranchName derives a git branch name from a task key (e.g. "PTM-271" -> "ptm-271").
@@ -115,7 +116,7 @@ func (e *Engine) PrepareWorktree(ctx context.Context, opts PrepareWorktreeOption
 func (e *Engine) bindExistingWorktree(ctx context.Context, info *RepoInfo, opts PrepareWorktreeOptions, remote string, fetched, mainDirty bool) (*WorktreeResult, error) {
 	targetDir := info.CheckoutRoot
 	if strings.TrimSpace(opts.WorktreeDir) != "" {
-		targetDir = canonicalPath(opts.WorktreeDir)
+		targetDir = projpath.Resolve(opts.WorktreeDir)
 	}
 	if targetDir == info.MainRoot {
 		return nil, newError(ErrWorktreeMismatch, fmt.Sprintf("%s is the main checkout, not a linked worktree", targetDir), "pass a linked worktree path or set BindExisting=false")
@@ -278,7 +279,7 @@ func (e *Engine) createOrReuseWorktree(ctx context.Context, info *RepoInfo, opts
 	baseDir := e.worktreeBaseDir(info.MainRoot, opts.WorktreeBaseDir)
 	reqWt := ""
 	if strings.TrimSpace(opts.WorktreeDir) != "" {
-		reqWt = canonicalPath(opts.WorktreeDir)
+		reqWt = projpath.Resolve(opts.WorktreeDir)
 	}
 
 	info, err := e.clearMissingFor(ctx, info, branch, reqWt)
@@ -686,10 +687,10 @@ func (e *Engine) inferBaseCommit(ctx context.Context, dir, parentBranch, remote,
 
 func (e *Engine) worktreeBaseDir(mainRoot, optBase string) string {
 	if strings.TrimSpace(optBase) != "" {
-		return canonicalPath(optBase)
+		return projpath.Resolve(optBase)
 	}
 	if e != nil && strings.TrimSpace(e.WorktreeBaseDir) != "" {
-		return canonicalPath(e.WorktreeBaseDir)
+		return projpath.Resolve(e.WorktreeBaseDir)
 	}
 	return filepath.Join(filepath.Dir(mainRoot), ".ptm-worktrees", filepath.Base(mainRoot))
 }
@@ -730,8 +731,8 @@ func ensureWorktreeTargetAvailable(info *RepoInfo, wtPath string) error {
 }
 
 func isUnderDir(path, base string) bool {
-	cPath := canonicalPath(path)
-	cBase := canonicalPath(base)
+	cPath := projpath.Resolve(path)
+	cBase := projpath.Resolve(base)
 	if cPath == "" || cBase == "" {
 		return false
 	}

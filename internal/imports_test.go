@@ -18,6 +18,7 @@ func TestPackageBoundaries(t *testing.T) {
 		"risk":      leaf,
 		"calibrate": leaf,
 		"projpath":  leaf,
+		"ghcli":     {""},
 		"store":     {"dispatch", "link", "config", "mcp", "orchstore"},
 		"dossier":   append([]string{"config", "risk", "calibrate", "projpath"}, leaf...),
 		"httpcore":  servers,

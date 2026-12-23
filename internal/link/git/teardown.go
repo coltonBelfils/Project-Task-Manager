@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"ptm/internal/projpath"
 )
 
 // TeardownOptions configures Engine.Teardown.
@@ -44,7 +46,7 @@ func (e *Engine) resolveTeardownTarget(ctx context.Context, opts TeardownOptions
 	if err != nil {
 		return nil, err
 	}
-	t := &teardownTarget{info: info, branch: strings.TrimSpace(opts.Branch), wtPath: canonicalPath(opts.WorktreePath), remote: "origin"}
+	t := &teardownTarget{info: info, branch: strings.TrimSpace(opts.Branch), wtPath: projpath.Resolve(opts.WorktreePath), remote: "origin"}
 	if t.branch == "" && t.wtPath == "" {
 		if !info.IsLinkedWorktree {
 			return nil, newError(ErrValidation, "branch or worktree_path is required when RepoDir is the main checkout", "")
@@ -69,7 +71,7 @@ func (e *Engine) resolveTeardownTarget(ctx context.Context, opts TeardownOptions
 		case t.matchedWt != nil: // where the branch is now, which the record may not know
 			t.wtPath = t.matchedWt.Path
 		case t.rec != nil && t.rec.WorktreePath != "":
-			t.wtPath = canonicalPath(t.rec.WorktreePath)
+			t.wtPath = projpath.Resolve(t.rec.WorktreePath)
 		}
 	}
 	if t.branch == "" {

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"ptm/internal/projpath"
 )
 
 // A worktree whose folder is missing may be deleted for good or sit on a drive that is not
@@ -61,7 +63,7 @@ func (e *Engine) clearMissingFor(ctx context.Context, info *RepoInfo, branch, pa
 // (a sync worktree has none), it stands in ptm's own folder.
 func (e *Engine) madeWorktree(common, mainRoot string, wt WorktreeInfo) (bool, error) {
 	rec, err := loadBranchRecord(common, wt.Branch)
-	if wt.Branch == "" || (err == nil && (rec == nil || canonicalPath(rec.WorktreePath) != wt.Path)) {
+	if wt.Branch == "" || (err == nil && (rec == nil || projpath.Resolve(rec.WorktreePath) != wt.Path)) {
 		rec, err = branchRecordForWorktree(common, wt.Path)
 	}
 	if err != nil {
@@ -93,7 +95,7 @@ func forgetWorktree(common, path string) error {
 		if !filepath.IsAbs(dotGit) {
 			dotGit = filepath.Join(dir, dotGit)
 		}
-		if canonicalPath(filepath.Dir(dotGit)) == canonicalPath(path) && !pathExists(dotGit) && !pathExists(filepath.Join(dir, "locked")) {
+		if projpath.Resolve(filepath.Dir(dotGit)) == projpath.Resolve(path) && !pathExists(dotGit) && !pathExists(filepath.Join(dir, "locked")) {
 			return os.RemoveAll(dir)
 		}
 	}
@@ -109,5 +111,5 @@ func (e *Engine) commonDir(ctx context.Context, mainRoot string) (string, error)
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(mainRoot, dir)
 	}
-	return canonicalPath(dir), nil
+	return projpath.Resolve(dir), nil
 }

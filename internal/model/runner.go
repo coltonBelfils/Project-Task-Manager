@@ -8,13 +8,8 @@ import (
 
 // Adapter names reported in RunnerCapabilities.Adapter and RunnerHandle.Adapter.
 const (
-	AdapterScript    = "script"
-	AdapterT3        = "t3"
-	AdapterClaudeCLI = "claude_cli"
-	AdapterAgyCLI    = "agy_cli"
-	AdapterCodexCLI  = "codex_cli"
-	AdapterLocalLLM  = "local_llm"
-	AdapterPTMNative = "ptm_native"
+	AdapterScript = "script"
+	AdapterT3     = "t3"
 	// AdapterOpenAICompat is any OpenAI-compatible /chat/completions API.
 	AdapterOpenAICompat = "openai_compat"
 )

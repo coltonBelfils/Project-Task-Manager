@@ -8,13 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"ptm/internal/link/runner"
+	"ptm/internal/projpath"
 )
 
 // Runner launches dispatched work as T3 Code threads through the documented t3 CLI
@@ -331,17 +330,7 @@ func CheckWorktreeHandle(spec runner.LaunchSpec, h runner.Handle, showErr error)
 }
 
 func samePath(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if x, err := filepath.EvalSymlinks(ca); err == nil {
-		ca = x
-	}
-	if x, err := filepath.EvalSymlinks(cb); err == nil {
-		cb = x
-	}
-	return ca == cb
+	return a != "" && b != "" && projpath.Resolve(a) == projpath.Resolve(b)
 }
 
 func (r *Runner) showRetries() int {
@@ -379,8 +368,6 @@ func launchTitle(spec runner.LaunchSpec) string {
 	}
 	return title
 }
-
-var rateLimitText = regexp.MustCompile(`(?i)\b429\b|rate[ _-]?limit|quota|usage limit|too many requests|overloaded|resource[ _]exhausted`)
 
 // Inspect maps `t3 thread show` onto a run state.
 func (r *Runner) Inspect(ctx context.Context, h runner.Handle) (runner.RunStatus, error) {
@@ -426,7 +413,7 @@ func statusOf(v threadView, cancelled bool) runner.RunStatus {
 		st.State = runner.StateRunning
 	case status == "failed" || status == "rolled_back":
 		st.State = runner.StateFailed
-		if rateLimitText.MatchString(errText) {
+		if runner.SaysRateLimited(errText) {
 			st.State = runner.StateRateLimited
 			// Antigravity's thread error names the quota but not the reset time: its final
 			// message has it ("Resets in 29h16m").

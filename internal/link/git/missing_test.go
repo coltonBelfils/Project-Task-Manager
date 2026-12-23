@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ptm/internal/projpath"
 )
 
 // away moves a worktree's folder off, as if its drive were not mounted, and returns a function
@@ -29,7 +31,7 @@ func TestMissingWorktreesOfOthersAreKept(t *testing.T) {
 	ctx := context.Background()
 	eng := New()
 	mainDir, _ := newTestRepo(t, true)
-	users := filepath.Join(canonicalPath(t.TempDir()), "users")
+	users := filepath.Join(projpath.Resolve(t.TempDir()), "users")
 	runGit(t, mainDir, "worktree", "add", "-b", "users", users)
 	other := taskWorktree(t, eng, mainDir, "PTM-30", "o.txt")
 	var back []func()
@@ -72,7 +74,7 @@ func TestMissingWorktreeInTheWay(t *testing.T) {
 		}
 	}
 
-	users := filepath.Join(canonicalPath(t.TempDir()), "users")
+	users := filepath.Join(projpath.Resolve(t.TempDir()), "users")
 	runGit(t, mainDir, "worktree", "add", "-b", "ptm-33", users)
 	child := taskWorktree(t, eng, mainDir, "PTM-34", "y.txt")
 	back := away(t, users)

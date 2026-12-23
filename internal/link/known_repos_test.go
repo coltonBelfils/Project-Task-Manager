@@ -9,13 +9,14 @@ import (
 
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // PTM-958: after a restart ptm-link knows only the worktree each agent works in. Work for the
 // project must not be sent there.
 func TestKnownReposNameTheMainCheckout(t *testing.T) {
 	ctx := context.Background()
-	main := filepath.Join(canonicalRoot(t.TempDir()), "Repo")
+	main := filepath.Join(projpath.Resolve(t.TempDir()), "Repo")
 	if err := os.MkdirAll(main, 0o755); err != nil {
 		t.Fatal(err)
 	}

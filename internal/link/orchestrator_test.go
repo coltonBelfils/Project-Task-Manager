@@ -16,6 +16,7 @@ import (
 	"ptm/internal/link/runner"
 	"ptm/internal/model"
 	"ptm/internal/orchstore"
+	"ptm/internal/projpath"
 	"ptm/internal/store"
 )
 
@@ -104,7 +105,7 @@ func TestOrchestratorMergesThroughRealLink(t *testing.T) {
 	git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
 	git(w.repo, "fetch", "origin")
 
-	root := canonicalRoot(w.repo)
+	root := projpath.Resolve(w.repo)
 	if _, err := w.st.UpdateProject(ctx, "TM", store.UpdateProjectInput{RootPath: &root}); err != nil {
 		t.Fatal(err)
 	}

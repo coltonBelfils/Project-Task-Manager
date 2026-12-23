@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 
+	"ptm/internal/ghcli"
 	"ptm/internal/model"
 )
 
@@ -108,15 +108,11 @@ func (c LocalWaitChecker) execGH(ctx context.Context, args ...string) ([]byte, e
 	defer cancel()
 	run := c.RunGH
 	if run == nil {
-		run = func(ctx context.Context, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, "gh", args...).Output()
-		}
+		run = func(ctx context.Context, args ...string) ([]byte, error) { return ghcli.Run(ctx, "", args...) }
 	}
 	out, err := run(runCtx, args...)
-	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
-		if said := strings.TrimSpace(string(exit.Stderr)); said != "" {
-			err = fmt.Errorf("gh: %s", said)
-		}
+	if ge := (*ghcli.Error)(nil); errors.As(err, &ge) && ge.Stderr != "" {
+		err = fmt.Errorf("gh: %s", ge.Stderr)
 	}
 	return out, err
 }

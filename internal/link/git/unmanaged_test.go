@@ -6,12 +6,13 @@ import (
 	"testing"
 
 	"ptm/internal/model"
+	"ptm/internal/projpath"
 )
 
 // theirWorktree is a worktree ptm did not make (as T3 Code does), with an ignored file in it.
 func theirWorktree(t *testing.T, mainDir, branch, start string) string {
 	t.Helper()
-	wt := canonicalPath(filepath.Join(t.TempDir(), "theirs"))
+	wt := projpath.Resolve(filepath.Join(t.TempDir(), "theirs"))
 	runGit(t, mainDir, "worktree", "add", "-b", branch, wt, start)
 	writeRepoFile(t, mainDir, ".git/info/exclude", ".env\n")
 	writeRepoFile(t, wt, ".env", "SECRET=1\n")
@@ -106,7 +107,7 @@ func TestRecordOfRemovedWorktreeDoesNotCoverAnother(t *testing.T) {
 			t.Fatal(err)
 		}
 		runGit(t, mainDir, "worktree", "remove", own.WorktreePath)
-		wt := canonicalPath(filepath.Join(t.TempDir(), "theirs"))
+		wt := projpath.Resolve(filepath.Join(t.TempDir(), "theirs"))
 		runGit(t, mainDir, "worktree", "add", wt, own.Branch)
 		writeRepoFile(t, mainDir, ".git/info/exclude", ".env\n")
 		writeRepoFile(t, wt, ".env", "SECRET=1\n")

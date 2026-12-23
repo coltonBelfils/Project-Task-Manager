@@ -1,14 +1,13 @@
 package link
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os/exec"
 	"strings"
 	"time"
 
+	"ptm/internal/ghcli"
 	"ptm/internal/model"
 )
 
@@ -32,17 +31,12 @@ func (d *Daemon) WaitGH(ctx context.Context, p model.WaitGHPayload) (model.WaitG
 				"Install the GitHub CLI (gh) and run `gh auth login` on a machine with ptm-link to have gh_pr/gh_run waits checked.")
 		}
 		run = func(ctx context.Context, args ...string) ([]byte, error) {
-			var stderr bytes.Buffer
-			cmd := exec.CommandContext(ctx, "gh", args...)
-			cmd.Stderr = &stderr
-			out, err := cmd.Output()
-			if err != nil {
-				if msg := strings.TrimSpace(stderr.String()); msg != "" {
-					return nil, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:2], " "), err, firstLine(msg))
-				}
-				return nil, fmt.Errorf("gh %s: %w", strings.Join(args[:2], " "), err)
+			out, err := ghcli.Run(ctx, "", args...)
+			var ge *ghcli.Error
+			if errors.As(err, &ge) {
+				ge.Stderr = firstLine(ge.Stderr)
 			}
-			return out, nil
+			return out, err
 		}
 	}
 	out, err := run(runCtx, args...)

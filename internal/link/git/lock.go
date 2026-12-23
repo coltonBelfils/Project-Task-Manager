@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"ptm/internal/projpath"
 )
 
 // ptm-link runs several git commands at once, and git itself refuses rather than waits when two
@@ -37,7 +39,7 @@ type repoLockKey struct{}
 // The caller must call unlock, and pass the returned context on. If dir is in no repository it
 // locks nothing: the operation itself reports that.
 func (e *Engine) lockRepo(ctx context.Context, dir string) (_ context.Context, unlock func(), err error) {
-	if dir = canonicalPath(dir); dir == "" {
+	if dir = projpath.Resolve(dir); dir == "" {
 		return ctx, func() {}, nil
 	}
 	common, err := e.commonDir(ctx, dir)

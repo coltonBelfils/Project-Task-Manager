@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"ptm/internal/projpath"
 )
 
 func runGit(t *testing.T, dir string, args ...string) string {
@@ -85,7 +87,7 @@ func newTestRepo(t *testing.T, withRemote bool) (mainDir, bareDir string) {
 		runGit(t, mainDir, "fetch", "origin")
 		runGit(t, mainDir, "remote", "set-head", "origin", "-a")
 	}
-	return canonicalPath(mainDir), canonicalPath(bareDir)
+	return projpath.Resolve(mainDir), projpath.Resolve(bareDir)
 }
 
 func TestPrepareWorktreeFromMainAndNonMainParent(t *testing.T) {
@@ -522,7 +524,7 @@ func TestCommitAuthorValidation(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_NAME", "")
 	t.Setenv("GIT_AUTHOR_EMAIL", "")
 
-	repoDir := canonicalPath(filepath.Join(t.TempDir(), "no-author"))
+	repoDir := projpath.Resolve(filepath.Join(t.TempDir(), "no-author"))
 	runGit(t, "", "init", "-b", "main", repoDir)
 	writeRepoFile(t, repoDir, "README.md", "hello\n")
 	runGit(t, repoDir, "add", "README.md")
@@ -826,7 +828,7 @@ func TestTeardownCleanDirtyUnmergedAndUnmanaged(t *testing.T) {
 	}
 
 	// Case 4: Unmanaged T3 worktree leaves worktree & branch untouched unless RemoveUnmanaged=true.
-	t3Path := canonicalPath(filepath.Join(t.TempDir(), "t3-ext"))
+	t3Path := projpath.Resolve(filepath.Join(t.TempDir(), "t3-ext"))
 	runGit(t, mainDir, "worktree", "add", "-b", "t3-ext-branch", t3Path, "main")
 	if _, err := eng.PrepareWorktree(ctx, PrepareWorktreeOptions{
 		RepoDir:      t3Path,

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"ptm/internal/projpath"
 )
 
 // BranchRecord stores task-branch metadata inside the shared git common directory
@@ -148,7 +150,7 @@ func saveBranchRecord(gitCommonDir string, rec BranchRecord) error {
 	}
 	rec.UpdatedAt = now
 	if rec.WorktreePath != "" {
-		rec.WorktreePath = canonicalPath(rec.WorktreePath)
+		rec.WorktreePath = projpath.Resolve(rec.WorktreePath)
 	}
 	return branchRecords.save(gitCommonDir, rec.Branch, rec)
 }
@@ -170,7 +172,7 @@ func branchRecordForWorktree(gitCommonDir, wtPath string) (*BranchRecord, error)
 		return nil, err
 	}
 	for i := range records {
-		if records[i].WorktreePath != "" && canonicalPath(records[i].WorktreePath) == wtPath {
+		if records[i].WorktreePath != "" && projpath.Resolve(records[i].WorktreePath) == wtPath {
 			return &records[i], nil
 		}
 	}
@@ -221,7 +223,7 @@ func writeJSONAtomic(dir, targetPath string, v any) error {
 // A record speaks only for its own worktree path: the branch may since have been checked out in
 // a worktree the user made.
 func (r *BranchRecord) managesWorktree(wtPath string) bool {
-	return r != nil && r.ManagedWorktree && (r.WorktreePath == "" || canonicalPath(r.WorktreePath) == canonicalPath(wtPath))
+	return r != nil && r.ManagedWorktree && (r.WorktreePath == "" || projpath.Resolve(r.WorktreePath) == projpath.Resolve(wtPath))
 }
 
 // recordForTask returns rec, or nil when it was left by another task that is finished with the
@@ -255,7 +257,7 @@ func (e *Engine) FindBranchRecordByWorktree(ctx context.Context, repoDir, worktr
 	if err != nil {
 		return nil, err
 	}
-	target := canonicalPath(worktreePath)
+	target := projpath.Resolve(worktreePath)
 	if target == "" {
 		return nil, nil
 	}
@@ -302,7 +304,7 @@ func loadMergeState(gitCommonDir, branch string) (*MergeState, error) {
 func saveMergeState(gitCommonDir string, st MergeState) error {
 	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	if st.WorktreePath != "" {
-		st.WorktreePath = canonicalPath(st.WorktreePath)
+		st.WorktreePath = projpath.Resolve(st.WorktreePath)
 	}
 	return mergeStates.save(gitCommonDir, st.Branch, st)
 }

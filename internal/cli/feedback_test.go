@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"ptm/internal/feedback"
 	"ptm/internal/model"
+	"ptm/internal/store"
 )
 
 func fbData[T any](t *testing.T, env jsonEnvelope) T {
@@ -24,16 +26,10 @@ func TestFeedbackCLIAddListShowTriage(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Lowlight", "--key", "LOW")
 
-	e := fbData[feedback.Entry](t, env.mustJSON("-p", "LOW", "feedback", "add", "next is too long",
-		"--category", "efficiency", "--tool", "next", "--suggestion", "a brief mode"))
-	if e.ID != 1 || e.Tool != "ptm_next" || e.ProjectKey != "LOW" || e.ClientName != "ptm-cli" || e.UserHandle != "local" {
-		t.Fatalf("add: %+v", e)
-	}
-	dup := fbData[feedback.Entry](t, env.mustJSON("feedback", "add", "Next is too long", "--category", "efficiency", "--tool", "ptm_next"))
-	if dup.ID != 1 || dup.Count != 2 {
-		t.Fatalf("duplicate not folded: %+v", dup)
-	}
-	env.mustJSON("feedback", "add", "guide lacks examples", "--category", "docs", "--severity", "high")
+	long := feedback.Input{Summary: "next is too long", Category: "efficiency", Tool: "ptm_next", Suggestion: "a brief mode"}
+	env.addFeedback(long)
+	env.addFeedback(long)
+	env.addFeedback(feedback.Input{Summary: "guide lacks examples", Category: "docs", Severity: "high"})
 
 	list := fbData[[]feedback.Entry](t, env.mustJSON("feedback", "list"))
 	if len(list) != 2 || list[0].Summary != "guide lacks examples" {
@@ -75,8 +71,6 @@ func TestFeedbackCLIErrors(t *testing.T) {
 		exit int
 		want string
 	}{
-		{[]string{"feedback", "add", "x"}, model.ExitValidation, "category is required"},
-		{[]string{"feedback", "add", "x", "--category", "nope"}, model.ExitValidation, "invalid category"},
 		{[]string{"feedback", "show", "abc"}, model.ExitValidation, "invalid feedback id"},
 		{[]string{"feedback", "show", "42"}, model.ExitNotFound, "not found"},
 		{[]string{"feedback", "set-status", "42", "done"}, model.ExitNotFound, "not found"},
@@ -95,9 +89,10 @@ func TestFeedbackCLIErrors(t *testing.T) {
 func TestFeedbackCLIPromoteAndSync(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "ptm", "--key", "PTM")
-	env.mustJSON("feedback", "add", "batch errors do not name the item", "--category", "error_message", "--tool", "ptm_add",
-		"--details", "a 12-task batch failed", "--suggestion", "include the tmp_id")
-	env.mustJSON("feedback", "add", "batch error unclear", "--category", "error_message", "--tool", "ptm_add")
+	env.addFeedback(feedback.Input{Summary: "batch errors do not name the item", Category: "error_message", Tool: "ptm_add",
+		Details: "a 12-task batch failed", Suggestion: "include the tmp_id"})
+	env.addFeedback(feedback.Input{Summary: "batch error unclear", Category: "error_message", Tool: "ptm_add"})
+	st, ctx := env.store(), t.Context()
 
 	res := fbData[feedback.PromoteResult](t, env.mustJSON("-p", "PTM", "feedback", "promote", "1", "2", "--title", "Name the failing item in batch errors"))
 	if res.Task.Key != "PTM-1" || res.Task.Title != "Name the failing item in batch errors" || len(res.Entries) != 2 {
@@ -108,9 +103,8 @@ func TestFeedbackCLIPromoteAndSync(t *testing.T) {
 			t.Fatalf("entry not linked: %+v", e)
 		}
 	}
-	task := env.mustJSON("show", "PTM-1")
-	if !strings.Contains(string(task.Data), "include the tmp_id") || !strings.Contains(string(task.Data), `"feedback"`) {
-		t.Fatalf("task lacks the feedback: %s", task.Data)
+	if task, err := st.GetTask(ctx, "", "PTM-1"); err != nil || !strings.Contains(task.Description, "include the tmp_id") || !slices.Contains(task.Tags, "feedback") {
+		t.Fatalf("task lacks the feedback: %+v %v", task, err)
 	}
 	// Promoting an already linked entry is a conflict.
 	code, envl, _, _ := env.run("--json", "-p", "PTM", "feedback", "promote", "1")
@@ -119,7 +113,9 @@ func TestFeedbackCLIPromoteAndSync(t *testing.T) {
 	}
 
 	// Finishing the task closes the feedback; listing syncs it.
-	env.mustJSON("done", "PTM-1", "--resolution", "errors now name the item")
+	if _, err := st.CompleteTask(ctx, "", "PTM-1", "errors now name the item", false, false, false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
 	if l := fbData[[]feedback.Entry](t, env.mustJSON("feedback", "list")); len(l) != 0 {
 		t.Fatalf("feedback still open after its task was done: %+v", l)
 	}
@@ -128,16 +124,20 @@ func TestFeedbackCLIPromoteAndSync(t *testing.T) {
 	}
 
 	// A cancelled task returns its feedback to acknowledged.
-	env.mustJSON("feedback", "add", "third", "--category", "docs")
+	env.addFeedback(feedback.Input{Summary: "third", Category: "docs"})
 	env.mustJSON("-p", "PTM", "feedback", "promote", "3")
-	env.mustJSON("cancel", "PTM-2", "--reason", "not now")
+	if _, _, err := st.CancelTask(ctx, "", "PTM-2", "not now", false, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
+	}
 	if e := fbData[feedback.Entry](t, env.mustJSON("feedback", "show", "3")); e.Status != "acknowledged" || e.TaskRef != "PTM-2" {
 		t.Fatalf("after cancel: %+v", e)
 	}
 
 	// An archived project refuses the task.
-	env.mustJSON("feedback", "add", "fourth", "--category", "docs")
-	env.mustJSON("project", "archive", "PTM")
+	env.addFeedback(feedback.Input{Summary: "fourth", Category: "docs"})
+	if _, err := st.UpdateProject(ctx, "PTM", store.UpdateProjectInput{Archived: new(true)}); err != nil {
+		t.Fatal(err)
+	}
 	code, envl, _, _ = env.run("--json", "-p", "PTM", "feedback", "promote", "4")
 	if code != model.ExitGuardrail || envl.Error.Code != model.ErrCodeProjectArchived {
 		t.Fatalf("archived: %d %+v", code, envl.Error)
@@ -152,8 +152,8 @@ func TestFeedbackCLIPromoteAndSync(t *testing.T) {
 func TestFeedbackUntouchedByExportImport(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Lowlight", "--key", "LOW")
-	env.mustJSON("-p", "LOW", "add", "a task")
-	env.mustJSON("-p", "LOW", "feedback", "add", "secret-feedback-marker", "--category", "docs")
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "LOW", Title: "a task"})
+	env.addFeedback(feedback.Input{Summary: "secret-feedback-marker", Category: "docs", ProjectKey: "LOW"})
 	dir := t.TempDir()
 	env.mustJSON("-p", "LOW", "export", "--dir", dir)
 	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {

@@ -77,7 +77,7 @@ func TestCLIUserAndTokenLocal(t *testing.T) {
 
 	// A worker token (PTM-335): printed with the worker URL it opens.
 	mustCLI(t, dbPath, "project", "create", "Workers", "--key", "WK")
-	mustCLI(t, dbPath, "add", "Leaf", "-p", "WK")
+	addTask(t, openStore(t, dbPath), store.CreateTaskInput{ProjectKey: "WK", Title: "Leaf"})
 	out.Reset()
 	errOut.Reset()
 	if code := Execute([]string{"--db", dbPath, "token", "create", "--worker", "WK-1"}, &out, &errOut, nil); code != 0 {

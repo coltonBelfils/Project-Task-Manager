@@ -607,7 +607,7 @@ type TaskDetail struct {
 	Telemetry  *TaskTelemetrySummary `json:"telemetry,omitempty"`
 }
 
-// ContextDossier is the single-call rich context returned to AI agents via `ptm context`.
+// ContextDossier is the single-call rich context returned to AI agents by ptm_show.
 type ContextDossier struct {
 	Project         Project     `json:"project"`
 	Task            Task        `json:"task"`
@@ -918,7 +918,7 @@ var ErrorCodes = []string{
 	ErrCodeGuardrailComposite, ErrCodeGuardrailBlocked, ErrCodeProjectArchived, ErrCodeRateLimited,
 }
 
-// SchemaEnums are the values that ptm's fields accept, for `ptm schema` and ptm://schema.
+// SchemaEnums are the values that ptm's fields accept, for ptm://schema.
 func SchemaEnums() map[string]any {
 	return map[string]any{
 		"kind":              ValidKinds,

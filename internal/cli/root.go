@@ -173,43 +173,22 @@ func (a *App) resolveProjectKey(ctx context.Context) (string, error) {
 	)
 }
 
-// optionalProjectKey resolves -p or cwd if available, without failing if none is detected
-// (useful when a task key like LOW-42 already identifies the project).
-func (a *App) optionalProjectKey(ctx context.Context) string {
-	if strings.TrimSpace(a.ProjectFlag) != "" {
-		return strings.TrimSpace(a.ProjectFlag)
-	}
-	st, err := a.ensureStore()
-	if err != nil {
-		return ""
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	if p, err := st.DetectProject(ctx, cwd); err == nil && p != nil {
-		return p.Key
-	}
-	return ""
-}
-
 // NewRootCmd builds the Cobra command tree.
 func (a *App) NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "ptm",
-		Short: "Project Todo Manager — SQLite-backed task & dependency manager for AI agents and humans",
-		Long: `ptm manages atomic tasks, subtasks, dependencies, references, recursive needs_update staleness,
-and user-vs-agent ownership across multiple projects in a single local SQLite database.
+		Short: "Project Todo Manager: run and administer the ptm server",
+		Long: `ptm keeps tasks, dependencies, project notes and user decisions for AI agents and people in one
+SQLite database.
 
-AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their primary interface, or run 'ptm guide' / 'ptm schema' to learn the full workflow, guardrails, and JSON output contract.`,
-		Example: `  # Register the current directory as a project
-  ptm project create "Lowlight" --key LOW --path .
+These commands run the server and administer it. The work itself happens elsewhere: agents use the
+ptm MCP tools (start with ptm_next and ptm_guide), people the web UI.`,
+		Example: `  # Serve the web UI and the MCP endpoint
+  ptm serve
+  ptm mcp --http 127.0.0.1:8080
 
-  # Check what to work on next
-  ptm next --json
-
-  # Load complete context for a task before starting
-  ptm context LOW-42 --json`,
+  # Register the current directory as a project
+  ptm project create "Lowlight" --key LOW --path .`,
 		// Validate --actor / $PTM_ACTOR for every command, reads included, so a typo is
 		// reported at once instead of at the first write (PTM-64).
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -228,54 +207,16 @@ AI agents should use the 'ptm' MCP server ('ptm mcp' / ptm_guide) as their prima
 	pf.BoolVarP(&a.Quiet, "quiet", "q", false, "Minimize non-essential output")
 
 	root.AddCommand(
-		a.newProjectCmd(),
-		a.newAddCmd(),
-		a.newShowCmd(),
-		a.newContextCmd(),
-		a.newWhyBlockedCmd(),
-		a.newListCmd(),
-		a.newTreeCmd(),
-		a.newUpdateCmd(),
-		a.newMoveCmd(),
-		withAgentFlag(a.newSplitCmd()),
-		a.newStartCmd(),
-		withAgentFlag(a.newDoneCmd()),
-		withAgentFlag(a.newResolveCmd()),
-		withAgentFlag(a.newBlockCmd()),
-		a.newUnblockCmd(),
-		withAgentFlag(a.newCancelCmd()),
-		a.newReopenCmd(),
-		a.newReleaseCmd(),
-		a.newRollupCmd(),
-		withAgentFlag(a.newDeleteCmd()),
-		a.newCommentCmd(),
-		a.newNoteCmd(),
-		a.newFeedbackCmd(),
-		a.newDepCmd(),
-		a.newRefCmd(),
-		a.newFlagUpdateCmd(),
-		a.newClearUpdateCmd(),
-		a.newStaleCmd(),
-		a.newStaleRuleCmd(),
-		a.newNextCmd(),
-		a.newPrimeCmd(),
-		a.newReadyCmd(),
-		a.newUserQueueCmd(),
-		a.newSearchCmd(),
-		a.newStatusCmd(),
-		a.newLintCmd(),
-		a.newGuideCmd(),
-		a.newSchemaCmd(),
-		a.newActivityCmd(),
-		a.newCostCmd(),
-		a.newDispatchCmd(),
-		a.newInitAgentDocsCmd(),
-		a.newExportCmd(),
-		a.newImportCmd(),
 		a.newServeCmd(),
 		a.newMCPCmd(),
 		a.newUserCmd(),
 		a.newTokenCmd(),
+		a.newProjectCmd(),
+		a.newExportCmd(),
+		a.newImportCmd(),
+		a.newDispatchCmd(),
+		a.newFeedbackCmd(),
+		a.newPrimeCmd(), // retired and hidden
 	)
 
 	// Map unknown command / flag errors to exit code 2 cleanly.
@@ -311,7 +252,11 @@ func normalizeCLIError(err error) *model.AppError {
 	if strings.Contains(msg, "unknown command") || strings.Contains(msg, "accepts ") || strings.Contains(msg, "requires at least") || strings.Contains(msg, "required flag") {
 		code = model.ErrCodeValidation
 	}
-	return model.NewAppError(code, msg, "")
+	hint := ""
+	if strings.Contains(msg, "unknown command") {
+		hint = "Work on tasks, notes and plans with the ptm MCP tools (such as ptm_next and ptm_add) or in the web UI; `ptm --help` lists the server's commands."
+	}
+	return model.NewAppError(code, msg, hint)
 }
 
 func hasJSONFlag(args []string) bool {

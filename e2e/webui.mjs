@@ -32,6 +32,10 @@ const mcpText = async (name, args) => {
   return result.content.map((c) => c.text).join('\n');
 };
 const mcp = async (name, args) => JSON.parse((await mcpText(name, args)).split('\n[ptm message')[0]);
+// What agents do to tasks while the page is open.
+const add = (project, title, fields = {}) => mcp('ptm_add', { project, title, ...fields });
+const show = (task) => mcp('ptm_show', { task });
+const update = (task, fields) => mcp('ptm_update', { task, ...fields });
 
 const children = [];
 // Starts a process and resolves with the first match of pattern in its output.
@@ -156,31 +160,31 @@ const tests = {
     await page.until(`${text('#main-content')}.includes('First task')`);
     assert.equal(await page.eval(`${$(draft('quick-add:AA'))}.value`), '');
     cli('project', 'create', 'Beta', '--key', 'BB');
-    cli('add', 'Beta parent', '-p', 'BB'); // BB-1
+    await add('BB', 'Beta parent'); // BB-1
   },
 
-  async 'shows CLI writes live and keeps unsaved text'() {
+  async 'shows writes by agents live and keeps unsaved text'() {
     await page.click('.tree-title', 'First task');
     await page.until(inspecting('AA-1'));
     await page.fill(draft('comment:AA-1'), 'half a comm');
     await page.fill(draft('quick-add:AA'), 'half a title');
     await page.fill(draft('title:AA-1'), 'My unsaved title');
-    cli('add', 'From the CLI', '-p', 'AA'); // AA-2
-    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    await add('AA', 'From an agent'); // AA-2
+    await page.until(`${text('#main-content')}.includes('From an agent')`);
     assert.equal(await page.eval(`${$(draft('comment:AA-1'))}.value`), 'half a comm');
     assert.equal(await page.eval(`${$(draft('quick-add:AA'))}.value`), 'half a title');
     assert.equal(await page.eval('document.activeElement.dataset.draft'), 'title:AA-1');
-    assert.equal(cli('show', 'AA-1').title, 'First task', 'a live refresh must not save half-typed text');
+    assert.equal((await show('AA-1')).title, 'First task', 'a live refresh must not save half-typed text');
 
-    cli('update', 'AA-1', '--title', 'CLI title');
+    await update('AA-1', { title: 'Agent title' });
     await page.until(`${text('#inspector-body')}.includes('Changed elsewhere while you were editing: title')`);
     assert.equal(await page.eval(`${$(draft('title:AA-1'))}.value`), 'My unsaved title');
     await page.click('#inspector-body button', 'Discard my edits');
-    await page.until(`${$(draft('title:AA-1'))}.value === 'CLI title'`);
+    await page.until(`${$(draft('title:AA-1'))}.value === 'Agent title'`);
   },
 
   async 'saves inspector fields only when they changed'() {
-    const before = cli('show', 'AA-1').version;
+    const before = (await show('AA-1')).version;
     for (const f of ['title', 'file_refs', 'tags', 'parent']) {
       await page.eval(`${$(draft(`${f}:AA-1`))}.focus()`);
       await page.eval('document.activeElement.blur()');
@@ -188,7 +192,7 @@ const tests = {
     await page.fill(draft('tags:AA-1'), 'ui, web');
     await page.eval('document.activeElement.blur()');
     await page.until(`${$(draft('tags:AA-1'))}.defaultValue === 'ui, web'`);
-    const t = cli('show', 'AA-1');
+    const t = await show('AA-1');
     assert.deepEqual([...t.tags].sort(), ['ui', 'web']);
     assert.equal(t.version, before + 1);
     // A rejected edit reports the error and puts the old value back.
@@ -202,14 +206,14 @@ const tests = {
     await page.click('#inspector-body summary', 'History');
     await page.until(`${text('#inspector-body')}.includes('task updated: tags')`);
     assert.ok(await page.eval(`${text('#inspector-body')}.includes('First task')`), 'the old title');
-    cli('update', 'AA-1', '--desc', 'A plan');
+    await update('AA-1', { description: 'A plan' });
     await page.until(`${text('#inspector-body')}.includes('task updated: description')`); // still open after the refresh
   },
 
   async 'blocks, unblocks and cancels from the inspector'() {
     await page.click('#inspector-body button', 'Block');
     await page.answer(false);
-    assert.equal(cli('show', 'AA-1').status, 'todo', 'dismissing changes nothing');
+    assert.equal((await show('AA-1')).status, 'todo', 'dismissing changes nothing');
     await page.click('#inspector-body button', 'Block');
     await page.answer('vendor reply');
     await page.until(`${text('.stale-banner')}.includes('vendor reply')`);
@@ -218,57 +222,57 @@ const tests = {
     await page.click('#inspector-body button', 'Cancel Task');
     await page.answer('not needed');
     await page.until(`${text('#inspector-body')}.includes('Reopen')`);
-    assert.equal(cli('show', 'AA-1').status, 'cancelled');
+    assert.equal((await show('AA-1')).status, 'cancelled');
   },
 
   async 'filters the tree and hides empty toggles'() {
-    await page.until(`!${text('#main-content')}.includes('CLI title')`);
+    await page.until(`!${text('#main-content')}.includes('Agent title')`);
     await page.eval(`{ const s = ${$('[aria-label="Status filter"]')}; s.value = 'cancelled'; s.dispatchEvent(new Event('change')); }`);
-    await page.until(`${text('.tree-list')}.includes('CLI title') && !${text('.tree-list')}.includes('From the CLI')`);
+    await page.until(`${text('.tree-list')}.includes('Agent title') && !${text('.tree-list')}.includes('From an agent')`);
     await page.eval(`{ const s = ${$('[aria-label="Status filter"]')}; s.value = 'open'; s.dispatchEvent(new Event('change')); }`);
   },
 
   async 'resolves a stale decision from the inbox after confirming'() {
-    cli('add', 'Pick a colour', '-p', 'AA', '--for', 'user', '--kind', 'decision'); // AA-3
-    cli('dep', 'add', 'AA-2', '--on', 'AA-3');
-    cli('flag-update', 'AA-3', '--reason', 'palette changed');
-    cli('update', 'AA-3', '--desc', 'Blue or green');
+    await add('AA', 'Pick a colour', { owner_role: 'user', kind: 'decision' }); // AA-3
+    await update('AA-2', { add_deps: ['AA-3'] });
+    await update('AA-3', { flag_stale: 'palette changed' });
+    await update('AA-3', { description: 'Blue or green' });
     await page.click(tab('inbox'));
     await page.until(`${text('.inbox-card')}?.includes('Text changed by') && ${text('.inbox-card')}.includes('Blue or green')`);
     await page.fill(draft('resolve:AA-3'), 'Blue');
     await page.key('Enter');
     await page.answer(false);
-    assert.equal(cli('show', 'AA-3').status, 'todo', 'declining keeps the task open');
+    assert.equal((await show('AA-3')).status, 'todo', 'declining keeps the task open');
     await page.eval(`${$(draft('resolve:AA-3'))}.focus()`);
     await page.key('Enter');
     await page.answer(true);
     await page.until(`${text('#main-content')}.includes('Nothing waiting on you')`);
-    assert.equal(cli('show', 'AA-3').resolution, 'Blue');
+    assert.equal((await show('AA-3')).resolution, 'Blue');
   },
 
   async 'triages stale tasks'() {
-    cli('flag-update', 'AA-2', '--reason', 'api changed');
+    await update('AA-2', { flag_stale: 'api changed' });
     await page.click(tab('stale'));
     await page.until(`${text('#main-content')}.includes('api changed')`);
     await page.click('#main-content button', 'Clear Subtree');
     await page.until(`${text('#main-content')}.includes('Everything is up to date')`);
-    assert.equal(cli('show', 'AA-2').needs_update, false);
+    assert.equal((await show('AA-2')).needs_update, false);
   },
 
   async 'command palette opens a task in another project'() {
     await page.click(tab('tree'));
-    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    await page.until(`${text('#main-content')}.includes('From an agent')`);
     await page.key('k', CTRL);
     await page.until(`${$('#dialog-cmd')}.open`);
     await page.fill('#cmd-input', 'Beta parent');
     await page.click('.cmd-item', 'BB-1');
     await page.until(inspecting('BB-1'));
-    await page.until(`${text('#main-content')}.includes('Beta parent') && !${text('#main-content')}.includes('From the CLI')`);
+    await page.until(`${text('#main-content')}.includes('Beta parent') && !${text('#main-content')}.includes('From an agent')`);
   },
 
   async 'a subtask form picks the project of its parent'() {
     await page.click('.proj-btn', 'AA');
-    await page.until(`${text('#main-content')}.includes('From the CLI')`);
+    await page.until(`${text('#main-content')}.includes('From an agent')`);
     await page.click('#inspector-body button', '+ Add Subtask');
     await page.until(`${$('#dialog-task')}.open`);
     assert.equal(await page.eval(`${$('#task-modal-project')}.value`), 'BB');
@@ -301,8 +305,8 @@ const tests = {
   async 'adds a staleness rule, draws it and removes it'() {
     await page.click('.proj-btn', 'AA');
     await page.click(tab('tree'));
-    cli('add', 'Rule source', '-p', 'AA'); // AA-4
-    await page.click('.tree-title', 'From the CLI');
+    await add('AA', 'Rule source'); // AA-4
+    await page.click('.tree-title', 'From an agent');
     await page.until(inspecting('AA-2'));
     await page.fill(draft('rule_when:AA-2'), 'AA-4');
     await page.fill(draft('rule_reason:AA-2'), 'API will change');
@@ -312,7 +316,7 @@ const tests = {
     await page.until(`document.querySelectorAll('.graph-edge-makes_stale').length === 1`);
     await page.eval(`[...document.querySelectorAll('.graph-toolbar label')].find((n) => n.textContent === 'Staleness rules').click()`);
     await page.until(`!document.querySelector('.graph-edge-makes_stale')`);
-    assert.deepEqual(cli('done', 'AA-4', '--resolution', 'done').flagged_stale, ['AA-2']);
+    assert.deepEqual((await mcp('ptm_done', { task: 'AA-4', resolution: 'done' })).flagged_stale, ['AA-2']);
     await page.until(`${text('#inspector-body')}.includes('AA-4 was completed: API will change')`);
     await page.click('#inspector-body [title="Remove rule"]');
     await page.until(`!${text('#inspector-body')}.includes('Stale when AA-4')`);
@@ -378,7 +382,7 @@ const tests = {
 
   async 'shows the agent team, and sends messages as the user'() {
     const { name } = await mcp('ptm_team', { action: 'join', project: 'AA' }).then((r) => ({ name: r.agent }));
-    const key = cli('add', 'Team task', '-p', 'AA', '--files', 'src/a.go').key;
+    const { key } = await add('AA', 'Team task', { file_refs: ['src/a.go'] });
     await mcp('ptm_start', { task: key, agent: name });
     await mcp('ptm_team', { action: 'send', agent: name, message: 'Renaming <b>StartTask</b>' });
     await page.click(tab('team'));
@@ -404,12 +408,12 @@ const tests = {
       const { data } = await page.send('Page.captureScreenshot');
       (await import('node:fs')).writeFileSync(process.env.TEAM_SCREENSHOT, Buffer.from(data, 'base64'));
     }
-    cli('cancel', key, '--agent', name);
+    await update(key, { action: 'cancel', agent: name });
   },
 
   async 'explains dispatch, previews a ready task and saves settings'() {
-    const key = cli('add', 'Dispatchable task', '-p', 'AA', '--desc', 'Do the thing.', '--accept', 'It works.',
-      '--files', 'src/d.go', '--difficulty', 'easy', '--verify-cmd', 'true').key;
+    const { key } = await add('AA', 'Dispatchable task', { description: 'Do the thing.', acceptance_criteria: 'It works.',
+      file_refs: ['src/d.go'], difficulty: 'easy', verify_cmds: ['true'] });
     const slug = 'odd|model/v1';
     await page.eval(`import('/js/api.js').then(({ api }) => api.saveDispatchModel({ band: 4, provider: 'testprov', model_slug: '${slug}', effort: 'low', locality: 'cloud', enabled: true }))`);
     await page.click(tab('dispatch'));
@@ -475,7 +479,7 @@ const tests = {
     const status = `[aria-label="Status of feedback ${id}"]`;
     await page.fill(note, 'look at the');
     await page.eval(`${$(status)}.value = 'planned'`);
-    cli('add', 'Unrelated change', '-p', 'AA');
+    await add('AA', 'Unrelated change');
     await page.click(tab('tree'));
     await page.until(`${text('.tree-list')}.includes('Unrelated change')`);
     await page.click(tab('feedback'));
@@ -562,7 +566,7 @@ const tests = {
   },
 
   async 'deletes a task after asking, and Back does not return to it'() {
-    const key = cli('add', 'Short-lived', '-p', 'AA').key;
+    const { key } = await add('AA', 'Short-lived');
     await page.click(tab('tree'));
     await page.click('.tree-title', 'Short-lived');
     await page.until(inspecting(key));
@@ -574,7 +578,7 @@ const tests = {
     }
     await page.key('Enter');
     await page.until(`!${$('.dialog-ask')}`);
-    assert.equal(cli('show', key).title, 'Short-lived', 'Enter does not confirm a deletion');
+    assert.equal((await show(key)).title, 'Short-lived', 'Enter does not confirm a deletion');
     await page.click('#inspector-body button', 'Delete');
     await page.answer(true);
     await page.until(`!${text('.tree-list')}.includes('Short-lived') && !location.search`);
@@ -592,7 +596,7 @@ const tests = {
     await page.until(`${$('.tree-list')}`);
     await stopServer();
     await page.until(`${text('#sse-label')} === 'Reconnecting...'`);
-    cli('add', 'Added while away', '-p', 'AA');
+    await add('AA', 'Added while away');
     await startServer();
     await page.until(`${text('#sse-label')} === 'Live sync' && ${text('.tree-list')}.includes('Added while away')`);
   },

@@ -14,8 +14,8 @@ import (
 func TestDispatchCommands(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Dispatch", "--key", "DSP", "--path", t.TempDir())
-	env.mustJSON("-p", "DSP", "add", "Leaf", "--difficulty", "medium")
-	env.mustJSON("-p", "DSP", "add", "Other")
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf", Difficulty: model.DifficultyMedium})
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Other"})
 
 	// No machine has reported, so the plan explains why it cannot run.
 	if out := env.mustRun("-p", "DSP", "dispatch", "plan", "DSP-1"); !strings.Contains(out, "cannot be dispatched now") {
@@ -107,7 +107,7 @@ func TestDispatchCommands(t *testing.T) {
 func TestDispatchRunFailsWhenNoTaskCould(t *testing.T) {
 	env := newCLITestEnv(t)
 	env.mustJSON("project", "create", "Dispatch", "--key", "DSP", "--path", t.TempDir())
-	env.mustJSON("-p", "DSP", "add", "Leaf")
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf"})
 	code, _, _, stderr := env.run("--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-8", "DSP-9")
 	if code == model.ExitOK || !strings.Contains(stderr, "Not dispatched: DSP-8") || !strings.Contains(stderr, "Not dispatched: DSP-9") {
 		t.Fatalf("code %d, stderr %q", code, stderr)
@@ -118,27 +118,5 @@ func TestDispatchRunFailsWhenNoTaskCould(t *testing.T) {
 	}
 	if code, _, _, stderr := env.run("--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-1", "DSP-9"); code != model.ExitOK || !strings.Contains(stderr, "Not dispatched: DSP-9") {
 		t.Fatalf("one of two: code %d, stderr %q", code, stderr)
-	}
-}
-
-func TestReopenAndDepTreeOutput(t *testing.T) {
-	env := newCLITestEnv(t)
-	env.mustJSON("project", "create", "Reopen", "--key", "RO", "--path", t.TempDir())
-	env.mustJSON("-p", "RO", "add", "A")
-	env.mustJSON("-p", "RO", "add", "B", "--depends-on", "RO-1")
-	env.mustJSON("-p", "RO", "add", "C", "--depends-on", "RO-1", "--depends-on", "RO-2")
-	if out := env.mustRun("-p", "RO", "dep", "tree", "RO-3"); strings.Count(out, "RO-1") != 2 || strings.Count(out, "(shown elsewhere)") != 1 {
-		t.Fatalf("tree: %q", out)
-	}
-	env.mustJSON("-p", "RO", "done", "RO-1", "--resolution", "x")
-	if out := env.mustRun("-p", "RO", "reopen", "RO-1"); !strings.Contains(out, "RO-2, RO-3") {
-		t.Fatalf("reopen: %q", out)
-	}
-	env.mustJSON("-p", "RO", "done", "RO-1", "--resolution", "x")
-	if out := env.mustRun("-p", "RO", "reopen", "RO-1", "--flag-dependents"); strings.Contains(out, "Warning") {
-		t.Fatalf("reopen: %q", out)
-	}
-	if out := env.mustRun("-p", "RO", "show", "RO-2"); !strings.Contains(out, "RO-1 was reopened") {
-		t.Fatalf("show: %q", out)
 	}
 }

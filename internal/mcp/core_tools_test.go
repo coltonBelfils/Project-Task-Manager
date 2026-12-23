@@ -870,7 +870,7 @@ func TestVerifyCmdsAndFileScopePolicyMCP(t *testing.T) {
 		t.Fatalf("ptm_find did not include %s", splitReply.Tasks[1].Key)
 	}
 
-	// 4. ptm://schema has the enums of `ptm schema`.
+	// 4. ptm://schema has every enum.
 	res, rpcErr := srv.readResource(t.Context(), "ptm://schema")
 	if rpcErr != nil {
 		t.Fatalf("readResource ptm://schema: %v", rpcErr)

@@ -10,12 +10,12 @@ import (
 //go:embed AGENT_GUIDE.md
 var AgentGuide string
 
-// AgentsSnippet is the drop-in AGENTS.md / CLAUDE.md section printed by ptm init-agent-docs.
+// AgentsSnippet is the drop-in AGENTS.md / CLAUDE.md section that the setup guide hands out.
 //
 //go:embed AGENTS_SNIPPET.md
 var AgentsSnippet string
 
-// SkillMD is the agent skill file printed by ptm init-agent-docs --format skill.
+// SkillMD is the agent skill file that the setup guide hands out.
 //
 //go:embed skill/SKILL.md
 var SkillMD string

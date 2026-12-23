@@ -25,7 +25,7 @@ $PTM_FEEDBACK_DB, or <name>-feedback.db beside the main database (ptm.db -> ptm-
 Admins (the local user is one) see everyone's feedback; other users only their own.`,
 	}
 	cmd.AddCommand(a.newFeedbackListCmd(), a.newFeedbackShowCmd(), a.newFeedbackSetStatusCmd(),
-		a.newFeedbackAddCmd(), a.newFeedbackPromoteCmd())
+		a.newFeedbackPromoteCmd())
 	return cmd
 }
 
@@ -274,51 +274,6 @@ func (a *App) newFeedbackSetStatusCmd() *cobra.Command {
 	cmd.Flags().StringVar(&note, "note", "", "Triage note")
 	cmd.Flags().StringVar(&task, "task", "", "Link to a task (e.g. PTM-170); empty clears the link")
 	cmd.Flags().Int64Var(&dupOf, "duplicate-of", 0, "Mark as a duplicate of another feedback id")
-	return cmd
-}
-
-func (a *App) newFeedbackAddCmd() *cobra.Command {
-	var category, tool, severity, details, suggestion, example string
-	cmd := &cobra.Command{
-		Use:   "add <summary>",
-		Short: "Record feedback about ptm (agents with MCP use ptm_feedback instead)",
-		Example: `  ptm feedback add "ptm next is too long for a hook" --category efficiency --tool ptm_next \
-    --suggestion "a --brief mode with counts only"`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			_, fb, _, me, err := a.feedbackContext(ctx)
-			if err != nil {
-				return err
-			}
-			role, name, err := a.actor()
-			if err != nil {
-				return err
-			}
-			if tool != "" && !strings.HasPrefix(tool, "ptm_") {
-				tool = "ptm_" + tool
-			}
-			project := strings.TrimSpace(a.ProjectFlag)
-			e, dup, err := fb.Add(ctx, feedback.Input{
-				UserID: me.ID, UserHandle: me.Handle, AuthorRole: string(role), AuthorName: name,
-				ClientName: "ptm-cli", ProjectKey: project, Category: category, Tool: tool, Severity: severity,
-				Summary: args[0], Details: details, Suggestion: suggestion, Example: example,
-			})
-			if err != nil {
-				return err
-			}
-			if dup && !a.JSONOutput && !a.Quiet {
-				fmt.Fprintf(a.Out, "Already reported; count is now %d.\n", e.Count)
-			}
-			return a.printFeedback(e)
-		},
-	}
-	cmd.Flags().StringVar(&category, "category", "", "Required: "+strings.Join(feedback.Categories, ", "))
-	cmd.Flags().StringVar(&tool, "tool", "", "The ptm tool it is about (e.g. ptm_add)")
-	cmd.Flags().StringVar(&severity, "severity", "", "low, medium (default) or high")
-	cmd.Flags().StringVar(&details, "details", "", "What happened")
-	cmd.Flags().StringVar(&suggestion, "suggestion", "", "What would work better")
-	cmd.Flags().StringVar(&example, "example", "", "The call made and what was expected")
 	return cmd
 }
 

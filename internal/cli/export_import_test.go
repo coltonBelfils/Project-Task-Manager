@@ -22,13 +22,10 @@ func TestCLIExportImportLocalAndRemote(t *testing.T) {
 	if code != model.ExitOK {
 		t.Fatalf("project create: %s", raw)
 	}
-	code, _, raw = runCLI(t, srcDB, "--json", "-p", "EXC", "add", "Task A")
-	if code != model.ExitOK {
-		t.Fatalf("add: %s", raw)
-	}
-	code, _, raw = runCLI(t, srcDB, "--json", "-p", "EXC", "note", "add", "Pinned note", "--pin")
-	if code != model.ExitOK {
-		t.Fatalf("note add: %s", raw)
+	src := openStore(t, srcDB)
+	addTask(t, src, store.CreateTaskInput{ProjectKey: "EXC", Title: "Task A"})
+	if _, err := src.AddNote(t.Context(), store.NoteInput{ProjectKey: "EXC", Title: new("Pinned note"), Pinned: new(true)}, model.OwnerAgent, ""); err != nil {
+		t.Fatal(err)
 	}
 
 	code, env, raw := runCLI(t, srcDB, "--json", "-p", "EXC", "export", "--dir", expDir)
@@ -58,10 +55,7 @@ func TestCLIExportImportLocalAndRemote(t *testing.T) {
 	}
 
 	// --dry-run without --force previews the conflict instead of failing, and writes nothing.
-	code, _, raw = runCLI(t, dstDB, "--json", "-p", "EXC", "add", "Only in dst")
-	if code != model.ExitOK {
-		t.Fatalf("add in dst: %s", raw)
-	}
+	only := addTask(t, openStore(t, dstDB), store.CreateTaskInput{ProjectKey: "EXC", Title: "Only in dst"})
 	code, env, raw = runCLI(t, dstDB, "--json", "import", "--dir", expDir, "--dry-run")
 	if code != model.ExitOK || !env.OK {
 		t.Fatalf("import --dry-run failed: code=%d raw=%s", code, raw)
@@ -70,9 +64,8 @@ func TestCLIExportImportLocalAndRemote(t *testing.T) {
 	if !dry.DryRun || !dry.RequiresForce || len(dry.Replaced) != 1 || dry.Replaced[0].Counts.Tasks != 2 || dry.Imported.Tasks != 1 {
 		t.Fatalf("dry run result: %s", raw)
 	}
-	code, _, raw = runCLI(t, dstDB, "--json", "-p", "EXC", "show", "EXC-2")
-	if code != model.ExitOK {
-		t.Fatalf("dry run deleted EXC-2: %s", raw)
+	if _, err := openStore(t, dstDB).GetTask(t.Context(), "", only.Key); err != nil {
+		t.Fatalf("dry run deleted %s: %v", only.Key, err)
 	}
 	code, _, out := runCLI(t, dstDB, "import", "--dir", expDir, "--force", "--dry-run")
 	if code != model.ExitOK || !bytes.Contains([]byte(out), []byte("Would delete existing project EXC")) || !bytes.Contains([]byte(out), []byte("Nothing was written.")) {

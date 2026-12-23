@@ -3290,7 +3290,7 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 		}
 
 		// Cancelled parents stay cancelled, and externally blocked parents keep their block
-		// until someone runs `ptm unblock`.
+		// until someone unblocks it.
 		if total == 0 && parent.Status == model.StatusInProgress {
 			// Its last open child is gone. Unless someone started the parent itself, nobody is
 			// working on it: it is a leaf again and ready (PTM-895).
@@ -3306,7 +3306,7 @@ func syncAncestorsTx(ctx context.Context, tx *Tx, startParentID *int64, actorRol
 			now := nowUTC()
 			if doneCount == total && !parent.NeedsUpdate {
 				// A for:user parent is never closed for the user: once its children are done it
-				// waits in the user queue for ptm resolve. The exception is a decision split into
+				// waits in the user queue for an answer. The exception is a decision split into
 				// sub-decisions the user answered one by one: their answers are the parent's answer.
 				resolution := ""
 				closeIt := parent.Status != model.StatusDone && parent.OwnerRole != model.OwnerUser

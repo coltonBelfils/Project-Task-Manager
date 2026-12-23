@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"ptm/internal/config"
+	"ptm/internal/harness"
 	"ptm/internal/link"
 	"ptm/internal/link/agy"
 	linkgit "ptm/internal/link/git"
@@ -88,10 +89,10 @@ func find(name string) string {
 
 // scanHarnesses checks each agent harness's ptm MCP entry against the configured server, with
 // the current directory as the project for Claude Code's project scopes.
-func scanHarnesses() []link.HarnessStatus {
+func scanHarnesses() []harness.Status {
 	home, _ := os.UserHomeDir()
 	dir, _ := os.Getwd()
-	return link.ScanHarnesses(link.HarnessScan{Home: home, Dir: dir,
+	return harness.Scan(harness.ScanOptions{Home: home, Dir: dir,
 		Server: config.LoadLinkConfig().Server,
 		LookPath: func(name string) (string, error) {
 			if p := find(name); p != "" {
@@ -151,7 +152,7 @@ func run(args []string) error {
 				b, _ := json.MarshalIndent(r.Status, "", "  ")
 				fmt.Println(string(b))
 			}
-			fmt.Print("ptm MCP in agent harnesses:\n" + link.FormatHarnesses(harnesses))
+			fmt.Print("ptm MCP in agent harnesses:\n" + harness.Format(harnesses))
 		}
 		if r.Status == nil {
 			return fmt.Errorf("not running (%v); start it with: ptm-link install", err)
@@ -389,7 +390,7 @@ func setup(server, machine string) error {
 	}
 	ctx := context.Background()
 	tok, handle := "", ""
-	for _, c := range link.TokenCandidates(home, server, os.Getenv) {
+	for _, c := range harness.TokenCandidates(home, server, os.Getenv) {
 		h, err := (link.Client{Server: server, Token: c.Token}).Me(ctx)
 		var app *model.AppError
 		if err != nil && !errors.As(err, &app) {
@@ -414,7 +415,7 @@ func setup(server, machine string) error {
 		tok, handle = t, h
 		fmt.Printf("Signed in as ptm user %s.\n", h)
 	}
-	path, err := link.SaveToken(home, tok)
+	path, err := harness.SaveToken(home, tok)
 	if err != nil {
 		return err
 	}

@@ -184,3 +184,16 @@ func TestSeatbeltRefusesSymlinkedGit(t *testing.T) {
 		t.Errorf("wrap accepted a .git that is a symbolic link: %v", err)
 	}
 }
+
+// T3 Code's folder holds agents' MCP settings wherever $T3CODE_HOME puts it.
+func TestMovedT3HomeIsPrivate(t *testing.T) {
+	home := t.TempDir()
+	t3 := filepath.Join(home, "apps", "t3")
+	t.Setenv("T3CODE_HOME", t3)
+	priv := privatePathsOf(home)
+	for _, p := range []string{t3, filepath.Join(home, ".t3"), filepath.Join(home, ".claude.json"), filepath.Join(home, ".ssh")} {
+		if !slices.Contains(priv.dirs, p) {
+			t.Errorf("%s is not private", p)
+		}
+	}
+}

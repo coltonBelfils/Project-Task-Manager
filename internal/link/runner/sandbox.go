@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ptm/internal/harness"
 )
 
 // Sandbox confines a command a model chose: with bubblewrap (bwrap) on Linux, and with
@@ -125,9 +127,8 @@ var sandboxEtc = []string{
 
 // sandboxPrivateHome are home folders never bound, even when PATH or a toolchain variable
 // points into them: credentials, ptm's own configuration and state, and those of the agent
-// harnesses (whose MCP settings hold ptm tokens) live there.
-var sandboxPrivateHome = []string{".config", ".ssh", ".gnupg", ".aws", ".docker", ".kube", ".netrc", ".local/share", ".local/state",
-	".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".t3"}
+// harnesses (harness.PrivatePaths, whose MCP settings hold ptm tokens) live there.
+var sandboxPrivateHome = []string{".config", ".ssh", ".gnupg", ".aws", ".docker", ".kube", ".netrc", ".local/share", ".local/state"}
 
 type sandboxMount struct {
 	flag, path string
@@ -258,8 +259,12 @@ func privatePathsOf(home string) privatePaths {
 	}
 	pp.homes = withResolved(filepath.Clean(home))
 	for _, h := range pp.homes {
+		private := harness.PrivatePaths(h)
 		for _, f := range sandboxPrivateHome {
-			for _, d := range withResolved(filepath.Join(h, f)) {
+			private = append(private, filepath.Join(h, f))
+		}
+		for _, p := range private {
+			for _, d := range withResolved(p) {
 				if !slices.Contains(pp.dirs, d) {
 					pp.dirs = append(pp.dirs, d)
 				}

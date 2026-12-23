@@ -25,6 +25,7 @@ func TestPackageBoundaries(t *testing.T) {
 		"api":       append([]string{"remote"}, noMCP...),
 		"remote":    {"api"},
 		"dispatch":  {"link", "store", "orchstore", "mcp"},
+		"harness":   append([]string{"risk", "model"}, leaf...),
 		"link":      {"dispatch", "store"},
 		"mcp":       {"dispatch", "link", "orchstore"},
 	} {

@@ -1,4 +1,4 @@
-package link
+package harness
 
 import (
 	"encoding/json"
@@ -25,15 +25,15 @@ func writeFixture(t *testing.T, path, body string) {
 
 func noBinaries(string) (string, error) { return "", errors.New("not found") }
 
-func byHarness(list []HarnessStatus) map[string]HarnessStatus {
-	m := map[string]HarnessStatus{}
+func byHarness(list []Status) map[string]Status {
+	m := map[string]Status{}
 	for _, h := range list {
 		m[h.Harness] = h
 	}
 	return m
 }
 
-func TestScanHarnessesClassifies(t *testing.T) {
+func TestScanClassifies(t *testing.T) {
 	home := t.TempDir()
 	// Claude Code: user scope OK.
 	writeFixture(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{"ptm":{"type":"http","url":"`+testServer+`/mcp?k=secret","headers":{"Authorization":"Bearer `+testToken+`"}}}}`)
@@ -62,7 +62,7 @@ Authorization = "Bearer `+testToken+`"
 		}
 		return "", errors.New("no")
 	}
-	got := byHarness(ScanHarnesses(HarnessScan{Home: home, Server: testServer, LookPath: lookPath}))
+	got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: lookPath}))
 	want := map[string]string{"claude": MCPOK, "antigravity": MCPStaleURL, "codex": MCPDisabled, "cursor": MCPLocalStdio, "t3": MCPInherited}
 	for id, status := range want {
 		if got[id].Status != status || !got[id].Installed {
@@ -82,7 +82,7 @@ Authorization = "Bearer `+testToken+`"
 		t.Errorf("t3 binary %q", got["t3"].Binary)
 	}
 	b, _ := json.Marshal(got)
-	text := string(b) + FormatHarnesses(ScanHarnesses(HarnessScan{Home: home, Server: testServer, LookPath: lookPath}))
+	text := string(b) + Format(Scan(ScanOptions{Home: home, Server: testServer, LookPath: lookPath}))
 	for _, secret := range []string{testToken, "secret", "Bearer"} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("scan output leaks %q: %s", secret, text)
@@ -90,13 +90,13 @@ Authorization = "Bearer `+testToken+`"
 	}
 }
 
-func TestScanHarnessesMissingAndNotInstalled(t *testing.T) {
+func TestScanMissingAndNotInstalled(t *testing.T) {
 	home := t.TempDir()
 	writeFixture(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{"github":{"type":"http","url":"https://api.github.com/mcp"}}}`)
 	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got := byHarness(ScanHarnesses(HarnessScan{Home: home, Server: testServer, LookPath: noBinaries}))
+	got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))
 	if got["claude"].Status != MCPMissing {
 		t.Errorf("claude %+v", got["claude"])
 	}
@@ -108,7 +108,7 @@ func TestScanHarnessesMissingAndNotInstalled(t *testing.T) {
 			t.Errorf("%s %+v", id, got[id])
 		}
 	}
-	if out := FormatHarnesses(ScanHarnesses(HarnessScan{Home: t.TempDir(), LookPath: noBinaries})); !strings.Contains(out, "no agent harnesses") {
+	if out := Format(Scan(ScanOptions{Home: t.TempDir(), LookPath: noBinaries})); !strings.Contains(out, "no agent harnesses") {
 		t.Errorf("empty format %q", out)
 	}
 }
@@ -130,7 +130,7 @@ func TestScanClaudeScopes(t *testing.T) {
 	}
 	for _, c := range cases {
 		writeFixture(t, filepath.Join(home, ".claude.json"), claude(c.project))
-		got := byHarness(ScanHarnesses(HarnessScan{Home: home, Server: testServer, Dir: proj, LookPath: noBinaries}))["claude"]
+		got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, Dir: proj, LookPath: noBinaries}))["claude"]
 		if got.Status != c.status || got.Config != c.config {
 			t.Errorf("%s: %+v", c.name, got)
 		}
@@ -138,7 +138,7 @@ func TestScanClaudeScopes(t *testing.T) {
 	// No .mcp.json: the user scope applies.
 	os.Remove(filepath.Join(proj, ".mcp.json"))
 	writeFixture(t, filepath.Join(home, ".claude.json"), claude(`{}`))
-	if got := byHarness(ScanHarnesses(HarnessScan{Home: home, Server: testServer, Dir: proj, LookPath: noBinaries}))["claude"]; got.Status != MCPOK {
+	if got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, Dir: proj, LookPath: noBinaries}))["claude"]; got.Status != MCPOK {
 		t.Errorf("user scope: %+v", got)
 	}
 }
@@ -147,7 +147,7 @@ func TestScanFindsRenamedEntryAndBadJSON(t *testing.T) {
 	home := t.TempDir()
 	writeFixture(t, filepath.Join(home, ".cursor", "mcp.json"), `{"mcpServers":{"tasks":{"url":"`+testServer+`/mcp/"}}}`)
 	writeFixture(t, filepath.Join(home, ".gemini", "config", "mcp_config.json"), `{not json`)
-	got := byHarness(ScanHarnesses(HarnessScan{Home: home, Server: testServer, LookPath: noBinaries}))
+	got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))
 	if got["cursor"].Status != MCPOK {
 		t.Errorf("cursor %+v", got["cursor"])
 	}
@@ -184,5 +184,18 @@ url = "ignored"
 `))
 	if len(s) != 1 || s["ptm"].Command != "ptm" || s["ptm"].URL != "" {
 		t.Fatalf("%+v", s)
+	}
+}
+
+// T3 Code counts as installed where $T3CODE_HOME puts it.
+func TestScanFindsMovedT3(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", filepath.Join(home, "apps", "t3"))
+	if got := byHarness(Scan(ScanOptions{Home: home, LookPath: noBinaries}))["t3"]; got.Installed {
+		t.Fatalf("T3 found before it exists: %+v", got)
+	}
+	writeFixture(t, T3Settings(filepath.Join(home, "apps", "t3")), "{}")
+	if got := byHarness(Scan(ScanOptions{Home: home, LookPath: noBinaries}))["t3"]; !got.Installed || got.Status != MCPInherited {
+		t.Fatalf("moved T3 not found: %+v", got)
 	}
 }

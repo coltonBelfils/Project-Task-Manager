@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"ptm/internal/harness"
 	"ptm/internal/model"
 
 	_ "modernc.org/sqlite"
@@ -281,10 +282,14 @@ func (t *usageTracker) conversation(id string) string {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	for _, dir := range []string{".gemini/antigravity-cli", ".gemini/antigravity",
-		".t3/userdata/providers/antigravity/*/antigravity-acp"} {
-		if m, _ := filepath.Glob(filepath.Join(home, dir, "conversations", id+".db")); len(m) > 0 {
-			return m[0]
+	gemini := harness.Antigravity.Dir(home)
+	dirs := []string{filepath.Join(gemini, "antigravity-cli"), filepath.Join(gemini, "antigravity")}
+	for _, profile := range harness.T3AntigravityProfiles(home) {
+		dirs = append(dirs, filepath.Join(profile, "antigravity-acp"))
+	}
+	for _, dir := range dirs {
+		if path := filepath.Join(dir, "conversations", id+".db"); isFile(path) {
+			return path
 		}
 	}
 	return ""
@@ -328,6 +333,11 @@ func (t *usageTracker) antigravity(path string, sum usageSum) {
 		c.Used = t.clock()
 		t.cursors[path] = c
 	}
+}
+
+func isFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
 }
 
 // antigravityUsage reads one gen_metadata blob. It is an undocumented protobuf; as observed:

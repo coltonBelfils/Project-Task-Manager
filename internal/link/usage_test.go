@@ -203,3 +203,14 @@ func TestHooksReportTranscriptUsage(t *testing.T) {
 			Effort: "high", InputTokens: 3, OutputTokens: 70, CachedTokens: 900, CacheWriteTokens: 80, Requests: 1}
 	})
 }
+
+// T3 Code's folder moves with $T3CODE_HOME, and its Antigravity conversations with it.
+func TestConversationInMovedT3Home(t *testing.T) {
+	home, t3 := t.TempDir(), t.TempDir()
+	t.Setenv("T3CODE_HOME", t3)
+	want := filepath.Join(t3, "userdata", "providers", "antigravity", "p1", "antigravity-acp", "conversations", "abc.db")
+	appendFile(t, want, "")
+	if got := (&usageTracker{home: home}).conversation("abc"); got != want {
+		t.Fatalf("conversation = %q, want %q", got, want)
+	}
+}

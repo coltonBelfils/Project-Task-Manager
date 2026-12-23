@@ -1,4 +1,4 @@
-package link
+package harness
 
 import (
 	"bufio"
@@ -28,8 +28,8 @@ const (
 	MCPNotInstalled = "not_installed" // neither the program nor its config folder exists
 )
 
-// HarnessStatus is what the scanner found for one harness.
-type HarnessStatus struct {
+// Status is what the scanner found for one harness.
+type Status struct {
 	Harness   string `json:"harness"` // claude, antigravity, codex, cursor, t3
 	Name      string `json:"name"`
 	Installed bool   `json:"installed"`
@@ -41,8 +41,8 @@ type HarnessStatus struct {
 	Detail    string `json:"detail,omitempty"`
 }
 
-// HarnessScan holds what ScanHarnesses needs. Home is required; the rest may be empty.
-type HarnessScan struct {
+// ScanOptions holds what Scan needs. Home is required; the rest may be empty.
+type ScanOptions struct {
 	Home     string
 	Server   string // the canonical ptm server, e.g. https://pi:8443
 	Dir      string // a project directory, for Claude Code's project and local scopes
@@ -55,57 +55,46 @@ type mcpEntry struct {
 	disabled     bool
 }
 
-type harnessDef struct {
-	id, name string
-	bins     []string
-	marks    []string // ~/-relative config paths whose presence means installed
-	scan     func(s HarnessScan) (entry *mcpEntry, config, detail string)
+// scanners find a harness's ptm entry, and say which file it is in or would be.
+var scanners = map[string]func(s ScanOptions) (entry *mcpEntry, config, detail string){
+	Claude.ID:      scanClaude,
+	Antigravity.ID: scanJSONFiles(Antigravity),
+	Codex.ID:       scanCodex,
+	Cursor.ID:      scanJSONFiles(Cursor),
 }
 
-var harnessDefs = []harnessDef{
-	{"claude", "Claude Code", []string{"claude"}, []string{".claude", ".claude.json"}, scanClaude},
-	{"antigravity", "Antigravity", []string{"agy", "antigravity"}, []string{".gemini"}, scanAntigravity},
-	{"codex", "Codex", []string{"codex"}, []string{".codex"}, scanCodex},
-	{"cursor", "Cursor", []string{"cursor-agent", "cursor"}, []string{".cursor"}, scanCursor},
-	{"t3", "T3 Code", []string{"t3"}, []string{".t3"}, nil},
-}
-
-// ScanHarnesses reports every known harness, installed or not, in a fixed order.
-func ScanHarnesses(s HarnessScan) []HarnessStatus {
-	out := make([]HarnessStatus, 0, len(harnessDefs))
-	for _, def := range harnessDefs {
-		st := HarnessStatus{Harness: def.id, Name: def.name}
+// Scan reports every known harness, installed or not, in a fixed order.
+func Scan(s ScanOptions) []Status {
+	out := make([]Status, 0, len(all))
+	for _, h := range all {
+		st := Status{Harness: h.ID, Name: h.Name}
 		if s.LookPath != nil {
-			for _, b := range def.bins {
+			for _, b := range h.bins {
 				if p, err := s.LookPath(b); err == nil && p != "" {
 					st.Binary = p
 					break
 				}
 			}
 		}
-		st.Installed = st.Binary != "" || slices.ContainsFunc(def.marks, func(rel string) bool {
-			return exists(filepath.Join(s.Home, rel))
-		})
-		if !st.Installed {
+		st.Installed = st.Binary != "" || h.installed(s.Home)
+		scan := scanners[h.ID]
+		switch {
+		case !st.Installed:
 			st.Status = MCPNotInstalled
-			out = append(out, st)
-			continue
-		}
-		if def.scan == nil { // T3 Code
+		case scan == nil: // T3 Code
 			st.Status = MCPInherited
 			st.Detail = "T3 Code agents use each provider's own MCP config (see Claude Code, Codex, Antigravity, Cursor)"
-			out = append(out, st)
-			continue
+		default:
+			entry, config, detail := scan(s)
+			st.Config, st.Detail = config, detail
+			classify(&st, entry, s.Server)
 		}
-		entry, config, detail := def.scan(s)
-		st.Config, st.Detail = config, detail
-		classify(&st, entry, s.Server)
 		out = append(out, st)
 	}
 	return out
 }
 
-func classify(st *HarnessStatus, e *mcpEntry, server string) {
+func classify(st *Status, e *mcpEntry, server string) {
 	switch {
 	case e == nil:
 		st.Status = MCPMissing
@@ -243,8 +232,8 @@ func readMCPServers(path string) (servers map[string]jsonServer, detail string, 
 // scanClaude follows Claude Code's precedence: the local scope (this project in
 // ~/.claude.json), then the project's .mcp.json (unless the user turned it off), then the
 // user scope.
-func scanClaude(s HarnessScan) (*mcpEntry, string, string) {
-	path := filepath.Join(s.Home, ".claude.json")
+func scanClaude(s ScanOptions) (*mcpEntry, string, string) {
+	path := filepath.Join(s.Home, Claude.mcp[0])
 	b, _ := readLimited(path, 64<<20)
 	var doc struct {
 		MCPServers map[string]jsonServer `json:"mcpServers"`
@@ -287,40 +276,34 @@ func scanClaude(s HarnessScan) (*mcpEntry, string, string) {
 	return e, tildePath(s.Home, path), detail
 }
 
-func scanJSONFiles(s HarnessScan, rels ...string) (*mcpEntry, string, string) {
-	first := ""
-	for _, rel := range rels {
-		path := filepath.Join(s.Home, rel)
-		servers, detail, ok := readMCPServers(path)
-		if !ok {
-			continue
+func scanJSONFiles(h Harness) func(ScanOptions) (*mcpEntry, string, string) {
+	return func(s ScanOptions) (*mcpEntry, string, string) {
+		first := ""
+		for _, rel := range h.mcp {
+			path := filepath.Join(s.Home, rel)
+			servers, detail, ok := readMCPServers(path)
+			if !ok {
+				continue
+			}
+			if first == "" {
+				first = tildePath(s.Home, path)
+			}
+			if detail != "" {
+				return nil, tildePath(s.Home, path), detail
+			}
+			if e, _ := pickPTM(servers, s.Server); e != nil {
+				return e, tildePath(s.Home, path), ""
+			}
 		}
 		if first == "" {
-			first = tildePath(s.Home, path)
+			first = "~/" + h.mcp[0]
 		}
-		if detail != "" {
-			return nil, tildePath(s.Home, path), detail
-		}
-		if e, _ := pickPTM(servers, s.Server); e != nil {
-			return e, tildePath(s.Home, path), ""
-		}
+		return nil, first, ""
 	}
-	if first == "" {
-		first = "~/" + rels[0]
-	}
-	return nil, first, ""
 }
 
-func scanAntigravity(s HarnessScan) (*mcpEntry, string, string) {
-	return scanJSONFiles(s, ".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json")
-}
-
-func scanCursor(s HarnessScan) (*mcpEntry, string, string) {
-	return scanJSONFiles(s, ".cursor/mcp.json")
-}
-
-func scanCodex(s HarnessScan) (*mcpEntry, string, string) {
-	path := filepath.Join(s.Home, ".codex", "config.toml")
+func scanCodex(s ScanOptions) (*mcpEntry, string, string) {
+	path := filepath.Join(s.Home, Codex.mcp[0])
 	cfg := tildePath(s.Home, path)
 	f, err := os.Open(path)
 	if err != nil {
@@ -424,8 +407,8 @@ func tomlString(val string) string {
 	return ""
 }
 
-// FormatHarnesses renders installed harnesses as one line each, for ptm-link status.
-func FormatHarnesses(list []HarnessStatus) string {
+// Format renders installed harnesses as one line each, for ptm-link status.
+func Format(list []Status) string {
 	var b strings.Builder
 	for _, h := range list {
 		if !h.Installed {

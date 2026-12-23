@@ -89,7 +89,7 @@ var proseVerdict = regexp.MustCompile(`(?im)^[\s>*_#-]*verdict[\s*_]*[:=][\s*_]*
 // that, it reads the last "Verdict: approve|request_changes|defer" line, or such a verdict
 // ending the report, since models given a single report string write it as prose (PTM-519).
 func ParseVerdict(report string) (Verdict, bool) {
-	raw, ok := lastObject(report, func(m map[string]json.RawMessage) bool { _, has := m["verdict"]; return has })
+	raw, ok := lastObject(report, func(_ []byte, m map[string]json.RawMessage) bool { _, has := m["verdict"]; return has })
 	if !ok {
 		return parseProseVerdict(report)
 	}
@@ -123,15 +123,16 @@ func parseProseVerdict(report string) (Verdict, bool) {
 }
 
 // lastObject finds the last JSON object in text that want accepts.
-func lastObject(text string, want func(map[string]json.RawMessage) bool) ([]byte, bool) {
+func lastObject(text string, want func(raw []byte, m map[string]json.RawMessage) bool) ([]byte, bool) {
 	for i := strings.LastIndexByte(text, '{'); i >= 0; i = strings.LastIndexByte(text[:i], '{') {
 		for j := strings.LastIndexByte(text, '}'); j > i; j = strings.LastIndexByte(text[:j], '}') {
+			raw := []byte(text[i : j+1])
 			var m map[string]json.RawMessage
-			if json.Unmarshal([]byte(text[i:j+1]), &m) != nil {
+			if json.Unmarshal(raw, &m) != nil {
 				continue
 			}
-			if want(m) {
-				return []byte(text[i : j+1]), true
+			if want(raw, m) {
+				return raw, true
 			}
 			break
 		}
@@ -255,8 +256,8 @@ func (o *Orchestrator) launchReviewer(ctx context.Context, worker model.Dispatch
 		o.withdrawConsults(ctx, cur, 0, "dispatch run "+itoa(cur.ID)+" is "+stepOf(cur).String())
 		return cur, nil
 	}
-	if model.RunStateTerminal(rv.State) {
-		return cur, nil
+	if model.RunStateTerminal(rv.State) || !isReview(rv) {
+		return cur, nil // a failed launch gave the worker back; the next reviewer wrote the note
 	}
 	return o.transition(ctx, cur, Transition{Set: withNote(fmt.Sprintf(
 		"checks passed; no verify_cmds, so reviewer run %d (%s/%s, band %d) reviews the diff", rv.ID, rv.Provider, rv.Model, rv.Band))})

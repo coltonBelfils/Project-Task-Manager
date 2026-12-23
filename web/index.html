@@ -4,14 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <script>
-    try {
-      const saved = localStorage.getItem("color-scheme");
-      if (saved === "light" || saved === "dark") {
-        document.querySelector('meta[name="color-scheme"]').content = saved;
-      }
-    } catch (_) {}
-  </script>
+  <script src="/js/scheme.js"></script>
   <title>ptm — Project Todo Manager</title>
   <link rel="stylesheet" href="/css/styles.css">
 </head>

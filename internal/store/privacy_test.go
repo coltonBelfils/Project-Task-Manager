@@ -110,6 +110,9 @@ func TestCleanStatusNoteRedactsProviderKeys(t *testing.T) {
 			t.Fatalf("%s: %q", secret, got)
 		}
 	}
+	if got := cleanStatusNote("exit 1: DB_PASSWORD=hunter2 make"); got != "exit 1: DB_PASSWORD=[redacted] make" {
+		t.Fatalf("a password given by name: %q", got)
+	}
 }
 
 func TestCreateProjectTrainingChoice(t *testing.T) {

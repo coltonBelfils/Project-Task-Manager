@@ -11,10 +11,10 @@ package runner
 import (
 	"context"
 	"errors"
-	"regexp"
 	"strings"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // The contract's data types cross the wire to the server, so model defines them.
@@ -104,38 +104,10 @@ type Runner interface {
 	Cancel(ctx context.Context, h Handle, reason string) error
 }
 
-// secretPatterns match credentials that must never leave the machine in excerpts, errors
-// or status notes. Kept in step with store.cleanStatusNote and link.hookSecretPatterns.
-var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`ptm_(?:w_)?[0-9a-fA-F]{16,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9_-]{10,}`),
-	regexp.MustCompile(`AIza[0-9A-Za-z_-]{16,}`),
-	regexp.MustCompile(`gsk_[A-Za-z0-9]{16,}`),
-	regexp.MustCompile(`nvapi-[A-Za-z0-9_-]{16,}`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{22,}`),
-	regexp.MustCompile(`xox[abeprs]-[0-9A-Za-z-]{10,}`),
-	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}`),
-	regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|APIKEY))\s*[=:]\s*\S+`),
-}
-
-// Redact replaces credentials in s with "[redacted]". Multi-line text keeps its lines.
-func Redact(s string) string {
-	for i, pat := range secretPatterns {
-		if i == len(secretPatterns)-1 {
-			s = pat.ReplaceAllString(s, "$1=[redacted]")
-			continue
-		}
-		s = pat.ReplaceAllString(s, "[redacted]")
-	}
-	return s
-}
-
 // TailExcerpt redacts s and returns at most max bytes from its end, cut on a line boundary
 // (and a UTF-8 rune boundary) when possible, prefixed with a truncation marker.
 func TailExcerpt(s string, max int) string {
-	s = strings.TrimRight(Redact(s), "\n")
+	s = strings.TrimRight(redact.Text(s), "\n")
 	if max <= 0 || len(s) <= max {
 		return s
 	}

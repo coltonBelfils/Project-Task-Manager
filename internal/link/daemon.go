@@ -2,6 +2,7 @@ package link
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -91,6 +92,8 @@ type Daemon struct {
 	usage      usageTracker
 	// reportRetry is the first wait before a failed report is sent again (0: 2 seconds).
 	reportRetry time.Duration
+	// joinRetry is the wait before a session whose join failed joins again (0: a minute).
+	joinRetry time.Duration
 	// Token counts kept over a restart (waiting.go). mu guards restored (by session key: what
 	// waits for that session) and resending (stand-ins that send an earlier ptm-link's reports);
 	// waitingMu, taken before mu, guards waitingText, what the file holds.
@@ -267,6 +270,7 @@ func (d *Daemon) handleLine(ctx context.Context, l model.StreamLine) {
 				// Wait for any running join to finish so it keeps prevName and finishes setup first.
 				s.name, s.prevName = a.Name, ""
 				s.inbox = slices.DeleteFunc(s.inbox, func(m model.TeamMessage) bool { return m.To != "" && m.To != a.Name })
+				d.sendPendingLocked(ctx, s)
 			case s.name != a.Name && s.joining == nil:
 				// The Pi bound this session to the agent pre-claimed for a dispatch run (its first
 				// hook may have joined it under a name of its own). Join again as that agent, to
@@ -616,7 +620,7 @@ func (d *Daemon) join(ctx context.Context, s *session, done chan struct{}) {
 	case err != nil && in.Project == "" && errors.As(err, &app) && app.Code == model.ErrCodeNotFound:
 		s.retryJoin = time.Now().Add(noProjectRetry) // a repository that does not use ptm
 	case err != nil:
-		s.retryJoin = time.Now().Add(time.Minute)
+		s.retryJoin = time.Now().Add(cmp.Or(d.joinRetry, time.Minute))
 		if ctx.Err() == nil {
 			d.Logf("join %s as %s: %v", in.Project, s.key, err)
 		}

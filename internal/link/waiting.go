@@ -152,13 +152,21 @@ func (d *Daemon) adoptWaitingLocked(ctx context.Context, s *session) {
 	for _, w := range kept {
 		s.addPending(w.Event)
 	}
-	if s.name != "" { // nothing else would send them before its next join
-		ev := s.pendingCounts()
-		ev.Agent = s.name
-		s.pendingUsage = nil
-		s.pendingIn, s.pendingOut, s.pendingCached, s.pendingDur = 0, 0, 0, 0
-		d.report(ctx, s, ev)
+	d.sendPendingLocked(ctx, s)
+}
+
+// sendPendingLocked sends the counts that waited for s to join, once it has a name. join sends
+// them itself; a session that got its name from the server's list of agents (ptm-link was
+// restarted, or the reply to its join was lost) never joins, so nothing else would (PTM-987).
+func (d *Daemon) sendPendingLocked(ctx context.Context, s *session) {
+	ev := s.pendingCounts()
+	if s.name == "" || !hasCounts(ev) {
+		return
 	}
+	ev.Agent = s.name
+	s.pendingUsage = nil
+	s.pendingIn, s.pendingOut, s.pendingCached, s.pendingDur = 0, 0, 0, 0
+	d.report(ctx, s, ev)
 }
 
 // pendingCounts are the counts that wait for s to join.

@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -297,10 +298,12 @@ func TestACancelledCallerRecordsNoFailure(t *testing.T) {
 
 // gh writes why it failed to stderr; "exit status 1" alone says nothing.
 func TestLocalCheckerReportsWhatGHSaid(t *testing.T) {
-	c := LocalWaitChecker{RunGH: func(ctx context.Context, _ ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "sh", "-c", "echo 'GraphQL: Could not resolve to a PullRequest' >&2; exit 1").Output()
-	}}
-	if _, _, err := c.CheckWait(t.Context(), model.WaitGHPR, "o/r#1"); err == nil || !strings.Contains(err.Error(), "Could not resolve to a PullRequest") {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\necho 'GraphQL: Could not resolve to a PullRequest' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if _, _, err := (LocalWaitChecker{}).CheckWait(t.Context(), model.WaitGHPR, "o/r#1"); err == nil || !strings.Contains(err.Error(), "Could not resolve to a PullRequest") {
 		t.Fatalf("%v", err)
 	}
 }

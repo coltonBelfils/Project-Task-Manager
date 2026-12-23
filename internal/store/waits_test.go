@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -333,6 +334,7 @@ func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var ghMu sync.Mutex // waits are checked a few at a time
 	ghCalls := map[string]int{}
 	s.SetWaitChecker(LocalWaitChecker{
 		RunGH: func(_ context.Context, args ...string) ([]byte, error) {
@@ -340,7 +342,9 @@ func TestGHWaitTerminalFailureSurfacesForReview(t *testing.T) {
 				return nil, errors.New("unexpected gh args")
 			}
 			id := args[2]
+			ghMu.Lock()
 			ghCalls[id]++
+			ghMu.Unlock()
 			switch args[0] {
 			case "pr":
 				switch id {

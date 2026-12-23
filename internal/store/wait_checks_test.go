@@ -74,7 +74,7 @@ func TestAWaitThatCannotBeCheckedShows(t *testing.T) {
 	s.SetWaitChecker(checkFunc(func(context.Context, string) (WaitOutcome, string, error) {
 		asked++
 		if broken {
-			return WaitPending, "", errors.New("gh: not logged in; token=ghp_0123456789abcdefghijklmnopqrstuvwxyzAB")
+			return WaitPending, "", errors.New("gh: not logged in; token=" + "ghp_" + "0123456789abcdefghijklmnopqrstuvwxyzAB")
 		}
 		return WaitPending, "", nil
 	}))

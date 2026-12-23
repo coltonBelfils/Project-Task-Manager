@@ -713,6 +713,20 @@ const tests = {
   },
 };
 
+// Removes the temporary folder. Chromium's helpers can write to the profile for a moment after the
+// browser has exited, and rmSync's own retries never list a folder again, so each try starts over.
+// A folder left behind is no failed test.
+async function removeDir() {
+  for (let tries = 0; ; tries++) {
+    try {
+      return rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      if (tries >= 50) return console.warn(`could not remove ${dir}: ${err.message}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
 let failed = 0;
 try {
   await startServer();
@@ -756,6 +770,6 @@ try {
     p.on('exit', r);
     p.kill();
   })));
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await removeDir();
 }
 process.exit(failed ? 1 : 0);

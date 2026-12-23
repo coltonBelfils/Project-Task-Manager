@@ -76,6 +76,8 @@ async function openPage(wsURL) {
     } else if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails;
       page.errors.push(d.exception?.description || d.text);
+    } else if (m.method === 'Log.entryAdded' && m.params.entry.source === 'security') {
+      page.errors.push(m.params.entry.text); // the page broke its own Content-Security-Policy
     } else if (m.method === 'Page.javascriptDialogOpening') {
       // They block the page; the UI asks in its own dialogs (js/ask.js).
       page.errors.push(`browser dialog: ${m.params.message}`);
@@ -125,6 +127,7 @@ async function openPage(wsURL) {
   };
   await page.send('Page.enable');
   await page.send('Runtime.enable');
+  await page.send('Log.enable');
   return page;
 }
 

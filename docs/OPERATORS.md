@@ -171,6 +171,7 @@ Every `ptm serve` API request needs an API token, on every address including loo
 - The browser keeps the token in an `HttpOnly`, `SameSite=Strict` cookie for 90 days (`Secure` behind HTTPS). **Sign out** clears it, and `ptm token revoke` ends the session everywhere.
 - On a loopback bind the `Host` header must be a loopback name, which blocks DNS-rebinding attacks. Other binds (`--host`) skip this check. Use HTTPS or a private network such as Tailscale for them, because plain HTTP sends the token unencrypted.
 - Cross-site requests (`Origin` or `Sec-Fetch-Site` from another site) are rejected.
+- Every reply carries a Content-Security-Policy that lets the page load only the server's own files, run no inline script or style, and be shown in no frame (plus `nosniff` and `Referrer-Policy: same-origin`). A `--web-dir` page of your own must keep to it.
 - Writes must send `Content-Type: application/json`, so web pages can't forge them with simple form or `text/plain` posts.
 
 Tokens protect the HTTP servers. The CLI and the stdio MCP server open the database file directly as `local`, so anyone who can read that file does not need a token.

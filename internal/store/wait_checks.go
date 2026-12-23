@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ptm/internal/model"
+	"ptm/internal/redact"
 )
 
 // Errors a WaitChecker wraps or returns to say why it has no answer. Any other error is a failed
@@ -160,7 +161,7 @@ func (s *Store) recordWaitChecks(ctx context.Context, checks []checkedWait) erro
 		for _, c := range checks {
 			msg, asked := "", true
 			if c.err != nil {
-				msg, asked = clipBytes(strings.TrimSpace(Redact(c.err.Error())), waitErrorBytes), !errors.Is(c.err, ErrWaitNobodyToAsk)
+				msg, asked = clipBytes(strings.TrimSpace(redact.Text(c.err.Error())), waitErrorBytes), !errors.Is(c.err, ErrWaitNobodyToAsk)
 			}
 			if at, err := time.Parse(time.RFC3339Nano, c.checkedAt); err == nil && !asked && !c.asked && at.After(recent) {
 				continue

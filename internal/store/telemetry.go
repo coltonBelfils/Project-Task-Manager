@@ -414,6 +414,7 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 			delta = &d
 		}
 	}
+	effort := cleanEffort(delta.Effort)
 	_, err = tx.ExecContext(ctx, `
 		UPDATE task_attempts
 		SET provider = CASE WHEN ? != '' THEN ? ELSE provider END,
@@ -427,7 +428,7 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 		    updated_at = ?
 		WHERE id = ?
 	`, prov, prov, cleanMod, cleanMod, delta.DurationMs, delta.InputTokens, delta.OutputTokens, delta.CachedTokens,
-		delta.CacheWriteTokens, delta.Effort, delta.Effort, now, attemptID)
+		delta.CacheWriteTokens, effort, effort, now, attemptID)
 	if err != nil || measured {
 		return err
 	}

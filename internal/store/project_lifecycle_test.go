@@ -93,12 +93,19 @@ func TestRenameProject(t *testing.T) {
 	if _, err := s.DeleteTask(ctx, "", gone.Key, false, false, agent, ""); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.RenameProject(ctx, "RV", "DST", false, agent, "")
+	note, err := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: strp("Order"), Body: strp("see the tasks"), Summary: strp("RV-3 comes last")}, agent, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.RenameProject(ctx, "RV", "DST", false, agent, "")
 	wantCode(t, err, model.ErrCodeConflict)
 
 	res, err := s.RenameProject(ctx, "RV", "NEW", true, agent, "")
-	if err != nil || res.Keys["RV-3"] != "NEW-2" || res.TextsUpdated != 2 {
+	if err != nil || res.Keys["RV-3"] != "NEW-2" || res.TextsUpdated != 3 {
 		t.Fatalf("rename: %+v %v", res, err)
+	}
+	if notes, err := s.ListNotes(ctx, NoteFilter{ProjectKey: "NEW"}); err != nil || len(notes) != 1 || notes[0].ID != note.ID || notes[0].Summary != "NEW-2 comes last" {
+		t.Fatalf("note after rename: %+v %v", notes, err)
 	}
 	if d := status(t, s, ctx, "NEW-2"); d.Description != "after NEW-1" || len(depKeys(d)) != 1 || depKeys(d)[0] != "NEW-1" {
 		t.Fatalf("renamed task: %+v", d)

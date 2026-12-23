@@ -135,6 +135,20 @@ func TestUnclearOrTooLargeGoesToTheUser(t *testing.T) {
 	}
 }
 
+// An API worker's own words are the evidence of its escalation; the reason is always the same.
+func TestAPIWorkerEscalationIsTriagedByItsReport(t *testing.T) {
+	for reason, c := range map[string]struct{ evidence, want string }{
+		"the model stopped: " + model.WorkerEscalatedError:                {"The spec is ambiguous about the format.", dispatch.TriageUnclear},
+		"the model stopped: exit status 1: " + model.WorkerEscalatedError: {"This should be split.", dispatch.TriageTooLarge},
+		"the tests fail":                   {"error: ambiguous selector x.y", dispatch.TriageCapability},
+		"the model stopped: exit status 2": {"file too large", dispatch.TriageCapability},
+	} {
+		if got := dispatch.Triage(dispatch.Failure{Trigger: dispatch.TriggerWorker, Reason: reason, Evidence: c.evidence}); got != c.want {
+			t.Errorf("%s / %s: %s, want %s", reason, c.evidence, got, c.want)
+		}
+	}
+}
+
 func TestModelSpecificRetryGoesToAnotherCompanyNotClaudeThroughAntigravity(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Loopy", model.DifficultyMedium)
@@ -221,6 +235,10 @@ func TestParseAdvice(t *testing.T) {
 	}
 	if _, ok := dispatch.ParseAdvice("no json here {\"x\":1}"); ok {
 		t.Fatal("unrelated JSON parsed as advice")
+	}
+	// What only looks like advice does not hide the advice before it.
+	if a, ok := dispatch.ParseAdvice("{\"plan\":\"good\",\"band\":5} {\"plan\":[1],\"band\":\"x\"}"); !ok || a.Plan != "good" || a.Band != 5 {
+		t.Fatalf("advice before a malformed one: %+v %v", a, ok)
 	}
 }
 

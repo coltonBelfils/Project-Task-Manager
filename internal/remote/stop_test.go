@@ -115,3 +115,37 @@ func TestStreamNamesStoppedCommands(t *testing.T) {
 		t.Fatalf("outside the window: %v %v", got, err)
 	}
 }
+
+// Every connected ptm-link has a step a few times a second. With nothing new it must leave the
+// database's write lock alone, and a command that is queued goes out with the next step.
+func TestAnIdleStreamStepWritesNothing(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "ptm.db"))
+	ctx := t.Context()
+	var me model.User
+	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
+	st := store.ForUser(app.conn, me.ID)
+	s := &teamStream{app: app, user: me.ID, machine: "pi", sent: map[int64]int64{}, stops: -1, stopped: map[string]bool{}, head: -1, pingAt: time.Now()}
+	if _, err := s.collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v := st.WriteVersion()
+	for range 3 {
+		if _, err := s.collect(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := st.WriteVersion(); got != v {
+		t.Fatalf("3 idle steps opened %d write transactions", got-v)
+	}
+	c, err := st.EnqueueLinkCommand(ctx, model.LinkCommand{Machine: "pi", Kind: model.LinkCmdRunnerProbe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := s.collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(lines, func(l model.StreamLine) bool { return l.Type == "command" && l.Command.ID == c.ID }) {
+		t.Fatalf("the queued command did not go out: %+v", lines)
+	}
+}

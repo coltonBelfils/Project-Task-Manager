@@ -95,3 +95,7 @@ func (s RunnerStatus) Terminal() bool {
 	}
 	return false
 }
+
+// WorkerEscalatedError is the error of an API worker that ended its turn by escalating. What
+// it said is the status's excerpt.
+const WorkerEscalatedError = "the worker escalated"

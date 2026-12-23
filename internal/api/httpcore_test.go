@@ -85,3 +85,25 @@ func TestLoginCookieBelievesOnlyTrustedProxies(t *testing.T) {
 		}
 	}
 }
+
+// The page, its files, API replies and refusals all carry the security headers.
+func TestRepliesCarrySecurityHeaders(t *testing.T) {
+	ts, _ := newTestAPI(t)
+	for path, host := range map[string]string{"/": "", "/js/app.js": "", "/api/v1/projects": "", "/api/v1/nope": "", "/api/v1/tasks": "evil.example"} {
+		req, err := http.NewRequest("GET", ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.Header.Get("Content-Security-Policy") == "" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %v", path, resp.Header)
+		}
+	}
+}

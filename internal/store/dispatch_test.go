@@ -125,6 +125,11 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	if upd, err := s.SaveModelProfile(ctx, local); err != nil || upd.Priority != 5 || upd.Enabled {
 		t.Fatalf("update: %+v %v", upd, err)
 	}
+	taken := local
+	taken.Provider, taken.ModelSlug, taken.Effort, taken.ProjectKey = fast[1].Provider, fast[1].ModelSlug, fast[1].Effort, fast[1].ProjectKey
+	if _, err := s.SaveModelProfile(ctx, taken); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("update into another profile's place: %v", err)
+	}
 	for _, bad := range []model.ModelProfile{
 		{Band: 0, Provider: "x", ModelSlug: "y"},
 		{Band: 10, Provider: "x", ModelSlug: "y"},
@@ -479,8 +484,13 @@ func TestLinkCommandQueue(t *testing.T) {
 	if len(got) != 2 || got[0].ID != c1.ID || got[1].ID != c2.ID || got[0].Status != model.CommandDispatched || string(got[0].Payload) != `{"command":["make","test"]}` {
 		t.Fatalf("claimed = %+v", got)
 	}
-	if again, _ := s.ClaimLinkCommands(ctx, "mac", time.Minute, 0); len(again) != 0 {
-		t.Fatalf("re-claimed fresh dispatched commands: %+v", again)
+	// The stream of every machine asks this 2.5 times a second: with nothing to send it only reads.
+	v := s.WriteVersion()
+	if again, err := s.ClaimLinkCommands(ctx, "mac", time.Minute, 0); err != nil || len(again) != 0 {
+		t.Fatalf("re-claimed fresh dispatched commands: %+v %v", again, err)
+	}
+	if s.WriteVersion() != v {
+		t.Fatal("a poll with nothing to send opened a write transaction")
 	}
 	// Dispatched commands older than redeliverAfter are re-sent (at-least-once).
 	if again, _ := s.ClaimLinkCommands(ctx, "mac", -time.Second, 0); len(again) != 2 {

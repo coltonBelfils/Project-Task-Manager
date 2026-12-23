@@ -204,6 +204,9 @@ func TestAuthOriginHealthAndRouting(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
 			}
+			if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("no security headers: %v", rec.Header())
+			}
 			if tc.status == http.StatusUnauthorized {
 				if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Bearer") {
 					t.Fatal("missing WWW-Authenticate header")

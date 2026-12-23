@@ -398,6 +398,7 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 		Agent: "heron",
 		Model: "claude-opus-4-6",
 		Telemetry: &model.TelemetryDelta{
+			Effort:       " High ",
 			DurationMs:   4321,
 			InputTokens:  1200,
 			OutputTokens: 340,
@@ -428,6 +429,9 @@ func TestReportAgentTelemetryDeltasAndRehoming(t *testing.T) {
 	}
 	if a1[0].Model != "claude-opus-4-6" || a1[0].DurationMs != 4421 || a1[0].InputTokens != 1400 || a1[0].OutputTokens != 400 || a1[0].CachedTokens != 900 {
 		t.Fatalf("expected preserved accumulated deltas on %s, got %+v", t1.Key, a1[0])
+	}
+	if a1[0].Effort != "high" {
+		t.Fatalf("effort is not normalized: %q", a1[0].Effort)
 	}
 
 	// 2 concurrent claimed tasks: model updates open attempts, but token/duration delta is skipped to prevent double-counting.

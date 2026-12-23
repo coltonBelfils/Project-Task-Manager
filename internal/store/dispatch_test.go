@@ -125,6 +125,11 @@ func TestModelProfilesSeedListAndEdit(t *testing.T) {
 	if upd, err := s.SaveModelProfile(ctx, local); err != nil || upd.Priority != 5 || upd.Enabled {
 		t.Fatalf("update: %+v %v", upd, err)
 	}
+	taken := local
+	taken.Provider, taken.ModelSlug, taken.Effort, taken.ProjectKey = fast[1].Provider, fast[1].ModelSlug, fast[1].Effort, fast[1].ProjectKey
+	if _, err := s.SaveModelProfile(ctx, taken); appCode(err) != model.ErrCodeConflict {
+		t.Fatalf("update into another profile's place: %v", err)
+	}
 	for _, bad := range []model.ModelProfile{
 		{Band: 0, Provider: "x", ModelSlug: "y"},
 		{Band: 10, Provider: "x", ModelSlug: "y"},

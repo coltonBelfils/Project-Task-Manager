@@ -135,6 +135,20 @@ func TestUnclearOrTooLargeGoesToTheUser(t *testing.T) {
 	}
 }
 
+// An API worker's own words are the evidence of its escalation; the reason is always the same.
+func TestAPIWorkerEscalationIsTriagedByItsReport(t *testing.T) {
+	for reason, c := range map[string]struct{ evidence, want string }{
+		"the model stopped: " + model.WorkerEscalatedError:                {"The spec is ambiguous about the format.", dispatch.TriageUnclear},
+		"the model stopped: exit status 1: " + model.WorkerEscalatedError: {"This should be split.", dispatch.TriageTooLarge},
+		"the tests fail":                   {"error: ambiguous selector x.y", dispatch.TriageCapability},
+		"the model stopped: exit status 2": {"file too large", dispatch.TriageCapability},
+	} {
+		if got := dispatch.Triage(dispatch.Failure{Trigger: dispatch.TriggerWorker, Reason: reason, Evidence: c.evidence}); got != c.want {
+			t.Errorf("%s / %s: %s, want %s", reason, c.evidence, got, c.want)
+		}
+	}
+}
+
 func TestModelSpecificRetryGoesToAnotherCompanyNotClaudeThroughAntigravity(t *testing.T) {
 	e := newEnv(t)
 	tk := e.task("Loopy", model.DifficultyMedium)

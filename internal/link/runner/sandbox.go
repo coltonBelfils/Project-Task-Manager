@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,8 +22,8 @@ import (
 // The filesystem it sees is built from an allowlist:
 //
 //   - read-only: /usr, /bin, /sbin, /lib*, /opt, a short list of /etc entries (users,
-//     certificates, linker cache, alternatives), every directory on PATH outside the
-//     home's private folders, the Go and Rust toolchains and module caches (GOPATH,
+//     certificates, linker cache, alternatives), every directory on PATH that neither is in
+//     nor holds one of the home's private folders, the Go and Rust toolchains and module caches (GOPATH,
 //     GOROOT, RUSTUP_HOME, the parts of CARGO_HOME a build needs) and the repository's git
 //     directories, with credentials taken out of their config files (sandbox_secrets.go);
 //   - writable: the working directory, HOME (the temporary one CleanEnv sets) and the
@@ -95,8 +96,8 @@ func envValues(env []string) map[string]string {
 	return vals
 }
 
-// readPaths are the toolchain and git directories a command in dir may read.
-func (s *Sandbox) readPaths(env []string, dir string) []string {
+// readPaths are the toolchain directories a command may read.
+func readPaths(env []string) []string {
 	vals := envValues(env)
 	ro := filepath.SplitList(vals["PATH"])
 	ro = append(ro, filepath.SplitList(vals["GOPATH"])...)
@@ -108,7 +109,7 @@ func (s *Sandbox) readPaths(env []string, dir string) []string {
 			ro = append(ro, filepath.Join(c, p))
 		}
 	}
-	return append(ro, gitDirs(dir)...)
+	return ro
 }
 
 // sandboxSystemDirs are bound read-only when they exist.
@@ -123,8 +124,10 @@ var sandboxEtc = []string{
 }
 
 // sandboxPrivateHome are home folders never bound, even when PATH or a toolchain variable
-// points into them: credentials and ptm's own configuration live there.
-var sandboxPrivateHome = []string{".config", ".ssh", ".gnupg", ".aws", ".docker", ".kube", ".netrc", ".local/share", ".claude", ".gemini"}
+// points into them: credentials, ptm's own configuration and state, and those of the agent
+// harnesses (whose MCP settings hold ptm tokens) live there.
+var sandboxPrivateHome = []string{".config", ".ssh", ".gnupg", ".aws", ".docker", ".kube", ".netrc", ".local/share", ".local/state",
+	".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".t3"}
 
 type sandboxMount struct {
 	flag, path string
@@ -148,32 +151,38 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	if err != nil {
 		return nil, nil, err
 	}
-	ro := append([]string(nil), sandboxSystemDirs...)
+	system := append([]string(nil), sandboxSystemDirs...)
 	for _, e := range sandboxEtc {
-		ro = append(ro, filepath.Join("/etc", e))
+		system = append(system, filepath.Join("/etc", e))
 	}
-	ro = append(ro, s.readPaths(env, realDir)...)
+	priv := privatePathsOf(s.home)
 
 	args := []string{"--unshare-all", "--die-with-parent", "--new-session",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"}
 	seen := map[string]bool{}
 	var mounts []sandboxMount
-	add := func(flag, p string) {
+	add := func(p string, hidden func(string) bool) {
 		if p == "" || !filepath.IsAbs(p) {
 			return
 		}
 		p = filepath.Clean(p)
-		if seen[p] || s.private(p) {
+		if seen[p] || hidden(p) {
 			return
 		}
 		if _, err := os.Stat(p); err != nil {
 			return
 		}
 		seen[p] = true
-		mounts = append(mounts, sandboxMount{flag, p})
+		mounts = append(mounts, sandboxMount{"--ro-bind", p})
 	}
-	for _, p := range ro {
-		add("--ro-bind", p)
+	for _, p := range system {
+		add(p, priv.holdsHome)
+	}
+	for _, p := range readPaths(env) {
+		add(p, priv.hides)
+	}
+	for _, p := range gitDirs(realDir) {
+		add(p, priv.hidesGitDir)
 	}
 	// Bind parents before children, so a writable directory inside a read-only one (or the
 	// reverse) ends up with the right mode.
@@ -235,16 +244,77 @@ func (s *Sandbox) wrap(inner []string, dir, home string, env []string) ([]string
 	return args, out, nil
 }
 
-// private reports a path inside one of the home's private folders, or the home itself.
-func (s *Sandbox) private(p string) bool {
-	if s.home == "" {
+// privatePaths are what the sandbox never shows of the user's home, by the paths the user knows
+// and by those they resolve to.
+type privatePaths struct {
+	homes []string // the home
+	dirs  []string // its sandboxPrivateHome entries
+}
+
+func privatePathsOf(home string) privatePaths {
+	var pp privatePaths
+	if home == "" {
+		return pp
+	}
+	pp.homes = withResolved(filepath.Clean(home))
+	for _, h := range pp.homes {
+		for _, f := range sandboxPrivateHome {
+			for _, d := range withResolved(filepath.Join(h, f)) {
+				if !slices.Contains(pp.dirs, d) {
+					pp.dirs = append(pp.dirs, d)
+				}
+			}
+		}
+	}
+	return pp
+}
+
+// withResolved is p, and where it really is if a link leads there.
+func withResolved(p string) []string {
+	if real, err := filepath.EvalSymlinks(p); err == nil && real != p {
+		return []string{p, real}
+	}
+	return []string{p}
+}
+
+// holdsHome reports a path that is the home itself or one of its ancestors.
+func (pp privatePaths) holdsHome(p string) bool {
+	return anyPath(withResolved(p), pp.homes, func(q, h string) bool { return within(q, h) })
+}
+
+// holds reports a path that would show the home or a private folder as part of it, as ~/.local
+// shows ~/.local/share.
+func (pp privatePaths) holds(p string) bool {
+	return pp.holdsHome(p) || anyPath(withResolved(p), pp.dirs, func(q, d string) bool { return within(q, d) })
+}
+
+// hides reports a path the sandbox must not show: one that holds a private folder or is in one.
+func (pp privatePaths) hides(p string) bool {
+	return pp.holds(p) || anyPath(withResolved(p), pp.dirs, func(q, d string) bool { return within(d, q) })
+}
+
+// hidesGitDir is hides for a git directory of the worktree. Agent apps keep clones in their
+// private folders, so one inside such a folder is shown, if it is a git directory at all.
+func (pp privatePaths) hidesGitDir(p string) bool {
+	if pp.holds(p) {
+		return true
+	}
+	return pp.hides(p) && !isGitDir(p)
+}
+
+func anyPath(ps, qs []string, f func(p, q string) bool) bool {
+	return slices.ContainsFunc(ps, func(p string) bool {
+		return slices.ContainsFunc(qs, func(q string) bool { return f(p, q) })
+	})
+}
+
+// isGitDir reports a git directory: a repository's, or a linked worktree's own.
+func isGitDir(p string) bool {
+	if _, err := os.Stat(filepath.Join(p, "HEAD")); err != nil {
 		return false
 	}
-	if p == s.home || within(p, s.home) {
-		return true // the home itself, or one of its ancestors
-	}
-	for _, f := range sandboxPrivateHome {
-		if within(filepath.Join(s.home, f), p) {
+	for _, f := range []string{"objects", "commondir"} {
+		if _, err := os.Stat(filepath.Join(p, f)); err == nil {
 			return true
 		}
 	}
@@ -269,8 +339,10 @@ func gitProtected(realDir string) ([]string, error) {
 	}
 	out := []string{dotgit}
 	for _, g := range gitDirs(realDir) {
-		if g != dotgit && within(realDir, g) {
-			out = append(out, g)
+		for _, p := range withResolved(g) {
+			if p != dotgit && within(realDir, p) {
+				out = append(out, p)
+			}
 		}
 	}
 	return out, nil

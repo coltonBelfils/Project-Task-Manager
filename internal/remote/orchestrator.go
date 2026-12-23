@@ -54,7 +54,7 @@ type dispatcher struct {
 
 	mu       sync.Mutex
 	sweeping map[int64]bool // users whose Tick or Reconnected is running
-	// gone is when each machine's last ptm-link stream closed. machine_capabilities keeps it
+	// gone is when each machine's last ptm-link stream closed. machines.disconnected_at keeps it
 	// across restarts (loadGone, saveGone).
 	gone map[linkMachine]time.Time
 	// goneSave makes saveGone store one machine's state at a time.
@@ -188,11 +188,11 @@ func (a *App) saveGone(ctx context.Context, mk linkMachine) error {
 // is connected yet: one stored as connected was lost when that server was killed, so it counts as
 // away from now on.
 func (a *App) loadGone(ctx context.Context) error {
-	if _, err := a.conn.ExecContext(ctx, `UPDATE machine_capabilities SET disconnected_at = ? WHERE disconnected_at = ''`,
+	if _, err := a.conn.ExecContext(ctx, `UPDATE machines SET disconnected_at = ? WHERE disconnected_at = ''`,
 		a.disp().started.Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
-	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id, machine, disconnected_at FROM machine_capabilities WHERE disconnected_at != ''`)
+	rows, err := a.conn.QueryContext(ctx, `SELECT owner_id, name, disconnected_at FROM machines WHERE disconnected_at != ''`)
 	if err != nil {
 		return err
 	}

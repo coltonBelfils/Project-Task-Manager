@@ -237,7 +237,7 @@ func (a *App) serveTeamStream(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// Agents calling from these addresses need no word about installing ptm-link.
 	addrs := append([]string{a.proxy().ClientAddr(r)}, r.URL.Query()["addr"]...)
-	if err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, addrs); err != nil {
+	if err := store.ForUser(a.conn, principal(ctx).ID).LinkSeen(ctx, machine, addrs); err != nil {
 		a.writeErr(w, err)
 		return
 	}

@@ -169,9 +169,9 @@ func (s *Store) UpsertMachineCapabilities(ctx context.Context, m model.MachineCa
 	m.OS, m.Arch = cleanName(m.OS, 32), cleanName(m.Arch, 32)
 	m.UpdatedAt = nowUTC()
 	err = s.withTx(ctx, func(tx *Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO machine_capabilities(owner_id, machine, os, arch, adapters_json, providers_json,
+		_, err := tx.ExecContext(ctx, `INSERT INTO machines(owner_id, name, os, arch, adapters_json, providers_json,
 			repos_json, max_concurrency, dispatch_enabled, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(owner_id, machine) DO UPDATE SET os=excluded.os, arch=excluded.arch, adapters_json=excluded.adapters_json,
+			ON CONFLICT(owner_id, name) DO UPDATE SET os=excluded.os, arch=excluded.arch, adapters_json=excluded.adapters_json,
 			providers_json=excluded.providers_json, repos_json=excluded.repos_json, max_concurrency=excluded.max_concurrency,
 			dispatch_enabled=excluded.dispatch_enabled, updated_at=excluded.updated_at`,
 			tx.userID, m.Machine, m.OS, m.Arch, adapters, providers, repos, m.MaxConcurrency, boolInt(m.DispatchEnabled), m.UpdatedAt)
@@ -185,7 +185,7 @@ func (s *Store) UpsertMachineCapabilities(ctx context.Context, m model.MachineCa
 // connected). A machine that never reported its capabilities is not known, and stays so.
 func (s *Store) SetMachineDisconnected(ctx context.Context, machine, at string) error {
 	return s.withTx(ctx, func(tx *Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE machine_capabilities SET disconnected_at = ? WHERE owner_id = ? AND machine = ?`,
+		_, err := tx.ExecContext(ctx, `UPDATE machines SET disconnected_at = ? WHERE owner_id = ? AND name = ?`,
 			at, tx.userID, cleanName(machine, 128))
 		return err
 	})
@@ -195,8 +195,8 @@ func (s *Store) SetMachineDisconnected(ctx context.Context, machine, at string) 
 func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCapabilities, error) {
 	var out []model.MachineCapabilities
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT machine, os, arch, adapters_json, providers_json, repos_json, max_concurrency,
-			dispatch_enabled, updated_at, disconnected_at FROM machine_capabilities WHERE owner_id = ? ORDER BY updated_at DESC, machine`, tx.userID)
+		rows, err := tx.QueryContext(ctx, `SELECT name, os, arch, adapters_json, providers_json, repos_json, max_concurrency,
+			dispatch_enabled, updated_at, disconnected_at FROM machines WHERE owner_id = ? ORDER BY updated_at DESC, name`, tx.userID)
 		if err != nil {
 			return err
 		}

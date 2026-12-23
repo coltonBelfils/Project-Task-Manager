@@ -333,7 +333,7 @@ type DispatchSettings struct {
 	ExploreRate     float64 `json:"explore_rate"`
 	ExploreDailyCap int     `json:"explore_daily_cap"`
 	UpdatedAt       string  `json:"updated_at,omitempty"`
-	Default         bool    `json:"default,omitempty"` // no row stored yet
+	Default         bool    `json:"default,omitempty"` // nobody has set them yet
 }
 
 // DefaultDispatchSettings returns the approved initial guardrails (PTM-300, call 5).

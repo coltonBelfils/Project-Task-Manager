@@ -228,7 +228,7 @@ func buildDSN(dbPath string) string {
 func applyPragmas(conn *sql.DB) error {
 	pragmas := []string{
 		"PRAGMA foreign_keys = ON;",
-		"PRAGMA busy_timeout = 5000;",
+		fmt.Sprintf("PRAGMA busy_timeout = %d;", busyTimeoutMS),
 		"PRAGMA synchronous = NORMAL;",
 	}
 	for _, p := range pragmas {
@@ -247,7 +247,15 @@ type migrationFile struct {
 	sql     string
 }
 
-const maxMigrationBackups = 5
+const (
+	maxMigrationBackups = 5
+
+	busyTimeoutMS = 5000
+	// migrateBusyTimeoutMS is how long opening an old database waits for another process that
+	// migrates it. Every opener takes the write lock once per migration, and SQLite does not
+	// queue them, so on a slow disk one can wait far longer than an ordinary write (PTM-986).
+	migrateBusyTimeoutMS = 120000
+)
 
 // migrateTo applies pending migrations up to and including maxVersion (0 means all).
 func migrateTo(conn *sql.DB, maxVersion int) error {
@@ -286,7 +294,15 @@ func loadMigrations() ([]migrationFile, error) {
 	return migrations, nil
 }
 
-func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int, allowNewer bool) error {
+func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int, allowNewer bool) (err error) {
+	if err := setBusyTimeout(conn, migrateBusyTimeoutMS); err != nil {
+		return err
+	}
+	defer func() {
+		if resetErr := setBusyTimeout(conn, busyTimeoutMS); err == nil {
+			err = resetErr
+		}
+	}()
 	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`); err != nil {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
@@ -360,6 +376,13 @@ func migrateWithBackup(conn *sql.DB, dbPath string, maxVersion int, allowNewer b
 	return nil
 }
 
+func setBusyTimeout(conn *sql.DB, ms int) error {
+	if _, err := conn.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", ms)); err != nil {
+		return fmt.Errorf("set busy_timeout: %w", err)
+	}
+	return nil
+}
+
 func cleanBackupDBPath(dbPath string) string {
 	p := strings.TrimSpace(dbPath)
 	if p == "" || p == ":memory:" || strings.HasPrefix(p, "file:") {
@@ -397,12 +420,32 @@ func backupBeforeMigrate(conn *sql.DB, dbPath string, oldVersion int) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("backup database before migration: %w", err)
 	}
+	// Another process may have migrated since oldVersion was read. Its backup is the one from
+	// before; this copy is not.
+	if v, err := schemaVersionOf(tmpPath); err != nil || v != oldVersion {
+		_ = os.Remove(tmpPath)
+		if err != nil {
+			return fmt.Errorf("check the backup before migration: %w", err)
+		}
+		return nil
+	}
 	if err := os.Rename(tmpPath, backupPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("finalize migration backup %s: %w", backupPath, err)
 	}
 	pruneMigrationBackups(cleanPath, maxMigrationBackups)
 	return nil
+}
+
+// schemaVersionOf is the newest migration applied to the database file at path.
+func schemaVersionOf(path string) (v int, err error) {
+	conn, err := sql.Open("sqlite", path)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	err = conn.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v)
+	return v, err
 }
 
 func pruneMigrationBackups(cleanPath string, keep int) {

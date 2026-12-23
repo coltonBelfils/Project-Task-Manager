@@ -410,6 +410,21 @@ func (s *Store) TouchAgent(ctx context.Context, name string) (model.Agent, error
 	return s.ReportAgent(ctx, model.TeamEvent{Agent: name})
 }
 
+// activeWriteEvery is how exact the last_active_at of a busy agent is. Whatever reads it counts in
+// minutes or more (idleGrace is the shortest).
+const activeWriteEvery = 30 * time.Second
+
+// AgentActive records that an agent made a ptm call. Each call says so, and most say nothing new:
+// those only read, so that they do not wait for the one SQLite writer (PTM-884).
+func (s *Store) AgentActive(ctx context.Context, name string) (model.Agent, error) {
+	a, err := s.GetAgent(ctx, name)
+	if err == nil && a.State == model.AgentBusy && a.WakeError == "" && a.StatusNote == "" && a.ResumeAt == "" &&
+		!olderThan(a.LastActiveAt, activeWriteEvery) {
+		return a, nil
+	}
+	return s.ReportAgent(ctx, model.TeamEvent{Agent: name, State: model.AgentBusy})
+}
+
 // ReportAgent applies what ptm-link (or an MCP call) knows about an agent.
 func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agent, error) {
 	if err := validateTelemetryDelta(ev.Telemetry); err != nil {
@@ -911,6 +926,9 @@ func (s *Store) SetTeamSettings(ctx context.Context, project string, wakePaused,
 	})
 }
 
+// userHolder holds a task that the user started.
+const userHolder = "user"
+
 // claimTaskTx gives t to the context's agent (or an unnamed caller), refusing when someone
 // else holds it. It runs inside StartTask's transaction, so two starts cannot both succeed.
 func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole) error {
@@ -969,7 +987,7 @@ func claimTaskTx(ctx context.Context, tx *Tx, t model.Task, role model.OwnerRole
 	var agentID any
 	holder = "unnamed"
 	if role == model.OwnerUser {
-		holder = "user"
+		holder = userHolder
 	}
 	if me != nil {
 		agentID, holder = me.ID, me.Name

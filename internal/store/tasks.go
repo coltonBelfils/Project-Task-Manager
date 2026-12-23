@@ -1518,6 +1518,55 @@ func writeUpdatedTaskTx(ctx context.Context, tx *Tx, t model.Task, clearUpdate b
 	return nil
 }
 
+// taskUpdatedPayload is the activity log's record of an update: the fields that changed, and for
+// those that hold the plan what they held before, so a careless overwrite can be undone (PTM-899).
+type taskUpdatedPayload struct {
+	Key         string         `json:"key"`
+	ClearUpdate bool           `json:"clear_update"`
+	Fields      []string       `json:"fields,omitempty"`
+	Previous    map[string]any `json:"previous,omitempty"`
+}
+
+// taskTextChanges compares two versions of a task, but for its tags and references.
+func taskTextChanges(before, after model.Task) (fields []string, previous map[string]any) {
+	previous = map[string]any{}
+	for _, f := range []struct {
+		name     string
+		was, is  any
+		keepPrev bool
+	}{
+		{"title", before.Title, after.Title, true},
+		{"description", before.Description, after.Description, true},
+		{"acceptance_criteria", before.AcceptanceCriteria, after.AcceptanceCriteria, true},
+		{"resolution", before.Resolution, after.Resolution, true},
+		{"kind", before.Kind, after.Kind, false},
+		{"owner_role", before.OwnerRole, after.OwnerRole, false},
+		{"priority", before.Priority, after.Priority, false},
+		{"difficulty", before.Difficulty, after.Difficulty, false},
+		{"file_scope_policy", before.FileScopePolicy, after.FileScopePolicy, false},
+		{"sort_order", before.SortOrder, after.SortOrder, false},
+		{"review_after", before.ReviewAfter, after.ReviewAfter, false},
+	} {
+		if f.was == f.is {
+			continue
+		}
+		fields = append(fields, f.name)
+		if f.keepPrev {
+			previous[f.name] = f.was
+		}
+	}
+	for _, f := range []struct {
+		name    string
+		was, is []string
+	}{{"file_refs", before.FileRefs, after.FileRefs}, {"verify_cmds", before.VerifyCmds, after.VerifyCmds}} {
+		if !slices.Equal(f.was, f.is) {
+			fields = append(fields, f.name)
+			previous[f.name] = append([]string{}, f.was...)
+		}
+	}
+	return fields, previous
+}
+
 // UpdateTask applies partial updates to a task, optionally clearing needs_update atomically.
 func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in UpdateTaskInput) (model.Task, error) {
 	normRefs, err := normalizeInlineRefs(in.Refs)
@@ -1547,9 +1596,20 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 			return err
 		}
 
+		fields, previous := taskTextChanges(before, t)
 		if in.Tags != nil {
+			tagged := []model.Task{before, t}
+			if err := loadTagsForTasksTx(ctx, tx, tagged[:1]); err != nil {
+				return err
+			}
 			if err := setTaskTagsTx(ctx, tx, t.ProjectID, t.ID, *in.Tags); err != nil {
 				return err
+			}
+			if err := loadTagsForTasksTx(ctx, tx, tagged[1:]); err != nil {
+				return err
+			}
+			if !slices.Equal(tagged[0].Tags, tagged[1].Tags) {
+				fields = append(fields, "tags")
 			}
 		}
 
@@ -1562,6 +1622,9 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 				return err
 			}
 		}
+		if len(normRefs) > 0 {
+			fields = append(fields, "refs")
+		}
 
 		if in.ClearUpdate {
 			if _, _, err := maybeAutoCompleteTaskTx(ctx, tx, t.ID, actorRole, actorName); err != nil {
@@ -1569,9 +1632,8 @@ func (s *Store) UpdateTask(ctx context.Context, projectKey, ref string, in Updat
 			}
 		}
 
-		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, actorRole, actorName, "task_updated", map[string]any{
-			"key":          t.Key,
-			"clear_update": in.ClearUpdate,
+		if err := logActivityTx(ctx, tx, t.ProjectID, &t.ID, actorRole, actorName, "task_updated", taskUpdatedPayload{
+			Key: t.Key, ClearUpdate: in.ClearUpdate, Fields: fields, Previous: previous,
 		}); err != nil {
 			return err
 		}
@@ -3098,38 +3160,51 @@ func addCommentTx(ctx context.Context, tx *Tx, projectKey, ref, body string, aut
 	})
 }
 
-// ListActivity returns recent activity events for a project (or across all projects).
+// ListActivity returns recent activity events for a project (or across all projects). The text
+// that updates replaced is left out: TaskActivity has it.
 func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects bool, limit int) ([]model.ActivityEvent, error) {
+	return s.listActivity(ctx, `CASE WHEN json_valid(a.payload_json) THEN json_remove(a.payload_json, '$.previous') ELSE a.payload_json END`, limit,
+		func(tx *Tx) (string, []any, error) {
+			if allProjects {
+				return " AND p.archived = 0", nil, nil
+			}
+			p, err := resolveProjectTx(ctx, tx, projectKey)
+			return " AND a.project_id = ?", []any{p.ID}, err
+		})
+}
+
+// TaskActivity returns a task's recent activity events in full.
+func (s *Store) TaskActivity(ctx context.Context, projectKey, ref string, limit int) ([]model.ActivityEvent, error) {
+	return s.listActivity(ctx, `a.payload_json`, limit, func(tx *Tx) (string, []any, error) {
+		t, err := resolveTaskTx(ctx, tx, projectKey, ref)
+		// The log is indexed by project.
+		return " AND a.project_id = ? AND a.task_id = ?", []any{t.ProjectID, t.ID}, err
+	})
+}
+
+// listActivity returns the newest events that scope selects, with payload as their payload.
+func (s *Store) listActivity(ctx context.Context, payload string, limit int, scope func(*Tx) (string, []any, error)) ([]model.ActivityEvent, error) {
 	// A missing limit gets the default; an oversized one is capped, not reset (PTM-63).
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 200 {
 		limit = 200
 	}
-	var out []model.ActivityEvent
+	out := []model.ActivityEvent{}
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		where := "WHERE" + ownedBy
-		args := []any{tx.userID}
-		if !allProjects {
-			p, err := resolveProjectTx(ctx, tx, projectKey)
-			if err != nil {
-				return err
-			}
-			where += " AND a.project_id = ?"
-			args = append(args, p.ID)
-		} else {
-			where += " AND p.archived = 0"
+		where, args, err := scope(tx)
+		if err != nil {
+			return err
 		}
-		args = append(args, limit)
 		rows, err := tx.QueryContext(ctx, `
-			SELECT a.id, a.project_id, p.key, a.task_id, COALESCE(t.key, ''), a.actor_role, a.actor_name, a.action, a.payload_json, a.created_at
+			SELECT a.id, a.project_id, p.key, a.task_id, COALESCE(t.key, ''), a.actor_role, a.actor_name, a.action, `+payload+`, a.created_at
 			FROM activity_log a
 			JOIN projects p ON p.id = a.project_id
 			LEFT JOIN tasks t ON t.id = a.task_id
-			`+where+`
+			WHERE`+ownedBy+where+`
 			ORDER BY a.id DESC
 			LIMIT ?
-		`, args...)
+		`, append(append([]any{tx.userID}, args...), limit)...)
 		if err != nil {
 			return err
 		}
@@ -3150,9 +3225,6 @@ func (s *Store) ListActivity(ctx context.Context, projectKey string, allProjects
 		}
 		return rows.Err()
 	})
-	if out == nil {
-		out = []model.ActivityEvent{}
-	}
 	return out, err
 }
 

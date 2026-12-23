@@ -39,6 +39,7 @@ export async function renderDashboard(container, state, cb) {
         p.ready_user > 0 ? el('span', { class: 'badge badge-user', text: `Needs You: ${p.ready_user}` }) : null,
         p.needs_update_count > 0 ? el('span', { class: 'badge badge-stale', text: `Needs Update: ${p.needs_update_count}` }) : null,
         p.in_progress_count > 0 ? el('span', { class: 'badge badge-wip', text: `In Progress: ${p.in_progress_count}` }) : null,
+        p.abandoned_claims > 0 ? el('span', { class: 'badge badge-stale', title: 'In progress, but nobody has worked on it for days', text: `Abandoned: ${p.abandoned_claims}` }) : null,
         el('span', { class: 'badge badge-done', text: `Done: ${p.done_count}/${p.total_tasks}` }),
       ]),
     ]);

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"ptm/internal/model"
 	"ptm/internal/projpath"
@@ -195,6 +196,11 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 		Project:    p,
 		TotalTasks: len(tasks),
 	}
+	abandoned, err := abandonedClaimsTx(ctx, tx, tasks, time.Now())
+	if err != nil {
+		return model.ProjectSummary{}, err
+	}
+	sum.AbandonedClaims = len(abandoned)
 	today := Today()
 	for _, t := range tasks {
 		if !t.Status.IsTerminal() {

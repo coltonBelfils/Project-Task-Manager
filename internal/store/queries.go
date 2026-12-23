@@ -899,6 +899,37 @@ func loadLintScopeTx(ctx context.Context, tx *Tx, projectKey string, allProjects
 	return tasks, loadWaitChecksTx(ctx, tx, tasks)
 }
 
+// AbandonedClaimAfter is how long a started task may rest, with nobody known to work on it, before
+// lint reports ABANDONED_CLAIM.
+const AbandonedClaimAfter = 3 * 24 * time.Hour
+
+// abandonedClaimsTx returns the last activity of those of tasks (with their effective states) that
+// an agent started and forgot: in progress, so in no ready list, but held by no agent that is still
+// on the team (PTM-902).
+func abandonedClaimsTx(ctx context.Context, tx *Tx, tasks []model.Task, now time.Time) (map[int64]time.Time, error) {
+	out := map[int64]time.Time{}
+	for _, t := range tasks {
+		if t.Status != model.StatusInProgress || !t.IsLeaf || t.OwnerRole != model.OwnerAgent || t.ClaimLive || t.ClaimedBy == userHolder {
+			continue
+		}
+		var logged string // comments, among others, leave the task's updated_at alone
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(created_at), '') FROM activity_log WHERE project_id = ? AND task_id = ?`,
+			t.ProjectID, t.ID).Scan(&logged); err != nil {
+			return nil, err
+		}
+		var last time.Time
+		for _, at := range []string{t.UpdatedAt, t.ClaimedLastActive, logged} {
+			if ts, err := time.Parse(time.RFC3339Nano, at); err == nil && ts.After(last) {
+				last = ts
+			}
+		}
+		if now.Sub(last) > AbandonedClaimAfter {
+			out[t.ID] = last
+		}
+	}
+	return out, nil
+}
+
 // lintTask returns the issues of one open task.
 func lintTask(t model.Task, now time.Time) []model.LintIssue {
 	var issues []model.LintIssue
@@ -1055,6 +1086,10 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 		}
 
 		now := time.Now().UTC()
+		abandoned, err := abandonedClaimsTx(ctx, tx, tasks, now)
+		if err != nil {
+			return err
+		}
 		inherited := newInheritedBlocks(tasks)
 		for _, t := range tasks {
 			if t.Status.IsTerminal() {
@@ -1062,6 +1097,16 @@ func (s *Store) Lint(ctx context.Context, projectKey string, allProjects bool) (
 			}
 			inherited.add(t)
 			issues = append(issues, lintTask(t, now)...)
+			if last, ok := abandoned[t.ID]; ok {
+				issues = append(issues, model.LintIssue{
+					Severity: "warning",
+					Code:     "ABANDONED_CLAIM",
+					TaskKey:  t.Key,
+					Title:    t.Title,
+					Message:  fmt.Sprintf("In progress, held by %s, who is not on the team, with no activity for %d days", t.ClaimedBy, int(now.Sub(last).Hours()/24)),
+					Hint:     fmt.Sprintf("If nobody works on it, give it back with `ptm release %s`; if it is finished, complete it.", t.Key),
+				})
+			}
 		}
 		issues = append(issues, inherited.issues()...)
 		return nil

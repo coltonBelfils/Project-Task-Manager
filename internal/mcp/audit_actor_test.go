@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"ptm/internal/model"
 )
@@ -136,5 +139,65 @@ func TestAgentChangesFlaggedForUserReview(t *testing.T) {
 	mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "AUD", "tag": "agent-change-review", "compact": false}, &found)
 	if len(found.Tasks) != 2 {
 		t.Errorf("user edit should not add a review task: %d", len(found.Tasks))
+	}
+}
+
+// PTM-899: a change to several tasks logs for each which fields changed; ptm_audit names the
+// fields only, and the old text is in the task's own history.
+func TestAuditNamesTheFieldsThatChanged(t *testing.T) {
+	st := newTestStore(t)
+	srv := NewServer(st, Options{ActorRole: model.OwnerAgent})
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "AUD", "name": "Audit"}, nil)
+	for _, title := range []string{"One", "Two"} {
+		mustToolJSON(t, srv, "ptm_add", map[string]any{"project": "AUD", "title": title, "description": "plan of " + title}, nil)
+	}
+	mustToolJSON(t, srv, "ptm_update", map[string]any{"project": "AUD", "items": []map[string]any{
+		{"task": "AUD-1", "description": "shorter"},
+		{"task": "AUD-2", "description": "plan of Two", "priority": 1},
+	}}, nil)
+	var out struct {
+		Activity []struct {
+			TaskKey string         `json:"task_key"`
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		} `json:"activity"`
+	}
+	mustToolJSON(t, srv, "ptm_audit", map[string]any{"project": "AUD", "include": []string{"activity"}}, &out)
+	fields := map[string]any{}
+	for _, ev := range out.Activity {
+		if ev.Action == "task_updated" {
+			fields[ev.TaskKey] = ev.Payload["fields"]
+		}
+		if _, ok := ev.Payload["previous"]; ok {
+			t.Errorf("ptm_audit returns the old text: %+v", ev)
+		}
+	}
+	if want := map[string]any{"AUD-1": []any{"description"}, "AUD-2": []any{"priority"}}; !reflect.DeepEqual(fields, want) {
+		t.Errorf("fields = %v, want %v", fields, want)
+	}
+	hist, err := st.TaskActivity(t.Context(), "", "AUD-1", 1)
+	if err != nil || len(hist) != 1 {
+		t.Fatalf("history: %+v %v", hist, err)
+	}
+	if raw, _ := json.Marshal(hist[0].Payload); !strings.Contains(string(raw), `"previous":{"description":"plan of One"}`) {
+		t.Errorf("history has no old text: %s", raw)
+	}
+}
+
+// PTM-884: the calls of a busy agent do not each write that it is busy.
+func TestCallsOfABusyAgentDoNotEachWrite(t *testing.T) {
+	st := newTestStore(t)
+	srv := NewServer(st, Options{ActorRole: model.OwnerAgent})
+	mustToolJSON(t, srv, "ptm_project", map[string]any{"action": "create", "key": "AUD", "name": "Audit"}, nil)
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "AUD", "action": "join", "name": "amber"}, nil)
+	at := time.Now().Add(-5 * time.Second).UTC().Format(time.RFC3339Nano)
+	if _, err := st.DB().Exec(`UPDATE agents SET state = 'busy', last_active_at = ?`, at); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		mustToolJSON(t, srv, "ptm_find", map[string]any{"project": "AUD", "agent": "amber"}, nil)
+	}
+	if a, err := st.GetAgent(t.Context(), "amber"); err != nil || a.LastActiveAt != at {
+		t.Errorf("last active %s, want %s (%v)", a.LastActiveAt, at, err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"ptm/internal/httpcore"
+	"ptm/internal/model"
 )
 
 func (s *Server) handleGetProjectGraph(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +99,13 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	events, err := s.st(r).ListActivity(r.Context(), projKey, allProjects, limit)
+	var events []model.ActivityEvent
+	var err error
+	if task := r.URL.Query().Get("task"); task != "" { // one task's history, with the text its updates replaced
+		events, err = s.st(r).TaskActivity(r.Context(), projKey, task, limit)
+	} else {
+		events, err = s.st(r).ListActivity(r.Context(), projKey, allProjects, limit)
+	}
 	if err != nil {
 		writeAppError(w, err)
 		return

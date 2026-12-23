@@ -51,7 +51,7 @@ export async function openInspector(taskKey, state, cb) {
   const ctx = { detail, state, cb, ...taskEditing(detail, cb) };
   const content = document.createDocumentFragment();
   content.append(...[header, blockedBanner, staleBanner, actions, quickFields, description, filesAndTags,
-    subtasks, relations, staleRules, comments].map((section) => section(ctx)).filter(Boolean));
+    subtasks, relations, staleRules, comments, history].map((section) => section(ctx)).filter(Boolean));
   const conflicts = swapKeepingDrafts(body, content);
   body.dataset.taskKey = taskKey;
   if (conflicts.length) body.querySelector('.inspector-header').after(conflictBanner(conflicts, ctx));
@@ -435,4 +435,44 @@ function comments({ detail, draftId, addForm }) {
       el('input', { name: 'body', dataset: { draft: draftId('comment') }, placeholder: 'Add comment...' }),
     ], 'Post', 'btn', ({ body }) => api.addComment(detail.key, body)),
   ]);
+}
+
+const words = (name) => name.replaceAll('_', ' ');
+const heading = (name) => words(name).replace(/^./, (c) => c.toUpperCase());
+
+// What happened to a task, newest first, with the text its updates replaced.
+export function historyList(events) {
+  if (!events.length) return el('p', { class: 'muted', text: 'No activity recorded.' });
+  return el('div', {}, events.map(({ action, payload, actor_role: role, actor_name: name, created_at: at }) => el('div', { style: 'padding:6px 0;border-bottom:1px solid var(--border);' }, [
+    headRow(
+      el('span', {}, [
+        el('span', { class: `badge ${role === 'user' ? 'badge-user' : 'badge-agent'}`, text: name || role }),
+        ` ${words(action)}${payload?.fields?.length ? `: ${payload.fields.map(words).join(', ')}` : ''}`,
+      ]),
+      el('span', { class: 'muted', text: relTime(at) }),
+    ),
+    ...Object.entries(payload?.previous || {}).map(([field, was]) => el('details', {}, [
+      el('summary', { class: 'muted', text: `${heading(field)} before` }),
+      el('pre', { style: 'white-space:pre-wrap;overflow-wrap:anywhere;', text: [was].flat().join('\n') || '(empty)' }),
+    ])),
+  ])));
+}
+
+// The history loads when it is opened, and stays open while the panel refreshes.
+function history({ detail, state }) {
+  const list = el('div');
+  const box = el('details', {
+    class: 'inspector-section',
+    onToggle: async () => {
+      state.historyOf = box.open ? detail.key : '';
+      if (!box.open) return;
+      try {
+        list.replaceChildren(historyList(await api.getTaskActivity(detail.key)));
+      } catch (err) {
+        list.replaceChildren(el('p', { class: 'muted', text: err.message }));
+      }
+    },
+  }, [el('summary', {}, [el('strong', { text: 'History' })]), list]);
+  box.open = state.historyOf === detail.key;
+  return box;
 }

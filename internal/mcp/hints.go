@@ -21,6 +21,7 @@ var hintRules = []struct {
 	{regexp.MustCompile("`ptm update (\\S+) --resolution [^`]*`"), `ptm_update {task: "$1", resolution}`},
 	{regexp.MustCompile("`ptm block (\\S+) [^`]*`"), `ptm_update {task: "$1", action: "block", reason, review_after}`},
 	{regexp.MustCompile("`ptm (unblock|reopen) (\\S+)`"), `ptm_update {task: "$2", action: "$1"}`},
+	{regexp.MustCompile("`ptm release (\\S+)`"), `ptm_update {task: "$1", action: "release"}`},
 	{regexp.MustCompile("`ptm unblock`"), `ptm_update {task, action: "unblock"}`},
 	{regexp.MustCompile("`ptm split (\\S+) [^`]*`"), `ptm_add {split: "$1", tasks}`},
 	{regexp.MustCompile("`ptm move`"), "ptm_update {task, parent}"},

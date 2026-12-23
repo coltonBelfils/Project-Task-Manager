@@ -57,7 +57,7 @@ func (s *Server) takeAgent(ctx context.Context, raw json.RawMessage) (context.Co
 	if err != nil || strings.TrimSpace(name) == "" {
 		return ctx, rest, err
 	}
-	a, err := s.store.ReportAgent(ctx, model.TeamEvent{Agent: name, State: model.AgentBusy})
+	a, err := s.store.AgentActive(ctx, name)
 	if err != nil {
 		return ctx, rest, err
 	}
@@ -348,15 +348,15 @@ func (s *Server) registerTeamTool() {
 			"needs_reply":     boolProp("send: you need an answer. Wakes the agent if it is idle."),
 			"task":            strProp("send, merge_done, git_*, worker_token: the task this is about."),
 			"timeout_seconds": intProp("wait: seconds (default and max 50).", intPtr(1), intPtr(50)),
-			"files":           strArrayProp("claim_files, release_files (none: all), merge_done, git_commit: repository-relative paths."),
+			"files":           strArrayProp("Repository-relative paths: claim_files, release_files (none: all), merge_done, git_commit (none: edits by edit tool only)."),
 			"branch":          strProp("merge_start, merge_done, git_*: branch name."),
 			"parent_branch":   strProp("git_branch, git_merge: parent branch (default: parent task's/recorded)."),
 			"worktree":        strProp("git_*: worktree path (optional)."),
-			"commit":          strProp("merge_done: the commit the branch is now at."),
+			"commit":          strProp("merge_done: the branch's new head."),
 			"gave_up":         boolProp("merge_done, git_resume: give up, don't merge."),
-			"git_flow":        boolProp("settings: the worktree and merge workflow (default on; false only when the user opts out)."),
+			"git_flow":        boolProp("settings: the worktree and merge workflow (default on; false only if the user opts out)."),
 			"merge_strategy":  strProp("settings: direct (default) or pr (git_merge opens a pull request; protected branches).", "direct", "pr"),
-			"link_notice":     boolProp("settings: false stops the ptm-link install notice for this computer. Only when the user asks."),
+			"link_notice":     boolProp("settings: false stops the ptm-link install notice here. Only if the user asks."),
 			"project":         projectProp(),
 			"cwd":             cwdProp(),
 		}),
@@ -935,7 +935,8 @@ func linkCommandAppError(res model.LinkCommandResult) *model.AppError {
 		"DIVERGED_PARENT", "NON_FAST_FORWARD", "PUSH_REJECTED", "UNMERGED_BRANCH", "SECRET_DETECTED", "REPO_BUSY":
 		code = model.ErrCodeConflict
 	}
-	msg := strings.TrimSpace(res.Error)
+	// ptm-link's error text ends with the hint, which the reply gives on its own.
+	msg := strings.TrimSpace(strings.TrimSuffix(res.Error, " (hint: "+res.Hint+")"))
 	if msg == "" {
 		msg = "git command failed"
 	}

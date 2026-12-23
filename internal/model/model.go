@@ -354,6 +354,8 @@ type ProjectSummary struct {
 	DoneLeaves       int `json:"done_leaves"`
 	CompositeTasks   int `json:"composite_tasks"`
 	DueForReview     int `json:"due_for_review"`
+	// AbandonedClaims counts started tasks that nobody works on (lint's ABANDONED_CLAIM).
+	AbandonedClaims int `json:"abandoned_claims,omitempty"`
 }
 
 // Task is the core atomic or composite work item.
@@ -406,6 +408,7 @@ type Task struct {
 	EffectiveState    EffectiveState `json:"effective_state"`
 	ClaimedBy         string         `json:"claimed_by,omitempty"`
 	ClaimedLastActive string         `json:"claimed_last_active,omitempty"`
+	ClaimLive         bool           `json:"-"` // the holder is an agent that is on the team
 	BlockingDeps      []TaskRef      `json:"blocking_deps,omitempty"`
 	UnblocksCount     int            `json:"unblocks_count"`
 }

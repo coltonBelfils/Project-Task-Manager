@@ -40,7 +40,7 @@ func (s *Server) workerTaskDetail(ctx context.Context) (model.TaskDetail, error)
 // workerContext reports the worker's agent as busy, joining it to the task's project the
 // first time, and ties the call to it.
 func (s *Server) workerContext(ctx context.Context, project string) (context.Context, string, error) {
-	a, err := s.store.ReportAgent(ctx, model.TeamEvent{Agent: s.opts.WorkerAgent, State: model.AgentBusy})
+	a, err := s.store.AgentActive(ctx, s.opts.WorkerAgent)
 	var appErr *model.AppError
 	if errors.As(err, &appErr) && appErr.Code == model.ErrCodeNotFound {
 		a, err = s.store.JoinTeam(ctx, model.JoinRequest{Project: project, Name: s.opts.WorkerAgent})

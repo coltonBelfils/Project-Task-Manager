@@ -53,8 +53,8 @@ func TestOpenAndMigrationsIdempotent(t *testing.T) {
 	if err := conn2.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 43 {
-		t.Fatalf("expected 43 migrations applied, got %d", count)
+	if count != 44 {
+		t.Fatalf("expected 44 migrations applied, got %d", count)
 	}
 }
 
@@ -1278,5 +1278,75 @@ func TestMigration022AllowTraining(t *testing.T) {
 	defer conn.Close()
 	if err := conn.QueryRow(`SELECT allow_training_free_tiers FROM dispatch_settings`).Scan(&allow); err != nil || allow != 1 {
 		t.Fatalf("after: %d %v", allow, err)
+	}
+}
+
+// TestMigration044UsageLedger upgrades a v43 database: open runs are linked to their live agent,
+// usage to the run of its attempt, and totals that were only stated enter the ledger once.
+func TestMigration044UsageLedger(t *testing.T) {
+	now := "2026-12-10T00:00:00Z"
+	path := filepath.Join(t.TempDir(), "upgrade44.db")
+	raw, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyPragmas(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateTo(raw, 43); err != nil {
+		t.Fatal(err)
+	}
+	at := `'` + now + `'`
+	task := func(id string) string {
+		return `INSERT INTO tasks(id, project_id, task_num, key, title, created_at, updated_at) VALUES (` + id + `, 1, ` + id + `, 'UPG-` + id + `', 't', ` + at + `, ` + at + `)`
+	}
+	attempt := func(id, taskID, run, out string) string {
+		return `INSERT INTO task_attempts(id, task_id, project_id, attempt_num, agent_name, provider, model, output_tokens, dispatch_run_id, started_at, ended_at, created_at, updated_at)
+			VALUES (` + id + `, ` + taskID + `, 1, ` + id + `, 'heron', 'claude', 'm', ` + out + `, ` + run + `, '2026-12-08T23:00:00Z', '2026-12-09T01:00:00Z', ` + at + `, ` + at + `)`
+	}
+	usage := func(taskID, attemptID, out string) string {
+		return `INSERT INTO model_usage(project_id, task_id, attempt_id, day, output_tokens, updated_at) VALUES (1, ` + taskID + `, ` + attemptID + `, '2026-12-10', ` + out + `, ` + at + `)`
+	}
+	run := func(id, taskID, state, agent string) string {
+		return `INSERT INTO dispatch_runs(id, owner_id, project_id, task_id, state, agent_name, created_at, updated_at) VALUES (` + id + `, 1, 1, ` + taskID + `, '` + state + `', '` + agent + `', ` + at + `, ` + at + `)`
+	}
+	for _, q := range []string{
+		`INSERT INTO projects(id, owner_id, key, slug, name, created_at, updated_at) VALUES (1, 1, 'UPG', 'upg', 'Upgrade', ` + at + `, ` + at + `)`,
+		`INSERT INTO agents(id, owner_id, project_id, name, joined_at, last_active_at, left_at) VALUES (1, 1, 1, 'd-1', ` + at + `, ` + at + `, ` + at + `)`,
+		`INSERT INTO agents(id, owner_id, project_id, name, joined_at, last_active_at) VALUES (2, 1, 1, 'd-1', ` + at + `, ` + at + `)`,
+		task("1"), task("2"), task("3"),
+		run("1", "1", "running", "D-1"), run("2", "2", "succeeded", "d-1"),
+		attempt("1", "1", "1", "42"), usage("1", "1", "42"), // measured
+		attempt("2", "2", "2", "7"),                             // stated only
+		attempt("3", "3", "NULL", "9"), usage("3", "NULL", "9"), // counted before usage named its attempt
+		attempt("4", "2", "NULL", "0"),
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, q := range []string{
+		`SELECT COUNT(*) = 0 FROM pragma_foreign_key_check`,
+		`SELECT agent_id = 2 FROM dispatch_runs WHERE id = 1`,
+		`SELECT agent_id IS NULL FROM dispatch_runs WHERE id = 2`,
+		`SELECT COUNT(*) = 3 AND SUM(output_tokens) = 58 FROM model_usage`,
+		`SELECT dispatch_run_id = 1 AND reported = 0 FROM model_usage WHERE attempt_id = 1`,
+		`SELECT dispatch_run_id = 2 AND reported = 1 AND output_tokens = 7 AND day = '2026-12-09' AND agent_name = 'heron' FROM model_usage WHERE attempt_id = 2`,
+	} {
+		var ok bool
+		if err := conn.QueryRow(q).Scan(&ok); err != nil || !ok {
+			t.Errorf("%s: %v %v", q, ok, err)
+		}
+	}
+	if _, err := conn.Exec(`INSERT INTO model_usage(project_id, day, attempt_id, reported, updated_at) VALUES (1, 'd', 2, 1, ` + at + `)`); err == nil {
+		t.Error("an attempt has two reported rows")
 	}
 }

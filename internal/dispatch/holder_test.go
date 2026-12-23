@@ -33,7 +33,10 @@ func (e *env) sageTakes(key, from string) {
 			e.t.Fatal(err)
 		}
 	}
-	if err := e.o.Store.Claim(e.ctx, "DSP", key, "sage", "laptop"); err != nil {
+	if _, err := e.st.JoinTeam(e.ctx, model.JoinRequest{Project: "DSP", Name: "sage", Machine: "laptop"}); err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := e.st.StartTask(store.WithAgent(e.ctx, "sage"), "DSP", key, true, model.OwnerAgent, "sage"); err != nil {
 		e.t.Fatal(err)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"ptm/internal/model"
@@ -216,45 +215,12 @@ func openAttemptWithStartTx(ctx context.Context, tx *Tx, t model.Task, agent *mo
 		return 0, err
 	}
 	id, _ := res.LastInsertId()
-	if err := stampDispatchRunOnAttemptsTx(ctx, tx, t.ID, agentName); err != nil {
-		return 0, err
+	if agent != nil {
+		if err := stampRunOnAttemptsTx(ctx, tx, t.ID, agent.ID); err != nil {
+			return 0, err
+		}
 	}
 	return id, nil
-}
-
-// stampDispatchRunOnAttemptsTx records the band, effort and id of the dispatch run that
-// agentName works for on that agent's open, unstamped attempts on the task (PTM-329). The
-// orchestrator pre-claims a task before it creates the run, and an approved run claims it
-// after, so this runs both when an attempt opens and when a run is created. Agents that no
-// active worker run names, such as hand-run sessions, are left alone.
-func stampDispatchRunOnAttemptsTx(ctx context.Context, tx *Tx, taskID int64, agentName string) error {
-	if strings.TrimSpace(agentName) == "" {
-		return nil
-	}
-	var runID int64
-	var band int
-	var effort string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id, band, effort FROM dispatch_runs
-		WHERE task_id = ? AND role = 'worker' AND agent_name = ? COLLATE NOCASE
-		  AND state NOT IN ('succeeded', 'failed', 'cancelled')
-		ORDER BY id DESC LIMIT 1
-	`, taskID, agentName).Scan(&runID, &band, &effort)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `
-		UPDATE task_attempts
-		SET band = ?, dispatch_run_id = ?,
-		    effort = CASE WHEN effort = '' THEN ? ELSE effort END,
-		    updated_at = ?
-		WHERE task_id = ? AND ended_at IS NULL AND dispatch_run_id IS NULL
-		  AND agent_name = ? COLLATE NOCASE
-	`, band, runID, effort, nowUTC(), taskID, agentName)
-	return err
 }
 
 func openAttemptTx(ctx context.Context, tx *Tx, t model.Task, agent *model.Agent, now string) error {
@@ -376,7 +342,7 @@ func insertClosedAttemptTx(ctx context.Context, tx *Tx, t model.Task, agent *mod
 	return id, nil
 }
 
-func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, modelIn string, delta *model.TelemetryDelta, now string) error {
+func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, modelIn string, delta *model.TelemetryDelta, measured bool, now string) error {
 	cleanMod := cleanModel(modelIn)
 	prov := cleanProvider(a.Provider)
 	if delta != nil {
@@ -436,6 +402,18 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 	if err != nil {
 		return err
 	}
+	if !measured {
+		// Usage read from the agent's records replaces the hook payload's token counts.
+		m, err := measuredUsageTx(ctx, tx, attemptID)
+		if err != nil {
+			return err
+		}
+		if hasTokens([]model.UsageDelta{m}) {
+			d := *delta
+			d.InputTokens, d.OutputTokens, d.CachedTokens, d.CacheWriteTokens = 0, 0, 0, 0
+			delta = &d
+		}
+	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE task_attempts
 		SET provider = CASE WHEN ? != '' THEN ? ELSE provider END,
@@ -450,7 +428,10 @@ func applyAgentTelemetryDeltaTx(ctx context.Context, tx *Tx, a model.Agent, mode
 		WHERE id = ?
 	`, prov, prov, cleanMod, cleanMod, delta.DurationMs, delta.InputTokens, delta.OutputTokens, delta.CachedTokens,
 		delta.CacheWriteTokens, delta.Effort, delta.Effort, now, attemptID)
-	return err
+	if err != nil || measured {
+		return err
+	}
+	return balanceReportedUsageTx(ctx, tx, attemptID, now)
 }
 
 func loadTaskTelemetrySummaryTx(ctx context.Context, tx *Tx, taskID int64) (*model.TaskTelemetrySummary, error) {
@@ -713,6 +694,9 @@ func (s *Store) RecordTaskTelemetry(ctx context.Context, projectKey, ref string,
 			return err
 		}
 
+		if err := balanceReportedUsageTx(ctx, tx, outID, now); err != nil {
+			return err
+		}
 		if ag != nil && inMod != "" {
 			if _, err := tx.ExecContext(ctx, `UPDATE agents SET model = ? WHERE id = ?`, inMod, ag.ID); err != nil {
 				return err

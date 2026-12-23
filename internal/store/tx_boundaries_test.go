@@ -176,6 +176,9 @@ func TestPriceAttemptsIsOneQuery(t *testing.T) {
 	if err != nil || len(atts) != 3 {
 		t.Fatalf("attempts %+v, %v", atts, err)
 	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM model_usage WHERE attempt_id != ?`, atts[0].ID); err != nil {
+		t.Fatal(err) // the rows below stand for what these attempts used
+	}
 	for _, r := range rows {
 		if _, err := conn.ExecContext(ctx, `INSERT INTO model_usage(project_id, day, attempt_id, provider, model, output_tokens, charge_usd, updated_at)
 			VALUES (?, '2026-12-11', ?, ?, ?, ?, ?, '2026-12-11T10:00:00Z')`, atts[r.attempt].ProjectID, atts[r.attempt].ID, r.provider, r.mdl, r.out, r.charge); err != nil {

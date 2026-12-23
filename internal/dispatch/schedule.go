@@ -339,33 +339,11 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		}
 		return parked, nil
 	}
-	if err := o.join(ctx, t, agent, c.Machine, so.role); err != nil {
-		return model.DispatchRun{}, err
-	}
-	run, err := o.Store.CreateRun(ctx, in)
+	run, err := o.Store.StartRun(ctx, in)
 	if err != nil {
-		if !o.agentHasActiveRun(ctx, t, agent) {
-			_ = o.Store.Release(ctx, t.ProjectKey, t.Key, agent, "dispatch run could not be created")
-		}
 		return model.DispatchRun{}, err
 	}
 	return o.launch(ctx, run, t, so.prev)
-}
-
-// agentHasActiveRun reports whether an active worker run of t already uses agent. Two racing
-// starts of one task pick the same agent name, and the database lets only one create its run
-// (PTM-447): the loser must not release the claim, which is the winner's.
-func (o *Orchestrator) agentHasActiveRun(ctx context.Context, t model.Task, agent string) bool {
-	active, err := o.Store.Runs(ctx, t.ProjectKey, t.Key, true)
-	if err != nil {
-		return false
-	}
-	for _, r := range active {
-		if r.Role == model.RoleWorker && r.AgentName == agent {
-			return true
-		}
-	}
-	return false
 }
 
 func approvalQuestion(t model.Task, run model.DispatchRun, d risk.Decision) Question {

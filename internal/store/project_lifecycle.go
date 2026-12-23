@@ -414,15 +414,16 @@ func rewriteKeyMentionsTx(ctx context.Context, tx *Tx, keys map[string]string) (
 }
 
 // mergeTasklessUsageTx moves model_usage rows that belong to no task from src to dest. A row
-// whose slot (agent, day, provider, model, effort) dest already has is added into that row, so
+// whose slot (agent, day, provider, model, effort, run, charged or not) dest already has is added into that row, so
 // each slot stays a single row and recordUsageTx never adds a delta to two rows.
 func mergeTasklessUsageTx(ctx context.Context, tx *Tx, srcID, destID int64) error {
 	const match = `d.project_id = ? AND d.task_id IS NULL AND d.agent_name = s.agent_name AND d.day = s.day
-		AND d.provider = s.provider AND d.model = s.model AND d.effort = s.effort`
+		AND d.provider = s.provider AND d.model = s.model AND d.effort = s.effort
+		AND d.dispatch_run_id IS s.dispatch_run_id AND (d.charge_usd IS NULL) = (s.charge_usd IS NULL)`
 	if _, err := tx.ExecContext(ctx, `UPDATE model_usage AS d SET
 			input_tokens = d.input_tokens + s.input_tokens, output_tokens = d.output_tokens + s.output_tokens,
 			cached_tokens = d.cached_tokens + s.cached_tokens, cache_write_tokens = d.cache_write_tokens + s.cache_write_tokens,
-			requests = d.requests + s.requests, updated_at = MAX(d.updated_at, s.updated_at)
+			requests = d.requests + s.requests, charge_usd = d.charge_usd + s.charge_usd, updated_at = MAX(d.updated_at, s.updated_at)
 		FROM model_usage AS s WHERE s.project_id = ? AND s.task_id IS NULL AND `+match, srcID, destID); err != nil {
 		return err
 	}

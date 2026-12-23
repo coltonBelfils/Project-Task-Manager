@@ -121,10 +121,6 @@ func priceAttemptsTx(ctx context.Context, tx *Tx, attempts []model.TaskAttempt) 
 	for i := range attempts {
 		a := &attempts[i]
 		parts := usage[a.ID]
-		if len(parts) == 0 && a.InputTokens+a.OutputTokens+a.CachedTokens+a.CacheWriteTokens > 0 {
-			parts = []model.UsageDelta{{Provider: a.Provider, Model: a.Model, InputTokens: a.InputTokens,
-				OutputTokens: a.OutputTokens, CachedTokens: a.CachedTokens, CacheWriteTokens: a.CacheWriteTokens}}
-		}
 		var total float64
 		basis := ""
 		for j := range parts {
@@ -327,17 +323,12 @@ func sortUnpriced(ms []model.UnpricedModel) {
 }
 
 // unpricedModelsTx lists the models without a price in the usage of the projects where selects
-// (on projects p), with their tokens: usage records, whether or not an attempt claimed them, and
-// attempts that have none (telemetry passed to ptm_done).
+// (on projects p), with their tokens, whether or not an attempt claimed them.
 func unpricedModelsTx(ctx context.Context, tx *Tx, book priceBook, where string, args ...any) ([]model.UnpricedModel, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT provider, model, SUM(input), SUM(output), SUM(cached), SUM(cache_write) FROM (
-			SELECT u.provider, u.model, u.input_tokens input, u.output_tokens output, u.cached_tokens cached, u.cache_write_tokens cache_write
-			FROM model_usage u JOIN projects p ON p.id = u.project_id `+where+` AND u.charge_usd IS NULL
-			UNION ALL
-			SELECT ta.provider, ta.model, ta.input_tokens, ta.output_tokens, ta.cached_tokens, ta.cache_write_tokens
-			FROM task_attempts ta JOIN projects p ON p.id = ta.project_id `+where+`
-				AND NOT EXISTS (SELECT 1 FROM model_usage mu WHERE mu.attempt_id = ta.id))
-		GROUP BY provider, model HAVING SUM(input + output + cached + cache_write) > 0`, append(slices.Clone(args), args...)...)
+	rows, err := tx.QueryContext(ctx, `SELECT u.provider, u.model, SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.cached_tokens), SUM(u.cache_write_tokens)
+		FROM model_usage u JOIN projects p ON p.id = u.project_id `+where+` AND u.charge_usd IS NULL
+		GROUP BY u.provider, u.model
+		HAVING SUM(u.input_tokens + u.output_tokens + u.cached_tokens + u.cache_write_tokens) > 0`, args...)
 	if err != nil {
 		return nil, err
 	}

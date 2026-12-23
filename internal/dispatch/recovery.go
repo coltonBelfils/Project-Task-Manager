@@ -408,7 +408,7 @@ func (o *Orchestrator) launchQueued(ctx context.Context, run model.DispatchRun) 
 	if run.Role != model.RoleConsult && prev != nil && prev.AgentName != run.AgentName {
 		_ = o.Store.Release(ctx, t.ProjectKey, t.Key, prev.AgentName, "handed to dispatch run "+itoa(run.ID))
 	}
-	if err := o.join(ctx, t, run.AgentName, run.Machine, run.Role); err != nil {
+	if _, err := o.Store.ClaimRun(ctx, run.ID); err != nil {
 		if run.Role == model.RoleConsult {
 			return o.fail(ctx, run, Failure{Trigger: TriggerLaunch, Reason: "could not join the consult's agent: " + err.Error()})
 		}

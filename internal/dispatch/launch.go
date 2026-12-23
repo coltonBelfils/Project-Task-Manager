@@ -12,15 +12,6 @@ import (
 	"ptm/internal/model"
 )
 
-// join puts a run's agent on the team before launch, so the launched session binds to it: a
-// worker claims the task as it; a consult only joins, since the task stays with the failed worker.
-func (o *Orchestrator) join(ctx context.Context, t model.Task, agent, machine, role string) error {
-	if role == model.RoleConsult {
-		return o.Store.Join(ctx, t.ProjectKey, agent, machine)
-	}
-	return o.Store.Claim(ctx, t.ProjectKey, t.Key, agent, machine)
-}
-
 func agentName(taskKey string, attempt int) string {
 	name := fmt.Sprintf("d-%s-%d", strings.ToLower(taskKey), attempt)
 	if len(name) > 24 {

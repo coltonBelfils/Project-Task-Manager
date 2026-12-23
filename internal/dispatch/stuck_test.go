@@ -51,6 +51,13 @@ func (b brokenStore) CreateRun(ctx context.Context, in model.NewDispatchRun) (mo
 	return b.Store.CreateRun(ctx, in)
 }
 
+func (b brokenStore) StartRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error) {
+	if err := b.broken("CreateRun"); err != nil {
+		return model.DispatchRun{}, err
+	}
+	return b.Store.StartRun(ctx, in)
+}
+
 func (b brokenStore) Complete(ctx context.Context, project, task, agent, resolution string) error {
 	if err := b.broken("complete"); err != nil {
 		return err

@@ -21,6 +21,11 @@ type RunLedger interface {
 	Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error)
 	Run(ctx context.Context, id int64) (model.DispatchRun, error)
 	CreateRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error)
+	// StartRun creates a run and claims it (ClaimRun), or does neither.
+	StartRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error)
+	// ClaimRun joins the run's agent (no session yet) and starts the run's task as it. A
+	// consult's agent claims nothing: it only joins, so its launched session's hooks reach the run.
+	ClaimRun(ctx context.Context, id int64) (model.DispatchRun, error)
 	UpdateRun(ctx context.Context, id int64, p model.DispatchRunPatch) (model.DispatchRun, error)
 	// LastCommand is the link command of one of kinds sent last for a run, or nil if none was.
 	LastCommand(ctx context.Context, runID int64, kinds ...string) (*model.LinkCommand, error)
@@ -41,11 +46,6 @@ type TaskWorkflow interface {
 	ProjectRoot(ctx context.Context, project string) (string, error)
 	// Ready lists a project's unblocked, unclaimed, up-to-date agent leaves, most urgent first.
 	Ready(ctx context.Context, project string) ([]model.Task, error)
-	// Claim joins agent (no session yet) and starts task as it.
-	Claim(ctx context.Context, project, task, agent, machine string) error
-	// Join joins agent (no session yet) without claiming anything: a consult's agent, which
-	// its launched session binds to so its hooks reach the run.
-	Join(ctx context.Context, project, agent, machine string) error
 	// Release hands task back to todo if agent holds it, and removes agent from the team.
 	Release(ctx context.Context, project, task, agent, reason string) error
 	// Complete closes task; one that is done already stays as it is.

@@ -67,13 +67,7 @@ func TestMarkRunEscalatedChecksOwner(t *testing.T) {
 	_, alice, bob := twoOwners(t)
 	ctx := context.Background()
 	_, task := dispatchFixture(t, alice)
-	if _, err := alice.JoinTeam(ctx, model.JoinRequest{Project: "DSP", Name: "heron", Provider: "claude"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := alice.StartTask(WithAgent(ctx, "heron"), "DSP", task.Key, false, model.OwnerAgent, "heron"); err != nil {
-		t.Fatal(err)
-	}
-	run, err := alice.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, AgentName: "heron", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
+	run, err := alice.StartDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: task.Key, AgentName: "heron", Provider: "claude", Model: "claude-haiku-5-5", Effort: "low"})
 	if err != nil {
 		t.Fatal(err)
 	}

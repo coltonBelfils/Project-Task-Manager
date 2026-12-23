@@ -4,7 +4,6 @@ package orchstore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -74,17 +73,12 @@ func (o Store) LastCommand(ctx context.Context, runID int64, kinds ...string) (*
 	return o.S.LastLinkCommand(ctx, runID, kinds...)
 }
 
-// Claim joins agent to the project's team without a session (the launched session binds to it
-// later) and starts the task as that agent.
-func (o Store) Claim(ctx context.Context, project, task, agent, machine string) error {
-	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
-		return fmt.Errorf("join %s: %w", agent, err)
-	}
-	if _, err := o.S.StartTask(store.WithAgent(ctx, agent), project, task, true, model.OwnerAgent, agent); err != nil {
-		_ = o.S.LeaveTeam(store.AsOrchestrator(ctx), agent)
-		return fmt.Errorf("start %s as %s: %w", task, agent, err)
-	}
-	return nil
+func (o Store) StartRun(ctx context.Context, in model.NewDispatchRun) (model.DispatchRun, error) {
+	return o.S.StartDispatchRun(ctx, in)
+}
+
+func (o Store) ClaimRun(ctx context.Context, id int64) (model.DispatchRun, error) {
+	return o.S.ClaimDispatchRun(ctx, id)
 }
 
 // asRunAgent acts on a run's task as its agent, which only the orchestrator may do while the run
@@ -93,31 +87,9 @@ func asRunAgent(ctx context.Context, agent string) context.Context {
 	return store.WithAgent(store.AsOrchestrator(ctx), agent)
 }
 
-// Join joins agent to the project's team without a session or a task (a consult's agent).
-func (o Store) Join(ctx context.Context, project, agent, machine string) error {
-	if _, err := o.S.JoinTeam(ctx, model.JoinRequest{Project: project, Name: agent, Machine: machine}); err != nil {
-		return fmt.Errorf("join %s: %w", agent, err)
-	}
-	return nil
-}
-
 // Release hands the task back to todo (if agent still holds it) and removes agent from the team.
 func (o Store) Release(ctx context.Context, project, task, agent, reason string) error {
-	if agent == "" {
-		return nil
-	}
-	if task != "" {
-		if d, err := o.S.GetTask(ctx, project, task); err == nil && d.Status == model.StatusInProgress &&
-			strings.EqualFold(d.ClaimedBy, agent) {
-			if _, err := o.S.ReleaseTask(asRunAgent(ctx, agent), project, task, reason, model.OwnerAgent, agent); err != nil {
-				return err
-			}
-		}
-	}
-	if err := o.S.LeaveTeam(store.AsOrchestrator(ctx), agent); err != nil && !orchNotFound(err) {
-		return err
-	}
-	return nil
+	return o.S.ReleaseRunAgent(ctx, project, task, agent, reason)
 }
 
 // Complete completes task as agent. A task that is done already is left as it is, so a run whose
@@ -199,11 +171,6 @@ func (o Store) AutoProjects(ctx context.Context) ([]string, error) {
 func (o Store) Ready(ctx context.Context, project string) ([]model.Task, error) {
 	role := model.OwnerAgent
 	return o.S.GetReady(ctx, store.ReadyOptions{ProjectKey: project, Filter: store.ListTasksFilter{OwnerRole: &role}})
-}
-
-func orchNotFound(err error) bool {
-	var ae *model.AppError
-	return errors.As(err, &ae) && ae.Code == model.ErrCodeNotFound
 }
 
 // Withdraw cancels an open decision the orchestrator raised, such as a run's approval, when the

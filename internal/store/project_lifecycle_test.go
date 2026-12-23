@@ -233,3 +233,29 @@ func TestMoveCarriesUsageAndDispatchRuns(t *testing.T) {
 		t.Fatalf("usage left in RV after merge: %d %v", left, err)
 	}
 }
+
+// Merging projects keeps what providers charged, and never folds charged usage into uncharged.
+func TestMergeProjectKeepsUsageCharges(t *testing.T) {
+	s := lifecycleStore(t)
+	ctx := t.Context()
+	for _, r := range []struct {
+		project string
+		out     int
+		charge  any
+	}{{"RV", 10, 0.5}, {"DST", 5, 0.25}, {"RV", 3, nil}, {"DST", 2, nil}} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO model_usage(project_id, agent_name, day, provider, model, output_tokens, charge_usd, updated_at)
+			VALUES ((SELECT id FROM projects WHERE key = ?), 'heron', '2026-12-10', 'openrouter', 'm', ?, ?, '2026-12-10T00:00:00Z')`,
+			r.project, r.out, r.charge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.MergeProject(ctx, "RV", "DST", agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM model_usage WHERE (output_tokens = 15 AND charge_usd = 0.75) OR (output_tokens = 5 AND charge_usd IS NULL)`); n != 2 {
+		t.Fatalf("%d of the 2 merged slots are right", n)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM model_usage`); n != 2 {
+		t.Fatalf("%d slots, want 2", n)
+	}
+}

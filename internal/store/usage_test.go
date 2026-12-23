@@ -60,7 +60,7 @@ func TestReportAgentCountsARepeatedReportOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	usage := model.TeamEvent{ID: "a", Agent: "heron", Quiet: true, Usage: []model.UsageDelta{{Model: "claude-sonnet-5-5", OutputTokens: 100, Requests: 1}}}
-	telemetry := model.TeamEvent{ID: "b", Agent: "heron", Quiet: true, Telemetry: &model.TelemetryDelta{OutputTokens: 7}}
+	telemetry := model.TeamEvent{ID: "b", Agent: "heron", Quiet: true, Telemetry: &model.TelemetryDelta{OutputTokens: 7, DurationMs: 7}}
 	next := usage
 	next.ID = "c"
 	for _, ev := range []model.TeamEvent{usage, usage, telemetry, telemetry, next} {
@@ -69,8 +69,8 @@ func TestReportAgentCountsARepeatedReportOnce(t *testing.T) {
 		}
 	}
 	attempts, err := s.ListProjectAttempts(ctx, "RV", false, 0)
-	if err != nil || len(attempts) != 1 || attempts[0].OutputTokens != 207 {
-		t.Fatalf("attempts %+v %v, want 207 output tokens", attempts, err)
+	if err != nil || len(attempts) != 1 || attempts[0].OutputTokens != 200 || attempts[0].DurationMs != 7 {
+		t.Fatalf("attempts %+v %v, want the 200 measured output tokens and 7 ms", attempts, err)
 	}
 	rep, err := s.EfficiencyReport(ctx, "RV", false)
 	if err != nil || len(rep.Usage) != 1 || rep.Usage[0].OutputTokens != 200 || rep.Usage[0].Requests != 2 {

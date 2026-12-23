@@ -405,8 +405,7 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 			if err != nil {
 				return err
 			}
-			// Usage read from the agent's records replaces the hook payload's token counts.
-			if delta != nil {
+			if delta != nil { // its token counts give way to the agent's records
 				sum.DurationMs = delta.DurationMs
 			}
 			delta = sum
@@ -414,7 +413,7 @@ func (s *Store) ReportAgent(ctx context.Context, ev model.TeamEvent) (model.Agen
 				mod = sum.Model
 			}
 		}
-		if err := applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, now); err != nil {
+		if err := applyAgentTelemetryDeltaTx(ctx, tx, out, mod, delta, len(ev.Usage) > 0, now); err != nil {
 			return err
 		}
 		if ev.Gone != "" {

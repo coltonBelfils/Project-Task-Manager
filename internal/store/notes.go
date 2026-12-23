@@ -287,6 +287,32 @@ func (s *Store) ArchiveNoteAt(ctx context.Context, projectKey string, id int64, 
 	return s.GetNote(ctx, projectKey, id)
 }
 
+// RestoreNoteAt brings an archived note back, not pinned. It is refused if the note changed since
+// the copy updated at expectedUpdatedAt ("" skips the check).
+func (s *Store) RestoreNoteAt(ctx context.Context, projectKey string, id int64, expectedUpdatedAt string, actorRole model.OwnerRole, actorName string) (model.Note, error) {
+	roleStr, nameStr := normalizeActor(actorRole, actorName)
+	err := s.withTx(ctx, func(tx *Tx) error {
+		n, projectID, err := getNoteTx(ctx, tx, projectKey, id)
+		if err != nil {
+			return err
+		}
+		if err := ensureWritableProjectIDTx(ctx, tx, projectID); err != nil {
+			return err
+		}
+		if err := checkNoteUnchanged(n, expectedUpdatedAt); err != nil || !n.Archived {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notes SET archived = 0, updated_at = ? WHERE id = ?`, nowUTC(), id); err != nil {
+			return err
+		}
+		return logActivityTx(ctx, tx, projectID, nil, roleStr, nameStr, "note_restored", map[string]any{"note": id})
+	})
+	if err != nil {
+		return model.Note{}, err
+	}
+	return s.GetNote(ctx, projectKey, id)
+}
+
 // ListNotes returns a project's notes, pinned first, then most recently updated.
 func (s *Store) ListNotes(ctx context.Context, f NoteFilter) ([]model.Note, error) {
 	var out []model.Note

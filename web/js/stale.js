@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { button, runAction, scopeBar } from './ui.js';
+import { button, runAction, scopeBar, taskRow } from './ui.js';
 import { el, showToast } from './utils.js';
 
 export async function renderStaleView(container, state, cb) {
@@ -39,21 +39,15 @@ export async function renderStaleView(container, state, cb) {
 
     const list = el('div', { class: 'tree-list' });
     for (const t of g.tasks) {
-      list.append(el('div', {
-        class: 'tree-row',
-        onClick: () => cb.selectTask(t.key),
-      }, [
-        el('span', { class: 'tree-key', text: t.key }),
-        el('span', { class: 'tree-title', text: t.title }),
-        el('span', { class: 'badge badge-stale', text: t.needs_update_source || 'direct' }),
-        button('Clear', (e) => {
-          e.stopPropagation();
-          runAction(cb, async () => {
+      list.append(taskRow(t, state, cb, {
+        after: [
+          el('span', { class: 'badge badge-stale', text: t.needs_update_source || 'direct' }),
+          button('Clear', () => runAction(cb, async () => {
             await api.clearUpdate(t.key, { recursive: false });
             showToast(`Cleared ${t.key}`);
-          });
-        }, 'btn-xs'),
-      ]));
+          }), 'btn-xs', { 'aria-label': `Clear ${t.key}` }),
+        ],
+      }));
     }
     card.append(list);
     frag.append(card);

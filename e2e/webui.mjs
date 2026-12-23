@@ -99,6 +99,7 @@ async function openPage(wsURL) {
   page.key = async (key, modifiers = 0) => {
     const base = { key, modifiers, code: key.length === 1 ? `Key${key.toUpperCase()}` : key };
     if (key === 'Enter') Object.assign(base, { windowsVirtualKeyCode: 13, text: '\r' });
+    else if (key === 'Tab') base.windowsVirtualKeyCode = 9;
     else if (key.length === 1 && !modifiers) base.text = key;
     await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base });
     await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers });
@@ -378,6 +379,9 @@ const tests = {
     assert.equal((await shown(id)).archived, true);
     await page.click('[aria-label="Show archived notes"]');
     await page.until(`!${$(`[data-note-id="${id}"]`)}.classList.contains('hidden') && !${$(`[aria-label="Edit note ${id}"]`)}`);
+    await page.click(`[aria-label="Restore note ${id}"]`);
+    await page.until(`${$(`[aria-label="Edit note ${id}"]`)}`);
+    assert.ok(!(await shown(id)).archived);
   },
 
   async 'shows the agent team, and sends messages as the user'() {
@@ -536,6 +540,86 @@ const tests = {
     await page.until(`${text('#view-title')} === 'Notes'`);
     await page.open('/');
     await page.until(`location.pathname === '/projects/AA/notes' && ${$('.note-new')}`);
+  },
+
+  async 'blocks a task until a date'() {
+    await page.click('.proj-btn', 'AA');
+    await page.click(tab('tree'));
+    await page.click('.tree-title', 'From an agent');
+    await page.until(inspecting('AA-2'));
+    await page.click('#inspector-body button', 'Block');
+    await page.until(`${$('.dialog-ask[open]')}`);
+    await page.eval(`{ const s = ${$('.dialog-ask select')}; s.value = 'date'; s.dispatchEvent(new Event('change')); }`);
+    await page.eval(`${$('.dialog-ask [name=wait_target]')}.value = '2099-01-02'`);
+    await page.click('.dialog-ask [type=submit]');
+    await page.until(`${text('.stale-banner')}.includes('2099-01-02')`);
+    const t = await show('AA-2');
+    assert.deepEqual([t.wait_kind, t.wait_target], ['date', '2099-01-02']);
+    await page.click('#inspector-body button', 'Unblock');
+    await page.until(`!${text('#inspector-body')}.includes('Waiting until')`);
+  },
+
+  async 'opens tasks and projects by keyboard, and goes back to where it was'() {
+    // Tabs until the focused element matches.
+    const tabTo = async (selector, has = '') => {
+      for (let i = 0; i < 80; i++) {
+        await page.key('Tab');
+        if (await page.eval(`document.activeElement.matches(${JSON.stringify(selector)}) && document.activeElement.textContent.includes(${JSON.stringify(has)})`)) return;
+      }
+      throw new Error(`Tab never reached ${selector} "${has}"`);
+    };
+    const { key } = await add('AA', 'Keyboard parent');
+    await add('AA', 'Keyboard child', { parent: key });
+    await page.click(tab('dashboard'));
+    await page.until(`${$('.proj-card')}`);
+    await tabTo('.proj-card a', 'Alpha');
+    assert.notEqual(await page.eval(`getComputedStyle(document.activeElement.closest('.proj-card')).outlineStyle`), 'none', 'a focus ring');
+    await page.key('Enter');
+    await page.until(`${text('.tree-list')}.includes('Keyboard child')`);
+
+    await tabTo('.tree-row [aria-expanded]');
+    await page.key('Enter');
+    await page.until(`!${text('.tree-list')}.includes('Keyboard child')`);
+    assert.equal(await page.eval(`document.activeElement.getAttribute('aria-expanded')`), 'false', 'the toggle keeps the focus');
+    await page.key('Enter');
+    await tabTo('.tree-row a', 'Keyboard child');
+    assert.notEqual(await page.eval(`getComputedStyle(document.activeElement.closest('.tree-row')).outlineStyle`), 'none', 'a focus ring');
+    await page.key('Enter');
+    await page.until(`${text('#inspector-body')}.includes('Keyboard child') || ${$('#inspector-body input')}?.value === 'Keyboard child'`);
+    assert.equal(await page.eval('document.activeElement.id'), 'inspector-drawer');
+    await add('AA', 'Arrived meanwhile');
+    await page.until(`${text('.tree-list')}.includes('Arrived meanwhile')`);
+    await page.key('Escape');
+    await page.until(`${$('#inspector-drawer')}.classList.contains('hidden')`);
+    assert.equal(await page.eval('document.activeElement.textContent'), 'Keyboard child');
+    await update(key, { action: 'cancel' });
+  },
+
+  async 'renders task text as Markdown, and every inspector field has a name'() {
+    const { key } = await add('AA', 'Long text', { description: Array.from({ length: 60 }, (_, i) => `Paragraph ${i}`).join('\n\n'),
+      acceptance_criteria: '1. builds\n2. see https://ci.example/run' });
+    await update(key, { comment: 'uses `WAL`' });
+    await page.click('.tree-title', 'Long text');
+    await page.until(inspecting(key));
+    assert.equal(await page.eval(`document.querySelectorAll('#inspector-body ol > li').length`), 2);
+    assert.equal(await page.eval(`${$('#inspector-body ol a')}.href`), 'https://ci.example/run');
+    assert.ok(await page.eval(`[...document.querySelectorAll('#inspector-body code')].some((n) => n.textContent === 'WAL')`));
+    await page.click('#inspector-body button', 'Edit');
+    const unnamed = `[...document.querySelectorAll('#inspector-body :is(input, textarea, select)')].filter((n) => !n.labels.length && !n.getAttribute('aria-label')).map((n) => n.outerHTML)`;
+    assert.deepEqual(await page.eval(unnamed), []);
+    await page.click('#inspector-body button', 'Preview');
+
+    // A live update neither scrolls nor flashes.
+    await page.eval(`{ window.flashed = false; new MutationObserver(() => { if (!document.querySelector('.tree-row') || /Loading/.test(document.body.innerText)) window.flashed = true; }).observe(document.body, { childList: true, subtree: true }); }`);
+    await page.eval(`${$('#inspector-drawer')}.scrollTop = 500`);
+    await page.eval(`{ const m = ${$('#main-content')}; m.style.maxHeight = '150px'; m.scrollTop = 60; }`);
+    await update(key, { comment: 'second one' });
+    await add('AA', 'Below the fold');
+    await page.until(`${text('#inspector-body')}.includes('second one') && ${text('.tree-list')}.includes('Below the fold')`);
+    assert.deepEqual(await page.eval(`[${$('#inspector-drawer')}.scrollTop, ${$('#main-content')}.scrollTop, window.flashed]`), [500, 60, false]);
+    await page.eval(`${$('#main-content')}.style.maxHeight = ''`);
+    await update(key, { action: 'cancel' });
+    await page.click('#inspector-body [title="Close inspector"]');
   },
 
   async 'command palette reaches every page'() {

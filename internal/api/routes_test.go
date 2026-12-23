@@ -56,6 +56,8 @@ func TestEveryRoute(t *testing.T) {
 
 		{"POST /api/v1/tasks/{key}/start", "/api/v1/tasks/RT-1/start", "", 200},
 		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"reason":"wait"}`, 200},
+		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"wait_kind":"date","wait_target":"2099-01-02"}`, 200},
+		{"POST /api/v1/tasks/{key}/block", "/api/v1/tasks/RT-1/block", `{"wait_kind":"date","wait_target":"soon"}`, 400},
 		{"POST /api/v1/tasks/{key}/unblock", "/api/v1/tasks/RT-1/unblock", "", 200},
 		{"POST /api/v1/tasks/{key}/done", "/api/v1/tasks/RT-1/done", `{"resolution":"ok"}`, 200},
 		{"POST /api/v1/tasks/{key}/reopen", "/api/v1/tasks/RT-1/reopen", "", 200},
@@ -141,6 +143,9 @@ func TestEveryRoute(t *testing.T) {
 		{"PATCH /api/v1/projects/{key}/notes/{id}", "/api/v1/projects/RT/notes/999", `{"body":"x"}`, 404},
 		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
 		{"POST /api/v1/projects/{key}/notes/{id}/archive", "/api/v1/projects/RT/notes/1/archive", `{}`, 200},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{}`, 200},
+		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/999/restore", `{}`, 404},
 
 		{"POST /api/v1/feedback", "", `{"category":"bug","summary":"Something is off here"}`, 201},
 		{"GET /api/v1/feedback", "", "", 200},

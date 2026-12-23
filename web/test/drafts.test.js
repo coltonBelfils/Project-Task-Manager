@@ -86,3 +86,16 @@ test('a kept draft comes back after its view was left, a plain one does not', ()
   swapKeepingDrafts(root, saved);
   assert.equal(isDirty(saved), false);
 });
+
+test('a link or a button keeps the focus over a re-render', () => {
+  const links = () => ['/a', '/b', '/a'].map((href) => el('a', { href, text: 'x' }));
+  const buttons = () => ['Block', 'Cancel'].map((text) => el('button', { text }));
+  const root = page(...links(), ...buttons());
+  for (const i of [2, 1, 4]) {
+    root.childNodes[i].focus();
+    const next = document.createDocumentFragment();
+    next.append(...links(), ...buttons());
+    swapKeepingDrafts(root, next);
+    assert.equal(document.activeElement, root.childNodes[i]);
+  }
+});

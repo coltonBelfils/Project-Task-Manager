@@ -1,6 +1,6 @@
 import { api } from './api.js';
-import { clearDraft } from './drafts.js';
-import { checkbox, runAction, select } from './ui.js';
+import { clearDraft, swapKeepingDrafts } from './drafts.js';
+import { button, checkbox, runAction, select, taskRow } from './ui.js';
 import { el, makeTaskBadges } from './utils.js';
 
 function matches(node, f) {
@@ -84,7 +84,7 @@ export async function renderTreeView(container, state, cb) {
       });
     },
   }, [
-    el('input', { name: 'title', dataset: { draft: quickAddId }, placeholder: `Quick add task to ${projectKey}...` }),
+    el('input', { name: 'title', dataset: { draft: quickAddId }, 'aria-label': `New task in ${projectKey}`, placeholder: `Quick add task to ${projectKey}...` }),
     el('button', { type: 'submit', class: 'btn btn-primary', text: 'Add' }),
   ]);
   frag.append(inlineWrap);
@@ -94,7 +94,7 @@ export async function renderTreeView(container, state, cb) {
   container.replaceChildren(frag);
 
   function drawList() {
-    listWrap.replaceChildren();
+    const list = document.createDocumentFragment();
     const visible = computeVisibleSet(tree, state.filters);
     let count = 0;
 
@@ -104,52 +104,26 @@ export async function renderTreeView(container, state, cb) {
       const hasKids = (node.children || []).some((c) => visible.has(c.key));
       const collapsed = state.collapsedKeys.has(node.key);
 
-      const row = el('div', {
-        class: `tree-row ${state.selectedTaskKey === node.key ? 'selected' : ''} ${node.needs_update ? 'is-stale' : ''} ${node.owner_role === 'user' ? 'is-user' : ''}`,
+      const meta = el('div', { class: 'tree-meta' }, [
+        node.is_leaf ? null : el('span', { class: 'progress-pill', text: `${node.children_done}/${node.children_total}` }),
+        ...makeTaskBadges(node),
+        button('+Sub', () => cb.openNewTask(node.key), 'btn-xs', { title: `Add subtask under ${node.key}`, 'aria-label': `Add subtask under ${node.key}` }),
+      ]);
+      const toggle = hasKids ? button(collapsed ? '▸' : '▾', () => {
+        if (collapsed) state.collapsedKeys.delete(node.key);
+        else state.collapsedKeys.add(node.key);
+        drawList();
+      }, 'tree-toggle', { title: 'Expand/collapse subtasks', 'aria-label': `Subtasks of ${node.key}`, 'aria-expanded': String(!collapsed) })
+        : el('span', { class: 'tree-toggle', text: '·', 'aria-hidden': 'true' });
+      const row = taskRow(node, state, cb, {
+        cls: `${state.selectedTaskKey === node.key ? 'selected' : ''} ${node.needs_update ? 'is-stale' : ''} ${node.owner_role === 'user' ? 'is-user' : ''}`,
+        done: node.status === 'done' || node.status === 'cancelled',
         dataset: { taskKey: node.key },
         style: `margin-left:${depth * 22}px`,
-        onClick: () => cb.selectTask(node.key),
+        before: [toggle, el('span', { class: `status-dot ${node.status}`, title: node.effective_state })],
+        after: [meta],
       });
-
-      const toggle = el('button', {
-        type: 'button',
-        class: 'tree-toggle',
-        text: hasKids ? (collapsed ? '▸' : '▾') : '·',
-        title: hasKids ? 'Expand/collapse subtasks' : 'Leaf task',
-        onClick: (e) => {
-          e.stopPropagation();
-          if (!hasKids) return;
-          if (collapsed) state.collapsedKeys.delete(node.key);
-          else state.collapsedKeys.add(node.key);
-          drawList();
-        },
-      });
-
-      const dot = el('span', { class: `status-dot ${node.status}`, title: node.effective_state });
-      const keySpan = el('span', { class: 'tree-key', text: node.key });
-      const titleSpan = el('span', {
-        class: `tree-title ${node.status === 'done' || node.status === 'cancelled' ? 'done' : ''}`,
-        text: node.title,
-      });
-
-      const meta = el('div', { class: 'tree-meta' });
-      if (!node.is_leaf) {
-        meta.append(el('span', { class: 'progress-pill', text: `${node.children_done}/${node.children_total}` }));
-      }
-      meta.append(...makeTaskBadges(node));
-      meta.append(el('button', {
-        type: 'button',
-        class: 'btn-xs',
-        text: '+Sub',
-        title: `Add subtask under ${node.key}`,
-        onClick: (e) => {
-          e.stopPropagation();
-          cb.openNewTask(node.key);
-        },
-      }));
-
-      row.append(toggle, dot, keySpan, titleSpan, meta);
-      listWrap.append(row);
+      list.append(row);
 
       if (hasKids && !collapsed) {
         for (const child of node.children) {
@@ -162,8 +136,9 @@ export async function renderTreeView(container, state, cb) {
       renderNode(root, 0);
     }
     if (count === 0) {
-      listWrap.append(el('p', { class: 'muted', text: 'No tasks match the current filters.' }));
+      list.append(el('p', { class: 'muted', text: 'No tasks match the current filters.' }));
     }
+    swapKeepingDrafts(listWrap, list);
   }
 
   drawList();

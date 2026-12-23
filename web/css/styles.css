@@ -288,14 +288,20 @@ kbd {
   cursor: pointer;
 }
 .tree-row:hover { background: var(--bg-subtle); }
+.tree-title, .proj-card-name { color: inherit; text-decoration: none; }
+.proj-card-name { font-weight: 700; }
+/* The link's focus ring goes around everything a click on it opens. */
+.tree-row:has(.tree-title:focus-visible), .proj-card:has(.proj-card-name:focus-visible) { outline: 2px solid; outline-color: var(--accent); outline-offset: 1px; }
+.tree-title:focus-visible, .proj-card-name:focus-visible { outline: none; }
 .tree-row.selected { border-color: var(--accent); background: var(--accent-soft); }
 .tree-row.is-stale { border-left: 3px solid var(--stale-color); }
 .tree-row.is-user { border-left: 3px solid var(--user-color); }
 .tree-toggle {
   width: 20px; height: 20px; border: none; background: transparent; color: var(--text-muted);
-  cursor: pointer; border-radius: 4px; font-size: 11px; flex-shrink: 0;
+  border-radius: 4px; font-size: 11px; flex-shrink: 0; text-align: center;
 }
-.tree-toggle:hover { background: var(--bg-hover); }
+button.tree-toggle { cursor: pointer; }
+button.tree-toggle:hover { background: var(--bg-hover); }
 .tree-key { font-family: var(--mono); font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
 .tree-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .tree-title.done { text-decoration: line-through; color: var(--text-muted); }
@@ -340,6 +346,7 @@ kbd {
 }
 .inspector-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .inspector-section h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.inspector-section h4 { margin: 8px 0 4px; font-size: 12.5px; }
 .inspector-controls { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
 .inspector-controls label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--text-muted); }
 .inspector-controls select, .inspector-controls input,
@@ -361,7 +368,11 @@ kbd {
   border: 1px solid var(--border); font-size: 12px;
 }
 .chip button { border: none; background: transparent; color: var(--text-muted); cursor: pointer; padding: 0 2px; }
-.markdown-body { font-size: 13px; line-height: 1.5; }
+.markdown-body { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.markdown-body > :first-child { margin-top: 0; }
+.markdown-body > :last-child { margin-bottom: 0; }
+.markdown-body :is(ul, ol), .note-body :is(ul, ol) { padding-left: 22px; }
+.markdown-body blockquote, .note-body blockquote { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-muted); }
 .markdown-body pre { background: var(--bg-subtle); padding: 8px 10px; border-radius: 6px; overflow-x: auto; font-family: var(--mono); font-size: 12px; }
 .markdown-body code { font-family: var(--mono); background: var(--bg-subtle); padding: 1px 4px; border-radius: 4px; font-size: 12px; }
 

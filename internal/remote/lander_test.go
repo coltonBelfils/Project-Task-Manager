@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"ptm/internal/landing"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -18,7 +17,7 @@ func TestLanderIsSharedAndStopsWithTheServer(t *testing.T) {
 	var me model.User
 	api(t, app.Handler(), tokA, "GET", "/v1/me", "", 200, &me)
 	l := app.lander(me.ID)
-	if app.lander(me.ID) != l || app.orchestrator(me.ID).Store.(orchestratorStore).lander != l {
+	if app.lander(me.ID) != l {
 		t.Fatal("a user has more than one Lander")
 	}
 	if app.lander(me.ID+1) == l {
@@ -48,7 +47,8 @@ func TestLanderIsSharedAndStopsWithTheServer(t *testing.T) {
 		close(ended)
 		return model.LinkCommandResult{}, ctx.Err()
 	}
-	l.Go(landing.Request{Project: "LD", Task: leaf.Key, Machine: "mac", RepoDir: "/repo"})
+	// What a finished dispatch run does.
+	app.orchestrator(me.ID).Hooks.TaskCompleted(ctx, model.DispatchRun{ProjectKey: "LD", TaskKey: leaf.Key, Machine: "mac"})
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):

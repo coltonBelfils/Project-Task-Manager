@@ -5,14 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"ptm/internal/landing"
-	"ptm/internal/orchstore"
 	"strings"
 	"sync"
 	"time"
 
 	"ptm/internal/dispatch"
+	"ptm/internal/landing"
 	"ptm/internal/model"
+	"ptm/internal/orchstore"
 	"ptm/internal/store"
 )
 
@@ -93,7 +93,8 @@ func (a *App) orchestrator(user int64) *dispatch.Orchestrator {
 	lander := a.lander(user)
 	st.SetAfterWaitDone(a.landAfterWait(st, lander, user))
 	return &dispatch.Orchestrator{
-		Store: orchestratorStore{Store: orchstore.Store{S: st}, lander: lander},
+		Store: orchstore.Store{S: st},
+		Hooks: dispatch.LifecycleHooks{TaskCompleted: landAfterRun(st, lander)},
 		Link: dispatch.LinkFunc(func(ctx context.Context, machine string, cmd model.LinkCommand) (model.LinkCommandResult, error) {
 			return a.RunLinkCommand(ctx, user, machine, cmd)
 		}),
@@ -287,31 +288,18 @@ func (a *App) sweep(user int64, wait bool, what string, f func(context.Context, 
 	}, release)
 }
 
-// orchestratorStore wraps orchstore.Store so completing a run's task lands the parents
-// that closed with it.
-type orchestratorStore struct {
-	orchstore.Store
-	lander *landing.Lander
-}
-
-// Complete completes a dispatched run's task, then lands the integration branches of the
-// parents that closed with it, from the run's machine (PTM-533).
-func (s orchestratorStore) Complete(ctx context.Context, project, task, agent, resolution string) error {
-	machine := ""
-	if ag, err := s.S.GetAgent(ctx, agent); err == nil {
-		machine = ag.Machine
-	}
-	if err := s.Store.Complete(ctx, project, task, agent, resolution); err != nil {
-		return err
-	}
-	if s.lander != nil && machine != "" {
+// landAfterRun lands the parents that closed with a run's task.
+func landAfterRun(st *store.Store, l *landing.Lander) func(context.Context, model.DispatchRun) {
+	return func(ctx context.Context, run model.DispatchRun) {
+		if run.Machine == "" {
+			return
+		}
 		repo := ""
-		if p, err := s.S.GetProject(ctx, project); err == nil {
+		if p, err := st.GetProject(ctx, run.ProjectKey); err == nil {
 			repo = p.RootPath
 		}
-		s.lander.Go(landing.Request{Project: project, Task: task, Machine: machine, Agent: agent, RepoDir: repo})
+		l.Go(landing.Request{Project: run.ProjectKey, Task: run.TaskKey, Machine: run.Machine, Agent: run.AgentName, RepoDir: repo})
 	}
-	return nil
 }
 
 // landAfterWait lands the parents a task closed when its wait cleared, such as a child

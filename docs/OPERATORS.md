@@ -62,6 +62,8 @@ Every day `~/.local/bin/ptm-backup.py` copies the database to `~/.local/share/pt
 
 To restore one, stop the services, move `ptm.db`, `ptm.db-wal` and `ptm.db-shm` out of `~/.local/share/ptm`, then `gunzip -c backups/ptm-<date>.db.gz > ptm.db` there and start the services. The backups are on the same disk as the database, so they do not protect against losing the disk.
 
+What the server keeps: a finished `ptm-link` command (a dispatched prompt, a check's output) loses its text after 30 days and its row after 90, unless its dispatch run is still open; the server looks once a day and when it starts. The activity log is kept for good: it is what a task's history is read from.
+
 ## Remote MCP over HTTP
 
 `ptm mcp --http 127.0.0.1:8788` serves the same tools over the MCP **Streamable HTTP** transport at `POST /mcp` (stateless, JSON responses), so clients on other machines or in cloud sessions can share one server.

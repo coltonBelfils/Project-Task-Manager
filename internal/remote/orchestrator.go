@@ -453,7 +453,12 @@ func (a *App) RunDispatch(ctx context.Context) {
 	rc := time.NewTicker(recal)
 	defer rc.Stop()
 	stop := a.disp().ctx.Done()
+	var pruned time.Time
 	for {
+		if now := time.Now(); now.Sub(pruned) >= pruneEvery {
+			pruned = now
+			a.pruneLinkCommands(ctx, now)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -466,6 +471,23 @@ func (a *App) RunDispatch(ctx context.Context) {
 		case <-rc.C:
 			a.recalibrate(ctx)
 		}
+	}
+}
+
+// pruneEvery is how often the server drops the text of old link commands. It does so when it
+// starts, too.
+const pruneEvery = 24 * time.Hour
+
+func (a *App) pruneLinkCommands(ctx context.Context, now time.Time) {
+	users, err := a.userIDs(ctx, `SELECT DISTINCT owner_id FROM link_commands`)
+	for _, u := range users {
+		blanked, deleted, perr := store.ForUser(a.conn, u).PruneLinkCommands(ctx, now)
+		if err = errors.Join(err, perr); blanked+deleted > 0 {
+			a.logf("link commands: dropped the text of %d and deleted %d old ones", blanked, deleted)
+		}
+	}
+	if err != nil && ctx.Err() == nil {
+		a.logf("prune link commands: %v", err)
 	}
 }
 

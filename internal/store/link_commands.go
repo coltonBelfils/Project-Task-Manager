@@ -303,3 +303,37 @@ func (s *Store) GetLinkCommand(ctx context.Context, id string) (model.LinkComman
 	})
 	return out, err
 }
+
+const (
+	// linkCommandTextKept is how long a finished command keeps what it said: its payload (a
+	// prompt, say), result and error.
+	linkCommandTextKept = 30 * 24 * time.Hour
+	// linkCommandsKept is how long its row is kept, which says what ran where and when.
+	linkCommandsKept = 90 * 24 * time.Hour
+)
+
+// PruneLinkCommands blanks the text of the user's commands that finished more than
+// linkCommandTextKept before now, and deletes those older than linkCommandsKept. It leaves commands
+// that have not finished, and those of a dispatch run that is still open and may read them again.
+func (s *Store) PruneLinkCommands(ctx context.Context, now time.Time) (blanked, deleted int64, err error) {
+	const old = ` WHERE owner_id = ? AND status NOT IN ('queued', 'dispatched') AND finished_at <> '' AND finished_at < ?
+		AND NOT EXISTS (SELECT 1 FROM dispatch_runs r WHERE r.id = link_commands.run_id AND r.state NOT IN ('succeeded', 'failed', 'cancelled'))`
+	before := func(age time.Duration) string { return now.Add(-age).UTC().Format(time.RFC3339Nano) }
+	err = s.withTx(ctx, func(tx *Tx) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM link_commands`+old, tx.userID, before(linkCommandsKept))
+		if err != nil {
+			return err
+		}
+		if deleted, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE link_commands SET payload_json = '{}', result_json = '', error = ''`+old+
+			` AND (payload_json <> '{}' OR result_json <> '' OR error <> '')`, tx.userID, before(linkCommandTextKept))
+		if err != nil {
+			return err
+		}
+		blanked, err = res.RowsAffected()
+		return err
+	})
+	return blanked, deleted, err
+}

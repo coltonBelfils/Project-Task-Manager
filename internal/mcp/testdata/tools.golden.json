@@ -230,7 +230,8 @@
             "in_progress",
             "blocked",
             "done",
-            "cancelled"
+            "cancelled",
+            "in_review"
           ],
           "type": "string"
         },
@@ -1178,7 +1179,7 @@
   },
   {
     "name": "ptm_resolve",
-    "description": "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. Or, with tier_change and approve, record their decision on one of ptm_next's pending_tier_changes.",
+    "description": "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With approve: their answer on an in_review task or a tier_change.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1190,11 +1191,11 @@
           "type": "string"
         },
         "approve": {
-          "description": "With tier_change: true applies the move, false rejects it. Only what the user said.",
+          "description": "in_review task or tier_change: true accepts, false rejects. Only what the user said.",
           "type": "boolean"
         },
         "by_user": {
-          "description": "The answer came from the human user (required for for:user tasks and tier changes).",
+          "description": "The answer came from the human user (required for for:user tasks, reviews and tier changes).",
           "type": "boolean"
         },
         "cwd": {
@@ -1204,7 +1205,7 @@
           "type": "string"
         },
         "resolution": {
-          "description": "The answer or outcome (required with task). On an answered task: the amendment only.",
+          "description": "The answer or outcome (required, except to accept). On an answered task: the amendment only.",
           "type": "string"
         },
         "task": {

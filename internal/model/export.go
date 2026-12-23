@@ -34,6 +34,7 @@ type ExportTask struct {
 	AcceptanceCriteria   string          `json:"acceptance_criteria,omitempty"`
 	Kind                 Kind            `json:"kind"`
 	Status               Status          `json:"status"`
+	Review               string          `json:"review,omitempty"`
 	OwnerRole            OwnerRole       `json:"owner_role"`
 	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`

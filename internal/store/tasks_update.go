@@ -344,6 +344,11 @@ func (s *Store) DeleteTask(ctx context.Context, projectKey, ref string, cascade,
 		if err := guardDispatchedTx(ctx, tx, t.ID, true); err != nil {
 			return err
 		}
+		if actorRole != model.OwnerUser {
+			if err := guardInReview(t, "deleted by an agent"); err != nil {
+				return err
+			}
+		}
 		if t.OwnerRole == model.OwnerUser && actorRole != model.OwnerUser {
 			return model.NewAppError(
 				model.ErrCodeGuardrailUserTask,

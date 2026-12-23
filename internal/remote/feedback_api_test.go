@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"ptm/internal/feedback"
+	"ptm/internal/model"
 )
 
 func TestHostedFeedbackSeparateDBAndVisibility(t *testing.T) {
@@ -22,11 +23,9 @@ func TestHostedFeedbackSeparateDBAndVisibility(t *testing.T) {
 	alice := newUser(t, h, "alice")
 	bob := newUser(t, h, "bob")
 
-	// Agents of two users send feedback over hosted MCP.
-	if out := callToolAs(t, h, alice, "ptm_feedback", `{"category":"efficiency","summary":"alice: next is long","tool":"ptm_next"}`); !strings.Contains(out, `"feedback_id":1`) {
-		t.Fatalf("alice: %s", out)
-	}
-	callToolAs(t, h, bob, "ptm_feedback", `{"category":"docs","summary":"bob: guide unclear"}`)
+	// What was reported before feedback became tasks.
+	oldFeedback(t, app, alice, feedback.Input{Category: "efficiency", Summary: "alice: next is long", Tool: "ptm_next"})
+	oldFeedback(t, app, bob, feedback.Input{Category: "docs", Summary: "bob: guide unclear"})
 	if _, err := os.Stat(app.cfg.FeedbackDBPath); err != nil {
 		t.Fatalf("feedback db not created: %v", err)
 	}
@@ -82,10 +81,49 @@ func TestHostedFeedbackSeparateDBAndVisibility(t *testing.T) {
 	}
 }
 
+// oldFeedback stores a report in the separate feedback database, as the user with token.
+func oldFeedback(t *testing.T, app *App, token string, in feedback.Input) {
+	t.Helper()
+	var me model.User
+	api(t, app.Handler(), token, http.MethodGet, "/v1/me", "", http.StatusOK, &me)
+	in.UserID, in.UserHandle = me.ID, me.Handle
+	fb, err := app.feedbackStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fb.Add(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Feedback from every user becomes a task in the admin's project; only the admin sees it.
+func TestHostedFeedbackBecomesTheAdminsTask(t *testing.T) {
+	app := newApp(t, filepath.Join(t.TempDir(), "hosted.db"))
+	h := app.Handler()
+	alice := newUser(t, h, "alice")
+	callToolAs(t, h, tokA, "ptm_project", `{"action":"create","key":"PTM","name":"ptm"}`)
+	callToolAs(t, h, alice, "ptm_project", `{"action":"create","key":"PTM","name":"Alice's own"}`)
+
+	report := `{"category":"efficiency","summary":"next is long","tool":"ptm_next"}`
+	if out := callToolAs(t, h, alice, "ptm_feedback", report); !strings.Contains(out, "feedback_id") || strings.Contains(out, "PTM-1") {
+		t.Fatalf("alice's reply: %s", out)
+	}
+	find := `{"project":"PTM","status":"in_review"}`
+	if out := callToolAs(t, h, tokA, "ptm_find", find); !strings.Contains(out, "next is long") {
+		t.Fatalf("the admin's project: %s", out)
+	}
+	if out := callToolAs(t, h, alice, "ptm_find", find); strings.Contains(out, "next is long") {
+		t.Fatalf("alice's project of the same key: %s", out)
+	}
+	if out := callToolAs(t, h, alice, "ptm_feedback", report); !strings.Contains(out, "duplicate") || strings.Contains(out, "PTM-1") {
+		t.Fatalf("alice's repeat: %s", out)
+	}
+}
+
 func TestHostedFeedbackPathOverride(t *testing.T) {
 	custom := filepath.Join(t.TempDir(), "elsewhere", "fb.db")
 	app := newApp(t, filepath.Join(t.TempDir(), "hosted.db"), func(c *Config) { c.FeedbackDBPath = custom })
-	callTool(t, app.Handler(), "ptm_feedback", `{"category":"praise","summary":"works"}`)
+	oldFeedback(t, app, tokA, feedback.Input{Category: "praise", Summary: "works"})
 	if _, err := os.Stat(custom); err != nil {
 		t.Fatalf("custom feedback path not used: %v", err)
 	}

@@ -161,7 +161,7 @@ func (c *toolCatalog) addShowTool() {
 				out = map[string]any{"context": shapeContext(d, includeNotes, s.noteSeer(ctx))}
 			}
 			switch d.Task.EffectiveState {
-			case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite:
+			case model.EffectiveReady, model.EffectiveInProgress, model.EffectiveDone, model.EffectiveCancelled, model.EffectiveComposite, model.EffectiveInReview:
 			default:
 				why, err := s.whyBlocked(ctx, in.taskArgs)
 				if err != nil {
@@ -208,7 +208,7 @@ func (c *toolCatalog) addFindTool() {
 			"stale":             boolProp("Only needs_update tasks, grouped by the task the staleness came from."),
 			"view":              strProp("list (default) or tree.", "list", "tree"),
 			"parent":            strProp("Only tasks directly under this task (list), everything under it (ready, tree)."),
-			"status":            strProp("Filter by status.", "todo", "in_progress", "blocked", "done", "cancelled"),
+			"status":            strProp("Filter by status.", statusFilterEnums...),
 			"owner_role":        strProp("Filter by owner.", "agent", "user"),
 			"kind":              strProp("Filter by kind.", "task", "decision", "question", "bug", "chore", "epic"),
 			"priority":          intProp("Filter by priority (0=critical … 3=low).", intPtr(0), intPtr(3)),

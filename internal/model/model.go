@@ -264,11 +264,12 @@ const (
 	EffectiveComposite       EffectiveState = "composite"
 	EffectiveDone            EffectiveState = "done"
 	EffectiveCancelled       EffectiveState = "cancelled"
+	EffectiveInReview        EffectiveState = "in_review" // waits for the user to accept or reject it
 )
 
 var ValidEffectiveStates = []EffectiveState{
 	EffectiveReady, EffectiveBlockedByDeps, EffectiveBlockedExternal, EffectiveInProgress,
-	EffectiveNeedsUpdate, EffectiveComposite, EffectiveDone, EffectiveCancelled,
+	EffectiveNeedsUpdate, EffectiveComposite, EffectiveDone, EffectiveCancelled, EffectiveInReview,
 }
 
 var ProjectKeyRegex = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
@@ -356,6 +357,8 @@ type ProjectSummary struct {
 	DueForReview     int `json:"due_for_review"`
 	// AbandonedClaims counts started tasks that nobody works on (lint's ABANDONED_CLAIM).
 	AbandonedClaims int `json:"abandoned_claims,omitempty"`
+	// InReview counts tasks that wait for the user to accept or reject them. They are not open work.
+	InReview int `json:"in_review,omitempty"`
 }
 
 // Task is the core atomic or composite work item.
@@ -372,6 +375,7 @@ type Task struct {
 	AcceptanceCriteria   string          `json:"acceptance_criteria"`
 	Kind                 Kind            `json:"kind"`
 	Status               Status          `json:"status"`
+	Review               string          `json:"review,omitempty"` // ReviewPending, with status cancelled
 	OwnerRole            OwnerRole       `json:"owner_role"`
 	Priority             Priority        `json:"priority"`
 	Difficulty           Difficulty      `json:"difficulty,omitempty"`

@@ -91,6 +91,7 @@ func exportTasksTx(ctx context.Context, tx *Tx, projectID int64, exp *model.Proj
 			AcceptanceCriteria:   t.AcceptanceCriteria,
 			Kind:                 t.Kind,
 			Status:               t.Status,
+			Review:               t.Review,
 			OwnerRole:            t.OwnerRole,
 			Priority:             t.Priority,
 			Difficulty:           t.Difficulty,
@@ -529,6 +530,9 @@ func (im *projectImporter) insertTasks(ctx context.Context, tx *Tx) error {
 		if !status.Valid() {
 			return validationErr(fmt.Sprintf("task %s: invalid status %q", t.Key, t.Status))
 		}
+		if t.Review != "" && (t.Review != model.ReviewPending || status != model.StatusCancelled) {
+			return validationErr(fmt.Sprintf("task %s: invalid review %q", t.Key, t.Review))
+		}
 		owner := t.OwnerRole
 		if owner == "" {
 			owner = model.OwnerAgent
@@ -568,13 +572,13 @@ func (im *projectImporter) insertTasks(ctx context.Context, tx *Tx) error {
 		insRes, err := tx.ExecContext(ctx, `
 			INSERT INTO tasks(
 				project_id, task_num, key, parent_id, title, description, acceptance_criteria,
-				kind, status, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, resolution, blocked_reason,
+				kind, status, review, owner_role, priority, difficulty, file_refs, verify_cmds, file_scope_policy, resolution, blocked_reason,
 				review_after, wait_kind, wait_target, wait_then,
 				needs_update, needs_update_source, needs_update_origin_id, needs_update_reason, needs_update_at,
 				sort_order, version, created_at, updated_at, completed_at
-			) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
 		`, im.projID, t.TaskNum, t.Key, t.Title, t.Description, t.AcceptanceCriteria,
-			string(kind), string(status), string(owner), int(t.Priority), string(diff),
+			string(kind), string(status), t.Review, string(owner), int(t.Priority), string(diff),
 			marshalFileRefs(t.FileRefs), marshalVerifyCmds(t.VerifyCmds), string(scopePolicy), t.Resolution, t.BlockedReason,
 			t.ReviewAfter, string(wk), wt, t.WaitThen,
 			needsUpdate, nullStr(string(t.NeedsUpdateSource)), t.NeedsUpdateReason, nullStr(t.NeedsUpdateAt),

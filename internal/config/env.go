@@ -35,6 +35,7 @@ const (
 	EnvBootstrapSHA256 = "PTM_BOOTSTRAP_TOKEN_SHA256"
 	EnvBootstrapAdmin  = "PTM_BOOTSTRAP_ADMIN"
 	EnvWorkerAgent     = "PTM_WORKER_AGENT"
+	EnvFeedbackProject = "PTM_FEEDBACK_PROJECT"
 	EnvT3CodeHome      = "T3CODE_HOME"
 )
 
@@ -231,6 +232,9 @@ func baseURL(u string) string {
 
 // WorkerAgent is the name a stdio worker-mode server acts under, when its launcher sets one.
 func WorkerAgent() string { return env(EnvWorkerAgent) }
+
+// FeedbackProject is the key of the project that receives feedback about ptm as tasks to review.
+func FeedbackProject() string { return cmp.Or(env(EnvFeedbackProject), "PTM") }
 
 // SavedToken is the API token in ~/.config/ptm/token, all that ptm-link's background service
 // sees.

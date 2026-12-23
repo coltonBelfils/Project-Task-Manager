@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"ptm/internal/feedback"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -15,10 +14,10 @@ import (
 // hostedOptions are the options of a server that offers everything, as the hosted one does.
 func hostedOptions(name string) Options {
 	return Options{ActorRole: model.OwnerAgent, ActorName: name,
-		Feedback:     func() (*feedback.Store, error) { panic("not opened to list tools") },
-		WorkerTokens: func(context.Context, store.WorkerTokenInput) (model.NewAPIToken, error) { panic("unused") },
-		ListTokens:   func(context.Context) ([]model.APIToken, error) { panic("unused") },
-		RevokeToken:  func(context.Context, string) (model.APIToken, error) { panic("unused") },
+		FeedbackProject: "PTM",
+		WorkerTokens:    func(context.Context, store.WorkerTokenInput) (model.NewAPIToken, error) { panic("unused") },
+		ListTokens:      func(context.Context) ([]model.APIToken, error) { panic("unused") },
+		RevokeToken:     func(context.Context, string) (model.APIToken, error) { panic("unused") },
 	}
 }
 
@@ -105,7 +104,7 @@ func TestUnlistedParametersStillWork(t *testing.T) {
 func TestListLeavesOutWhatTheServerCannotDo(t *testing.T) {
 	view := listed(t, NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "stdio"}))
 	if _, ok := view["ptm_feedback"]; ok {
-		t.Error("ptm_feedback is listed without a feedback database")
+		t.Error("ptm_feedback is listed on a server without feedback")
 	}
 	b, _ := json.Marshal(view["ptm_team"])
 	if strings.Contains(string(b), "token") || strings.Contains(string(b), "ttl") {

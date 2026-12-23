@@ -60,11 +60,11 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 			defer stop()
 
 			opts := mcp.Options{
-				DefaultProject: a.ProjectFlag,
-				DefaultCWD:     cwdFlag,
-				ActorRole:      role,
-				ActorName:      name,
-				Feedback:       a.ensureFeedback,
+				DefaultProject:  a.ProjectFlag,
+				DefaultCWD:      cwdFlag,
+				ActorRole:       role,
+				ActorName:       name,
+				FeedbackProject: config.FeedbackProject(),
 			}
 
 			if httpAddr == "" {

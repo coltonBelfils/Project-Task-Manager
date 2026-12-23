@@ -7,14 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"ptm/internal/feedback"
 	"ptm/internal/model"
-	"ptm/internal/store"
 )
-
-// FeedbackOpener returns the feedback store, opening it on first use so servers that never
-// receive feedback never create the feedback database.
-type FeedbackOpener func() (*feedback.Store, error)
 
 const feedbackDescription = "Tell the ptm maintainers what got in your way: extra calls, confusing parameters or errors, missing capabilities, bugs. Name the tool, what you expected and a fix."
 
@@ -24,10 +18,10 @@ func (c *toolCatalog) addFeedbackTool() {
 		Description: feedbackDescription,
 		InputSchema: objSchema(map[string]any{
 			"category": strProp("ergonomics (awkward to use), efficiency (extra calls or tokens), missing_capability, docs, "+
-				"error_message, bug, praise, other.", feedback.Categories...),
-			"summary":    strProp(fmt.Sprintf("One sentence: what got in your way or what you needed (max %d characters).", feedback.MaxSummary)),
+				"error_message, bug, praise, other.", model.FeedbackCategories...),
+			"summary":    strProp(fmt.Sprintf("One sentence: what got in your way or what you needed (max %d characters).", model.MaxFeedbackSummary)),
 			"tool":       strProp("The ptm tool it is about, e.g. ptm_add (omit if general)."),
-			"severity":   strProp("How much it cost you: low, medium (default) or high.", feedback.Severities...),
+			"severity":   strProp("How much it cost you: low, medium (default) or high.", model.FeedbackSeverities...),
 			"details":    strProp("What happened, briefly."),
 			"suggestion": strProp("What would have worked better."),
 			"example":    strProp("The call you made (or wanted to make) and what you expected. Leave out private task content."),
@@ -58,11 +52,10 @@ func (c *toolCatalog) addFeedbackTool() {
 		if err != nil {
 			return nil, err
 		}
-		fb, err := s.feedbackStore()
-		if err != nil {
-			return nil, err
+		if s.opts.FeedbackProject == "" {
+			return nil, model.NewAppError(model.ErrCodeGeneral, "feedback is not enabled on this ptm server", "")
 		}
-		if err := s.checkFeedbackRate(ctx, fb); err != nil {
+		if err := s.checkFeedbackRate(ctx); err != nil {
 			return nil, err
 		}
 		clientName, clientVersion := s.sess.client()
@@ -72,9 +65,7 @@ func (c *toolCatalog) addFeedbackTool() {
 		} else {
 			clientName, clientVersion = "", ""
 		}
-		entry, dup, err := fb.Add(ctx, feedback.Input{
-			UserID:        s.store.UserID(),
-			UserHandle:    s.userHandle(ctx),
+		fb, repeated, err := s.store.AddFeedback(ctx, s.opts.FeedbackProject, model.NewFeedback{
 			AuthorRole:    string(s.opts.ActorRole),
 			AuthorName:    s.opts.ActorName,
 			ClientName:    clientName,
@@ -95,21 +86,25 @@ func (c *toolCatalog) addFeedbackTool() {
 		s.sess.mu.Lock()
 		s.sess.feedbackSent++
 		s.sess.mu.Unlock()
-		if dup {
-			return map[string]any{"ok": true, "feedback_id": entry.ID, "duplicate": true, "count": entry.Count}, nil
+		out := map[string]any{"ok": true, "feedback_id": fb.ID}
+		if fb.TaskKey != "" {
+			out["task"] = fb.TaskKey
 		}
-		return map[string]any{"ok": true, "feedback_id": entry.ID}, nil
+		if repeated {
+			out["duplicate"], out["count"] = true, fb.Count
+		}
+		return out, nil
 	})
 }
 
 // Feedback limits: enough for an agent to report everything that mattered in a session, not
-// enough for a looping agent to flood the feedback database.
+// enough for a looping agent to flood the list to review.
 const (
 	maxFeedbackPerSession    = 10
 	maxFeedbackPerUserPerDay = 50
 )
 
-func (s *Server) checkFeedbackRate(ctx context.Context, fb *feedback.Store) error {
+func (s *Server) checkFeedbackRate(ctx context.Context) error {
 	s.sess.mu.Lock()
 	sent := s.sess.feedbackSent
 	s.sess.mu.Unlock()
@@ -118,7 +113,7 @@ func (s *Server) checkFeedbackRate(ctx context.Context, fb *feedback.Store) erro
 			fmt.Sprintf("this session already sent %d pieces of feedback", sent),
 			"Everything you sent is recorded. Carry on with your task; fold any further points into one entry in a later session.")
 	}
-	n, err := fb.CountSince(ctx, s.store.UserID(), time.Now().Add(-24*time.Hour))
+	n, err := s.store.CountFeedbackSince(ctx, time.Now().Add(-24*time.Hour))
 	if err != nil {
 		return err
 	}
@@ -147,17 +142,6 @@ func (s *Server) normalizeFeedbackTool(name string) (string, error) {
 		"Name a ptm tool ("+strings.Join(coreTools, ", ")+"), or omit tool for general feedback.")
 }
 
-func (s *Server) feedbackStore() (*feedback.Store, error) {
-	if s.opts.Feedback == nil {
-		return nil, model.NewAppError(model.ErrCodeGeneral, "feedback is not enabled on this ptm server", "")
-	}
-	fb, err := s.opts.Feedback()
-	if err != nil {
-		return nil, fmt.Errorf("open feedback database: %w", err)
-	}
-	return fb, nil
-}
-
 // feedbackProject records which of the caller's projects the agent was working in, as
 // context only: an unknown or foreign project is dropped rather than refused, so feedback
 // is never lost to a project lookup and never names a project the caller cannot see.
@@ -173,15 +157,6 @@ func (s *Server) feedbackProject(ctx context.Context, project, cwd string) strin
 	return p.Key
 }
 
-// userHandle names the principal for feedback triage; it is best effort.
-func (s *Server) userHandle(ctx context.Context) string {
-	u, err := store.NewAccounts(s.store.DB()).UserByID(ctx, s.store.UserID())
-	if err != nil {
-		return ""
-	}
-	return u.Handle
-}
-
 // Feedback nudges (decision PTM-167): ask for feedback where ptm likely got in the agent's
 // way, and once at the end of a session's work. Each is a short extra content block, shown
 // at most once (per tool, or per session), and only when feedback is enabled.
@@ -193,7 +168,7 @@ const (
 )
 
 func (s *Server) addFeedbackNudges(ctx context.Context, name string, args json.RawMessage, rec callRecord, result *CallToolResult) {
-	if s.opts.Feedback == nil || name == "ptm_feedback" {
+	if s.opts.FeedbackProject == "" || name == "ptm_feedback" {
 		return
 	}
 	tool := s.catalog.coreName(name)

@@ -205,6 +205,9 @@ func TestAPICRUDCycleAndExternalSSE(t *testing.T) {
 	if respBadQ.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid status query param, got %d", respBadQ.StatusCode)
 	}
+	if resp, out := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/projects/LOW/tasks?status=in_review", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=in_review: %d %v", resp.StatusCode, out)
+	}
 	resp404, out404 := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/does-not-exist", map[string]any{})
 	if resp404.StatusCode != http.StatusNotFound || out404["ok"] != false {
 		t.Fatalf("expected JSON 404 for unknown POST /api/ route, got %d %v", resp404.StatusCode, out404)

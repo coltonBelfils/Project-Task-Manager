@@ -176,8 +176,12 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 // conditionsTx is the SQL for the filter's own fields, on t; the scope (ProjectKey, AllProjects)
 // and IncludeRolledUp are the caller's. keep applies the rest.
 func (f ListTasksFilter) conditionsTx(ctx context.Context, tx *Tx) (where []string, args []any, err error) {
-	if f.Status != nil {
-		where = append(where, "t.status = ?")
+	switch {
+	case f.Status == nil:
+	case *f.Status == model.StatusFilterInReview:
+		where = append(where, "t.review != ''")
+	default:
+		where = append(where, "t.status = ? AND t.review = ''")
 		args = append(args, string(*f.Status))
 	}
 	if f.OwnerRole != nil {
@@ -312,8 +316,8 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 	if opts.MaxDepth != nil && *opts.MaxDepth < 0 {
 		return nil, validationErr("max_depth must be >= 0")
 	}
-	if opts.Status != nil && !opts.Status.Valid() {
-		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *opts.Status), "Valid: todo, in_progress, blocked, done, cancelled.")
+	if opts.Status != nil && !opts.Status.ValidFilter() {
+		return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *opts.Status), model.StatusFilterHint)
 	}
 
 	var roots []*model.TaskNode
@@ -396,7 +400,7 @@ func (s *Store) GetTreeWithOptions(ctx context.Context, opts TreeOptions) ([]*mo
 				out := make([]*model.TaskNode, 0, len(list))
 				for _, n := range list {
 					keptChildren := filterByStatus(n.Children)
-					if n.Status == *opts.Status || len(keptChildren) > 0 {
+					if n.HasStatus(*opts.Status) || len(keptChildren) > 0 {
 						n.Children = keptChildren
 						out = append(out, n)
 					}

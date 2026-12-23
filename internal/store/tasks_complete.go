@@ -25,6 +25,9 @@ func (s *Store) StartTask(ctx context.Context, projectKey, ref string, ackStale 
 		if err != nil {
 			return err
 		}
+		if err := guardInReview(t, "started"); err != nil {
+			return err
+		}
 		tasks := []model.Task{t}
 		if err := computeEffectiveStatesTx(ctx, tx, tasks); err != nil {
 			return err
@@ -331,6 +334,9 @@ func (s *Store) CompleteTask(ctx context.Context, projectKey, ref, resolution st
 		}
 		t = tasks[0]
 
+		if err := guardInReview(t, "completed"); err != nil {
+			return err
+		}
 		if t.Status == model.StatusCancelled {
 			return model.NewAppError(
 				model.ErrCodeValidation,

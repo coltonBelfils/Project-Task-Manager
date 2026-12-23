@@ -206,6 +206,9 @@ func summarizeProjectTx(ctx context.Context, tx *Tx, p model.Project) (model.Pro
 		if !t.Status.IsTerminal() {
 			sum.OpenTasks++
 		}
+		if t.Review != "" {
+			sum.InReview++
+		}
 		if t.Status == model.StatusBlocked && t.ReviewAfter != "" && t.ReviewAfter <= today {
 			sum.DueForReview++
 		}

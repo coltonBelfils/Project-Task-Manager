@@ -938,13 +938,13 @@ func (s *Server) ghWaitWarning(key string, kind model.WaitKind) string {
 func (c *toolCatalog) addResolveTool() {
 	c.add(Tool{
 		Name:        "ptm_resolve",
-		Description: "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. Or, with tier_change and approve, record their decision on one of ptm_next's pending_tier_changes.",
+		Description: "Record the user's answer to a decision or user task and report unblocked tasks. On an answered one, by_user: true appends their amendment and flags open dependents needs_update. With approve: their answer on an in_review task or a tier_change.",
 		InputSchema: objSchema(map[string]any{
 			"task":        strProp("Task key to resolve."),
-			"resolution":  strProp("The answer or outcome (required with task). On an answered task: the amendment only."),
-			"by_user":     boolProp("The answer came from the human user (required for for:user tasks and tier changes)."),
+			"resolution":  strProp("The answer or outcome (required, except to accept). On an answered task: the amendment only."),
+			"by_user":     boolProp("The answer came from the human user (required for for:user tasks, reviews and tier changes)."),
 			"tier_change": intProp("Instead of task: id from pending_tier_changes.", intPtr(1), nil),
-			"approve":     boolProp("With tier_change: true applies the move, false rejects it. Only what the user said."),
+			"approve":     boolProp("in_review task or tier_change: true accepts, false rejects. Only what the user said."),
 			"ack_stale":   boolProp("Allow resolving even if marked needs_update."),
 			"project":     projectProp(),
 			"cwd":         cwdProp(),
@@ -975,10 +975,20 @@ func (c *toolCatalog) addResolveTool() {
 		if strings.TrimSpace(in.Task) == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "task is required", "Pass task, or tier_change with approve for a pending expense tier change.")
 		}
+		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		if in.Approve != nil {
+			role := s.opts.ActorRole
+			if in.ByUser {
+				role = model.OwnerUser
+			}
+			return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
+				t, err := s.store.ReviewTask(ctx, projKey, in.Task, *in.Approve, in.Resolution, role, s.opts.ActorName)
+				return writeOutcome{task: t}, err
+			})
+		}
 		if strings.TrimSpace(in.Resolution) == "" {
 			return nil, model.NewAppError(model.ErrCodeValidation, "resolution is required", "Pass resolution with the user's decision or outcome.")
 		}
-		projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		return s.runWrite(ctx, in.Verbose, func(ctx context.Context) (writeOutcome, error) {
 			res, err := s.store.CompleteTask(ctx, projKey, in.Task, in.Resolution, in.ByUser, false, in.AckStale, s.opts.ActorRole, s.opts.ActorName)
 			return writeOutcome{task: res.Task}, err

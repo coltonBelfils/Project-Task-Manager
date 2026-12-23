@@ -32,7 +32,7 @@ type listing struct {
 func (s *Server) listedTools() []Tool {
 	l := listing{
 		worker:        s.opts.WorkerTask != "",
-		noFeedback:    s.opts.Feedback == nil,
+		noFeedback:    s.opts.FeedbackProject == "",
 		noWorkerToken: s.opts.WorkerTokens == nil,
 		noToken:       s.opts.ListTokens == nil || s.opts.RevokeToken == nil,
 	}

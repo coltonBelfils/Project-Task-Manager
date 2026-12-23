@@ -110,8 +110,8 @@ func (in listArgs) filter() (store.ListTasksFilter, error) {
 	}
 	if v := strings.TrimSpace(deref(in.Status)); v != "" {
 		f.Status = new(model.Status(v))
-		if !f.Status.Valid() {
-			return refuse(fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !f.Status.ValidFilter() {
+			return refuse(fmt.Sprintf("invalid status %q", v), model.StatusFilterHint)
 		}
 	}
 	if v := strings.TrimSpace(deref(in.OwnerRole)); v != "" {
@@ -188,8 +188,8 @@ func (s *Server) taskTree(ctx context.Context, in treeArgs) (any, error) {
 	var statusPtr *model.Status
 	if in.Status != nil {
 		st := model.Status(strings.TrimSpace(*in.Status))
-		if !st.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *in.Status), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !st.ValidFilter() {
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *in.Status), model.StatusFilterHint)
 		}
 		statusPtr = &st
 	}

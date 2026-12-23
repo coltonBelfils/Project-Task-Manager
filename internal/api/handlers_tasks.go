@@ -28,8 +28,8 @@ func (s *Server) handleListProjectTasks(w http.ResponseWriter, r *http.Request) 
 	}
 	if v := q.Get("status"); v != "" {
 		st := model.Status(v)
-		if !st.Valid() {
-			badRequest(w, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !st.ValidFilter() {
+			badRequest(w, fmt.Sprintf("invalid status %q", v), model.StatusFilterHint)
 			return
 		}
 		f.Status = &st
@@ -105,8 +105,8 @@ func (s *Server) handleGetProjectTree(w http.ResponseWriter, r *http.Request) {
 	}
 	if v := strings.TrimSpace(q.Get("status")); v != "" {
 		st := model.Status(v)
-		if !st.Valid() {
-			badRequest(w, fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		if !st.ValidFilter() {
+			badRequest(w, fmt.Sprintf("invalid status %q", v), model.StatusFilterHint)
 			return
 		}
 		opts.Status = &st

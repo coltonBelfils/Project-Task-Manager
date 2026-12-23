@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 
 	"ptm/internal/model"
 )
@@ -177,6 +178,7 @@ func nonNilTasks(tasks []model.Task) []model.Task {
 var (
 	kindEnums            = []string{"task", "decision", "question", "bug", "chore", "epic"}
 	statusEnums          = []string{"todo", "in_progress", "blocked", "done", "cancelled"}
+	statusFilterEnums    = append(slices.Clone(statusEnums), string(model.StatusFilterInReview))
 	ownerEnums           = []string{"agent", "user"}
 	diffEnums            = []string{"trivial", "easy", "medium", "hard", "expert"}
 	diffFilterEnums      = []string{"trivial", "easy", "medium", "hard", "expert", "none"}

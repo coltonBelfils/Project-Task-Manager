@@ -327,7 +327,9 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	opts.DefaultCWD = ""
 	opts.NoWorkingDirFallback = true
-	opts.Feedback = a.feedbackStore
+	if opts.FeedbackProject == "" {
+		opts.FeedbackProject = config.FeedbackProject()
+	}
 	opts.ClientAddr = a.proxy().ClientAddr(r)
 	addr := opts.ClientAddr
 	opts.LinkState = func() (bool, bool) { return a.linkState(user.ID, addr) }

@@ -135,7 +135,7 @@ Parameters are in your tool list. It is short on purpose: `agent`, `project`, `c
 - `ptm_show` lists at most 50 children, open ones first, and the last 5 comments, shortened (`older_comments`); `detail: "full"` has everything. `ptm_start {compact: true}` and `detail: "compact"` give the task's own text in full and trim the rest; `truncated` says so.
 - A note you were already given in the last 12 hours comes back as a title in `note_titles` when you pass `agent`; `ptm_note {action: "show", id}` reads it again. Without a name, pass `include_notes: false` once you have read them.
 
-**Effective states:** `ready`, `in_progress`, `blocked_by_deps`, `blocked_external`, `needs_update`, `composite` (a parent with open subtasks), `done`, `cancelled`.
+**Effective states:** `ready`, `in_progress`, `blocked_by_deps`, `blocked_external`, `needs_update`, `composite` (a parent with open subtasks), `in_review` (feedback the user has not accepted), `done`, `cancelled`.
 
 **Errors** are `{ok: false, error: {code, message, hint}}`; the hint says what to do next. Codes: `VALIDATION_ERROR`, `NOT_FOUND`, `DEPENDENCY_CYCLE`, `CONFLICT`, `VERSION_MISMATCH`, `UNAUTHORIZED`, `ACCESS_DENIED`, `FORBIDDEN`, `RATE_LIMITED`, and the guardrails, which refuse a write and change nothing:
 - `GUARDRAIL_USER_TASK`: an agent acted on a `for: user` task, or on a parent that has one below it. Present it to the user. Never set `by_user` unless they actually answered.
@@ -234,9 +234,10 @@ This applies when `ptm_next` or `ptm_start` shows `git_flow` (on by default). If
 
 ## Feedback
 
-`ptm_feedback {category, summary, tool, severity, details, suggestion, example}` tells the ptm maintainers what would make ptm work better for agents. Only `category` and `summary` are required. It is stored apart from your projects and never changes tasks.
+`ptm_feedback {category, summary, tool, severity, details, suggestion, example}` tells the ptm maintainers what would make ptm work better for agents. Only `category` and `summary` are required. It never changes your tasks.
 
 - Categories: `efficiency` (extra calls or tokens), `ergonomics` (awkward or surprising), `error_message` (did not say what to do next), `missing_capability`, `docs`, `bug`, `praise`, `other`.
-- Be concrete: what you tried, what you expected, and the fix you suggest. One entry per distinct problem; an identical one within 24 hours is merged. Keep private task content out of `example`.
+- Be concrete: what you tried, what you expected, and the fix you suggest. One entry per distinct problem; an identical one is merged with the earlier one. Keep private task content out of `example`.
 - Your client's name and the last 20 calls (tool, result code, duration and size; never arguments or replies) are attached; `include_context: false` leaves them out.
 - ptm asks for it after repeated rejected arguments and near the end of a session. Both are optional. Limits: 10 per session, 50 per user per day.
+- **Review.** In the project that receives feedback (`PTM`), a report is an `in_review` task, no work until accepted. `ptm_next` counts them in `summary.in_review`; `ptm_find {status: "in_review"}` lists them. Ask the user, then `ptm_resolve {task, approve, resolution, by_user: true}`: it becomes `todo`, or is cancelled (`resolution` says why).

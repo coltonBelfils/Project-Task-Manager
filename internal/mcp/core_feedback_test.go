@@ -8,27 +8,11 @@ import (
 	"testing"
 
 	"ptm/internal/db"
-	"ptm/internal/feedback"
+	"ptm/internal/model"
 	"ptm/internal/store"
 )
 
-// testFeedbackOpener opens a feedback database in a temp dir on first use.
-func testFeedbackOpener(t *testing.T) FeedbackOpener {
-	t.Helper()
-	var fb *feedback.Store
-	path := filepath.Join(t.TempDir(), "feedback.db")
-	t.Cleanup(func() { _ = fb.Close() })
-	return func() (*feedback.Store, error) {
-		if fb != nil {
-			return fb, nil
-		}
-		var err error
-		fb, err = feedback.Open(path)
-		return fb, err
-	}
-}
-
-func newFeedbackTestServer(t *testing.T) (*Server, *store.Store, FeedbackOpener) {
+func newFeedbackTestServer(t *testing.T) (*Server, *store.Store) {
 	t.Helper()
 	conn, err := db.Open(filepath.Join(t.TempDir(), "ptm.db"))
 	if err != nil {
@@ -39,8 +23,32 @@ func newFeedbackTestServer(t *testing.T) (*Server, *store.Store, FeedbackOpener)
 	if _, err := st.CreateProject(context.Background(), store.CreateProjectInput{Key: "FBT", Name: "Feedback Test"}); err != nil {
 		t.Fatal(err)
 	}
-	open := testFeedbackOpener(t)
-	return NewServer(st, Options{ActorName: "tester", NoWorkingDirFallback: true, Feedback: open}), st, open
+	return NewServer(st, feedbackOptions()), st
+}
+
+func feedbackOptions() Options {
+	return Options{ActorName: "tester", NoWorkingDirFallback: true, FeedbackProject: "PTM"}
+}
+
+// createReceiver makes the project that receives feedback.
+func createReceiver(t *testing.T, st *store.Store) {
+	t.Helper()
+	if _, err := st.CreateProject(context.Background(), store.CreateProjectInput{Key: "PTM", Name: "ptm"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedFeedback reads one report back.
+func storedFeedback(t *testing.T, st *store.Store, id int64) (f model.NewFeedback) {
+	t.Helper()
+	var sessionContext string
+	if err := st.DB().QueryRow(`SELECT author_role, author_name, client_name, client_version, project_key, category, tool, severity, summary, context
+		FROM feedback WHERE id = ?`, id).Scan(&f.AuthorRole, &f.AuthorName, &f.ClientName, &f.ClientVersion, &f.ProjectKey,
+		&f.Category, &f.Tool, &f.Severity, &f.Summary, &sessionContext); err != nil {
+		t.Fatal(err)
+	}
+	f.Context = json.RawMessage(sessionContext)
+	return f
 }
 
 func fbCall(t *testing.T, s *Server, name string, args map[string]any) (string, bool) {
@@ -59,7 +67,7 @@ func fbCall(t *testing.T, s *Server, name string, args map[string]any) (string, 
 }
 
 func TestFeedbackToolListedWithSchema(t *testing.T) {
-	s, _, _ := newFeedbackTestServer(t)
+	s, _ := newFeedbackTestServer(t)
 	var found *Tool
 	for _, tool := range s.AllTools() {
 		if tool.Name == "ptm_feedback" {
@@ -76,7 +84,7 @@ func TestFeedbackToolListedWithSchema(t *testing.T) {
 }
 
 func TestFeedbackToolStoresEntry(t *testing.T) {
-	s, _, open := newFeedbackTestServer(t)
+	s, st := newFeedbackTestServer(t)
 	text, isErr := fbCall(t, s, "ptm_feedback", map[string]any{
 		"category": "efficiency", "summary": "ptm_show then ptm_start repeats the context",
 		"tool": "context", "severity": "high", "suggestion": "drop the dossier from ptm_start when brief",
@@ -88,20 +96,16 @@ func TestFeedbackToolStoresEntry(t *testing.T) {
 	if text != `{"feedback_id":1,"ok":true}` {
 		t.Fatalf("reply should be short, got %s", text)
 	}
-	fb, _ := open()
-	e, err := fb.Get(context.Background(), feedback.Viewer{UserID: store.LocalUserID}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := storedFeedback(t, st, 1)
 	// "context" is a hidden alias of ptm_show; the entry names the listed tool.
-	if e.Tool != "ptm_show" || e.ProjectKey != "FBT" || e.UserHandle != "local" || e.AuthorName != "tester" ||
+	if e.Tool != "ptm_show" || e.ProjectKey != "FBT" || e.AuthorName != "tester" ||
 		e.AuthorRole != "agent" || e.Severity != "high" || e.Category != "efficiency" {
 		t.Fatalf("unexpected entry %+v", e)
 	}
 }
 
 func TestFeedbackToolErrors(t *testing.T) {
-	s, _, open := newFeedbackTestServer(t)
+	s, st := newFeedbackTestServer(t)
 	cases := []struct {
 		args map[string]any
 		want string
@@ -122,15 +126,13 @@ func TestFeedbackToolErrors(t *testing.T) {
 	if isErr {
 		t.Fatalf("unknown project should not fail feedback: %s", text)
 	}
-	fb, _ := open()
-	list, _ := fb.List(context.Background(), feedback.Viewer{UserID: store.LocalUserID}, feedback.Filter{})
-	if len(list) != 1 || list[0].ProjectKey != "" {
-		t.Fatalf("got %+v", list)
+	if e := storedFeedback(t, st, 1); e.ProjectKey != "" {
+		t.Fatalf("got %+v", e)
 	}
 }
 
-func TestFeedbackToolWithoutStore(t *testing.T) {
-	_, st, _ := newFeedbackTestServer(t)
+func TestFeedbackToolWhenDisabled(t *testing.T) {
+	_, st := newFeedbackTestServer(t)
 	s := NewServer(st, Options{NoWorkingDirFallback: true})
 	text, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "docs", "summary": "x"})
 	if !isErr || !strings.Contains(text, "not enabled") {
@@ -139,7 +141,7 @@ func TestFeedbackToolWithoutStore(t *testing.T) {
 }
 
 func TestFeedbackCapturesSessionContext(t *testing.T) {
-	s, _, open := newFeedbackTestServer(t)
+	s, st := newFeedbackTestServer(t)
 	call(t, s, "initialize", map[string]any{"protocolVersion": "2025-06-18",
 		"clientInfo": map[string]any{"name": "claude-code", "version": "9.9"}})
 	fbCall(t, s, "ptm_next", map[string]any{"project": "FBT"})
@@ -147,11 +149,7 @@ func TestFeedbackCapturesSessionContext(t *testing.T) {
 	if _, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "error_message", "summary": "show error unclear"}); isErr {
 		t.Fatal("feedback failed")
 	}
-	fb, _ := open()
-	e, err := fb.Get(context.Background(), feedback.Viewer{UserID: store.LocalUserID}, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := storedFeedback(t, st, 1)
 	if e.ClientName != "claude-code" || e.ClientVersion != "9.9" {
 		t.Fatalf("client not captured: %+v", e)
 	}
@@ -169,27 +167,26 @@ func TestFeedbackCapturesSessionContext(t *testing.T) {
 	if _, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "docs", "summary": "private", "include_context": false}); isErr {
 		t.Fatal("feedback failed")
 	}
-	e, _ = fb.Get(context.Background(), feedback.Viewer{UserID: store.LocalUserID}, 2)
-	if e.Context != nil || e.ClientName != "" {
+	e = storedFeedback(t, st, 2)
+	if string(e.Context) != "{}" || e.ClientName != "" {
 		t.Fatalf("include_context false still captured: %+v", e)
 	}
 }
 
 func TestFeedbackSessionsDoNotShareContext(t *testing.T) {
-	s1, st, open := newFeedbackTestServer(t)
+	s1, st := newFeedbackTestServer(t)
 	call(t, s1, "initialize", map[string]any{"clientInfo": map[string]any{"name": "first"}})
 	fbCall(t, s1, "ptm_next", map[string]any{"project": "FBT"})
-	s2 := NewServer(st, Options{NoWorkingDirFallback: true, Feedback: open})
+	s2 := NewServer(st, feedbackOptions())
 	fbCall(t, s2, "ptm_feedback", map[string]any{"category": "docs", "summary": "from s2"})
-	fb, _ := open()
-	e, _ := fb.Get(context.Background(), feedback.Viewer{UserID: store.LocalUserID}, 1)
+	e := storedFeedback(t, st, 1)
 	if e.ClientName != "" || strings.Contains(string(e.Context), "ptm_next") {
 		t.Fatalf("second session saw the first one's context: %+v", e)
 	}
 }
 
 func TestFeedbackDuplicatesAndRateLimits(t *testing.T) {
-	s, st, open := newFeedbackTestServer(t)
+	s, st := newFeedbackTestServer(t)
 	args := map[string]any{"category": "efficiency", "summary": "same thing", "tool": "ptm_next"}
 	fbCall(t, s, "ptm_feedback", args)
 	text, isErr := fbCall(t, s, "ptm_feedback", args)
@@ -207,13 +204,12 @@ func TestFeedbackDuplicatesAndRateLimits(t *testing.T) {
 	}
 
 	// The daily per-user limit holds across sessions (the stateless HTTP transport).
-	fb, _ := open()
 	for i := 0; i < maxFeedbackPerUserPerDay; i++ {
-		if _, _, err := fb.Add(context.Background(), feedback.Input{UserID: store.LocalUserID, Category: "other", Summary: "bulk " + strings.Repeat("x", i+1)}); err != nil {
+		if _, _, err := st.AddFeedback(context.Background(), "", model.NewFeedback{Category: "other", Summary: "bulk " + strings.Repeat("x", i+1)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	fresh := NewServer(st, Options{NoWorkingDirFallback: true, Feedback: open})
+	fresh := NewServer(st, feedbackOptions())
 	text, isErr = fbCall(t, fresh, "ptm_feedback", map[string]any{"category": "docs", "summary": "new session"})
 	if !isErr || !strings.Contains(text, "RATE_LIMITED") || !strings.Contains(text, "24 hours") {
 		t.Fatalf("daily limit: %s", text)
@@ -238,7 +234,7 @@ func allText(t *testing.T, s *Server, name string, args map[string]any) string {
 }
 
 func TestFeedbackErrorNudgeOncePerTool(t *testing.T) {
-	s, _, _ := newFeedbackTestServer(t)
+	s, _ := newFeedbackTestServer(t)
 	bad := map[string]any{"project": "FBT", "bogus": true}
 	if out := allText(t, s, "ptm_add", bad); strings.Contains(out, "ptm_feedback") {
 		t.Fatalf("nudged after one error: %s", out)
@@ -264,7 +260,7 @@ func TestFeedbackErrorNudgeOncePerTool(t *testing.T) {
 }
 
 func TestFeedbackEndOfSessionAsk(t *testing.T) {
-	s, st, open := newFeedbackTestServer(t)
+	s, st := newFeedbackTestServer(t)
 	for _, title := range []string{"one", "two"} {
 		allText(t, s, "ptm_add", map[string]any{"project": "FBT", "title": title})
 	}
@@ -284,11 +280,11 @@ func TestFeedbackEndOfSessionAsk(t *testing.T) {
 	}
 
 	// Short sessions, sessions that already sent feedback, and servers without feedback are not asked.
-	short := NewServer(st, Options{NoWorkingDirFallback: true, Feedback: open})
+	short := NewServer(st, feedbackOptions())
 	if out := allText(t, short, "ptm_done", map[string]any{"project": "FBT", "title": "quick", "resolution": "r"}); strings.Contains(out, "ptm_feedback") {
 		t.Fatalf("one-shot session asked: %s", out)
 	}
-	sent := NewServer(st, Options{NoWorkingDirFallback: true, Feedback: open})
+	sent := NewServer(st, feedbackOptions())
 	allText(t, sent, "ptm_feedback", map[string]any{"category": "praise", "summary": "nice"})
 	for i := 0; i < 5; i++ {
 		allText(t, sent, "ptm_next", map[string]any{"project": "FBT"})
@@ -302,5 +298,72 @@ func TestFeedbackEndOfSessionAsk(t *testing.T) {
 	}
 	if out := allText(t, off, "ptm_done", map[string]any{"project": "FBT", "title": "off", "resolution": "r"}); strings.Contains(out, "ptm_feedback") {
 		t.Fatalf("asked with feedback disabled: %s", out)
+	}
+}
+
+// With a receiving project, a report is a task there that is not work until the user accepts it.
+func TestFeedbackBecomesATaskTheUserReviews(t *testing.T) {
+	s, st := newFeedbackTestServer(t)
+	createReceiver(t, st)
+	report := func(summary string) {
+		t.Helper()
+		if text, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "bug", "summary": summary, "project": "FBT"}); isErr {
+			t.Fatal(text)
+		}
+	}
+	text, isErr := fbCall(t, s, "ptm_feedback", map[string]any{"category": "bug", "summary": "find loses rows", "project": "FBT"})
+	if isErr || !strings.Contains(text, `"task":"PTM-1"`) {
+		t.Fatalf("reply: %s", text)
+	}
+	report("second")
+
+	// ptm_next says how many wait and offers none of them as work.
+	next, _ := fbCall(t, s, "ptm_next", map[string]any{"project": "PTM"})
+	if !strings.Contains(next, `"in_review":2`) || strings.Contains(next, "find loses rows") {
+		t.Fatalf("ptm_next: %s", next)
+	}
+	for _, compact := range []bool{true, false} {
+		found, isErr := fbCall(t, s, "ptm_find", map[string]any{"project": "PTM", "status": "in_review", "compact": compact})
+		if isErr || !strings.Contains(found, "PTM-1") || !strings.Contains(found, "PTM-2") || !strings.Contains(found, "in_review") {
+			t.Fatalf("ptm_find: %s", found)
+		}
+	}
+	for _, detail := range []string{"brief", "compact", "full"} {
+		shown, isErr := fbCall(t, s, "ptm_show", map[string]any{"task": "PTM-1", "detail": detail})
+		if isErr || !strings.Contains(shown, "in_review") || strings.Contains(shown, "why_blocked") {
+			t.Fatalf("ptm_show %s: %s", detail, shown)
+		}
+	}
+
+	// An agent may not review alone, and a review says which way it went.
+	refused := []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"task": "PTM-1", "approve": true}, "by_user"},
+		{map[string]any{"task": "PTM-1", "by_user": true, "resolution": "yes"}, "approve"},
+		{map[string]any{"task": "PTM-1", "by_user": true, "approve": false}, "reason"},
+	}
+	for _, c := range refused {
+		if text, isErr := fbCall(t, s, "ptm_resolve", c.args); !isErr || !strings.Contains(text, c.want) {
+			t.Errorf("%v: want an error about %q, got %s", c.args, c.want, text)
+		}
+	}
+	if text, isErr := fbCall(t, s, "ptm_resolve", map[string]any{"task": "PTM-1", "approve": true, "by_user": true}); isErr {
+		t.Fatal(text)
+	}
+	if text, isErr := fbCall(t, s, "ptm_resolve", map[string]any{"task": "PTM-2", "approve": false, "by_user": true, "resolution": "by design"}); isErr {
+		t.Fatal(text)
+	}
+	next, _ = fbCall(t, s, "ptm_next", map[string]any{"project": "PTM"})
+	if !strings.Contains(next, "find loses rows") || strings.Contains(next, `"in_review"`) || strings.Contains(next, "second") {
+		t.Fatalf("ptm_next after the review: %s", next)
+	}
+	if shown, _ := fbCall(t, s, "ptm_show", map[string]any{"task": "PTM-2"}); !strings.Contains(shown, "by design") || !strings.Contains(shown, "cancelled") {
+		t.Fatalf("rejected task: %s", shown)
+	}
+	// approve belongs to a review only.
+	if text, isErr := fbCall(t, s, "ptm_resolve", map[string]any{"task": "PTM-1", "approve": true, "by_user": true, "resolution": "x"}); !isErr || !strings.Contains(text, "not waiting for review") {
+		t.Fatalf("second review: %s", text)
 	}
 }

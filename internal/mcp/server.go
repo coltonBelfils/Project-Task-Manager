@@ -39,7 +39,7 @@ func (s *Server) instructions(ctx context.Context) string {
 		return workerInstructions
 	}
 	text := serverInstructions
-	if s.opts.Feedback == nil { // then the tool is not listed
+	if s.opts.FeedbackProject == "" { // then the tool is not listed
 		text = strings.Replace(text, " Trouble with ptm: ptm_feedback.", "", 1)
 	}
 	if n := s.linkNotice(ctx); n != "" {
@@ -61,9 +61,9 @@ type Options struct {
 	// NoWorkingDirFallback stops project auto-detection from falling back to the server
 	// process's working directory, which means nothing to a remote client.
 	NoWorkingDirFallback bool
-	// Feedback opens the separate feedback database for ptm_feedback; nil disables the tool's
-	// storage (calls fail with a clear error).
-	Feedback FeedbackOpener
+	// FeedbackProject is the key of the project where ptm_feedback becomes tasks to review.
+	// Empty turns feedback off: the tool is not listed, and calls fail with a clear error.
+	FeedbackProject string
 	// ClientAddr is the network address of the caller's computer, if known.
 	ClientAddr string
 	// LinkState reports whether ptm-link holds a connection to this server from the caller's
@@ -136,7 +136,7 @@ func NewServer(st *store.Store, opts Options) *Server {
 	if strings.TrimSpace(s.opts.WorkerAgent) == "" {
 		s.opts.WorkerAgent = "worker-" + strings.ToLower(s.opts.WorkerTask)
 	}
-	s.opts.Feedback = nil // no feedback nudges or tool in a worker's context
+	s.opts.FeedbackProject = "" // no feedback nudges or tool in a worker's context
 	s.catalog = workerCatalog()
 	return s
 }

@@ -321,6 +321,9 @@ func (s *Store) CancelTask(ctx context.Context, projectKey, ref, reason string, 
 		if err != nil {
 			return err
 		}
+		if err := guardInReview(t, "cancelled"); err != nil {
+			return err
+		}
 		if err := guardDispatchedTx(ctx, tx, t.ID, true); err != nil {
 			return err
 		}
@@ -431,6 +434,9 @@ func (s *Store) ReopenTaskWithOptions(ctx context.Context, projectKey, ref strin
 	err := s.withTx(ctx, func(tx *Tx) error {
 		t, err := resolveWritableTaskTx(ctx, tx, projectKey, ref)
 		if err != nil {
+			return err
+		}
+		if err := guardInReview(t, "reopened"); err != nil {
 			return err
 		}
 		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {

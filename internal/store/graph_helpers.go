@@ -243,6 +243,8 @@ func computeEffectiveStatesTx(ctx context.Context, tx *Tx, tasks []model.Task) e
 		// Compute effective state. Blockers win over needs_update so a stale task that is also
 		// blocked is never reported as actionable; the needs_update flag stays visible on the task.
 		switch {
+		case t.Review != "":
+			t.EffectiveState = model.EffectiveInReview
 		case t.Status == model.StatusCancelled:
 			t.EffectiveState = model.EffectiveCancelled
 		case t.Status == model.StatusDone:

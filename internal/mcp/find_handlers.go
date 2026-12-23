@@ -25,6 +25,8 @@ type readyArgs struct {
 	Fields         []string `json:"fields"`
 	Limit          int      `json:"limit"`
 	Offset         int      `json:"offset"`
+	// Filter is what ptm_find filters by beside the above.
+	Filter store.ListTasksFilter `json:"-"`
 }
 
 func (s *Server) readyTasks(ctx context.Context, in readyArgs) (any, error) {
@@ -45,20 +47,21 @@ func (s *Server) readyTasks(ctx context.Context, in readyArgs) (any, error) {
 		UnderRef:         in.Under,
 		IncludeStale:     in.IncludeStale,
 		IncludeComposite: in.IncludeParents,
+		Filter:           in.Filter,
 	}
 	if strings.TrimSpace(in.OwnerRole) != "" {
 		o := model.OwnerRole(strings.TrimSpace(in.OwnerRole))
 		if !o.Valid() {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", in.OwnerRole), "Valid: agent, user.")
 		}
-		opts.OwnerRole = &o
+		opts.Filter.OwnerRole = &o
 	}
 	if strings.TrimSpace(in.Difficulty) != "" {
 		d, err := model.NormalizeDifficulty(in.Difficulty)
 		if err != nil {
 			return nil, err
 		}
-		opts.Difficulty = &d
+		opts.Filter.Difficulty = &d
 	}
 	tasks, err := s.store.GetReady(ctx, opts)
 	if err != nil {
@@ -90,12 +93,59 @@ type listArgs struct {
 	Offset          int      `json:"offset"`
 }
 
-func (s *Server) listTasks(ctx context.Context, in listArgs) (any, error) {
+// filter validates the filters and leaves the scope to the caller. A blank one is not set.
+func (in listArgs) filter() (store.ListTasksFilter, error) {
+	f := store.ListTasksFilter{
+		ParentRef: in.Parent, TopLevel: in.TopLevel, Tag: in.Tag, NeedsUpdate: in.NeedsUpdate, ReadyOnly: in.ReadyOnly,
+		BlockedOnly: in.BlockedOnly, LeavesOnly: in.LeavesOnly, IncludeRolledUp: in.IncludeRolledUp,
+	}
+	refuse := func(message, hint string) (store.ListTasksFilter, error) {
+		return store.ListTasksFilter{}, model.NewAppError(model.ErrCodeValidation, message, hint)
+	}
 	if in.ReadyOnly && in.BlockedOnly {
-		return nil, model.NewAppError(model.ErrCodeValidation, "conflicting filters: ready_only and blocked_only cannot both be true", "")
+		return refuse("conflicting filters: ready_only and blocked_only cannot both be true", "")
 	}
 	if in.TopLevel && strings.TrimSpace(in.Parent) != "" {
-		return nil, model.NewAppError(model.ErrCodeValidation, "conflicting filters: top_level and parent cannot be combined", "")
+		return refuse("conflicting filters: top_level and parent cannot be combined", "")
+	}
+	if v := strings.TrimSpace(deref(in.Status)); v != "" {
+		f.Status = new(model.Status(v))
+		if !f.Status.Valid() {
+			return refuse(fmt.Sprintf("invalid status %q", v), "Valid: todo, in_progress, blocked, done, cancelled.")
+		}
+	}
+	if v := strings.TrimSpace(deref(in.OwnerRole)); v != "" {
+		f.OwnerRole = new(model.OwnerRole(v))
+		if !f.OwnerRole.Valid() {
+			return refuse(fmt.Sprintf("invalid owner_role %q", v), "Valid: agent, user.")
+		}
+	}
+	if v := strings.TrimSpace(deref(in.Kind)); v != "" {
+		f.Kind = new(model.Kind(v))
+		if !f.Kind.Valid() {
+			return refuse(fmt.Sprintf("invalid kind %q", v), "Valid: task, decision, question, bug, chore, epic.")
+		}
+	}
+	if in.Priority != nil {
+		f.Priority = new(model.Priority(*in.Priority))
+		if !f.Priority.Valid() {
+			return refuse(fmt.Sprintf("invalid priority %d", *in.Priority), "Priority must be 0, 1, 2, or 3.")
+		}
+	}
+	if v := strings.TrimSpace(deref(in.Difficulty)); v != "" {
+		d, err := model.NormalizeDifficulty(v)
+		if err != nil {
+			return store.ListTasksFilter{}, err
+		}
+		f.Difficulty = &d
+	}
+	return f, nil
+}
+
+func (s *Server) listTasks(ctx context.Context, in listArgs) (any, error) {
+	f, err := in.filter()
+	if err != nil {
+		return nil, err
 	}
 	projKey := ""
 	if !in.AllProjects {
@@ -108,53 +158,7 @@ func (s *Server) listTasks(ctx context.Context, in listArgs) (any, error) {
 			}
 		}
 	}
-	f := store.ListTasksFilter{
-		ProjectKey:      projKey,
-		AllProjects:     in.AllProjects,
-		ParentRef:       in.Parent,
-		TopLevel:        in.TopLevel,
-		Tag:             in.Tag,
-		NeedsUpdate:     in.NeedsUpdate,
-		ReadyOnly:       in.ReadyOnly,
-		BlockedOnly:     in.BlockedOnly,
-		LeavesOnly:      in.LeavesOnly,
-		IncludeRolledUp: in.IncludeRolledUp,
-	}
-	if in.Status != nil {
-		st := model.Status(*in.Status)
-		if !st.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid status %q", *in.Status), "Valid: todo, in_progress, blocked, done, cancelled.")
-		}
-		f.Status = &st
-	}
-	if in.OwnerRole != nil {
-		o := model.OwnerRole(*in.OwnerRole)
-		if !o.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid owner_role %q", *in.OwnerRole), "Valid: agent, user.")
-		}
-		f.OwnerRole = &o
-	}
-	if in.Kind != nil {
-		k := model.Kind(*in.Kind)
-		if !k.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid kind %q", *in.Kind), "Valid: task, decision, question, bug, chore, epic.")
-		}
-		f.Kind = &k
-	}
-	if in.Priority != nil {
-		p := model.Priority(*in.Priority)
-		if !p.Valid() {
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid priority %d", *in.Priority), "Priority must be 0, 1, 2, or 3.")
-		}
-		f.Priority = &p
-	}
-	if in.Difficulty != nil {
-		d, err := model.NormalizeDifficulty(*in.Difficulty)
-		if err != nil {
-			return nil, err
-		}
-		f.Difficulty = &d
-	}
+	f.ProjectKey, f.AllProjects = projKey, in.AllProjects
 	tasks, err := s.store.ListTasks(ctx, f)
 	if err != nil {
 		return nil, err
@@ -218,6 +222,8 @@ type searchArgs struct {
 	Fields      []string `json:"fields"`
 	Limit       int      `json:"limit"`
 	Offset      int      `json:"offset"`
+	// Filter is what ptm_find narrows the matches by.
+	Filter store.ListTasksFilter `json:"-"`
 }
 
 func (s *Server) searchTasks(ctx context.Context, in searchArgs) (any, error) {
@@ -237,6 +243,7 @@ func (s *Server) searchTasks(ctx context.Context, in searchArgs) (any, error) {
 		AllProjects: in.AllProjects,
 		Query:       in.Query,
 		Mode:        in.Match,
+		Filter:      in.Filter,
 	})
 	if err != nil {
 		return nil, err

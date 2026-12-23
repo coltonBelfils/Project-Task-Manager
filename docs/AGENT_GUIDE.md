@@ -131,7 +131,7 @@ Parameters are in your tool list. It is short on purpose: `agent`, `project`, `c
 
 **Replies are small by default.**
 - Write tools return `{key, title, status, effective_state, blocked_by, version}` plus side effects on other tasks: `auto_completed`, `reopened`, `newly_unblocked`, `newly_blocked`, `flagged_stale`, `possibly_stale`, `warnings`. `verbose: true` returns the full task.
-- List tools return compact, paged results (`limit`, `offset`, `fields`, `compact: false`). `ptm_find {query}` matches whole words; `match: "prefix"` or `"substring"` is looser.
+- List tools return compact, paged results (`limit`, `offset`, `fields`, `compact: false`). `ptm_find {query}` matches whole words; `match: "prefix"` or `"substring"` is looser. Filters narrow a query and `ready: true` too; a mode refuses one it cannot apply.
 - `ptm_show` lists at most 50 children, open ones first, and the last 5 comments, shortened (`older_comments`); `detail: "full"` has everything. `ptm_start {compact: true}` and `detail: "compact"` give the task's own text in full and trim the rest; `truncated` says so.
 - A note you were already given in the last 12 hours comes back as a title in `note_titles` when you pass `agent`; `ptm_note {action: "show", id}` reads it again. Without a name, pass `include_notes: false` once you have read them.
 

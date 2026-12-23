@@ -692,7 +692,7 @@ func TestReadyFiltersMatchTheirConditions(t *testing.T) {
 			for _, diff := range diffs {
 				for i := range 4 {
 					opts := scope
-					opts.OwnerRole, opts.Difficulty, opts.IncludeStale, opts.IncludeComposite = own, diff, i&1 != 0, i&2 != 0
+					opts.Filter.OwnerRole, opts.Filter.Difficulty, opts.IncludeStale, opts.IncludeComposite = own, diff, i&1 != 0, i&2 != 0
 					tasks, err := s.GetReady(t.Context(), opts)
 					if err != nil {
 						t.Fatal(err)

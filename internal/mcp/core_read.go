@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -226,29 +227,18 @@ func (c *toolCatalog) addFindTool() {
 		Annotations: roHints(),
 	}
 	c.add(findDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
+		given, err := argMap(raw, findDef)
+		if err != nil {
+			return nil, err
+		}
 		var in struct {
-			scopeArgs
-			Query           string   `json:"query"`
-			Match           string   `json:"match"`
-			Ready           bool     `json:"ready"`
-			Stale           bool     `json:"stale"`
-			View            string   `json:"view"`
-			Parent          string   `json:"parent"`
-			Status          *string  `json:"status"`
-			OwnerRole       *string  `json:"owner_role"`
-			Kind            *string  `json:"kind"`
-			Priority        *int     `json:"priority"`
-			Difficulty      *string  `json:"difficulty"`
-			Tag             string   `json:"tag"`
-			LeavesOnly      bool     `json:"leaves_only"`
-			TopLevel        bool     `json:"top_level"`
-			BlockedOnly     bool     `json:"blocked_only"`
-			IncludeRolledUp bool     `json:"include_rolled_up"`
-			MaxDepth        *int     `json:"max_depth"`
-			Limit           int      `json:"limit"`
-			Offset          int      `json:"offset"`
-			Fields          []string `json:"fields"`
-			Compact         *bool    `json:"compact"`
+			listArgs
+			Query    string `json:"query"`
+			Match    string `json:"match"`
+			Ready    bool   `json:"ready"`
+			Stale    bool   `json:"stale"`
+			View     string `json:"view"`
+			MaxDepth *int   `json:"max_depth"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -257,10 +247,10 @@ func (c *toolCatalog) addFindTool() {
 		if view != "" && view != "list" && view != "tree" {
 			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("invalid view %q", view), "Use list or tree.")
 		}
-		tree := view == "tree"
-		modes := 0
-		for _, set := range []bool{query != "", in.Ready, in.Stale, tree} {
+		mode, modes := findList, 0
+		for m, set := range map[string]bool{findQuery: query != "", findReady: in.Ready, findStale: in.Stale, findTree: view == "tree"} {
 			if set {
+				mode = m
 				modes++
 			}
 		}
@@ -268,31 +258,95 @@ func (c *toolCatalog) addFindTool() {
 			return nil, model.NewAppError(model.ErrCodeValidation, "query, ready, stale and view:\"tree\" are separate modes",
 				"Pick one; combine the other filters with a plain list instead.")
 		}
+		if err := refuseUnusedFindParams(mode, given); err != nil {
+			return nil, err
+		}
 		if in.AllProjects {
 			_, _ = s.store.EvaluateWaits(ctx, "", true)
 		} else if projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD); err == nil {
 			_, _ = s.store.EvaluateWaits(ctx, projKey, false)
 		}
-		switch {
-		case tree:
+		switch mode {
+		case findTree:
 			return s.taskTree(ctx, treeArgs{Project: in.Project, CWD: in.CWD, Root: in.Parent, MaxDepth: in.MaxDepth,
 				Status: in.Status, IncludeRolledUp: in.IncludeRolledUp, Compact: in.Compact})
-		case in.Stale:
+		case findStale:
 			return s.staleTasks(ctx, staleArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Compact: in.Compact})
-		case query != "":
+		case findQuery:
+			filter, err := in.filter()
+			if err != nil {
+				return nil, err
+			}
 			return s.searchTasks(ctx, searchArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Query: in.Query,
-				Match: in.Match, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
-		case in.Ready:
-			return s.readyTasks(ctx, readyArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects,
-				OwnerRole: deref(in.OwnerRole), Difficulty: deref(in.Difficulty), Under: in.Parent,
-				Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
+				Match: in.Match, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact, Filter: filter})
+		case findReady:
+			under := in.Parent
+			in.Parent = "" // everything under it, not only its children
+			filter, err := in.filter()
+			if err != nil {
+				return nil, err
+			}
+			if filter.Status != nil && *filter.Status != model.StatusTodo {
+				return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("status %s does not go with ready: every ready task is todo", *filter.Status), "Leave out ready or status.")
+			}
+			return s.readyTasks(ctx, readyArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Under: under,
+				Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact, Filter: filter})
 		default:
-			return s.listTasks(ctx, listArgs{Project: in.Project, CWD: in.CWD, AllProjects: in.AllProjects, Parent: in.Parent,
-				Status: in.Status, OwnerRole: in.OwnerRole, Kind: in.Kind, Priority: in.Priority, Difficulty: in.Difficulty,
-				Tag: in.Tag, LeavesOnly: in.LeavesOnly, TopLevel: in.TopLevel, BlockedOnly: in.BlockedOnly,
-				IncludeRolledUp: in.IncludeRolledUp, Limit: in.Limit, Offset: in.Offset, Fields: in.Fields, Compact: in.Compact})
+			return s.listTasks(ctx, in.listArgs)
 		}
 	})
+}
+
+// The modes of ptm_find, as a refusal names them.
+const (
+	findList  = "a plain list"
+	findQuery = "query"
+	findReady = "ready"
+	findStale = "stale"
+	findTree  = `view:"tree"`
+)
+
+// findParams lists the modes that use a parameter. One not listed here goes with every mode.
+var findParams = map[string][]string{
+	"match":             {findQuery},
+	"max_depth":         {findTree},
+	"parent":            {findList, findQuery, findReady, findTree},
+	"status":            {findList, findQuery, findReady, findTree},
+	"owner_role":        {findList, findQuery, findReady},
+	"kind":              {findList, findQuery, findReady},
+	"priority":          {findList, findQuery, findReady},
+	"difficulty":        {findList, findQuery, findReady},
+	"tag":               {findList, findQuery, findReady},
+	"leaves_only":       {findList, findQuery, findReady},
+	"top_level":         {findList, findQuery, findReady},
+	"blocked_only":      {findList, findQuery},
+	"include_rolled_up": {findList, findQuery, findTree},
+	"limit":             {findList, findQuery, findReady},
+	"offset":            {findList, findQuery, findReady},
+	"fields":            {findList, findQuery, findReady},
+	"all_projects":      {findList, findQuery, findReady, findStale},
+}
+
+// refuseUnusedFindParams names the parameters that mode would ignore: a caller believes in a
+// filter that was accepted. Blank ones ask for nothing, and some clients send them all.
+func refuseUnusedFindParams(mode string, given map[string]json.RawMessage) error {
+	var unused []string
+	for name, raw := range given {
+		uses, limited := findParams[name]
+		blank := slices.Contains([]string{"null", `""`, "false", "[]"}, string(raw)) || (string(raw) == "0" && (name == "limit" || name == "offset"))
+		if limited && !blank && !slices.Contains(uses, mode) {
+			unused = append(unused, name)
+		}
+	}
+	if len(unused) == 0 {
+		return nil
+	}
+	slices.Sort(unused)
+	var hints []string
+	for _, name := range unused {
+		hints = append(hints, fmt.Sprintf("%s goes with %s", name, strings.Join(findParams[name], ", ")))
+	}
+	return model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("%s cannot apply %s", mode, strings.Join(unused, ", ")), strings.Join(hints, "; ")+".")
 }
 
 // addAuditTool adds ptm_audit.

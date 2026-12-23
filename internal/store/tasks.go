@@ -1124,6 +1124,74 @@ func (s *Store) GetTask(ctx context.Context, projectKey, ref string) (model.Task
 	return detail, err
 }
 
+// conditionsTx is the SQL for the filter's own fields, on t; the scope (ProjectKey, AllProjects)
+// and IncludeRolledUp are the caller's. keep applies the rest.
+func (f ListTasksFilter) conditionsTx(ctx context.Context, tx *Tx) (where []string, args []any, err error) {
+	if f.Status != nil {
+		where = append(where, "t.status = ?")
+		args = append(args, string(*f.Status))
+	}
+	if f.OwnerRole != nil {
+		where = append(where, "t.owner_role = ?")
+		args = append(args, string(*f.OwnerRole))
+	}
+	if f.Kind != nil {
+		where = append(where, "t.kind = ?")
+		args = append(args, string(*f.Kind))
+	}
+	if f.Priority != nil {
+		where = append(where, "t.priority = ?")
+		args = append(args, int(*f.Priority))
+	}
+	if f.Difficulty != nil {
+		where = append(where, "t.difficulty = ?")
+		args = append(args, string(*f.Difficulty))
+	}
+	if f.NeedsUpdate != nil {
+		if *f.NeedsUpdate {
+			where = append(where, "t.needs_update = 1")
+		} else {
+			where = append(where, "t.needs_update = 0")
+		}
+	}
+	if f.TopLevel {
+		where = append(where, "t.parent_id IS NULL")
+	} else if strings.TrimSpace(f.ParentRef) != "" {
+		par, err := resolveTaskTx(ctx, tx, f.ProjectKey, f.ParentRef)
+		if err != nil {
+			return nil, nil, err
+		}
+		where = append(where, "t.parent_id = ?")
+		args = append(args, par.ID)
+	}
+	if strings.TrimSpace(f.Tag) != "" {
+		where = append(where, `EXISTS (
+			SELECT 1 FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id
+			WHERE tt.task_id = t.id AND LOWER(tg.name) = LOWER(?)
+		)`)
+		args = append(args, strings.TrimSpace(f.Tag))
+	}
+	return where, args, nil
+}
+
+// keep returns the tasks that pass the filters on computed state.
+func (f ListTasksFilter) keep(tasks []model.Task) []model.Task {
+	out := make([]model.Task, 0, len(tasks))
+	for _, t := range tasks {
+		if f.LeavesOnly && !t.IsLeaf {
+			continue
+		}
+		if f.ReadyOnly && t.EffectiveState != model.EffectiveReady {
+			continue
+		}
+		if f.BlockedOnly && t.EffectiveState != model.EffectiveBlockedByDeps && t.EffectiveState != model.EffectiveBlockedExternal {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 // ListTasks returns tasks matching the provided filter criteria.
 func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task, error) {
 	var out []model.Task
@@ -1131,16 +1199,14 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 		where := []string{ownedBy}
 		args := []any{tx.userID}
 
-		inferredParent := false
 		if !f.AllProjects {
 			if strings.TrimSpace(f.ProjectKey) == "" && strings.TrimSpace(f.ParentRef) != "" {
 				par, err := resolveTaskTx(ctx, tx, "", f.ParentRef)
 				if err != nil {
 					return err
 				}
-				where = append(where, "t.project_id = ?", "t.parent_id = ?")
-				args = append(args, par.ProjectID, par.ID)
-				inferredParent = true
+				where = append(where, "t.project_id = ?")
+				args = append(args, par.ProjectID)
 			} else {
 				p, err := resolveProjectTx(ctx, tx, f.ProjectKey)
 				if err != nil {
@@ -1152,52 +1218,13 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 		} else {
 			where = append(where, "p.archived = 0")
 		}
-		if f.Status != nil {
-			where = append(where, "t.status = ?")
-			args = append(args, string(*f.Status))
+		conds, condArgs, err := f.conditionsTx(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if f.OwnerRole != nil {
-			where = append(where, "t.owner_role = ?")
-			args = append(args, string(*f.OwnerRole))
-		}
-		if f.Kind != nil {
-			where = append(where, "t.kind = ?")
-			args = append(args, string(*f.Kind))
-		}
-		if f.Priority != nil {
-			where = append(where, "t.priority = ?")
-			args = append(args, int(*f.Priority))
-		}
-		if f.Difficulty != nil {
-			where = append(where, "t.difficulty = ?")
-			args = append(args, string(*f.Difficulty))
-		}
-		if f.NeedsUpdate != nil {
-			if *f.NeedsUpdate {
-				where = append(where, "t.needs_update = 1")
-			} else {
-				where = append(where, "t.needs_update = 0")
-			}
-		}
-		if f.TopLevel {
-			where = append(where, "t.parent_id IS NULL")
-		} else if !inferredParent && strings.TrimSpace(f.ParentRef) != "" {
-			par, err := resolveTaskTx(ctx, tx, f.ProjectKey, f.ParentRef)
-			if err != nil {
-				return err
-			}
-			where = append(where, "t.parent_id = ?")
-			args = append(args, par.ID)
-		}
+		where, args = append(where, conds...), append(args, condArgs...)
 		if !f.IncludeRolledUp && strings.TrimSpace(f.ParentRef) == "" {
 			where = append(where, "t.rolled_up_into_id IS NULL")
-		}
-		if strings.TrimSpace(f.Tag) != "" {
-			where = append(where, `EXISTS (
-				SELECT 1 FROM task_tags tt JOIN tags tg ON tg.id = tt.tag_id
-				WHERE tt.task_id = t.id AND LOWER(tg.name) = LOWER(?)
-			)`)
-			args = append(args, strings.TrimSpace(f.Tag))
 		}
 
 		q := `SELECT ` + taskSelectCols + taskFromJoins
@@ -1217,20 +1244,7 @@ func (s *Store) ListTasks(ctx context.Context, f ListTasksFilter) ([]model.Task,
 			return err
 		}
 
-		filtered := make([]model.Task, 0, len(tasks))
-		for _, t := range tasks {
-			if f.LeavesOnly && !t.IsLeaf {
-				continue
-			}
-			if f.ReadyOnly && t.EffectiveState != model.EffectiveReady {
-				continue
-			}
-			if f.BlockedOnly && t.EffectiveState != model.EffectiveBlockedByDeps && t.EffectiveState != model.EffectiveBlockedExternal {
-				continue
-			}
-			filtered = append(filtered, t)
-		}
-		out = filtered
+		out = f.keep(tasks)
 		return nil
 	})
 	return out, err

@@ -198,7 +198,7 @@ func (o Store) AutoProjects(ctx context.Context) ([]string, error) {
 
 func (o Store) Ready(ctx context.Context, project string) ([]model.Task, error) {
 	role := model.OwnerAgent
-	return o.S.GetReady(ctx, store.ReadyOptions{ProjectKey: project, OwnerRole: &role})
+	return o.S.GetReady(ctx, store.ReadyOptions{ProjectKey: project, Filter: store.ListTasksFilter{OwnerRole: &role}})
 }
 
 func orchNotFound(err error) bool {

@@ -18,11 +18,11 @@ import (
 type ReadyOptions struct {
 	ProjectKey       string
 	AllProjects      bool
-	OwnerRole        *model.OwnerRole
-	Difficulty       *model.Difficulty
 	UnderRef         string
 	IncludeStale     bool
 	IncludeComposite bool
+	// Filter narrows the ready tasks; its scope and IncludeRolledUp do not apply.
+	Filter ListTasksFilter
 }
 
 // GetReady returns unblocked todo leaf tasks ordered by downstream impact, priority, and sort order.
@@ -63,14 +63,13 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 		} else {
 			where = append(where, "p.archived = 0")
 		}
-		if opts.OwnerRole != nil {
-			where = append(where, "t.owner_role = ?")
-			args = append(args, string(*opts.OwnerRole))
+		filter := opts.Filter
+		filter.ProjectKey = opts.ProjectKey
+		conds, condArgs, err := filter.conditionsTx(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if opts.Difficulty != nil {
-			where = append(where, "t.difficulty = ?")
-			args = append(args, string(*opts.Difficulty))
-		}
+		where, args = append(where, conds...), append(args, condArgs...)
 
 		if underSet == nil && strings.TrimSpace(opts.UnderRef) != "" {
 			root, err := resolveTaskTx(ctx, tx, opts.ProjectKey, opts.UnderRef)
@@ -102,7 +101,7 @@ func (s *Store) GetReady(ctx context.Context, opts ReadyOptions) ([]model.Task, 
 			return err
 		}
 
-		for _, t := range tasks {
+		for _, t := range filter.keep(tasks) {
 			if underSet != nil && !underSet[t.ID] {
 				continue
 			}
@@ -277,7 +276,7 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 	readyAgent, err := s.GetReady(ctx, ReadyOptions{
 		ProjectKey:  projectKey,
 		AllProjects: allProjects,
-		OwnerRole:   &agentRole,
+		Filter:      ListTasksFilter{OwnerRole: &agentRole},
 	})
 	if err != nil {
 		return report, err
@@ -563,6 +562,8 @@ type SearchOptions struct {
 	Mode        string // word (default), prefix, substring
 	// MaxResults caps the matches loaded (default 1000).
 	MaxResults int
+	// Filter narrows the matches; its scope and IncludeRolledUp do not apply.
+	Filter ListTasksFilter
 }
 
 // Search performs word-mode search (see SearchWithOptions) capped at 100 results.
@@ -605,6 +606,16 @@ func (s *Store) SearchWithOptions(ctx context.Context, opts SearchOptions) ([]mo
 		} else {
 			projFilter += " AND p.archived = 0"
 		}
+		filter := opts.Filter
+		filter.ProjectKey = projectKey
+		conds, condArgs, err := filter.conditionsTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, c := range conds {
+			projFilter += " AND " + c
+		}
+		projArgs = append(projArgs, condArgs...)
 
 		seen := make(map[int64]bool)
 		appendNew := func(tasks []model.Task) {
@@ -709,7 +720,11 @@ func (s *Store) SearchWithOptions(ctx context.Context, opts SearchOptions) ([]mo
 		if err := loadTagsForTasksTx(ctx, tx, out); err != nil {
 			return err
 		}
-		return computeEffectiveStatesTx(ctx, tx, out)
+		if err := computeEffectiveStatesTx(ctx, tx, out); err != nil {
+			return err
+		}
+		out = filter.keep(out)
+		return nil
 	})
 	if out == nil {
 		out = []model.Task{}

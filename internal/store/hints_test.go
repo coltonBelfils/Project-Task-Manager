@@ -23,7 +23,7 @@ func TestHintsNameToolsNotCommands(t *testing.T) {
 		}
 		for _, f := range files {
 			// Export and import are commands of the ptm CLI; waits.go has arguments for gh.
-			if base := filepath.Base(f); strings.HasSuffix(f, "_test.go") || base == "export_files.go" || base == "waits.go" {
+			if base := filepath.Base(f); strings.HasSuffix(f, "_test.go") || strings.HasPrefix(base, "export_") || base == "waits.go" {
 				continue
 			}
 			parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, 0)

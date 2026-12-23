@@ -2782,6 +2782,9 @@ func (s *Store) MoveTask(ctx context.Context, projectKey, ref, newParentRef stri
 		if err != nil {
 			return err
 		}
+		if err := guardDispatchedTx(ctx, tx, t.ID, false); err != nil {
+			return err
+		}
 		oldParentID := t.ParentID
 		oldAncestors, err := ancestorIDsTx(ctx, tx, t.ID)
 		if err != nil {

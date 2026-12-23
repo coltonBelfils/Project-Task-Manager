@@ -187,6 +187,9 @@ func TestMoveCarriesUsageAndDispatchRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: ptr(model.RunFailed)}); err != nil {
+		t.Fatal(err) // an open run would refuse the move
+	}
 
 	if _, err := s.MoveTaskToProject(ctx, "", moved.Key, "DST", "", agent, ""); err != nil {
 		t.Fatal(err)

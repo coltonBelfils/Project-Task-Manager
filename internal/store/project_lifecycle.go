@@ -193,6 +193,9 @@ func (s *Store) MoveTaskToProject(ctx context.Context, projectKey, ref, destKey,
 			if err != nil {
 				return err
 			}
+			if err := guardDispatchedTx(ctx, tx, t.ID, true); err != nil { // the subtree gets new keys
+				return err
+			}
 			dest, err := resolveDestinationTx(ctx, tx, t.ProjectID, destKey)
 			if err != nil {
 				return err

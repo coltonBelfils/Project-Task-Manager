@@ -36,6 +36,25 @@ func dispatchedActions(s *Store) map[string]func(ctx context.Context, epic, leaf
 	out["release claim"] = func(ctx context.Context, _, leaf string, _ model.OwnerRole) error {
 		return s.ReleaseClaim(ctx, "", leaf)
 	}
+	out["move"] = func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
+		_, err := s.MoveTask(ctx, "", leaf, "none", role, "")
+		return err
+	}
+	toDST := func(ctx context.Context, key string, role model.OwnerRole) error {
+		if _, err := s.GetProject(ctx, "DST"); err != nil {
+			if _, err := s.CreateProject(ctx, CreateProjectInput{Key: "DST", Name: "Destination"}); err != nil {
+				return err
+			}
+		}
+		_, err := s.MoveTaskToProject(ctx, "", key, "DST", "", role, "")
+		return err
+	}
+	out["move to a project"] = func(ctx context.Context, _, leaf string, role model.OwnerRole) error {
+		return toDST(ctx, leaf, role)
+	}
+	out["move parent to a project"] = func(ctx context.Context, epic, _ string, role model.OwnerRole) error {
+		return toDST(ctx, epic, role)
+	}
 	return out
 }
 

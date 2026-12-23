@@ -47,14 +47,6 @@ func rawString(m map[string]json.RawMessage, key string) string {
 	return strings.TrimSpace(v)
 }
 
-func rawBool(m map[string]json.RawMessage, key string) bool {
-	var v bool
-	if raw, ok := m[key]; ok {
-		_ = json.Unmarshal(raw, &v)
-	}
-	return v
-}
-
 func (c *toolCatalog) addCoreReadTools() {
 	c.addNextTool()
 	c.addShowTool()

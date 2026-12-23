@@ -367,6 +367,12 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 	if len(report.DueForReview) > limit {
 		report.DueForReview = report.DueForReview[:limit]
 	}
+	if report.PendingLandings, err = s.PendingLandings(ctx, projectKey, allProjects); err != nil {
+		return report, err
+	}
+	if len(report.PendingLandings) > limit {
+		report.PendingLandings = report.PendingLandings[:limit]
+	}
 
 	if !allProjects {
 		summary, err := s.GetProject(ctx, projectKey)

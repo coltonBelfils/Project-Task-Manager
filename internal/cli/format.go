@@ -373,6 +373,17 @@ func (a *App) renderNextReport(r model.NextReport) {
 		}
 		fmt.Fprintln(a.Out)
 	}
+	if len(r.PendingLandings) > 0 {
+		fmt.Fprintln(a.Out, "WAITING TO LAND (the server does it):")
+		for _, l := range r.PendingLandings {
+			fmt.Fprintf(a.Out, "  %-8s %s: %s since %s", l.Task, l.Title, l.Branch, l.Since)
+			if l.Note != "" {
+				fmt.Fprintf(a.Out, " (%s)", l.Note)
+			}
+			fmt.Fprintln(a.Out)
+		}
+		fmt.Fprintln(a.Out)
+	}
 	fmt.Fprintln(a.Out, "READY FOR AGENT:")
 	a.renderTaskList(r.ReadyAgent)
 	if len(r.OtherUser) > 0 {

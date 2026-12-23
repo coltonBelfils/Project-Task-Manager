@@ -323,7 +323,7 @@ func (a *App) serveLinkCommandResult(w http.ResponseWriter, r *http.Request) {
 	}
 	if unheard := stored.Status == model.CommandTimedOut || stored.Status == model.CommandCancelled; unheard && model.FinishesAlone(stored.Kind) &&
 		(in.Status == model.CommandSucceeded || in.Status == model.CommandFailed) {
-		if err := st.RecordLateLinkResult(r.Context(), stored.ID, storedResult, lateResultText(stored, in)); err != nil {
+		if err := st.RecordLateLinkResult(r.Context(), stored.ID, in.OK, storedResult, lateResultText(stored, in)); err != nil {
 			a.logf("late result of %s %s: %v", stored.Kind, stored.ID, err)
 		}
 	}

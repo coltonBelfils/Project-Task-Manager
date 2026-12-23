@@ -87,6 +87,19 @@ function messageRow(m) {
   ]);
 }
 
+// landingsList names the finished parents whose branch has not landed yet, or is null (PTM-913).
+export function landingsList(status) {
+  const landings = status.pending_landings || [];
+  if (!landings.length) return null;
+  return el('div', {}, [
+    el('h3', { text: 'Waiting to land' }),
+    el('p', { class: 'muted', text: 'All their subtasks are done. ptm merges each branch into its parent branch as soon as it can.' }),
+    ...landings.map((l) => el('div', { class: 'team-head' }, [
+      el('span', { text: `${l.task} ${l.title}: ${l.branch}, since ${relTime(l.since)}${l.note ? `. ${l.note}` : ''}` }),
+    ])),
+  ]);
+}
+
 export async function renderTeamView(container, state, cb) {
   const project = state.activeProjectKey;
   if (!project) {
@@ -121,6 +134,9 @@ export async function renderTeamView(container, state, cb) {
     ]));
   }
   if (!status.merge_turns.length) agents.append(el('p', { class: 'muted', text: 'Nobody is merging.' }));
+
+  const landings = landingsList(status);
+  if (landings) agents.append(landings);
 
   const toggle = (label, key) => {
     const box = el('input', { type: 'checkbox', 'aria-label': label, onChange: (e) => act('settings', { [key]: e.target.checked }) });

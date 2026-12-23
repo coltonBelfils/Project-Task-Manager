@@ -12,18 +12,36 @@ import (
 type projectQueue struct {
 	turn    chan struct{} // holds a value while a cascade runs
 	waiting []*cascade
+	running *cascade
 }
 
 // cascade is one Request on its way up the task tree.
 type cascade struct {
 	req   Request
 	queue *projectQueue
-	// ancestors are the keys above req.Task, nearest first, when the request came.
+	// ancestors are the keys above req.Task (from it on, for a Pending request), nearest first,
+	// when the request came.
 	ancestors []string
 	// closed are the ancestors this cascade may land: those that were done when it was asked
 	// for. One that closes later was closed by another completion, whose own cascade lands it
 	// after the work it closed with.
 	closed map[string]bool
+	// marked are those of closed that the database had as waiting to land: if one no longer is
+	// when its turn comes, another cascade has landed it.
+	marked map[string]bool
+}
+
+// chain is the parent tasks req may land, nearest first.
+func (l *Lander) chain(ctx context.Context, req Request) ([]model.Task, error) {
+	ancestors, err := l.Store.TaskAncestors(ctx, req.Project, req.Task)
+	if err != nil || !req.Pending {
+		return ancestors, err
+	}
+	d, err := l.Store.GetTask(ctx, req.Project, req.Task)
+	if err != nil {
+		return nil, err
+	}
+	return append([]model.Task{d.Task}, ancestors...), nil
 }
 
 // enqueue registers a request before its work starts, so a cascade that already runs sees it
@@ -37,19 +55,31 @@ func (l *Lander) enqueue(ctx context.Context, req Request) (*cascade, error) {
 	if err != nil || !ts.GitFlow {
 		return nil, err
 	}
-	ancestors, err := l.Store.TaskAncestors(ctx, req.Project, req.Task)
+	ancestors, err := l.chain(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	c := &cascade{req: req, closed: map[string]bool{}}
+	c := &cascade{req: req, closed: map[string]bool{}, marked: map[string]bool{}}
 	open := false
 	for _, a := range ancestors {
 		c.ancestors = append(c.ancestors, a.Key)
 		if open = open || a.Status != model.StatusDone; !open {
-			c.closed[a.Key] = true
+			b, err := l.Store.IntegrationBranch(ctx, a.ID)
+			if err != nil {
+				return nil, err
+			}
+			marked := b != nil && b.Since != ""
+			// A Pending request comes from a list that may be old: what is no longer marked
+			// has landed since.
+			if marked || !req.Pending {
+				c.closed[a.Key] = true
+			}
+			if marked {
+				c.marked[a.Key] = true
+			}
 		}
 	}
-	if len(c.closed) == 0 {
+	if len(c.closed) == 0 || (req.Pending && !c.closed[c.ancestors[0]]) {
 		return nil, nil
 	}
 
@@ -64,7 +94,13 @@ func (l *Lander) enqueue(ctx context.Context, req Request) (*cascade, error) {
 		q = &projectQueue{turn: make(chan struct{}, 1)}
 		l.queues[project] = q
 	}
+	if req.Pending && q.running != nil && q.running.closed[req.Task] {
+		return nil, nil // it is about to land there; if that fails, it is still pending
+	}
 	for _, w := range q.waiting {
+		if req.Pending && w.closed[req.Task] {
+			return nil, nil
+		}
 		if w.ancestors[0] == c.ancestors[0] {
 			w.allow(c)
 			return nil, nil
@@ -79,6 +115,9 @@ func (l *Lander) enqueue(ctx context.Context, req Request) (*cascade, error) {
 func (c *cascade) allow(from *cascade) {
 	for k := range from.closed {
 		c.closed[k] = true
+	}
+	for k := range from.marked {
+		c.marked[k] = true
 	}
 }
 
@@ -96,7 +135,13 @@ func (l *Lander) begin(ctx context.Context, c *cascade) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	return func() { <-c.queue.turn }, nil
+	c.queue.running = c
+	return func() {
+		l.mu.Lock()
+		c.queue.running = nil
+		l.mu.Unlock()
+		<-c.queue.turn
+	}, nil
 }
 
 // handOver reports whether waiting cascades will come to key: they have work below it that must

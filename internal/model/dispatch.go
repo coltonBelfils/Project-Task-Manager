@@ -142,7 +142,6 @@ func (q QuotaEnvelope) NextReset(now time.Time) time.Time {
 const (
 	ExecScript      = "script"
 	ExecSingleAgent = "single_agent"
-	ExecMultiAgent  = "multi_agent"
 )
 
 // Risk levels of the autonomy gradient (spec §5.7).

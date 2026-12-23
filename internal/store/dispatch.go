@@ -932,9 +932,9 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 			in.ExecutionMode = model.ExecSingleAgent
 		}
 		switch in.ExecutionMode {
-		case model.ExecScript, model.ExecSingleAgent, model.ExecMultiAgent:
+		case model.ExecScript, model.ExecSingleAgent:
 		default:
-			return validationErr("execution_mode must be script, single_agent or multi_agent")
+			return validationErr("execution_mode must be script or single_agent; several agents on one task is not implemented")
 		}
 		band := model.DefaultRunBand
 		if in.ExecutionMode == model.ExecScript {

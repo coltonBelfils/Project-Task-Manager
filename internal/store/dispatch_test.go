@@ -321,6 +321,7 @@ func TestDispatchRunLifecycle(t *testing.T) {
 		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: model.ExecScript, Band: ptr(3)},
 		{ProjectKey: "DSP", TaskKey: task.Key, Effort: "turbo"},
 		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: "swarm"},
+		{ProjectKey: "DSP", TaskKey: task.Key, ExecutionMode: "multi_agent"}, // reserved, not implemented
 		{ProjectKey: "DSP", TaskKey: task.Key, RiskLevel: "R7"},
 		{ProjectKey: "DSP", TaskKey: task.Key, State: model.RunRunning},
 	} {

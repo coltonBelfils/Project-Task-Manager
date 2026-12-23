@@ -523,7 +523,7 @@ func (d *Daemon) reportUsage(ctx context.Context, s *session, req Request) {
 		if ctx.Err() != nil {
 			return
 		}
-		usage := d.usage.collect(req.Provider, req.Transcript, req.Session)
+		usage := d.usage.collect(req.Provider, req.Transcript, req.Session, req.Event == evStart)
 		if len(usage) == 0 {
 			return
 		}

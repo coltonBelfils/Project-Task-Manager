@@ -28,6 +28,10 @@ import (
 const (
 	recentMessages = 64                  // Claude message ids remembered per file
 	cursorLife     = 30 * 24 * time.Hour // unused cursors are dropped after this
+
+	// trackingSince is the key, among the cursors, of an entry whose Used is when this computer
+	// began to track usage. It is never dropped.
+	trackingSince = "since"
 )
 
 type usageCursor struct {
@@ -50,6 +54,14 @@ type usageTracker struct {
 	path    string
 	home    string
 	cursors map[string]*usageCursor
+	now     func() time.Time // time.Now, except in tests
+}
+
+func (t *usageTracker) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
 }
 
 type usageSum map[[2]string]*model.UsageDelta // by model and effort
@@ -95,11 +107,14 @@ func (t *usageTracker) load() {
 			_ = json.Unmarshal(b, &t.cursors)
 		}
 	}
+	if t.cursors[trackingSince] == nil {
+		t.cursors[trackingSince] = &usageCursor{Used: t.clock()}
+	}
 }
 
 func (t *usageTracker) save() {
 	for k, c := range t.cursors {
-		if time.Since(c.Used) > cursorLife {
+		if k != trackingSince && t.clock().Sub(c.Used) > cursorLife {
 			delete(t.cursors, k)
 		}
 	}
@@ -115,10 +130,12 @@ func (t *usageTracker) save() {
 	}
 }
 
-// collect returns what a session has used since the last call. The first time a session is
-// seen, what it already used is skipped: it can't be told apart from what was counted
-// before, or belongs to work from before this computer tracked usage.
-func (t *usageTracker) collect(provider, transcript, session string) []model.UsageDelta {
+// collect returns what a session has used since the last call; starting says the session has just
+// started or resumed. The first time a session is seen, what it already used is skipped where it
+// may have been counted before or is from before this computer tracked usage. For Claude that is
+// all of it when the session is starting (a resumed one), and otherwise what is older than
+// uncounted allows; an Antigravity record has no times, so all of it (PTM-461).
+func (t *usageTracker) collect(provider, transcript, session string, starting bool) []model.UsageDelta {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.load()
@@ -130,10 +147,18 @@ func (t *usageTracker) collect(provider, transcript, session string) []model.Usa
 		}
 		_, known := t.cursors[transcript]
 		subs, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(transcript, ".jsonl"), "subagents", "*.jsonl"))
+		var from time.Time
+		switch {
+		case known: // a file not seen yet is new
+		case starting:
+			from = t.clock().Add(cursorLife) // nothing in it is new
+		default:
+			from = t.uncounted()
+		}
 		main := usageSum{}
-		t.claude(transcript, !known, main)
+		t.claude(transcript, from, main)
 		for _, f := range subs {
-			t.claude(f, !known, sum)
+			t.claude(f, from, sum)
 		}
 		t.save()
 		// The session's own model first: it names the task attempt.
@@ -147,11 +172,23 @@ func (t *usageTracker) collect(provider, transcript, session string) []model.Usa
 	return sum.list()
 }
 
-func (t *usageTracker) claude(path string, baseline bool, sum usageSum) {
+// uncounted is the time from which nothing in a file without a cursor can have been counted:
+// tracking had begun, and a cursor would not have been dropped yet.
+func (t *usageTracker) uncounted() time.Time {
+	from := t.clock().Add(-cursorLife)
+	if since := t.cursors[trackingSince].Used; since.After(from) {
+		return since
+	}
+	return from
+}
+
+// claude adds what is new in a transcript to sum. In one that has no cursor yet, lines older
+// than from, and undated ones when from is set, are passed over.
+func (t *usageTracker) claude(path string, from time.Time, sum usageSum) {
 	f, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) && baseline { // not written yet: count it from the start
-			t.cursors[path] = &usageCursor{Used: time.Now()}
+		if os.IsNotExist(err) && !from.IsZero() { // not written yet: count it from the start
+			t.cursors[path] = &usageCursor{Used: t.clock()}
 		}
 		return
 	}
@@ -164,11 +201,10 @@ func (t *usageTracker) claude(path string, baseline bool, sum usageSum) {
 	if c == nil {
 		c = &usageCursor{}
 		t.cursors[path] = c
-		if baseline {
-			c.Offset = info.Size()
-		}
+	} else {
+		from = time.Time{}
 	}
-	c.Used = time.Now()
+	c.Used = t.clock()
 	if info.Size() < c.Offset { // rewritten
 		c.Offset = info.Size()
 	}
@@ -187,6 +223,7 @@ func (t *usageTracker) claude(path string, baseline bool, sum usageSum) {
 		}
 		var e struct {
 			Type    string `json:"type"`
+			Time    string `json:"timestamp"`
 			Effort  string `json:"effort"`
 			Message struct {
 				ID    string `json:"id"`
@@ -201,6 +238,11 @@ func (t *usageTracker) claude(path string, baseline bool, sum usageSum) {
 		}
 		if json.Unmarshal(line, &e) != nil || e.Type != "assistant" || e.Message.Usage == nil {
 			continue
+		}
+		if !from.IsZero() {
+			if when, err := time.Parse(time.RFC3339, e.Time); err != nil || when.Before(from) {
+				continue
+			}
 		}
 		mod := cleanHookModel(e.Message.Model)
 		if mod == "" || strings.HasPrefix(mod, "<") {
@@ -283,7 +325,7 @@ func (t *usageTracker) antigravity(path string, sum usageSum) {
 		}
 	}
 	if rows.Err() == nil {
-		c.Used = time.Now()
+		c.Used = t.clock()
 		t.cursors[path] = c
 	}
 }

@@ -90,15 +90,26 @@ func (o *Orchestrator) Preview(ctx context.Context, project, task string, tg Tar
 // and its work so far committed on the task branch, the task goes back to todo, and a run that
 // waited for approval drops its approval decision.
 func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (model.DispatchRun, error) {
+	return o.cancel(ctx, runID, reason, "")
+}
+
+func (o *Orchestrator) cancel(ctx context.Context, runID int64, reason, byAgent string) (model.DispatchRun, error) {
 	ctx, run, leave, err := o.enter(ctx, runID)
 	defer leave()
 	if err != nil {
 		return run, err
 	}
+	if byAgent != "" && !strings.EqualFold(run.RequestedByAgent, byAgent) {
+		return run, model.NewAppError(model.ErrCodeForbidden, fmt.Sprintf("dispatch run %d was not spawned by agent %q", run.ID, byAgent),
+			"Agents can only control runs they spawned.")
+	}
 	if model.RunStateTerminal(run.State) {
 		return run, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("dispatch run %d is already %s", run.ID, run.State), "")
 	}
 	note := "cancelled by the user"
+	if byAgent != "" {
+		note = "cancelled by agent " + byAgent
+	}
 	if r := strings.TrimSpace(reason); r != "" {
 		note += ": " + r
 	}
@@ -109,6 +120,8 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 		}
 		if run.Role == model.RoleConsult { // as below: the failed worker still waits on it
 			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "the consult was " + note})
+		} else if byAgent == "" {
+			o.notifyRequester(ctx, run, fmt.Sprintf("Dispatch run %d (%s) was %s.", run.ID, run.TaskKey, note))
 		}
 		return run, err
 	}
@@ -135,6 +148,9 @@ func (o *Orchestrator) Cancel(ctx context.Context, runID int64, reason string) (
 	if run.AgentName != holder {
 		_ = o.Store.Release(ctx, run.ProjectKey, "", run.AgentName, "")
 	}
+	if byAgent == "" {
+		o.notifyRequester(ctx, run, fmt.Sprintf("Dispatch run %d (%s) was %s.", run.ID, run.TaskKey, note))
+	}
 	return run, nil
 }
 
@@ -153,7 +169,7 @@ func (o *Orchestrator) stop(ctx context.Context, run model.DispatchRun, t model.
 				run.ID, msg, orDefault(run.ThreadURL, run.ThreadID)))
 		}
 	}
-	if run.WorktreePath != "" && run.Role != model.RoleConsult {
+	if run.WorktreePath != "" && run.Role != model.RoleConsult && !run.Meta.ReadOnly {
 		var err error
 		if run, err = o.saveWork(ctx, run, t, why); err != nil {
 			_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d: could not commit its work before stopping: %s", run.ID, err))

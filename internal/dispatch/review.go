@@ -608,8 +608,12 @@ func (o *Orchestrator) awaitReview(ctx context.Context, run model.DispatchRun, t
 	if err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "could not ask for a review: " + err.Error()})
 	}
-	return o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ReviewTaskKey: &key,
+	out, err := o.transition(ctx, run, Transition{Set: model.DispatchRunPatch{ReviewTaskKey: &key,
 		StatusNote: ptr("checks passed; no verify_cmds, so waiting for the user's review of the diff (" + key + ")")}})
+	if err == nil {
+		o.notifyRequester(ctx, out, fmt.Sprintf("Dispatch run %d (%s) needs user review before merging (%s).", out.ID, out.TaskKey, key))
+	}
+	return out, err
 }
 
 // checkReview merges a run awaiting review once the user resolved the review, and stops it if

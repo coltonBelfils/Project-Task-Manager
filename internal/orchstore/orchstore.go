@@ -49,6 +49,18 @@ func (o Store) Agents(ctx context.Context, project string) ([]model.Agent, error
 	return o.S.ListAgents(ctx, project)
 }
 
+func (o Store) IsDispatchedAgent(ctx context.Context, agent string) (bool, error) {
+	return o.S.AgentIsDispatchedWorker(ctx, agent)
+}
+
+func (o Store) AgentSpawnsSince(ctx context.Context, project, sinceISO string) (int, string, error) {
+	return o.S.CountAgentSpawnsSince(ctx, project, sinceISO)
+}
+
+func (o Store) NotifyAgent(ctx context.Context, project, toAgent, taskKey, body string, wake bool) (bool, error) {
+	return o.S.NotifyAgent(ctx, project, toAgent, taskKey, body, wake)
+}
+
 func (o Store) Runs(ctx context.Context, project, task string, activeOnly bool) ([]model.DispatchRun, error) {
 	return o.S.ListDispatchRuns(ctx, store.DispatchRunFilter{ProjectKey: project, TaskKey: task, ActiveOnly: activeOnly, Limit: 1000})
 }

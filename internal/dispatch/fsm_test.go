@@ -36,7 +36,7 @@ func TestIllegalMoves(t *testing.T) {
 		{stepRunning, stepMerging}, {stepRunning, stepReviewing}, {stepRunning, stepMergeQueued}, // unverified work
 		{stepReviewing, stepMerging}, {stepReviewing, stepSucceeded}, {stepAwaitingReview, stepVerifying},
 		{stepAwaitingReview, stepReviewing}, {stepAwaitingReview, stepFailingOver}, {stepReviewing, stepFailingOver},
-		{stepVerifying, stepSucceeded}, {stepMergeQueued, stepSucceeded}, {stepConflict, stepVerifying}, {stepConflict, stepRunning},
+		{stepMergeQueued, stepSucceeded}, {stepConflict, stepVerifying}, {stepConflict, stepRunning},
 		{stepEscalating, stepRunning}, {stepEscalating, stepFailingOver}, {stepFailingOver, stepRunning}, {stepPaused, stepRunning},
 		{stepOrphaned, stepVerifying}, {stepOrphaned, stepLaunching},
 	} {

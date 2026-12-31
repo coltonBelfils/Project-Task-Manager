@@ -38,6 +38,9 @@ type RunLedger interface {
 	// RecordRunUsage records the token usage runner.inspect reported for a hookless run: its
 	// running total, of which only the growth since the last call is counted.
 	RecordRunUsage(ctx context.Context, runID int64, usage model.UsageDelta) error
+	// AgentSpawnsSince counts top-level agent-initiated worker runs in project created at or
+	// after sinceISO, returning the count and the oldest matching created_at.
+	AgentSpawnsSince(ctx context.Context, project, sinceISO string) (count int, oldestAt string, err error)
 }
 
 // TaskWorkflow moves tasks through their work, as the agent of a run.
@@ -58,6 +61,8 @@ type TaskWorkflow interface {
 	MergeStrategy(ctx context.Context, project string) (string, error)
 	// Ancestors lists the branches of the tasks above task, nearest parent first.
 	Ancestors(ctx context.Context, project, task string) ([]model.BranchAncestor, error)
+	// NotifyAgent sends a ptm system message directly to one live team agent.
+	NotifyAgent(ctx context.Context, project, toAgent, taskKey, body string, wake bool) (bool, error)
 }
 
 // RoutingSnapshot is what routing decides on.
@@ -69,6 +74,8 @@ type RoutingSnapshot interface {
 	Health(ctx context.Context) ([]model.ProviderHealth, error)
 	Machines(ctx context.Context) ([]model.MachineCapabilities, error)
 	Agents(ctx context.Context, project string) ([]model.Agent, error)
+	// IsDispatchedAgent reports whether agent belongs to any dispatch run (active or historical).
+	IsDispatchedAgent(ctx context.Context, agent string) (bool, error)
 }
 
 // DecisionQueue raises for:user decisions and closes those that no longer matter.

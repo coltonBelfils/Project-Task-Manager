@@ -68,8 +68,12 @@ func canEscalate(run model.DispatchRun) bool {
 	return run.State != model.RunEscalating && CanMove(stepOf(run), stepEscalating)
 }
 
-// check commits what the worker left and verifies it.
+// check commits what the worker left and verifies it. Read-only verification runs enforce zero
+// edits, run any verify_cmds, tear down their clean worktree, and succeed without merging.
 func (o *Orchestrator) check(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+	if run.Meta.ReadOnly {
+		return o.checkReadOnly(ctx, run, t)
+	}
 	if err := o.checkpoint(ctx, run, t, "checkpoint"); err != nil {
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "checkpoint commit failed: " + err.Error()})
 	}
@@ -78,6 +82,82 @@ func (o *Orchestrator) check(ctx context.Context, run model.DispatchRun, t model
 		return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "verification could not run: " + err.Error()})
 	}
 	return o.verified(ctx, run, t, v)
+}
+
+func (o *Orchestrator) checkReadOnly(ctx context.Context, run model.DispatchRun, t model.Task) (model.DispatchRun, error) {
+	if run.WorktreePath != "" {
+		dirty, err := o.changedPaths(ctx, run)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "read-only status check failed: " + err.Error()})
+		}
+		if len(dirty) > 0 {
+			return o.verifyFailed(ctx, run,
+				"This is a read-only verification run, but the worktree has changes: "+strings.Join(dirty, ", ")+". Revert all edits and finish again with your findings only.",
+				false, "")
+		}
+	}
+	if len(t.VerifyCmds) > 0 {
+		v, err := o.verify(ctx, run, t)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "verification could not run: " + err.Error()})
+		}
+		if !verifyPassed(v) {
+			return o.verifyFailed(ctx, run, verifyFailures(v), v.Scope.Status == "failed", strings.Join(v.Scope.OutOfScope, ", "))
+		}
+	}
+	if run.WorktreePath != "" {
+		res, err := o.cmd(ctx, run, model.LinkCmdGitTeardown, model.GitTeardownPayload{
+			Agent: run.AgentName, RepoDir: o.machineRepo(ctx, run.ProjectKey, run.Machine).RootPath,
+			Branch: run.TaskBranch, WorktreePath: run.WorktreePath, RemoveUnmanaged: o.runnerMadeWorktree(ctx, run),
+		}, nil)
+		if err != nil {
+			return o.fail(ctx, run, Failure{Trigger: TriggerMerge, Reason: "read-only worktree teardown failed: " + err.Error()})
+		}
+		if !res.OK {
+			switch res.ErrorCode {
+			case "UNMERGED_BRANCH", "WORKTREE_DIRTY":
+				return o.giveUp(ctx, run, Failure{Trigger: TriggerScope, Reason: "read-only verification run modified its branch or worktree: " + cmdError(res)}, o.history(ctx, t))
+			case model.ErrCodeNotFound:
+			default:
+				_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, fmt.Sprintf("Dispatch run %d: read-only worktree cleanup warning: %s", run.ID, cmdError(res)))
+			}
+		}
+	}
+	return o.succeed(ctx, run, t, "read-only verification completed (no repository changes)")
+}
+
+// changedPaths lists staged, unstaged, untracked, and conflicted paths in run's worktree.
+func (o *Orchestrator) changedPaths(ctx context.Context, run model.DispatchRun) ([]string, error) {
+	var st struct {
+		Staged, Unstaged []struct {
+			Path     string `json:"path"`
+			OrigPath string `json:"orig_path"`
+		}
+		Untracked, Conflicted []string
+	}
+	res, err := o.cmd(ctx, run, model.LinkCmdGitStatus, model.GitStatusPayload{Agent: run.AgentName, Dir: run.WorktreePath}, &st)
+	if err != nil {
+		return nil, err
+	}
+	if !res.OK {
+		return nil, errors.New(cmdError(res))
+	}
+	seen := map[string]bool{}
+	var files []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+	for _, c := range append(st.Staged, st.Unstaged...) {
+		add(c.Path)
+		add(c.OrigPath)
+	}
+	for _, p := range append(st.Untracked, st.Conflicted...) {
+		add(p)
+	}
+	return files, nil
 }
 
 // verified takes the step after verification: back to the worker, to a reviewer, or the merge.
@@ -98,39 +178,14 @@ func (o *Orchestrator) checkpoint(ctx context.Context, run model.DispatchRun, t 
 	}
 	// The engine never adds blindly: commit exactly the paths the worktree has changed. It still
 	// refuses secrets.
-	var st struct {
-		Staged, Unstaged []struct {
-			Path     string `json:"path"`
-			OrigPath string `json:"orig_path"`
-		}
-		Untracked, Conflicted []string
-	}
-	res, err := o.cmd(ctx, run, model.LinkCmdGitStatus, model.GitStatusPayload{Agent: run.AgentName, Dir: run.WorktreePath}, &st)
+	files, err := o.changedPaths(ctx, run)
 	if err != nil {
 		return err
-	}
-	if !res.OK {
-		return errors.New(cmdError(res))
-	}
-	seen := map[string]bool{}
-	var files []string
-	add := func(p string) {
-		if p != "" && !seen[p] {
-			seen[p] = true
-			files = append(files, p)
-		}
-	}
-	for _, c := range append(st.Staged, st.Unstaged...) {
-		add(c.Path)
-		add(c.OrigPath) // a rename's old path
-	}
-	for _, p := range append(st.Untracked, st.Conflicted...) {
-		add(p)
 	}
 	if len(files) == 0 {
 		return nil
 	}
-	res, err = o.cmd(ctx, run, model.LinkCmdGitCommit, model.GitCommitPayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
+	res, err := o.cmd(ctx, run, model.LinkCmdGitCommit, model.GitCommitPayload{Agent: run.AgentName, WorktreeDir: run.WorktreePath,
 		TaskKey: t.Key, TaskTitle: t.Title, Files: files, Message: fmt.Sprintf("%s: %s (dispatch run %d)", t.Key, why, run.ID)}, nil)
 	if err != nil {
 		return err

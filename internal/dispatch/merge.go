@@ -230,7 +230,11 @@ func (o *Orchestrator) awaitPR(ctx context.Context, run model.DispatchRun, t mod
 		return o.landed(ctx, run, t, note, fmt.Errorf("await pull request for %s: %w", t.Key, err))
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
-	return o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
+	out, err := o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
+	if err == nil {
+		o.notifyRequester(ctx, out, runNotification(out, "opened a PR", note))
+	}
+	return out, err
 }
 
 // succeed finishes a run and its task.
@@ -243,7 +247,11 @@ func (o *Orchestrator) succeed(ctx context.Context, run model.DispatchRun, t mod
 		o.Hooks.TaskCompleted(ctx, run)
 	}
 	_ = o.Store.Release(ctx, t.ProjectKey, "", run.AgentName, "")
-	return o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
+	out, err := o.transition(ctx, run, Transition{To: stepSucceeded, Set: model.DispatchRunPatch{StatusNote: &note, ErrorCode: ptr("")}})
+	if err == nil {
+		o.notifyRequester(ctx, out, runNotification(out, "succeeded", note))
+	}
+	return out, err
 }
 
 // landed ends a run whose work landed (note says how) but whose task ptm could not close: the

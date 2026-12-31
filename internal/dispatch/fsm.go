@@ -58,8 +58,9 @@ var nextSteps = map[Step][]Step{
 	// A server that stops during a launch leaves the run launching with its worker at work.
 	stepLaunching: {stepRunning, stepLinkUpdating, stepVerifying, stepSucceeded, stepEscalating, stepFailingOver, stepOrphaned, stepFailed, stepCancelled},
 	// Consults and scripts succeed without a merge.
-	stepRunning:        {stepVerifying, stepSucceeded, stepEscalating, stepFailingOver, stepOrphaned, stepFailed, stepCancelled},
-	stepVerifying:      {stepRunning, stepReviewing, stepAwaitingReview, stepMerging, stepEscalating, stepFailed, stepCancelled},
+	stepRunning: {stepVerifying, stepSucceeded, stepEscalating, stepFailingOver, stepOrphaned, stepFailed, stepCancelled},
+	// Read-only verification runs succeed directly after verifying without merging.
+	stepVerifying:      {stepRunning, stepReviewing, stepAwaitingReview, stepMerging, stepSucceeded, stepEscalating, stepFailed, stepCancelled},
 	stepReviewing:      {stepVerifying, stepAwaitingReview, stepEscalating, stepFailed, stepCancelled},
 	stepAwaitingReview: {stepMerging, stepEscalating, stepFailed, stepCancelled},
 	stepMerging:        {stepVerifying, stepMergeQueued, stepConflict, stepSucceeded, stepEscalating, stepFailed, stepCancelled},

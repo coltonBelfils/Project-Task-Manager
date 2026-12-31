@@ -50,8 +50,13 @@ type fakeLink struct {
 	cancelWhy   []string // runner.cancel reasons, in step with cancelled
 	tornDown    []string
 	offline     map[string]bool
-	aborted     []string // branches whose paused merge was aborted (git.resume with abort)
-	abortErr    string   // makes every abort fail
+	// aborted marks branches whose paused merge was aborted; abortErr fails every abort.
+	aborted  []string
+	abortErr string
+	// statusClean makes git.status report no changes; teardownErrCode/teardownErr fail teardown.
+	statusClean     bool
+	teardownErrCode string
+	teardownErr     string
 	// api, when set, runs openai_compat launches, inspects, deliveries and cancels on a real
 	// runner (against a mock API) in apiDir, as ptm-link would.
 	api    runner.Runner
@@ -91,6 +96,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 	case model.LinkCmdGitEnsureBranches:
 		return ok(map[string]any{"ancestors": []any{}})
 	case model.LinkCmdGitStatus:
+		if f.statusClean {
+			return ok(map[string]any{})
+		}
 		return ok(map[string]any{"untracked": []string{"a.go"}})
 	case model.LinkCmdGitCommit:
 		return ok(map[string]any{"commit_sha": "abc"})
@@ -162,6 +170,9 @@ func (f *fakeLink) Run(_ context.Context, machine string, cmd model.LinkCommand)
 		var p model.GitTeardownPayload
 		_ = json.Unmarshal(cmd.Payload, &p)
 		f.tornDown = append(f.tornDown, p.Branch+"@"+p.WorktreePath)
+		if f.teardownErrCode != "" || f.teardownErr != "" {
+			return model.LinkCommandResult{CommandID: cmd.ID, Status: model.CommandFailed, ErrorCode: f.teardownErrCode, Error: f.teardownErr}, nil
+		}
 		return ok(map[string]any{"worktree_removed": true, "branch_deleted": true})
 	case model.LinkCmdRunnerDeliver:
 		var p model.RunnerDeliverPayload

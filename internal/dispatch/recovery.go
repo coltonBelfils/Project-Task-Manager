@@ -370,6 +370,8 @@ func (o *Orchestrator) checkApproval(ctx context.Context, run model.DispatchRun)
 		run, err := o.transition(ctx, run, Transition{To: stepCancelled, Set: withNote(why)})
 		if err == nil && run.Role == model.RoleConsult {
 			_, err = o.withoutAdvice(ctx, run, Failure{Trigger: TriggerVerify, Reason: "no consult: " + why})
+		} else if err == nil {
+			o.notifyRequester(ctx, run, fmt.Sprintf("Dispatch run %d (%s) was rejected by the user (%s cancelled).", run.ID, run.TaskKey, at.Key))
 		}
 		return err
 	case model.StatusDone:

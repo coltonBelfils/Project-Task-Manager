@@ -652,6 +652,21 @@ func (o *Orchestrator) giveUp(ctx context.Context, run model.DispatchRun, f Fail
 	if run.WorktreePath != "" {
 		ctxText += fmt.Sprintf("\n\nWork so far is committed on branch %s (%s).", run.TaskBranch, run.WorktreePath)
 	}
+	if run.RequestedByAgent != "" && run.Role != model.RoleConsult {
+		msg := fmt.Sprintf("Dispatch run %d (%s, %s/%s band %d) failed (%s): %s",
+			run.ID, run.TaskKey, orDefault(run.Provider, "-"), orDefault(run.Model, "-"), run.Band, f.Trigger, f.Reason)
+		if f.Evidence != "" {
+			msg += "\n\nEvidence:\n" + clip(f.Evidence, 1000)
+		}
+		if run.TaskBranch != "" {
+			msg += "\nBranch: " + run.TaskBranch
+		}
+		msg += "\nThe task is back to todo; you can inspect, retry with another model, or handle it yourself."
+		if notified, _ := o.Store.NotifyAgent(ctx, run.ProjectKey, run.RequestedByAgent, run.TaskKey, msg, true); notified {
+			_ = o.Store.Comment(ctx, run.ProjectKey, run.TaskKey, ctxText)
+			return run, nil
+		}
+	}
 	key, err := o.Store.Ask(ctx, run.ProjectKey, Question{
 		Title:   fmt.Sprintf("Dispatch of %s failed: how should it continue?", run.TaskKey),
 		Context: ctxText,

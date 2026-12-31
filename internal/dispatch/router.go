@@ -47,6 +47,10 @@ type RouteInput struct {
 
 	// Script asks for a zero-token script run (band 0) instead of a model.
 	Script bool
+	// ReadOnly skips file-overlap deferral for verification runs that make no edits.
+	ReadOnly bool
+	// AgentCaller enforces the tighter agent_approve_from_expense ceiling when Approval is nil.
+	AgentCaller bool
 	// FreeOnly keeps to free (expense tier E0) models, for runs nobody asked for (PTM-422).
 	FreeOnly bool
 	// MinBand is the escalation floor or the band a consult recommended; it only raises the band.
@@ -308,18 +312,26 @@ func (p *Plan) deferOffline(offline []machineView, can func(machine string) bool
 
 // finish applies the overlap deferral and the approval check.
 func (in RouteInput) finish(plan *Plan) Plan {
-	if ov := in.overlaps(); len(ov) > 0 {
-		plan.Overlaps = ov
-		var who []string
-		for _, o := range ov {
-			who = append(who, o.Agent+" ("+strings.Join(o.Files, ", ")+")")
+	if !in.ReadOnly {
+		if ov := in.overlaps(); len(ov) > 0 {
+			plan.Overlaps = ov
+			var who []string
+			for _, o := range ov {
+				who = append(who, o.Agent+" ("+strings.Join(o.Files, ", ")+")")
+			}
+			return plan.deferWith(DeferFileOverlap, "waiting for work in the same files: "+strings.Join(who, "; "))
 		}
-		return plan.deferWith(DeferFileOverlap, "waiting for work in the same files: "+strings.Join(who, "; "))
 	}
 	approve := in.Approval
 	if approve == nil {
 		approve = func(band int, c Candidate) bool {
-			return band > model.BandScript && risk.NeedsApproval(in.Settings, c.Profile.ExpenseTier)
+			if band <= model.BandScript {
+				return false
+			}
+			if in.AgentCaller {
+				return risk.AgentNeedsApproval(in.Settings, c.Profile.ExpenseTier)
+			}
+			return risk.NeedsApproval(in.Settings, c.Profile.ExpenseTier)
 		}
 	}
 	for i := range plan.Candidates {

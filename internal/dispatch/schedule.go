@@ -42,29 +42,33 @@ func (o *Orchestrator) Dispatch(ctx context.Context, req Request) (model.Dispatc
 	} else if len(active) > 0 {
 		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("%s already has dispatch run %d (%s)", t.Key, active[0].ID, active[0].State), "")
 	}
-	plan, err := o.pinnedPlan(ctx, t, req.Target, routeOpts{script: len(req.Script) > 0, explore: true})
+	plan, err := o.pinnedPlan(ctx, t, req.Target, routeOpts{script: len(req.Script) > 0, explore: true, readOnly: req.ReadOnly, agentCaller: req.RequestedByAgent != ""})
 	if err != nil {
 		return model.DispatchRun{}, err
 	}
 	if plan.Deferred {
 		return model.DispatchRun{}, model.NewAppError(model.ErrCodeConflict, fmt.Sprintf("cannot dispatch %s now (%s): %s", t.Key, plan.DeferCode, plan.DeferReason), "")
 	}
-	return o.start(ctx, t, plan, plan.Candidates[0], startOpts{parentBranch: req.ParentBranch, script: req.Script})
+	return o.start(ctx, t, plan, plan.Candidates[0], startOpts{parentBranch: req.ParentBranch, script: req.Script,
+		requestedByAgent: req.RequestedByAgent, readOnly: req.ReadOnly, asyncLaunch: req.AsyncLaunch})
 }
 
 // routeOpts narrows a routing decision.
 type routeOpts struct {
-	script   bool
-	band     int // exact band (Select's Band)
-	minBand  int
-	exclude  []Exclusion
-	machine  string // keep to this machine (where the committed work is)
-	explore  bool   // a first dispatch: the plan may start below the starting band (PTM-407)
-	freeOnly bool   // keep to free models
+	script      bool
+	readOnly    bool
+	agentCaller bool
+	band        int // exact band (Select's Band)
+	minBand     int
+	exclude     []Exclusion
+	machine     string // keep to this machine (where the committed work is)
+	explore     bool   // a first dispatch: the plan may start below the starting band (PTM-407)
+	freeOnly    bool   // keep to free models
 }
 
 func (o *Orchestrator) route(ctx context.Context, t model.Task, ro routeOpts) (Plan, error) {
-	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude,
+	in := RouteInput{Task: t, Now: o.now(), Script: ro.script, ReadOnly: ro.readOnly, AgentCaller: ro.agentCaller,
+		Band: ro.band, MinBand: ro.minBand, Exclude: ro.exclude,
 		Explore: ro.explore && !ro.script && ro.band == 0, FreeOnly: ro.freeOnly}
 	var err error
 	if o.Dossier != nil && !ro.script { // TPM pre-flight: size the packet the worker will get
@@ -223,18 +227,21 @@ type startOpts struct {
 	// before the new run claims it (or waits for approval).
 	releaseAgent string
 	// unattended: nobody asked for this run, so return errNeedsUser rather than ask.
-	unattended bool
+	unattended       bool
+	requestedByAgent string
+	readOnly         bool
+	asyncLaunch      bool
 }
 
-// start creates a run for candidate c and launches it, or parks it awaiting the user's approval.
-func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Candidate, so startOpts) (model.DispatchRun, error) {
+// evaluateStart grades a candidate run against the project's autonomy policy.
+func (o *Orchestrator) evaluateStart(ctx context.Context, t model.Task, plan Plan, c Candidate, so startOpts, requestedBy string, readOnly bool) (level string, gated bool, decision risk.Decision, err error) {
 	settings, err := o.Store.Settings(ctx, t.ProjectKey)
 	if err != nil {
-		return model.DispatchRun{}, err
+		return "", false, risk.Decision{}, err
 	}
 	policy, err := risk.NewPolicy(settings)
 	if err != nil {
-		return model.DispatchRun{}, err
+		return "", false, risk.Decision{}, err
 	}
 	act := risk.Action{Class: risk.ClassDispatchLeaf}
 	switch {
@@ -244,12 +251,12 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		act.Class = risk.ClassEscalateStrong
 	case so.move == model.MoveFailover:
 		act.Class = risk.ClassFailover
-	case len(t.VerifyCmds) == 0 && so.role != model.RoleConsult:
+	case len(t.VerifyCmds) == 0 && so.role != model.RoleConsult && !readOnly:
 		act.Class = risk.ClassDispatchUnverified
 	}
 	active, err := o.Store.Runs(ctx, t.ProjectKey, "", true)
 	if err != nil {
-		return model.DispatchRun{}, err
+		return "", false, risk.Decision{}, err
 	}
 	act.ParallelRuns = 1
 	for _, r := range active {
@@ -258,13 +265,33 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 		}
 	}
 	if err := o.fillCost(ctx, &act, settings, plan, c); err != nil {
-		return model.DispatchRun{}, err
+		return "", false, risk.Decision{}, err
 	}
-	d := policy.Evaluate(act)
-	level := d.Level
-	gated := c.NeedsApproval || d.Gate == risk.GateUserApproval || (d.Gate == risk.GateConfirm && settings.Mode == model.DispatchSupervised)
-	if c.NeedsApproval || d.Gate == risk.GateUserApproval {
+	decision = policy.Evaluate(act)
+	level = decision.Level
+	needsApproval := c.NeedsApproval || (requestedBy != "" && plan.ExecutionMode != model.ExecScript && risk.AgentNeedsApproval(settings, c.Profile.ExpenseTier))
+	gated = needsApproval || decision.Gate == risk.GateUserApproval || (decision.Gate == risk.GateConfirm && settings.Mode == model.DispatchSupervised)
+	if needsApproval || decision.Gate == risk.GateUserApproval {
 		level = model.RiskR3
+	}
+	return level, gated, decision, nil
+}
+
+// start creates a run for candidate c and launches it, or parks it awaiting the user's approval.
+func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Candidate, so startOpts) (model.DispatchRun, error) {
+	requestedBy := so.requestedByAgent
+	readOnly := so.readOnly
+	if so.prev != nil && so.role != model.RoleConsult {
+		if requestedBy == "" {
+			requestedBy = so.prev.RequestedByAgent
+		}
+		if !readOnly {
+			readOnly = so.prev.Meta.ReadOnly
+		}
+	}
+	level, gated, d, err := o.evaluateStart(ctx, t, plan, c, so, requestedBy, readOnly)
+	if err != nil {
+		return model.DispatchRun{}, err
 	}
 
 	if gated && so.unattended {
@@ -279,8 +306,9 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	in := model.NewDispatchRun{
 		ProjectKey: t.ProjectKey, TaskKey: t.Key, ExecutionMode: plan.ExecutionMode, Machine: c.Machine, Adapter: c.Adapter,
 		Provider: c.Profile.Provider, Model: c.Profile.ModelSlug, Effort: c.Profile.Effort, Band: ptr(plan.Band),
-		Options: c.Profile.Options, AgentName: agent, RiskLevel: level, Role: so.role, Move: so.move,
+		Options: c.Profile.Options, AgentName: agent, RequestedByAgent: requestedBy, RiskLevel: level, Role: so.role, Move: so.move,
 		ExploreFromBand: plan.ExploredFrom, Purpose: so.purpose,
+		Meta: model.RunMeta{ReadOnly: readOnly},
 	}
 	if so.prev != nil {
 		id := so.prev.ID
@@ -343,7 +371,24 @@ func (o *Orchestrator) start(ctx context.Context, t model.Task, plan Plan, c Can
 	if err != nil {
 		return model.DispatchRun{}, err
 	}
+	if so.asyncLaunch {
+		return run, nil
+	}
 	return o.launch(ctx, run, t, so.prev)
+}
+
+// LaunchQueued launches a run left in queued state (for example by AsyncLaunch). If Tick or
+// a cancellation already moved it past queued, it returns the run as-is without error.
+func (o *Orchestrator) LaunchQueued(ctx context.Context, runID int64) (model.DispatchRun, error) {
+	ctx, run, leave, err := o.enter(ctx, runID)
+	defer leave()
+	if err != nil {
+		return run, err
+	}
+	if stepOf(run) != stepQueued {
+		return run, nil
+	}
+	return o.launchQueued(ctx, run)
 }
 
 func approvalQuestion(t model.Task, run model.DispatchRun, d risk.Decision) Question {

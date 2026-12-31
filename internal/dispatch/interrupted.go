@@ -126,6 +126,9 @@ func (o *Orchestrator) useResult(ctx context.Context, run model.DispatchRun, t m
 			Meta: func(m *model.RunMeta) { m.MergePaused = next == stepConflict }})
 		return true, err
 	case !merging && c.Kind == model.LinkCmdVerifyRun && sentIn(run, c):
+		if run.Meta.ReadOnly {
+			return false, nil // checkReadOnly re-checks zero edits and tears down without merging
+		}
 		var v model.VerifyResult
 		if json.Unmarshal(c.Result, &v) != nil || v.Status == "" && !v.Passed {
 			return false, nil

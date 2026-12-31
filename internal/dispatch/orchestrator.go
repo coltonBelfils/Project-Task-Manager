@@ -85,6 +85,13 @@ type Request struct {
 	Script []string
 	// Target pins the band or model (PTM-397); the zero Target lets the router choose.
 	Target Target
+	// ReadOnly runs verification without editing or merging the repository.
+	ReadOnly bool
+	// RequestedByAgent records the calling user agent that spawned this run.
+	RequestedByAgent string
+	// AsyncLaunch returns immediately after creating and claiming the queued run so the caller
+	// can invoke LaunchQueued in the background (with Tick as fallback).
+	AsyncLaunch bool
 }
 
 func (o *Orchestrator) now() time.Time {

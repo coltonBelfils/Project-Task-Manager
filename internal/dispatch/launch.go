@@ -334,7 +334,13 @@ func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t mode
 		return "", err
 	}
 	if run.Role != model.RoleConsult { // a consult's brief says how it finishes
-		brief = strings.TrimSpace(brief + "\n\n## When finished\n" + WorkerStop(run.Adapter, t.Key))
+		if run.Meta.ReadOnly {
+			brief = strings.TrimSpace(brief + "\n\n## Read-only verification run\n" +
+				"This task is a read-only verification/review run. Inspect the code and run read-only checks without modifying the repository.\n\n" +
+				"## When finished\n" + WorkerStopReadOnly(run.Adapter, t.Key))
+		} else {
+			brief = strings.TrimSpace(brief + "\n\n## When finished\n" + WorkerStop(run.Adapter, t.Key))
+		}
 	}
 	if base == "" {
 		return brief, nil

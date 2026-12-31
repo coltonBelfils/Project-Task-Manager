@@ -31,6 +31,17 @@ func WorkerStop(adapter, task string) string {
 		"If you cannot complete it, call ptm_update {task: %q, action: \"escalate\", reason} and stop.", task)
 }
 
+// WorkerStopReadOnly is the "When finished" section for a read-only verification run.
+func WorkerStopReadOnly(adapter, task string) string {
+	if adapter == model.AdapterOpenAICompat {
+		return "Do not edit, create, delete, commit, or merge any files. Inspect the code and run read-only checks. " +
+			"Then call finish once with outcome \"done\" and your detailed findings, or \"escalate\" if you cannot complete the check."
+	}
+	return fmt.Sprintf("Do not edit, create, delete, commit, or merge any files. Inspect the code and run read-only checks. "+
+		"Then end your turn with your detailed findings (which ptm records on the task resolution). Do not call ptm_done or start other work. "+
+		"If you cannot complete the check, call ptm_update {task: %q, action: \"escalate\", reason} and stop.", task)
+}
+
 // consultStop tells a read-only consult how to hand in its report.
 func consultStop(adapter string) string {
 	if adapter == model.AdapterOpenAICompat {

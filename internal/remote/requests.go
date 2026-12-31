@@ -83,7 +83,7 @@ func execRequest(ctx context.Context, o *dispatch.Orchestrator, r model.Dispatch
 	switch r.Action {
 	case model.RequestDispatch:
 		return o.Dispatch(ctx, dispatch.Request{Project: r.ProjectKey, Task: r.TaskKey, ParentBranch: r.Payload.ParentBranch,
-			Script: r.Payload.Script, Target: tg})
+			Script: r.Payload.Script, Target: tg, ReadOnly: r.Payload.ReadOnly})
 	case model.RequestCancel:
 		return o.Cancel(ctx, runID, r.Payload.Reason)
 	case model.RequestRetry:

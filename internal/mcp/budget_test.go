@@ -42,15 +42,15 @@ func TestTokenBudget(t *testing.T) {
 	}
 	hosted := NewServer(newTestStore(t), hostedOptions("budget-agent"))
 	check("initialize", len(result(hosted, "initialize")), 1350)
-	check("tools/list", len(result(hosted, "tools/list")), 30000) // PTM-871 cut it from 39005
+	check("tools/list", len(result(hosted, "tools/list")), 31800) // PTM-871 cut it from 39005; PTM-1002 added ptm_dispatch (+1710)
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1150)
 	check("SKILL.md", len(docs.SkillMD), 1050)
 	// PTM-247 raised core 5600→6150 for "Scale the ceremony to the task" (proportional ceremony + principles).
-	check("ptm_guide core", len(docs.GuideCore()), 6150)
+	check("ptm_guide core", len(docs.GuideCore()), 6200)
 	// PTM-873 cut the whole guide from 59033. What only the person running ptm needs belongs in
 	// docs/OPERATORS.md, and parameters in the tool list.
-	check("ptm_guide all", len(docs.AgentGuide), 30500)
+	check("ptm_guide all", len(docs.AgentGuide), 30550)
 	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
 	if rpcErr != nil {
 		t.Fatal(rpcErr)

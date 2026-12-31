@@ -60,7 +60,7 @@ Never answer a user decision yourself. Never route around one: don't remove the 
 - **Resolutions** record what happened to a task.
 - **Notes** (`ptm_note {action: "add", title, summary, body, tags, file_refs, pinned}`) record what is true about the project: conventions, gotchas, how to test or release, decisions not tied to one task. Pin the few that apply to every session. Archive a note when it stops being true.
 
-### The 16 tools
+### The 17 tools
 
 Details are in your tool list and `topic: "reference"`.
 
@@ -68,7 +68,7 @@ Details are in your tool list and `topic: "reference"`.
 - Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. Open dependents need `force: true`; reply lists `removed_subtasks`)
 - User: `ptm_ask`, `ptm_resolve`
 - Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `remote`, `team`, `git`, `feedback`, `setup`, `all`)
-- Others: `ptm_team` (agents working alongside you), `ptm_feedback` (tell the ptm maintainers what got in your way)
+- Others: `ptm_team` (agents working alongside you), `ptm_dispatch` (spawn agents on leaf tasks), `ptm_feedback` (tell the ptm maintainers what got in your way)
 
 ## Planning
 

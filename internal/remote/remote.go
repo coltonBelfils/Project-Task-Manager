@@ -324,7 +324,12 @@ func (a *App) serveMCP(w http.ResponseWriter, r *http.Request) {
 	opts.WorkerFinished = func(runID int64, rep model.WorkerReport) { a.workerFinished(user.ID, runID, rep) }
 	opts.LinkInstall = a.installCommand(r)
 	opts.PublicURL = a.proxy().BaseURL(r)
-	if workerScope(r.Context()) == nil { // a worker token never mints one
+	if workerScope(r.Context()) == nil { // a worker token never mints one or dispatches runs
+		opts.Dispatch = &remoteDispatch{
+			app:         a,
+			user:        user.ID,
+			setDeadline: func(d time.Duration) { _ = rc.SetWriteDeadline(time.Now().Add(d)) },
+		}
 		opts.WorkerTokens = func(ctx context.Context, in store.WorkerTokenInput) (model.NewAPIToken, error) {
 			return a.accounts.CreateWorkerToken(ctx, user, in)
 		}

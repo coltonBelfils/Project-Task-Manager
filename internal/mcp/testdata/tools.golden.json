@@ -1653,6 +1653,115 @@
     }
   },
   {
+    "name": "ptm_dispatch",
+    "description": "Spawn agents on leaf tasks via the shared dispatch engine. info (default: models, limits, headroom); plan (route preview); run (start leaf task(s)); runs (list/show); cancel/retry/redirect (runs you spawned). No scripts, no recursion; E4+ asks the user.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "Default info.",
+          "enum": [
+            "info",
+            "plan",
+            "run",
+            "runs",
+            "cancel",
+            "retry",
+            "redirect"
+          ],
+          "type": "string"
+        },
+        "active": {
+          "description": "runs: active only.",
+          "type": "boolean"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "band": {
+          "description": "Route in band 1-9.",
+          "maximum": 9,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "effort": {
+          "description": "With model.",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "type": "string"
+        },
+        "limit": {
+          "description": "runs: max rows (default 20).",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_expense_tier": {
+          "description": "info: max tier 0-5.",
+          "maximum": 5,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "description": "With provider.",
+          "type": "string"
+        },
+        "parent_branch": {
+          "description": "Branch to verify or merge into.",
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "provider": {
+          "description": "With model.",
+          "type": "string"
+        },
+        "read_only": {
+          "description": "Verify without edits or merge.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "cancel, redirect: note.",
+          "type": "string"
+        },
+        "run_id": {
+          "description": "Run ID.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "runnable_only": {
+          "description": "info: omit unavailable models.",
+          "type": "boolean"
+        },
+        "task": {
+          "description": "Task key.",
+          "type": "string"
+        },
+        "tasks": {
+          "description": "run: leaf task keys (max 20).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "ptm_feedback",
     "description": "Tell the ptm maintainers what got in your way: extra calls, confusing parameters or errors, missing capabilities, bugs. Name the tool, what you expected and a fix.",
     "inputSchema": {

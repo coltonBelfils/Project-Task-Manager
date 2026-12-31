@@ -18,7 +18,32 @@ func hostedOptions(name string) Options {
 		WorkerTokens:    func(context.Context, store.WorkerTokenInput) (model.NewAPIToken, error) { panic("unused") },
 		ListTokens:      func(context.Context) ([]model.APIToken, error) { panic("unused") },
 		RevokeToken:     func(context.Context, string) (model.APIToken, error) { panic("unused") },
+		Dispatch:        stubDispatch{},
 	}
+}
+
+type stubDispatch struct{}
+
+func (stubDispatch) Info(context.Context, string, string, model.DispatchInfoFilter) (model.DispatchInfo, error) {
+	panic("unused")
+}
+func (stubDispatch) Preview(context.Context, string, string, string, model.DispatchTarget, bool) (model.DispatchPlanView, error) {
+	panic("unused")
+}
+func (stubDispatch) Start(context.Context, string, string, []string, model.DispatchTarget, string, bool) (model.DispatchStartResult, error) {
+	panic("unused")
+}
+func (stubDispatch) Runs(context.Context, string, string, int64, bool, int) ([]model.DispatchRun, error) {
+	panic("unused")
+}
+func (stubDispatch) Cancel(context.Context, string, int64, string) (model.DispatchRun, error) {
+	panic("unused")
+}
+func (stubDispatch) Retry(context.Context, string, int64, model.DispatchTarget) (model.DispatchRun, error) {
+	panic("unused")
+}
+func (stubDispatch) Redirect(context.Context, string, int64, model.DispatchTarget, string) (model.DispatchRun, error) {
+	panic("unused")
 }
 
 func listed(t *testing.T, s *Server) map[string]Tool {
@@ -105,6 +130,9 @@ func TestListLeavesOutWhatTheServerCannotDo(t *testing.T) {
 	view := listed(t, NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "stdio"}))
 	if _, ok := view["ptm_feedback"]; ok {
 		t.Error("ptm_feedback is listed on a server without feedback")
+	}
+	if _, ok := view["ptm_dispatch"]; ok {
+		t.Error("ptm_dispatch is listed on a server without dispatch")
 	}
 	b, _ := json.Marshal(view["ptm_team"])
 	if strings.Contains(string(b), "token") || strings.Contains(string(b), "ttl") {

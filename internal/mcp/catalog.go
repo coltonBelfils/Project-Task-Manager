@@ -33,7 +33,7 @@ type toolCatalog struct {
 var coreTools = []string{
 	"ptm_next", "ptm_show", "ptm_find", "ptm_add", "ptm_ask", "ptm_start", "ptm_done",
 	"ptm_update", "ptm_resolve", "ptm_note", "ptm_delete", "ptm_project", "ptm_audit", "ptm_guide",
-	"ptm_team", "ptm_feedback",
+	"ptm_team", "ptm_dispatch", "ptm_feedback",
 }
 
 // fullCatalog is what an agent's server offers.
@@ -42,6 +42,7 @@ var fullCatalog = sync.OnceValue(func() *toolCatalog {
 	c.addCoreReadTools()
 	c.addCoreWriteTools()
 	c.addTeamTool()
+	c.addDispatchTool()
 	c.addFeedbackTool()
 	for _, t := range c.core {
 		t.InputSchema["properties"].(map[string]any)["agent"] = strProp("Your team agent name, if any.")

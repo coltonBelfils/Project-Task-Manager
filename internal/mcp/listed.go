@@ -24,8 +24,8 @@ var batchParams = []string{"items", "tasks"}
 
 // listing is what a server's options leave out of tools/list.
 type listing struct {
-	worker                             bool // a worker connection: nothing left out
-	noFeedback, noWorkerToken, noToken bool
+	worker                                         bool // a worker connection: nothing left out
+	noFeedback, noWorkerToken, noToken, noDispatch bool
 }
 
 // listedTools is what tools/list shows.
@@ -35,6 +35,7 @@ func (s *Server) listedTools() []Tool {
 		noFeedback:    s.opts.FeedbackProject == "",
 		noWorkerToken: s.opts.WorkerTokens == nil,
 		noToken:       s.opts.ListTokens == nil || s.opts.RevokeToken == nil,
+		noDispatch:    s.opts.Dispatch == nil,
 	}
 	if cached, ok := s.catalog.lists.Load(l); ok {
 		return cached.([]Tool)
@@ -46,6 +47,9 @@ func (s *Server) listedTools() []Tool {
 			continue
 		}
 		if t.Name == "ptm_feedback" && l.noFeedback {
+			continue
+		}
+		if t.Name == "ptm_dispatch" && l.noDispatch {
 			continue
 		}
 		if t.Name == "ptm_team" {

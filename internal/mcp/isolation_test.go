@@ -551,7 +551,7 @@ func TestCrossTenantIsolationEveryToolResourceAndPrompt(t *testing.T) {
 // isolation test could pass only because every call is rejected as malformed.
 func TestIsolationGeneratorReachesRealData(t *testing.T) {
 	f := newIsolationFixture(t)
-	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true, FeedbackProject: "PTM"})
+	victim := NewServer(store.ForUser(f.conn, victimID), Options{ActorName: victimActor, NoWorkingDirFallback: true, FeedbackProject: "PTM", Dispatch: &fakeDispatchBackend{}})
 	own := []target{
 		{name: "own project", project: "VIC", task: func(i int) string { return f.victimKeys[i%len(f.victimKeys)] }},
 		{name: "own cwd", cwd: f.victimRoot, task: func(i int) string { return fmt.Sprint(i%5 + 1) }},

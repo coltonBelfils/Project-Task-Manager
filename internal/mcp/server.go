@@ -103,6 +103,9 @@ type Options struct {
 	// token ID or prefix. nil (stdio): tokens live on the ptm server.
 	ListTokens  func(ctx context.Context) ([]model.APIToken, error)
 	RevokeToken func(ctx context.Context, ref string) (model.APIToken, error)
+	// Dispatch exposes agent-initiated dispatch on the hosted server (ptm_dispatch).
+	// nil (stdio or worker tokens): ptm_dispatch is omitted from tools/list.
+	Dispatch DispatchBackend
 	// PublicURL is the server's base URL as the caller reached it, for the worker MCP URL.
 	PublicURL string
 }

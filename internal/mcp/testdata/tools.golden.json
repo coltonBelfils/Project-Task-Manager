@@ -1230,7 +1230,7 @@
   },
   {
     "name": "ptm_note",
-    "description": "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
+    "description": "Project or global notes: durable facts, conventions, or standards. Pinned notes show in ptm_next; matching tag/file notes show on ptm_start. Global writes need by_user: true.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1240,30 +1240,52 @@
             "add",
             "update",
             "archive",
+            "restore",
             "list",
-            "show"
+            "show",
+            "reset",
+            "mute",
+            "unmute"
           ],
           "type": "string"
         },
         "agent": {
           "type": "string"
         },
-        "body": {
-          "description": "The note (Markdown).",
+        "audience": {
+          "description": "Target role.",
+          "enum": [
+            "all",
+            "lead",
+            "worker",
+            "review"
+          ],
           "type": "string"
+        },
+        "body": {
+          "description": "Note text (Markdown).",
+          "type": "string"
+        },
+        "by_user": {
+          "description": "Global write: user confirmed.",
+          "type": "boolean"
         },
         "cwd": {
           "type": "string"
         },
         "file_refs": {
-          "description": "Files or directories the note is about.",
+          "description": "Files or directories.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
+        "global": {
+          "description": "Owner-scoped global note (list, add).",
+          "type": "boolean"
+        },
         "id": {
-          "description": "Note id (update, archive, show).",
+          "description": "Note id (update, archive, restore, show, reset, mute, unmute).",
           "minimum": 1,
           "type": "integer"
         },
@@ -1271,14 +1293,18 @@
           "description": "list: include archived notes.",
           "type": "boolean"
         },
+        "include_global": {
+          "description": "list: include active non-muted global notes.",
+          "type": "boolean"
+        },
         "limit": {
-          "description": "list: maximum notes (default 50).",
+          "description": "list: max notes (default 50).",
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
         },
         "pinned": {
-          "description": "Show it in every ptm_next.",
+          "description": "Show in ptm_next.",
           "type": "boolean"
         },
         "pinned_only": {
@@ -1289,19 +1315,19 @@
           "type": "string"
         },
         "query": {
-          "description": "list: text to look for in title, summary, body or tags.",
+          "description": "list: search text.",
           "type": "string"
         },
         "summary": {
-          "description": "One line, ≤160 chars. Workers see only this (or the title) for notes off their task.",
+          "description": "One line, ≤160 chars. Workers see only this (or title) off-task.",
           "type": "string"
         },
         "tag": {
-          "description": "list: only notes with this tag.",
+          "description": "list: filter by tag.",
           "type": "string"
         },
         "tags": {
-          "description": "Tags (match task tags to surface the note on those tasks).",
+          "description": "Tags matching task tags.",
           "items": {
             "type": "string"
           },

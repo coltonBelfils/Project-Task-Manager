@@ -103,6 +103,9 @@ func newIsolationFixture(t *testing.T) *isolationFixture {
 	_, err = victim.AddNote(ctx, store.NoteInput{ProjectKey: "VIC", Title: strPtr(leakMarker + " note"), Body: strPtr(leakMarker + " body"),
 		Tags: &[]string{"classified"}, FileRefs: &[]string{"victim/" + leakMarker + ".go"}, Pinned: &pinned}, model.OwnerAgent, victimActor)
 	must(err)
+	_, err = victim.AddNote(ctx, store.NoteInput{Global: true, ByUser: true, Title: strPtr(leakMarker + " global note"),
+		Body: strPtr(leakMarker + " global body"), Pinned: &pinned}, model.OwnerUser, victimActor)
+	must(err)
 
 	// The victim's team: an agent with a claimed task, an exclusive file, a message and the merge turn.
 	claimed := add(victim, store.CreateTaskInput{ProjectKey: "VIC", Title: leakMarker + " claimed"})
@@ -147,7 +150,8 @@ func (f *isolationFixture) victimFingerprint(t *testing.T) string {
 		`SELECT * FROM tags WHERE project_id IN ` + vp + ` ORDER BY id`,
 		`SELECT * FROM task_tags WHERE task_id IN ` + vt + ` ORDER BY task_id, tag_id`,
 		`SELECT * FROM task_comments WHERE task_id IN ` + vt + ` ORDER BY id`,
-		`SELECT * FROM notes WHERE project_id IN ` + vp + ` ORDER BY id`,
+		`SELECT * FROM notes WHERE owner_id = 2 ORDER BY id`,
+		`SELECT * FROM project_note_overrides WHERE project_id IN ` + vp + ` ORDER BY project_id, note_id`,
 		`SELECT * FROM agents WHERE owner_id = 2 ORDER BY id`,
 		`SELECT * FROM task_claims WHERE task_id IN ` + vt + ` ORDER BY task_id`,
 		`SELECT * FROM agent_files WHERE agent_id IN (SELECT id FROM agents WHERE owner_id = 2) ORDER BY agent_id, path`,

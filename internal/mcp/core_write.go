@@ -828,24 +828,28 @@ func (s *Server) applyUpdates(ctx context.Context, projKey string, items []coreU
 
 // addNoteTool adds ptm_note.
 func (c *toolCatalog) addNoteTool() {
-	// ptm_note: project memory that is not tied to a task.
+	// ptm_note: project and global memory that is not tied to a task.
 	noteDef := Tool{
 		Name:        "ptm_note",
-		Description: "Project notes: durable facts that are not tasks (conventions, gotchas, how to test or release). Pinned notes show in ptm_next; notes sharing a tag or file show when a task starts. Archive ones that stop being true.",
+		Description: "Project or global notes: durable facts, conventions, or standards. Pinned notes show in ptm_next; matching tag/file notes show on ptm_start. Global writes need by_user: true.",
 		InputSchema: objSchema(map[string]any{
-			"action":           strProp("Default list.", "add", "update", "archive", "list", "show"),
-			"id":               intProp("Note id (update, archive, show).", intPtr(1), nil),
+			"action":           strProp("Default list.", "add", "update", "archive", "restore", "list", "show", "reset", "mute", "unmute"),
+			"id":               intProp("Note id (update, archive, restore, show, reset, mute, unmute).", intPtr(1), nil),
+			"global":           boolProp("Owner-scoped global note (list, add)."),
+			"include_global":   boolProp("list: include active non-muted global notes."),
+			"audience":         strProp("Target role.", "all", "lead", "worker", "review"),
+			"by_user":          boolProp("Global write: user confirmed."),
 			"title":            strProp("Short, searchable title."),
-			"summary":          strProp("One line, ≤160 chars. Workers see only this (or the title) for notes off their task."),
-			"body":             strProp("The note (Markdown)."),
-			"tags":             strArrayProp("Tags (match task tags to surface the note on those tasks)."),
-			"file_refs":        strArrayProp("Files or directories the note is about."),
-			"pinned":           boolProp("Show it in every ptm_next."),
-			"query":            strProp("list: text to look for in title, summary, body or tags."),
-			"tag":              strProp("list: only notes with this tag."),
+			"summary":          strProp("One line, ≤160 chars. Workers see only this (or title) off-task."),
+			"body":             strProp("Note text (Markdown)."),
+			"tags":             strArrayProp("Tags matching task tags."),
+			"file_refs":        strArrayProp("Files or directories."),
+			"pinned":           boolProp("Show in ptm_next."),
+			"query":            strProp("list: search text."),
+			"tag":              strProp("list: filter by tag."),
 			"pinned_only":      boolProp("list: only pinned notes."),
 			"include_archived": boolProp("list: include archived notes."),
-			"limit":            intProp("list: maximum notes (default 50).", intPtr(1), intPtr(500)),
+			"limit":            intProp("list: max notes (default 50).", intPtr(1), intPtr(500)),
 			"project":          projectProp(),
 			"cwd":              cwdProp(),
 		}),
@@ -853,21 +857,25 @@ func (c *toolCatalog) addNoteTool() {
 	}
 	c.add(noteDef, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
-			Action          string    `json:"action"`
-			ID              int64     `json:"id"`
-			Title           *string   `json:"title"`
-			Summary         *string   `json:"summary"`
-			Body            *string   `json:"body"`
-			Tags            *[]string `json:"tags"`
-			FileRefs        *[]string `json:"file_refs"`
-			Pinned          *bool     `json:"pinned"`
-			Query           string    `json:"query"`
-			Tag             string    `json:"tag"`
-			PinnedOnly      bool      `json:"pinned_only"`
-			IncludeArchived bool      `json:"include_archived"`
-			Limit           int       `json:"limit"`
-			Project         string    `json:"project"`
-			CWD             string    `json:"cwd"`
+			Action          string              `json:"action"`
+			ID              int64               `json:"id"`
+			Global          bool                `json:"global"`
+			IncludeGlobal   bool                `json:"include_global"`
+			Audience        *model.NoteAudience `json:"audience"`
+			ByUser          bool                `json:"by_user"`
+			Title           *string             `json:"title"`
+			Summary         *string             `json:"summary"`
+			Body            *string             `json:"body"`
+			Tags            *[]string           `json:"tags"`
+			FileRefs        *[]string           `json:"file_refs"`
+			Pinned          *bool               `json:"pinned"`
+			Query           string              `json:"query"`
+			Tag             string              `json:"tag"`
+			PinnedOnly      bool                `json:"pinned_only"`
+			IncludeArchived bool                `json:"include_archived"`
+			Limit           int                 `json:"limit"`
+			Project         string              `json:"project"`
+			CWD             string              `json:"cwd"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
@@ -879,24 +887,61 @@ func (c *toolCatalog) addNoteTool() {
 			}
 			return nil
 		}
-		input := store.NoteInput{Title: in.Title, Summary: in.Summary, Body: in.Body, Tags: in.Tags, FileRefs: in.FileRefs, Pinned: in.Pinned}
+		noteProj := func() string {
+			if in.Global {
+				return ""
+			}
+			return s.resolveProjectOptional(ctx, in.Project, in.CWD)
+		}
+		noteScopeFor := func(id int64) string {
+			projKey := noteProj()
+			if projKey != "" {
+				if g, err := s.store.GetNote(ctx, "", id); err == nil && g.Global {
+					return ""
+				}
+			}
+			return projKey
+		}
+		input := store.NoteInput{
+			Global: in.Global, Audience: in.Audience, ByUser: in.ByUser,
+			Title: in.Title, Summary: in.Summary, Body: in.Body, Tags: in.Tags, FileRefs: in.FileRefs, Pinned: in.Pinned,
+		}
 		switch in.Action {
 		case "", "list":
-			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
-			if err != nil {
-				return nil, err
-			}
 			limit := in.Limit
 			if limit <= 0 {
 				limit = 50
 			}
-			notes, err := s.store.ListNotes(ctx, store.NoteFilter{ProjectKey: projKey, Query: in.Query, Tag: in.Tag,
+			var aud model.NoteAudience
+			if in.Audience != nil {
+				aud = *in.Audience
+			}
+			if in.Global {
+				projKey := s.resolveProjectOptional(ctx, in.Project, in.CWD)
+				notes, err := s.store.ListNotes(ctx, store.NoteFilter{ProjectKey: projKey, GlobalOnly: true, Audience: aud, Query: in.Query, Tag: in.Tag,
+					PinnedOnly: in.PinnedOnly, IncludeArchived: in.IncludeArchived, Limit: limit})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"notes": notes, "returned": len(notes)}, nil
+			}
+			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+			if err != nil {
+				return nil, err
+			}
+			notes, err := s.store.ListNotes(ctx, store.NoteFilter{ProjectKey: projKey, IncludeGlobal: in.IncludeGlobal, Audience: aud, Query: in.Query, Tag: in.Tag,
 				PinnedOnly: in.PinnedOnly, IncludeArchived: in.IncludeArchived, Limit: limit})
 			if err != nil {
 				return nil, err
 			}
 			return map[string]any{"notes": notes, "returned": len(notes)}, nil
 		case "add":
+			if in.Global {
+				if strings.TrimSpace(in.Project) != "" {
+					return nil, model.NewAppError(model.ErrCodeValidation, "pass either global: true or project, not both", "")
+				}
+				return s.store.AddNote(ctx, input, role, name)
+			}
 			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
 			if err != nil {
 				return nil, err
@@ -907,19 +952,38 @@ func (c *toolCatalog) addNoteTool() {
 			if err := needID(); err != nil {
 				return nil, err
 			}
-			return s.store.UpdateNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID, input, role, name)
+			return s.store.UpdateNote(ctx, noteScopeFor(in.ID), in.ID, input, role, name)
 		case "archive":
 			if err := needID(); err != nil {
 				return nil, err
 			}
-			return s.store.ArchiveNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID, role, name)
+			return s.store.ArchiveNoteWithOpts(ctx, noteScopeFor(in.ID), in.ID, "", in.ByUser, role, name)
+		case "restore":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			return s.store.RestoreNoteWithOpts(ctx, noteScopeFor(in.ID), in.ID, "", in.ByUser, role, name)
+		case "reset":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			return s.store.ResetBuiltinNote(ctx, in.ID, in.ByUser, role, name)
+		case "mute", "unmute":
+			if err := needID(); err != nil {
+				return nil, err
+			}
+			projKey, err := s.resolveProjectRequired(ctx, in.Project, in.CWD)
+			if err != nil {
+				return nil, err
+			}
+			return s.store.SetProjectNoteMute(ctx, projKey, in.ID, in.Action == "mute", in.ByUser, role, name)
 		case "show":
 			if err := needID(); err != nil {
 				return nil, err
 			}
-			return s.store.GetNote(ctx, s.resolveProjectOptional(ctx, in.Project, in.CWD), in.ID)
+			return s.store.GetNote(ctx, noteScopeFor(in.ID), in.ID)
 		default:
-			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use add, update, archive, list or show.")
+			return nil, model.NewAppError(model.ErrCodeValidation, fmt.Sprintf("unknown action %q", in.Action), "Use add, update, archive, restore, reset, mute, unmute, list or show.")
 		}
 	})
 }

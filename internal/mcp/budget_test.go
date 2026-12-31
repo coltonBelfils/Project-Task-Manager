@@ -42,7 +42,7 @@ func TestTokenBudget(t *testing.T) {
 	}
 	hosted := NewServer(newTestStore(t), hostedOptions("budget-agent"))
 	check("initialize", len(result(hosted, "initialize")), 1350)
-	check("tools/list", len(result(hosted, "tools/list")), 31800) // PTM-871 cut it from 39005; PTM-1002 added ptm_dispatch (+1710)
+	check("tools/list", len(result(hosted, "tools/list")), 32000) // PTM-871: 31800; PTM-1010: global notes params/actions (+244)
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1500) // PTM-1008 added the compact engineering craft & ownership anchor (+339)
 	check("SKILL.md", len(docs.SkillMD), 1050)
@@ -106,4 +106,42 @@ func TestTokenBudget(t *testing.T) {
 	worker := workerFor(t, srv, next.Key, "budget-agent")
 	check("worker instructions", len(workerInstructions), 150)
 	check("worker tools/list", len(result(worker, "tools/list")), 800)
+
+	// Fresh server with built-in global notes seeded: ptm_next carries the craft note once,
+	// and ptm_start collapses it to a title via SeenNotes instead of repeating its body.
+	seeded := NewServer(newTestStore(t), Options{ActorRole: model.OwnerAgent, ActorName: "budget-agent"})
+	if err := seeded.store.EnsureBuiltinNotes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mustToolJSON(t, seeded, "ptm_project_create", map[string]any{"key": "GB", "name": "Global Budget"}, nil)
+	mustToolJSON(t, seeded, "ptm_team", map[string]any{"project": "GB", "action": "join", "name": "budget-agent"}, nil)
+	var gtask writeReply
+	mustToolJSON(t, seeded, "ptm_add", map[string]any{"project": "GB", "title": "Seeded task", "description": desc,
+		"acceptance_criteria": "make test passes", "file_refs": []string{"internal/config/load.go"}}, &gtask)
+	seededReply := func(tool string, args map[string]any, want []string, omit []string) int {
+		t.Helper()
+		_, ctr := callTool(t, seeded, 1, tool, args)
+		if ctr.IsError {
+			t.Fatalf("%s failed: %+v", tool, ctr)
+		}
+		var text strings.Builder
+		for _, c := range ctr.Content {
+			text.WriteString(c.Text)
+		}
+		for _, w := range want {
+			if !strings.Contains(text.String(), w) {
+				t.Fatalf("%s reply lacks %q: %s", tool, w, text.String())
+			}
+		}
+		for _, o := range omit {
+			if strings.Contains(text.String(), o) {
+				t.Fatalf("%s reply should omit %q: %s", tool, o, text.String())
+			}
+		}
+		return text.Len()
+	}
+	check("ptm_next (seeded)", seededReply("ptm_next", map[string]any{"project": "GB", "agent": "budget-agent"},
+		[]string{"engineering-craft", "Durable design over quick hacks"}, []string{"Worker Craft Standard", "Review Craft Rubric"}), 3800)
+	check("ptm_start (seeded)", seededReply("ptm_start", map[string]any{"project": "GB", "task": gtask.Key, "agent": "budget-agent"},
+		[]string{"Engineering Craft", "shown earlier this session"}, []string{"Durable design over quick hacks", "Worker Craft Standard", "Review Craft Rubric"}), 1900)
 }

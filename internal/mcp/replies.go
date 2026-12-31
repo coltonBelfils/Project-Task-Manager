@@ -449,6 +449,9 @@ func shapeContext(d model.ContextDossier, includeNotes bool, seer noteSeer) shap
 		Telemetry:       d.Telemetry,
 	}
 	for _, n := range d.Notes {
+		if !n.Audience.Matches(model.NoteAudienceLead) {
+			continue
+		}
 		if includeNotes && !seer.seen(n) {
 			out.Notes = append(out.Notes, n)
 			continue

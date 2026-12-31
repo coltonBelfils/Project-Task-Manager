@@ -421,6 +421,128 @@ func TestNoteTool(t *testing.T) {
 	expectToolAppError(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "add"}, model.ErrCodeValidation)
 }
 
+func TestGlobalNotesAndCraftGuideMCP(t *testing.T) {
+	srv, _ := feedbackServer(t)
+	if err := srv.store.EnsureBuiltinNotes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Agent cannot create a global note without by_user.
+	expectToolAppError(t, srv, "ptm_note", map[string]any{"action": "add", "global": true, "title": "Std"}, model.ErrCodeForbidden)
+	var g model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{
+		"action": "add", "global": true, "by_user": true,
+		"title": "Team style", "body": "global-style-body", "audience": "lead", "pinned": true,
+	}, &g)
+	if !g.Global || g.Audience != model.NoteAudienceLead || !g.Pinned {
+		t.Fatalf("unexpected global note: %+v", g)
+	}
+	var list struct {
+		Notes []model.Note `json:"notes"`
+	}
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"project": "FB", "include_global": true}, &list)
+	if len(list.Notes) < 4 {
+		t.Fatalf("expected built-ins + added global note, got %d", len(list.Notes))
+	}
+	// Find seeded engineering-craft note, customize, then reset via MCP.
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"global": true}, &list)
+	var craft model.Note
+	for _, n := range list.Notes {
+		if n.BuiltinKey == "engineering-craft" {
+			craft = n
+		}
+	}
+	if craft.ID == 0 {
+		t.Fatalf("missing engineering-craft built-in in %+v", list.Notes)
+	}
+	// Global notes stay reachable even when project is passed without global: true.
+	var shownGlobal model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"project": "FB", "action": "show", "id": craft.ID}, &shownGlobal)
+	if !shownGlobal.Global || shownGlobal.ID != craft.ID {
+		t.Fatalf("show global note with project scope: %+v", shownGlobal)
+	}
+	expectToolAppError(t, srv, "ptm_note", map[string]any{"action": "update", "id": craft.ID, "body": "no"}, model.ErrCodeForbidden)
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "update", "id": craft.ID, "body": "custom", "by_user": true}, &craft)
+	if !craft.Customized {
+		t.Fatalf("expected customized=true: %+v", craft)
+	}
+	expectToolAppError(t, srv, "ptm_note", map[string]any{"action": "reset", "id": craft.ID}, model.ErrCodeForbidden)
+	var reset model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "reset", "id": craft.ID, "by_user": true}, &reset)
+	if reset.Customized || reset.Body == "custom" {
+		t.Fatalf("expected reset built-in: %+v", reset)
+	}
+	// Archive & restore with by_user.
+	var archived model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "archive", "id": g.ID, "by_user": true}, &archived)
+	if !archived.Archived {
+		t.Fatalf("expected archived: %+v", archived)
+	}
+	var restored model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "restore", "id": g.ID, "by_user": true}, &restored)
+	if restored.Archived {
+		t.Fatalf("expected restored: %+v", restored)
+	}
+	// Mute/unmute for FB.
+	var muted model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "mute", "project": "FB", "id": g.ID, "by_user": true}, &muted)
+	if !muted.Muted {
+		t.Fatalf("expected muted: %+v", muted)
+	}
+	var unmuted model.Note
+	mustToolJSON(t, srv, "ptm_note", map[string]any{"action": "unmute", "project": "FB", "id": g.ID, "by_user": true}, &unmuted)
+	if unmuted.Muted {
+		t.Fatalf("expected unmuted: %+v", unmuted)
+	}
+
+	// ptm_next shows lead craft note (not worker/review); ptm_start collapses it via SeenNotes.
+	mustToolJSON(t, srv, "ptm_team", map[string]any{"project": "FB", "action": "join", "name": "tester"}, nil)
+	tk := addTask(t, srv, map[string]any{"title": "Check notes"})
+	var next struct {
+		Notes []model.Note `json:"notes"`
+	}
+	mustToolJSON(t, srv, "ptm_next", map[string]any{"project": "FB", "agent": "tester"}, &next)
+	var sawCraft bool
+	for _, n := range next.Notes {
+		if n.Title == "Engineering Craft & Ownership" {
+			sawCraft = true
+		}
+		if n.Title == "Worker Craft Standard" || n.Title == "Review Craft Rubric" {
+			t.Errorf("ptm_next leaked non-lead note %q", n.Title)
+		}
+	}
+	if !sawCraft {
+		t.Fatalf("ptm_next missing Engineering Craft & Ownership: %+v", next.Notes)
+	}
+	var started struct {
+		Context struct {
+			Notes      []model.Note `json:"notes"`
+			NoteTitles []string     `json:"note_titles"`
+		} `json:"context"`
+	}
+	mustToolJSON(t, srv, "ptm_start", map[string]any{"project": "FB", "task": tk.Key, "agent": "tester"}, &started)
+	for _, n := range started.Context.Notes {
+		if n.Title == "Engineering Craft & Ownership" || n.Title == "Worker Craft Standard" || n.Title == "Review Craft Rubric" {
+			t.Errorf("ptm_start repeated or leaked note %q in full", n.Title)
+		}
+	}
+	titles := strings.Join(started.Context.NoteTitles, "\n")
+	if !strings.Contains(titles, "Engineering Craft & Ownership") || !strings.Contains(titles, "shown earlier this session") {
+		t.Fatalf("ptm_start should collapse craft note to title: %v", started.Context.NoteTitles)
+	}
+	if strings.Contains(titles, "Worker Craft Standard") || strings.Contains(titles, "Review Craft Rubric") {
+		t.Fatalf("ptm_start leaked worker/review note titles: %v", started.Context.NoteTitles)
+	}
+
+	// ptm_guide {topic: "craft"} serves combined playbook without frontmatter.
+	var guide struct {
+		Content string `json:"content"`
+	}
+	mustToolJSON(t, srv, "ptm_guide", map[string]any{"topic": "craft"}, &guide)
+	if strings.HasPrefix(guide.Content, "---") || !strings.Contains(guide.Content, "Engineering Craft") || !strings.Contains(guide.Content, "UI/UX") {
+		t.Fatalf("unexpected craft guide: %.200s", guide.Content)
+	}
+}
+
 func TestDiscoveredFromMCP(t *testing.T) {
 	srv, _ := feedbackServer(t)
 	t1 := addTask(t, srv, map[string]any{"title": "Task one"})

@@ -470,7 +470,7 @@ func agentHoldsWorkTx(ctx context.Context, tx *Tx, a model.Agent) (bool, error) 
 		EXISTS (SELECT 1 FROM task_claims WHERE agent_id = ?1)
 		OR EXISTS (SELECT 1 FROM agent_files WHERE agent_id = ?1 AND exclusive = 1)
 		OR EXISTS (SELECT 1 FROM merge_turns WHERE agent_id = ?1)
-		OR EXISTS (SELECT 1 FROM dispatch_runs WHERE owner_id = ?2 AND LOWER(agent_name) = LOWER(?3)
+		OR EXISTS (SELECT 1 FROM dispatch_runs WHERE owner_id = ?2 AND (LOWER(agent_name) = LOWER(?3) OR LOWER(requested_by_agent) = LOWER(?3))
 			AND state NOT IN ('succeeded', 'failed', 'cancelled'))
 		OR EXISTS (SELECT 1 FROM team_messages q JOIN agents b ON b.id = q.to_agent_id AND b.left_at IS NULL
 			WHERE q.from_agent_id = ?1 AND q.needs_reply = 1 AND q.created_at > ?4

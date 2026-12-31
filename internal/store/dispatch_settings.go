@@ -60,10 +60,14 @@ func getDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project) (model.
 	var paused, allowTraining int
 	var policy string
 	err := tx.QueryRowContext(ctx, `SELECT mode, preferred_adapter, dispatch_paused, max_parallel_runs, soft_parallel_runs,
-		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at
+		max_verify_retries, max_escalations, max_failovers, autonomy_policy_json, daily_budget_usd, approve_from_expense,
+		agent_approve_from_expense, agent_max_active_runs, agent_max_spawns_per_hour, agent_max_pending_approvals,
+		consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at
 		FROM project_settings WHERE project_id = ? AND dispatch_updated_at != ''`, p.ID).Scan(
 		&ds.Mode, &ds.PreferredAdapter, &paused, &ds.MaxParallelRuns, &ds.SoftParallelRuns,
-		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense, &ds.ConsultBand, &ds.ReviewBandOffset, &allowTraining, &ds.StartBandTarget, &ds.ExploreRate, &ds.ExploreDailyCap, &ds.UpdatedAt)
+		&ds.MaxVerifyRetries, &ds.MaxEscalations, &ds.MaxFailovers, &policy, &ds.DailyBudgetUSD, &ds.ApproveFromExpense,
+		&ds.AgentApproveFromExpense, &ds.AgentMaxActiveRuns, &ds.AgentMaxSpawnsPerHour, &ds.AgentMaxPendingApprovals,
+		&ds.ConsultBand, &ds.ReviewBandOffset, &allowTraining, &ds.StartBandTarget, &ds.ExploreRate, &ds.ExploreDailyCap, &ds.UpdatedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ds, err
 	}
@@ -157,6 +161,10 @@ func (s *Store) UpdateDispatchSettings(ctx context.Context, projectKey string, p
 			{"max_escalations", patch.MaxEscalations, &ds.MaxEscalations, 0, 100},
 			{"max_failovers", patch.MaxFailovers, &ds.MaxFailovers, 0, 100},
 			{"approve_from_expense", patch.ApproveFromExpense, &ds.ApproveFromExpense, 1, model.ExpenseMax + 1},
+			{"agent_approve_from_expense", patch.AgentApproveFromExpense, &ds.AgentApproveFromExpense, model.ExpenseFree, model.ExpenseMax + 1},
+			{"agent_max_active_runs", patch.AgentMaxActiveRuns, &ds.AgentMaxActiveRuns, 0, 100},
+			{"agent_max_spawns_per_hour", patch.AgentMaxSpawnsPerHour, &ds.AgentMaxSpawnsPerHour, 0, 1000},
+			{"agent_max_pending_approvals", patch.AgentMaxPendingApprovals, &ds.AgentMaxPendingApprovals, 0, 50},
 			{"consult_band", patch.ConsultBand, &ds.ConsultBand, model.BandMin, model.BandMax},
 			{"review_band_offset", patch.ReviewBandOffset, &ds.ReviewBandOffset, 0, model.MaxReviewBandOffset},
 			{"explore_daily_cap", patch.ExploreDailyCap, &ds.ExploreDailyCap, 0, 100},
@@ -213,17 +221,24 @@ func saveDispatchSettingsTx(ctx context.Context, tx *Tx, p model.Project, ds mod
 	now := nowUTC()
 	_, err = tx.ExecContext(ctx, `INSERT INTO project_settings(project_id, mode, preferred_adapter, dispatch_paused,
 			max_parallel_runs, soft_parallel_runs, max_verify_retries, max_escalations, max_failovers,
-			autonomy_policy_json, daily_budget_usd, approve_from_expense, consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			autonomy_policy_json, daily_budget_usd, approve_from_expense,
+			agent_approve_from_expense, agent_max_active_runs, agent_max_spawns_per_hour, agent_max_pending_approvals,
+			consult_band, review_band_offset, allow_training_free_tiers, start_band_target, explore_rate, explore_daily_cap, dispatch_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, preferred_adapter=excluded.preferred_adapter,
 			dispatch_paused=excluded.dispatch_paused, max_parallel_runs=excluded.max_parallel_runs,
 			soft_parallel_runs=excluded.soft_parallel_runs, max_verify_retries=excluded.max_verify_retries,
 			max_escalations=excluded.max_escalations, max_failovers=excluded.max_failovers,
 			autonomy_policy_json=excluded.autonomy_policy_json, daily_budget_usd=excluded.daily_budget_usd,
-			approve_from_expense=excluded.approve_from_expense, consult_band=excluded.consult_band, review_band_offset=excluded.review_band_offset,
+			approve_from_expense=excluded.approve_from_expense,
+			agent_approve_from_expense=excluded.agent_approve_from_expense, agent_max_active_runs=excluded.agent_max_active_runs,
+			agent_max_spawns_per_hour=excluded.agent_max_spawns_per_hour, agent_max_pending_approvals=excluded.agent_max_pending_approvals,
+			consult_band=excluded.consult_band, review_band_offset=excluded.review_band_offset,
 			allow_training_free_tiers=excluded.allow_training_free_tiers, start_band_target=excluded.start_band_target,
 			explore_rate=excluded.explore_rate, explore_daily_cap=excluded.explore_daily_cap, dispatch_updated_at=excluded.dispatch_updated_at`,
 		p.ID, ds.Mode, ds.PreferredAdapter, boolInt(ds.DispatchPaused), ds.MaxParallelRuns, ds.SoftParallelRuns,
-		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense, ds.ConsultBand, ds.ReviewBandOffset, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, ds.ExploreRate, ds.ExploreDailyCap, now)
+		ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers, policy, ds.DailyBudgetUSD, ds.ApproveFromExpense,
+		ds.AgentApproveFromExpense, ds.AgentMaxActiveRuns, ds.AgentMaxSpawnsPerHour, ds.AgentMaxPendingApprovals,
+		ds.ConsultBand, ds.ReviewBandOffset, boolInt(ds.AllowTrainingFreeTiers), ds.StartBandTarget, ds.ExploreRate, ds.ExploreDailyCap, now)
 	return err
 }
 

@@ -77,6 +77,9 @@ func cleanRequestPayload(action string, p model.DispatchRequestPayload) (model.D
 		if action != model.RequestDispatch {
 			return p, validationErr("only a dispatch request can run a script")
 		}
+		if p.ReadOnly {
+			return p, validationErr("read_only applies to model runs, not scripts")
+		}
 		if p.Band != 0 || p.Provider != "" {
 			return p, validationErr("a script run uses no model: leave out band, provider and model")
 		}

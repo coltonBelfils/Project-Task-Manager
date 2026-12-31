@@ -436,6 +436,23 @@ func NeedsApproval(settings model.DispatchSettings, tier *int) bool {
 	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
 }
 
+// EffectiveAgentApproveFromExpense returns the tighter of the project's approval line and its
+// agent-initiated approval line. Unlike ApproveFromExpense, 0 is meaningful (even E0 asks).
+func EffectiveAgentApproveFromExpense(settings model.DispatchSettings) int {
+	proj := settings.ApproveFromExpense
+	if proj == 0 {
+		proj = model.DefaultApproveFromExpense
+	}
+	return min(proj, settings.AgentApproveFromExpense)
+}
+
+// AgentNeedsApproval reports whether an agent-spawned run at this expense tier needs the user's
+// approval under settings.
+func AgentNeedsApproval(settings model.DispatchSettings, tier *int) bool {
+	line := EffectiveAgentApproveFromExpense(settings)
+	return line <= model.ExpenseMax && (tier == nil || *tier >= line)
+}
+
 // TrainingAllowed reports whether a profile with this trains_on_data flag may run a project's
 // tasks: only if the project opted in with allow_training_free_tiers (PTM-306).
 func TrainingAllowed(settings model.DispatchSettings, trainsOnData bool) bool {

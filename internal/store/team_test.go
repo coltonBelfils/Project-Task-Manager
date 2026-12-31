@@ -893,3 +893,66 @@ func TestTakeUnreadGivesEachMessageOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentHoldsSpawnedRunAndNotifyAgent(t *testing.T) {
+	s, ctx := setupProject(t)
+	join(t, s, "caller")
+	tk := add(t, s, ctx, CreateTaskInput{Title: "Child"})
+
+	run, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "RV", TaskKey: tk.Key, Provider: "claude", Model: "claude-haiku-5-5",
+		Effort: "low", AgentName: "d-child-1", RequestedByAgent: "caller",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Active spawned run keeps caller holding work.
+	if err := s.withReadTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, "caller")
+		if err != nil {
+			return err
+		}
+		held, err := agentHoldsWorkTx(ctx, tx, a)
+		if err != nil || !held {
+			t.Fatalf("caller should hold work while spawned run is active: held=%v err=%v", held, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// NotifyAgent sends a wakeable ptm message to a live agent, and returns false for a gone one.
+	sent, err := s.NotifyAgent(ctx, "RV", "caller", tk.Key, "Run finished cleanly.", true)
+	if err != nil || !sent {
+		t.Fatalf("NotifyAgent live = %v, %v", sent, err)
+	}
+	msgs, err := s.TakeUnread(ctx, "caller", 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("unread = %+v, err=%v", msgs, err)
+	}
+	if msgs[0].FromRole != "ptm" || !msgs[0].Answer || !msgs[0].Wakes() || msgs[0].NeedsReply || msgs[0].TaskKey != tk.Key {
+		t.Fatalf("unexpected notification message: %+v", msgs[0])
+	}
+	if sent, err := s.NotifyAgent(ctx, "RV", "nobody", tk.Key, "ignored", true); err != nil || sent {
+		t.Fatalf("NotifyAgent missing = %v, %v", sent, err)
+	}
+
+	cancelled := model.RunCancelled
+	if _, err := s.UpdateDispatchRun(ctx, run.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.withReadTx(ctx, func(tx *Tx) error {
+		a, err := agentByNameTx(ctx, tx, "caller")
+		if err != nil {
+			return err
+		}
+		held, err := agentHoldsWorkTx(ctx, tx, a)
+		if err != nil || held {
+			t.Fatalf("caller should no longer hold work after spawned run ends: held=%v err=%v", held, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -44,6 +44,12 @@ const (
 	ExpenseMax  = 5
 	// DefaultApproveFromExpense: runs at this tier or above need the user's approval (R3).
 	DefaultApproveFromExpense = 5
+	// DefaultAgentApproveFromExpense: agent-spawned runs at this tier or above need the user's
+	// approval (E0-E3 run autonomously; E4, E5 and unknown tiers ask). 0 asks even for E0.
+	DefaultAgentApproveFromExpense  = 4
+	DefaultAgentMaxActiveRuns       = 3
+	DefaultAgentMaxSpawnsPerHour    = 10
+	DefaultAgentMaxPendingApprovals = 3
 )
 
 // ValidBand reports whether b is a model band (1..9), or also the script band 0.
@@ -219,6 +225,9 @@ type RunMeta struct {
 	ReviewRound int `json:"review_round,omitempty"`
 	// ReviewVerdict is a reviewer run's verdict.
 	ReviewVerdict string `json:"review_verdict,omitempty"`
+	// ReadOnly marks a verification run that must not edit the repository and tears down without
+	// merging or triggering an empty-diff reviewer.
+	ReadOnly bool `json:"read_only,omitempty"`
 }
 
 // RunStateTerminal reports whether a dispatch run state is final.
@@ -314,7 +323,12 @@ type DispatchSettings struct {
 	DailyBudgetUSD   float64         `json:"daily_budget_usd"`
 	// ApproveFromExpense: runs at this expense tier or above need approval; 6 = never.
 	ApproveFromExpense int `json:"approve_from_expense"`
-	ConsultBand        int `json:"consult_band"` // band of the failure-diagnosis consult
+	// Agent-initiated dispatch limits (user-only settings, visible to agents).
+	AgentApproveFromExpense  int `json:"agent_approve_from_expense"`  // 0..6; 0 asks even for E0, 6 defers to project line
+	AgentMaxActiveRuns       int `json:"agent_max_active_runs"`       // 0 disables agent spawning
+	AgentMaxSpawnsPerHour    int `json:"agent_max_spawns_per_hour"`   // 0 disables agent spawning
+	AgentMaxPendingApprovals int `json:"agent_max_pending_approvals"` // max awaiting_approval runs per project
+	ConsultBand              int `json:"consult_band"`                // band of the failure-diagnosis consult
 	// ReviewBandOffset: a run whose task has no verify_cmds is first reviewed by a model this
 	// many bands above its worker (capped at 9; PTM-428), then by the user if it defers.
 	ReviewBandOffset int `json:"review_band_offset"`
@@ -349,9 +363,13 @@ func DefaultDispatchSettings(projectKey string) DispatchSettings {
 		MaxFailovers:     5,
 		AutonomyPolicy:   json.RawMessage(`{}`),
 
-		ApproveFromExpense: DefaultApproveFromExpense,
-		ConsultBand:        DefaultConsultBand,
-		ReviewBandOffset:   DefaultReviewBandOffset,
+		ApproveFromExpense:       DefaultApproveFromExpense,
+		AgentApproveFromExpense:  DefaultAgentApproveFromExpense,
+		AgentMaxActiveRuns:       DefaultAgentMaxActiveRuns,
+		AgentMaxSpawnsPerHour:    DefaultAgentMaxSpawnsPerHour,
+		AgentMaxPendingApprovals: DefaultAgentMaxPendingApprovals,
+		ConsultBand:              DefaultConsultBand,
+		ReviewBandOffset:         DefaultReviewBandOffset,
 
 		AllowTrainingFreeTiers: true,
 		StartBandTarget:        DefaultStartBandTarget,
@@ -374,9 +392,13 @@ type DispatchSettingsPatch struct {
 	AutonomyPolicy   *json.RawMessage `json:"autonomy_policy,omitempty"`
 	DailyBudgetUSD   *float64         `json:"daily_budget_usd,omitempty"`
 
-	ApproveFromExpense *int `json:"approve_from_expense,omitempty"`
-	ConsultBand        *int `json:"consult_band,omitempty"`
-	ReviewBandOffset   *int `json:"review_band_offset,omitempty"`
+	ApproveFromExpense       *int `json:"approve_from_expense,omitempty"`
+	AgentApproveFromExpense  *int `json:"agent_approve_from_expense,omitempty"`
+	AgentMaxActiveRuns       *int `json:"agent_max_active_runs,omitempty"`
+	AgentMaxSpawnsPerHour    *int `json:"agent_max_spawns_per_hour,omitempty"`
+	AgentMaxPendingApprovals *int `json:"agent_max_pending_approvals,omitempty"`
+	ConsultBand              *int `json:"consult_band,omitempty"`
+	ReviewBandOffset         *int `json:"review_band_offset,omitempty"`
 
 	AllowTrainingFreeTiers *bool `json:"allow_training_free_tiers,omitempty"`
 
@@ -473,6 +495,7 @@ type DispatchRun struct {
 	ThreadID          string          `json:"thread_id,omitempty"`
 	ThreadURL         string          `json:"thread_url,omitempty"`
 	AgentName         string          `json:"agent_name,omitempty"`
+	RequestedByAgent  string          `json:"requested_by_agent,omitempty"`
 	Role              string          `json:"role"`
 	Move              string          `json:"move,omitempty"`
 	Purpose           string          `json:"purpose,omitempty"` // a consult's purpose: "" (diagnosis) or review
@@ -515,6 +538,7 @@ type NewDispatchRun struct {
 	ParentBranch      string          `json:"parent_branch,omitempty"`
 	TaskBranch        string          `json:"task_branch,omitempty"`
 	AgentName         string          `json:"agent_name,omitempty"`
+	RequestedByAgent  string          `json:"requested_by_agent,omitempty"`
 	Role              string          `json:"role,omitempty"` // worker (default) or consult
 	Move              string          `json:"move,omitempty"`
 	Purpose           string          `json:"purpose,omitempty"` // with role consult: "" or review
@@ -796,7 +820,8 @@ type DispatchRequestPayload struct {
 	Provider     string   `json:"provider,omitempty"`      // with Model: use this candidate
 	Model        string   `json:"model,omitempty"`
 	Effort       string   `json:"effort,omitempty"`
-	Reason       string   `json:"reason,omitempty"` // cancel, redirect: shown on the run
+	ReadOnly     bool     `json:"read_only,omitempty"` // dispatch: verify without editing or merging
+	Reason       string   `json:"reason,omitempty"`    // cancel, redirect: shown on the run
 }
 
 // DispatchRequest is one thing the user asked dispatch to do.

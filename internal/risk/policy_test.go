@@ -206,6 +206,43 @@ func TestClassifyShellFindsHiddenSteps(t *testing.T) {
 	}
 }
 
+func TestAgentNeedsApproval(t *testing.T) {
+	tier := func(v int) *int { return &v }
+	cases := []struct {
+		name     string
+		proj     int
+		agent    int
+		tier     *int
+		wantLine int
+		wantAsk  bool
+	}{
+		{"default E3 autonomous", 5, 4, tier(3), 4, false},
+		{"default E4 asks", 5, 4, tier(4), 4, true},
+		{"default E5 asks", 5, 4, tier(5), 4, true},
+		{"default unknown asks", 5, 4, nil, 4, true},
+		{"agent 0 asks even E0", 5, 0, tier(0), 0, true},
+		{"agent 6 defers to project 5", 5, 6, tier(4), 5, false},
+		{"agent 6 defers to project 5 asks at 5", 5, 6, tier(5), 5, true},
+		{"agent 6 defers to project 6 never asks", 6, 6, tier(5), 6, false},
+		{"project tighter than agent wins", 2, 4, tier(2), 2, true},
+		{"project zero defaults to 5", 0, 6, tier(4), 5, false},
+		{"project zero defaults to 5 asks at 5", 0, 6, tier(5), 5, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := model.DefaultDispatchSettings("P")
+			s.ApproveFromExpense = tc.proj
+			s.AgentApproveFromExpense = tc.agent
+			if got := EffectiveAgentApproveFromExpense(s); got != tc.wantLine {
+				t.Fatalf("EffectiveAgentApproveFromExpense = %d, want %d", got, tc.wantLine)
+			}
+			if got := AgentNeedsApproval(s, tc.tier); got != tc.wantAsk {
+				t.Fatalf("AgentNeedsApproval = %v, want %v", got, tc.wantAsk)
+			}
+		})
+	}
+}
+
 func TestEvaluateBatchAndBudget(t *testing.T) {
 	s := model.DefaultDispatchSettings("P")
 	s.Mode = model.DispatchAuto

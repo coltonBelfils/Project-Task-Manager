@@ -18,7 +18,7 @@ import (
 
 const dispatchRunCols = `r.id, p.key, t.key, r.task_id, r.parent_run_id, r.failover_from_run_id, r.attempt_num, r.execution_mode,
 	r.machine, r.adapter, r.provider, r.model, r.band, r.effort, r.options_json, r.parent_branch, r.task_branch, r.worktree_path,
-	r.thread_id, r.thread_url, r.agent_name, r.role, r.move, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
+	r.thread_id, r.thread_url, r.agent_name, r.requested_by_agent, r.role, r.move, r.state, r.risk_level, COALESCE(a.key, ''), r.verify_attempts, r.status_note,
 	r.summary, r.error_code, r.created_at, r.updated_at, r.started_at, r.finished_at, r.explore_from_band, r.purpose,
 	r.phase, COALESCE(rv.key, ''), COALESCE(gu.key, ''), r.meta_json`
 
@@ -32,7 +32,7 @@ func scanDispatchRun(row rowScanner) (model.DispatchRun, error) {
 	var opts, meta string
 	err := row.Scan(&r.ID, &r.ProjectKey, &r.TaskKey, &r.TaskID, &parent, &failover, &r.AttemptNum, &r.ExecutionMode,
 		&r.Machine, &r.Adapter, &r.Provider, &r.Model, &r.Band, &r.Effort, &opts, &r.ParentBranch, &r.TaskBranch, &r.WorktreePath,
-		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.Role, &r.Move, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
+		&r.ThreadID, &r.ThreadURL, &r.AgentName, &r.RequestedByAgent, &r.Role, &r.Move, &r.State, &r.RiskLevel, &r.ApprovalTaskKey, &r.VerifyAttempts, &r.StatusNote,
 		&r.Summary, &r.ErrorCode, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt, &r.ExploreFromBand, &r.Purpose,
 		&r.Phase, &r.ReviewTaskKey, &r.GiveUpTaskKey, &meta)
 	if err == nil {
@@ -145,6 +145,8 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		}
 		var tier *int
 		expensive := false
+		approveLine := ds.ApproveFromExpense
+		requestedBy := cleanName(in.RequestedByAgent, 64)
 		if band != model.BandScript {
 			var trains bool
 			if tier, trains, err = profileTermsTx(ctx, tx, p.ID, cleanProvider(in.Provider), cleanModel(in.Model), effort); err != nil {
@@ -156,6 +158,10 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 					"Route to a model that does not train on data, or have the user set allow_training_free_tiers for this project (only for public or non-sensitive code).")
 			}
 			expensive = risk.NeedsApproval(ds, tier)
+			if requestedBy != "" && risk.AgentNeedsApproval(ds, tier) {
+				expensive = true
+				approveLine = risk.EffectiveAgentApproveFromExpense(ds)
+			}
 		}
 		if expensive {
 			in.RiskLevel = model.RiskR3
@@ -172,7 +178,7 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 				what = fmt.Sprintf("expense tier %d", *tier)
 			}
 			return model.NewAppError(model.ErrCodeGuardrailUserTask,
-				fmt.Sprintf("%s needs the user's approval (tiers %d and above, and unknown models)", what, ds.ApproveFromExpense),
+				fmt.Sprintf("%s needs the user's approval (tiers %d and above, and unknown models)", what, approveLine),
 				"Create it with state awaiting_approval and link a for:user approval task, or route to a cheaper model.")
 		}
 		if in.RiskLevel == model.RiskR3 && in.State != model.RunAwaitingApproval {
@@ -201,10 +207,10 @@ func (s *Store) CreateDispatchRun(ctx context.Context, in model.NewDispatchRun) 
 		now := nowUTC()
 		res, err := tx.ExecContext(ctx, `INSERT INTO dispatch_runs(owner_id, project_id, task_id, parent_run_id, failover_from_run_id,
 			attempt_num, execution_mode, machine, adapter, provider, model, band, effort, options_json, parent_branch, task_branch,
-			agent_name, role, move, purpose, state, risk_level, explore_from_band, meta_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			agent_name, requested_by_agent, role, move, purpose, state, risk_level, explore_from_band, meta_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			tx.userID, t.ProjectID, t.ID, parent, failover, attempt, in.ExecutionMode, cleanName(in.Machine, 128),
 			cleanName(in.Adapter, 32), cleanProvider(in.Provider), cleanModel(in.Model), band, effort, opts,
-			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), in.Role, in.Move, in.Purpose, in.State, in.RiskLevel, in.ExploreFromBand, string(meta), now, now)
+			cleanName(in.ParentBranch, 255), cleanName(in.TaskBranch, 255), cleanName(in.AgentName, 64), requestedBy, in.Role, in.Move, in.Purpose, in.State, in.RiskLevel, in.ExploreFromBand, string(meta), now, now)
 		if err != nil && in.Role == model.RoleWorker && isActiveWorkerConflict(err) {
 			return activeWorkerConflictTx(ctx, tx, t)
 		}
@@ -351,12 +357,13 @@ func AsOrchestrator(ctx context.Context) context.Context {
 
 // DispatchRunFilter narrows ListDispatchRuns.
 type DispatchRunFilter struct {
-	ProjectKey string // "" = all the user's projects
-	TaskKey    string
-	Machine    string
-	AgentName  string // runs whose pre-claimed agent has this name (case-insensitive)
-	ActiveOnly bool
-	Limit      int // default 100
+	ProjectKey       string // "" = all the user's projects
+	TaskKey          string
+	Machine          string
+	AgentName        string // runs whose pre-claimed agent has this name (case-insensitive)
+	RequestedByAgent string // runs spawned by this agent (case-insensitive)
+	ActiveOnly       bool
+	Limit            int // default 100
 }
 
 // ListDispatchRuns returns runs, newest first.
@@ -388,6 +395,10 @@ func (s *Store) ListDispatchRuns(ctx context.Context, f DispatchRunFilter) ([]mo
 		if f.AgentName != "" {
 			q += ` AND LOWER(r.agent_name) = LOWER(?)`
 			args = append(args, strings.TrimSpace(f.AgentName))
+		}
+		if f.RequestedByAgent != "" {
+			q += ` AND LOWER(r.requested_by_agent) = LOWER(?)`
+			args = append(args, strings.TrimSpace(f.RequestedByAgent))
 		}
 		if f.ActiveOnly {
 			q += ` AND r.state NOT IN ('succeeded', 'failed', 'cancelled')`
@@ -581,6 +592,41 @@ func cancelRunStepsTx(ctx context.Context, tx *Tx, runID int64, now string) erro
 		WHERE run_id = ? AND owner_id = ? AND status IN ('queued', 'dispatched')
 		AND kind IN (?`+strings.Repeat(", ?", len(kinds)-1)+`)`, args...)
 	return err
+}
+
+// AgentIsDispatchedWorker reports whether agentName belongs to any dispatch run (active or
+// historical), matched by agent_name or agents.id. Dispatched workers may never spawn new runs.
+func (s *Store) AgentIsDispatchedWorker(ctx context.Context, agentName string) (bool, error) {
+	name := strings.TrimSpace(agentName)
+	if name == "" {
+		return false, nil
+	}
+	var found bool
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM dispatch_runs r
+			LEFT JOIN agents a ON a.id = r.agent_id
+			WHERE r.owner_id = ? AND (LOWER(r.agent_name) = LOWER(?) OR (a.id IS NOT NULL AND LOWER(a.name) = LOWER(?)))
+		)`, tx.userID, name, name).Scan(&found)
+	})
+	return found, err
+}
+
+// CountAgentSpawnsSince counts top-level agent-initiated worker runs created in projectKey at
+// or after sinceISO (RFC3339Nano), returning the count and the oldest matching created_at.
+func (s *Store) CountAgentSpawnsSince(ctx context.Context, projectKey, sinceISO string) (count int, oldestAt string, err error) {
+	err = s.withReadTx(ctx, func(tx *Tx) error {
+		p, err := resolveProjectTx(ctx, tx, projectKey)
+		if err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(created_at), '')
+			FROM dispatch_runs
+			WHERE owner_id = ? AND project_id = ? AND requested_by_agent != '' AND role = 'worker'
+			  AND parent_run_id IS NULL AND failover_from_run_id IS NULL AND created_at >= ?`,
+			tx.userID, p.ID, sinceISO).Scan(&count, &oldestAt)
+	})
+	return count, oldestAt, err
 }
 
 // requireUserApprovalTx passes only when approvalKey names a for:user task completed by the

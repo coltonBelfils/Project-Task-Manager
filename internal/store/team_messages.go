@@ -58,6 +58,48 @@ func (s *Store) PostEvent(ctx context.Context, project, task, body string) error
 	})
 }
 
+// NotifyAgent delivers a ptm system message directly to one live team agent (for example when
+// a dispatched run it spawned finishes or fails). When wake is true, answer is set so ptm-link
+// wakes an idle agent without requesting a reply back to ptm. Returns (false, nil) if the
+// agent has already left the team.
+func (s *Store) NotifyAgent(ctx context.Context, project, toAgent, taskKey, body string, wake bool) (bool, error) {
+	if strings.TrimSpace(toAgent) == "" || strings.TrimSpace(body) == "" {
+		return false, nil
+	}
+	var sent bool
+	err := s.withTx(ctx, func(tx *Tx) error {
+		pid, err := projectIDTx(ctx, tx, project)
+		if err != nil {
+			return err
+		}
+		b, err := agentByNameTx(ctx, tx, toAgent)
+		var appErr *model.AppError
+		if errors.As(err, &appErr) && appErr.Code == model.ErrCodeNotFound {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, err = addMessageTx(ctx, tx, message{
+			projectID: pid,
+			kind:      "message",
+			role:      "ptm",
+			from:      "ptm",
+			toID:      b.ID,
+			to:        b.Name,
+			task:      strings.TrimSpace(taskKey),
+			body:      clipRunes(strings.TrimSpace(body), maxMessageRunes),
+			answer:    wake,
+		})
+		if err != nil {
+			return err
+		}
+		sent = true
+		return nil
+	})
+	return sent, err
+}
+
 // SendInput is a chat message. From is the sending agent, or "" for the user.
 type SendInput struct {
 	Project    string

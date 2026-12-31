@@ -1024,3 +1024,118 @@ func TestConcurrentWorkerRunsCreateOne(t *testing.T) {
 		t.Fatalf("created %d runs (%d active), want exactly 1", ok, len(runs))
 	}
 }
+
+func TestAgentDispatchStoreSupport(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	_, task := dispatchFixture(t, s)
+	task2, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DSP", Title: "Leaf 2", Difficulty: "easy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task3, err := s.CreateTask(ctx, CreateTaskInput{ProjectKey: "DSP", Title: "Leaf 3", Difficulty: "easy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default agent limits and patch validation.
+	ds, err := s.GetDispatchSettings(ctx, "DSP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds.AgentApproveFromExpense != 4 || ds.AgentMaxActiveRuns != 3 || ds.AgentMaxSpawnsPerHour != 10 || ds.AgentMaxPendingApprovals != 3 {
+		t.Fatalf("agent defaults = %+v", ds)
+	}
+	for name, patch := range map[string]model.DispatchSettingsPatch{
+		"agent_approve_neg":  {AgentApproveFromExpense: ptr(-1)},
+		"agent_approve_high": {AgentApproveFromExpense: ptr(7)},
+		"agent_active_neg":   {AgentMaxActiveRuns: ptr(-1)},
+		"agent_active_high":  {AgentMaxActiveRuns: ptr(101)},
+		"agent_spawns_neg":   {AgentMaxSpawnsPerHour: ptr(-1)},
+		"agent_spawns_high":  {AgentMaxSpawnsPerHour: ptr(1001)},
+		"agent_pending_neg":  {AgentMaxPendingApprovals: ptr(-1)},
+		"agent_pending_high": {AgentMaxPendingApprovals: ptr(51)},
+	} {
+		if _, err := s.UpdateDispatchSettings(ctx, "DSP", patch); appCode(err) != model.ErrCodeValidation {
+			t.Fatalf("%s: want validation error, got %v", name, err)
+		}
+	}
+
+	// read_only + script is rejected.
+	if _, err := s.EnqueueDispatchRequest(ctx, model.NewDispatchRequest{
+		ProjectKey: "DSP", TaskKey: task.Key, Action: model.RequestDispatch,
+		Payload: model.DispatchRequestPayload{Script: []string{"echo", "hi"}, ReadOnly: true},
+	}); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("read_only script: want validation error, got %v", err)
+	}
+
+	// Store defense-in-depth: E3 (sonnet medium) is allowed queued for an agent; E4 (opus medium)
+	// requires awaiting_approval even though project approve_from_expense is 5.
+	e3, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "DSP", TaskKey: task.Key, Provider: "claude", Model: "claude-sonnet-5-5",
+		Effort: "medium", AgentName: "d-worker-1", RequestedByAgent: "caller",
+	})
+	if err != nil {
+		t.Fatalf("E3 queued for agent failed: %v", err)
+	}
+	if e3.RequestedByAgent != "caller" {
+		t.Fatalf("requested_by_agent = %q", e3.RequestedByAgent)
+	}
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "DSP", TaskKey: task2.Key, Provider: "claude", Model: "claude-opus-5-5",
+		Effort: "medium", AgentName: "d-worker-2", RequestedByAgent: "caller",
+	}); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("E4 queued for agent: want guardrail error, got %v", err)
+	}
+
+	// Filtering by RequestedByAgent and counting top-level spawns (excluding failovers/consults).
+	byCaller, err := s.ListDispatchRuns(ctx, DispatchRunFilter{ProjectKey: "DSP", RequestedByAgent: "CALLER"})
+	if err != nil || len(byCaller) != 1 || byCaller[0].ID != e3.ID {
+		t.Fatalf("filter by caller = %+v, err=%v", byCaller, err)
+	}
+	since := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+	cnt, oldest, err := s.CountAgentSpawnsSince(ctx, "DSP", since)
+	if err != nil || cnt != 1 || oldest != e3.CreatedAt {
+		t.Fatalf("spawns since = %d %q %v", cnt, oldest, err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "DSP", TaskKey: task.Key, Role: model.RoleConsult, Move: model.MoveConsult,
+		Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", RequestedByAgent: "caller",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := model.RunCancelled
+	if _, err := s.UpdateDispatchRun(ctx, e3.ID, model.DispatchRunPatch{State: &cancelled}); err != nil {
+		t.Fatal(err)
+	}
+	failover, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "DSP", TaskKey: task.Key, FailoverFromRunID: &e3.ID, Move: model.MoveFailover,
+		Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", RequestedByAgent: "caller",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cnt2, _, err := s.CountAgentSpawnsSince(ctx, "DSP", since); err != nil || cnt2 != 1 {
+		t.Fatalf("failover/consult should not count toward spawns: %d %v", cnt2, err)
+	}
+	_ = failover
+
+	// AgentIsDispatchedWorker matches both active and historical runs (and not callers).
+	if ok, err := s.AgentIsDispatchedWorker(ctx, "d-worker-1"); err != nil || !ok {
+		t.Fatalf("historical worker: got %v, %v", ok, err)
+	}
+	if ok, err := s.AgentIsDispatchedWorker(ctx, "caller"); err != nil || ok {
+		t.Fatalf("caller flagged as worker: got %v, %v", ok, err)
+	}
+
+	// Setting agent_approve_from_expense=0 refuses even free E0 models queued by an agent.
+	if _, err := s.UpdateDispatchSettings(ctx, "DSP", model.DispatchSettingsPatch{AgentApproveFromExpense: ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDispatchRun(ctx, model.NewDispatchRun{
+		ProjectKey: "DSP", TaskKey: task3.Key, Provider: "groq", Model: "openai/gpt-oss-20b",
+		AgentName: "d-worker-3", RequestedByAgent: "caller",
+	}); appCode(err) != model.ErrCodeGuardrailUserTask {
+		t.Fatalf("E0 with line 0: want guardrail error, got %v", err)
+	}
+}

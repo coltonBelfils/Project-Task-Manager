@@ -33,7 +33,7 @@ The AI host starts `ptm mcp` outside its per-command sandboxes, so agents in any
 
 To share one server between computers, run `ptm mcp --http` and connect with a token: see [Remote MCP over HTTP](docs/OPERATORS.md#remote-mcp-over-http).
 
-**Set up a repository.** Tell a connected agent "set up ptm in this repository", or run the server's `ptm_setup` prompt. `ptm_guide {topic: "setup", project}` gives it the `AGENTS.md` section, the skill file and the steps. Do the same to refresh a repository after ptm changes.
+**Set up a repository.** Tell a connected agent "set up ptm in this repository", or run the server's `ptm_setup` prompt. `ptm_guide {topic: "setup", project}` gives it the `AGENTS.md` section, the bundled skill files (`ptm`, `engineering-craft`, `ui-ux-craft`) and the steps. Do the same to refresh a repository after ptm changes.
 
 ## How agents work with it
 
@@ -59,8 +59,9 @@ The tool list is small because every session pays for it: `ptm_next`, `ptm_show`
 - Guardrails refuse work on stale, blocked or composite tasks, with a hint that says what to do next.
 - Archived projects are read-only until you unarchive them.
 
-**Memory**
-- Notes hold durable facts: conventions, gotchas, how to test and release. Pinned notes appear in every session, others when a task shares their tag or file.
+**Memory & craft standards**
+- Project notes hold durable facts: conventions, gotchas, how to test and release. Pinned notes appear in every session, others when a task shares their tag or file.
+- **Global notes** apply across all of your projects, with audience targeting (`all`, `lead`, `worker`, `review`) and per-project mute/unmute. `ptm` ships built-in two-tiered craft standards: compact always-on global notes (lead posture, worker quality bar, reviewer rubric; editable in the Web UI with reset-to-default) paired with bundled `engineering-craft` and `ui-ux-craft` skills (also mirrored at `ptm_guide {topic: "craft"}`).
 - Resolutions hold what happened to each task, and are searchable (SQLite FTS5).
 
 **Several agents at once**

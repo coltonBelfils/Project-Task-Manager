@@ -46,11 +46,10 @@ func TestTokenBudget(t *testing.T) {
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1500) // PTM-1008 added the compact engineering craft & ownership anchor (+339)
 	check("SKILL.md", len(docs.SkillMD), 1050)
-	// PTM-247 raised core 5600→6150 for "Scale the ceremony to the task" (proportional ceremony + principles).
-	check("ptm_guide core", len(docs.GuideCore()), 6200)
-	// PTM-873 cut the whole guide from 59033. PTM-1004 added the dispatch topic (+2298). What only
-	// the person running ptm needs belongs in docs/OPERATORS.md, and parameters in the tool list.
-	check("ptm_guide all", len(docs.AgentGuide), 32900)
+	// PTM-247 raised core 5600→6150; PTM-1012 added `craft` topic (+9).
+	check("ptm_guide core", len(docs.GuideCore()), 6250)
+	// PTM-873 cut the whole guide from 59033. PTM-1004 added dispatch (+2298). PTM-1012 added global notes & craft docs (+755).
+	check("ptm_guide all", len(docs.AgentGuide), 33700)
 	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})
 	if rpcErr != nil {
 		t.Fatal(rpcErr)

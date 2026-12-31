@@ -67,7 +67,7 @@ Details are in your tool list and `topic: "reference"`.
 - Read: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`
 - Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. Open dependents need `force: true`; reply lists `removed_subtasks`)
 - User: `ptm_ask`, `ptm_resolve`
-- Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `remote`, `team`, `git`, `dispatch`, `feedback`, `setup`, `all`)
+- Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `remote`, `team`, `git`, `dispatch`, `feedback`, `craft`, `setup`, `all`)
 - Others: `ptm_team` (agents working alongside you), `ptm_dispatch` (spawn agents on leaf tasks), `ptm_feedback` (tell the ptm maintainers what got in your way)
 
 ## Planning
@@ -105,6 +105,7 @@ Details are in your tool list and `topic: "reference"`.
 - `tags` and `file_refs` bring a note up when someone starts a task with a matching tag or file. Use them for area-specific gotchas.
 - Before you add one, look for it with `ptm_note {query}` and update it instead. `ptm_note {action: "archive", id}` when it stops being true.
 - Pinned notes and team settings steer every session, so when an agent changes one, ptm opens a non-blocking review task for the user with the before and after. The change applies at once; tell the user you made it.
+- **Global notes** (`global: true`) belong to your user and apply across all projects, optionally targeted by `audience` (`all`, `lead`, `worker`, `review`). `ptm_note {project, include_global: true}` lists both. Agents cannot create, edit, archive, restore, or reset global notes without `by_user: true`; use `mute`/`unmute` to silence a global note for one project (muting a pinned one as an agent opens a review task). `ptm` seeds built-in craft standards (`engineering-craft`, `worker-craft`, `review-craft`)—uncustomized defaults auto-upgrade, edited ones stay untouched, and `action: "reset"` restores the shipped text. Load `ptm_guide {topic: "craft"}` (or the bundled `engineering-craft` / `ui-ux-craft` skills) for the full playbooks.
 
 ## Staleness
 

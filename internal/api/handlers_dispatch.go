@@ -58,7 +58,44 @@ func (s *Server) planner(st *store.Store) *dispatch.Orchestrator {
 	}
 }
 
-// GET /api/v1/projects/{key}/dispatch/plan?task=KEY[&band=&provider=&model=&effort=&script=1]
+// GET /api/v1/projects/{key}/dispatch/info[?agent=&band=&provider=&runnable_only=1&max_expense_tier=N]
+func (s *Server) handleDispatchInfo(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := model.DispatchInfoFilter{
+		Provider:     strings.TrimSpace(q.Get("provider")),
+		RunnableOnly: q.Get("runnable_only") == "1" || q.Get("runnable_only") == "true",
+	}
+	if raw := strings.TrimSpace(q.Get("band")); raw != "" {
+		b, err := strconv.Atoi(raw)
+		if err != nil || !model.ValidBand(b, false) {
+			badRequest(w, fmt.Sprintf("invalid band %q", raw), "Use a band from 1 to 9, or leave it out for all.")
+			return
+		}
+		filter.Band = b
+	}
+	if raw := strings.TrimSpace(q.Get("max_expense_tier")); raw != "" {
+		tier, err := strconv.Atoi(raw)
+		if err != nil || tier < 0 || tier > 5 {
+			badRequest(w, fmt.Sprintf("invalid max_expense_tier %q", raw), "Use an expense tier from 0 to 5, or leave it out for all.")
+			return
+		}
+		filter.MaxExpenseTier = &tier
+	}
+	agent := strings.TrimSpace(q.Get("agent"))
+	if agent == "" {
+		if role, name := actorFromRequest(r); role == model.OwnerAgent && name != "" {
+			agent = name
+		}
+	}
+	info, err := s.planner(s.st(r)).Info(r.Context(), r.PathValue("key"), agent, filter)
+	if err != nil {
+		writeAppError(w, err)
+		return
+	}
+	httpcore.WriteData(w, http.StatusOK, info)
+}
+
+// GET /api/v1/projects/{key}/dispatch/plan?task=KEY[&band=&provider=&model=&effort=&script=1&read_only=1]
 func (s *Server) handleDispatchPlan(w http.ResponseWriter, r *http.Request) {
 	task := strings.TrimSpace(r.URL.Query().Get("task"))
 	if task == "" {
@@ -70,13 +107,19 @@ func (s *Server) handleDispatchPlan(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, err)
 		return
 	}
+	q := r.URL.Query()
+	script := q.Get("script") == "1" || q.Get("script") == "true"
+	readOnly := q.Get("read_only") == "1" || q.Get("read_only") == "true"
 	st := s.st(r)
-	plan, err := s.planner(st).Preview(r.Context(), r.PathValue("key"), task, tg, r.URL.Query().Get("script") == "1")
+	plan, err := s.planner(st).PreviewWithOpts(r.Context(), r.PathValue("key"), task, tg, script, readOnly)
 	if err != nil {
 		writeAppError(w, err)
 		return
 	}
 	out := map[string]any{"plan": plan}
+	if readOnly {
+		out["read_only"] = true
+	}
 	if t, err := st.GetTask(r.Context(), r.PathValue("key"), task); err == nil {
 		out["task"] = map[string]any{"key": t.Key, "title": t.Title, "status": t.Status, "difficulty": t.Difficulty,
 			"worker_ready": model.WorkerReady(t.Task), "readiness_gaps": model.ReadinessGaps(t.Task), "effective_state": t.EffectiveState}

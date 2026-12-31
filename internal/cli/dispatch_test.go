@@ -103,6 +103,48 @@ func TestDispatchCommands(t *testing.T) {
 	}
 }
 
+func TestDispatchAgentSettingsAndReadOnly(t *testing.T) {
+	env := newCLITestEnv(t)
+	env.mustJSON("project", "create", "Dispatch", "--key", "DSP", "--path", t.TempDir())
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Leaf", Difficulty: model.DifficultyMedium})
+	addTask(t, env.store(), store.CreateTaskInput{ProjectKey: "DSP", Title: "Review"})
+
+	// Agent actor cannot change agent_* settings.
+	code, e, _, _ := env.run("--json", "-p", "DSP", "dispatch", "settings", "--agent-max-active", "2")
+	if code == model.ExitOK || e.Error == nil || e.Error.Code != model.ErrCodeForbidden {
+		t.Fatalf("agent settings: code %d %+v", code, e.Error)
+	}
+	var ds model.DispatchSettings
+	if err := json.Unmarshal(env.mustJSON("--actor", "user", "-p", "DSP", "dispatch", "settings",
+		"--agent-approve-from-expense", "3",
+		"--agent-max-active", "2",
+		"--agent-max-spawns-per-hour", "5",
+		"--agent-max-pending-approvals", "2").Data, &ds); err != nil ||
+		ds.AgentApproveFromExpense != 3 || ds.AgentMaxActiveRuns != 2 || ds.AgentMaxSpawnsPerHour != 5 || ds.AgentMaxPendingApprovals != 2 {
+		t.Fatalf("settings json: %+v %v", ds, err)
+	}
+	if out := env.mustRun("-p", "DSP", "dispatch", "settings"); !strings.Contains(out, "agent dispatch: approval from E3, max active 2, max spawns/hr 5, max pending approvals 2") {
+		t.Fatalf("settings output: %q", out)
+	}
+
+	// Read-only preview works and conflicts with --script.
+	if out := env.mustRun("-p", "DSP", "dispatch", "plan", "DSP-1", "--read-only"); !strings.Contains(out, "cannot be dispatched now") {
+		t.Fatalf("read-only plan: %q", out)
+	}
+	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "-p", "DSP", "dispatch", "plan", "DSP-1", "--read-only", "--script")
+
+	// Read-only run records payload.read_only = true.
+	var made struct {
+		Requests []model.DispatchRequest `json:"requests"`
+	}
+	if err := json.Unmarshal(env.mustJSON("--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-2", "--read-only").Data, &made); err != nil ||
+		len(made.Requests) != 1 || !made.Requests[0].Payload.ReadOnly {
+		t.Fatalf("read-only run: %+v %v", made, err)
+	}
+	// --read-only combined with --script is rejected by store enqueue validation.
+	env.expectError(model.ExitValidation, model.ErrCodeValidation, "--json", "--actor", "user", "-p", "DSP", "dispatch", "run", "DSP-1", "--read-only", "--script", "echo")
+}
+
 // PTM-851: scripts can tell from the exit code that nothing was dispatched.
 func TestDispatchRunFailsWhenNoTaskCould(t *testing.T) {
 	env := newCLITestEnv(t)

@@ -99,6 +99,8 @@ func TestEveryRoute(t *testing.T) {
 		{"PATCH /api/v1/projects/{key}/dispatch/settings", "/api/v1/projects/RT/dispatch/settings", `{"start_band_target":1.5}`, 400},
 
 		{"POST /api/v1/projects/{key}/tasks", "/api/v1/projects/RT/tasks", `{"title":"dispatch me"}`, 201}, // RT-7
+		{"GET /api/v1/projects/{key}/dispatch/info", "/api/v1/projects/RT/dispatch/info", "", 200},
+		{"GET /api/v1/projects/{key}/dispatch/info", "/api/v1/projects/RT/dispatch/info?band=x", "", 400},
 		{"GET /api/v1/projects/{key}/dispatch/plan", "/api/v1/projects/RT/dispatch/plan?task=RT-7", "", 200},
 		{"GET /api/v1/projects/{key}/dispatch/plan", "/api/v1/projects/RT/dispatch/plan", "", 400},
 		{"GET /api/v1/projects/{key}/dispatch/plan", "/api/v1/projects/RT/dispatch/plan?task=RT-7&band=x", "", 400},

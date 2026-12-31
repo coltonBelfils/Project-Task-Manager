@@ -79,11 +79,20 @@ func (o *Orchestrator) pinnedPlan(ctx context.Context, t model.Task, tg Target, 
 // Preview is the plan Dispatch would follow for a task now, without starting anything: the
 // dispatch API's dry run (spec §5.8).
 func (o *Orchestrator) Preview(ctx context.Context, project, task string, tg Target, script bool) (Plan, error) {
+	return o.PreviewWithOpts(ctx, project, task, tg, script, false)
+}
+
+// PreviewWithOpts is Preview with optional read-only verification routing (skips file-overlap
+// checks for runs that make no repository edits).
+func (o *Orchestrator) PreviewWithOpts(ctx context.Context, project, task string, tg Target, script, readOnly bool) (Plan, error) {
+	if script && readOnly {
+		return Plan{}, model.NewAppError(model.ErrCodeValidation, "read_only cannot be combined with script", "")
+	}
 	t, err := o.Store.Task(ctx, project, task)
 	if err != nil {
 		return Plan{}, err
 	}
-	return o.pinnedPlan(ctx, t, tg, routeOpts{script: script, explore: true})
+	return o.pinnedPlan(ctx, t, tg, routeOpts{script: script, explore: true, readOnly: readOnly})
 }
 
 // Cancel stops an active run at the user's request: a launched worker is stopped (runner.cancel)

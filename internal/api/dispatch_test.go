@@ -440,3 +440,76 @@ func TestReopenReturnsDependents(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchAPIInfoReadOnlyPlanAndAgentSettings(t *testing.T) {
+	ts, _, st := newDispatchAPI(t)
+	ctx := t.Context()
+	t1, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Owner", Difficulty: model.DifficultyMedium,
+		AcceptanceCriteria: "tests pass", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := st.CreateTask(ctx, store.CreateTaskInput{ProjectKey: "DSP", Title: "Review", Difficulty: model.DifficultyMedium,
+		AcceptanceCriteria: "findings reported", VerifyCmds: []string{"go test ./..."}, FileRefs: []string{"a.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateDispatchRun(ctx, model.NewDispatchRun{ProjectKey: "DSP", TaskKey: t1.Key, Provider: "claude", Model: "claude-haiku-5-5", Effort: "low", Machine: "mac"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET .../dispatch/info is available to both user and agent actors.
+	for _, actor := range []string{"", "agent"} {
+		data := dispatchCall(t, ts, actor, "GET", "/api/v1/projects/DSP/dispatch/info", nil, 200)["data"].(map[string]any)
+		for _, k := range []string{"caller", "limits", "machines", "models", "active_runs"} {
+			if _, ok := data[k]; !ok {
+				t.Fatalf("actor %q: dispatch/info missing %q: %v", actor, k, data)
+			}
+		}
+	}
+	filtered := dispatchCall(t, ts, "agent", "GET", "/api/v1/projects/DSP/dispatch/info?band=2&runnable_only=1&max_expense_tier=3", nil, 200)["data"].(map[string]any)
+	for _, raw := range filtered["models"].([]any) {
+		m := raw.(map[string]any)
+		if m["band"].(float64) != 2 {
+			t.Fatalf("filtered model band = %v", m)
+		}
+		if tier, ok := m["expense_tier"].(float64); !ok || tier > 3 {
+			t.Fatalf("filtered model expense_tier = %v", m)
+		}
+		if m["status"] == model.ModelStatusUnavailable {
+			t.Fatalf("filtered runnable_only returned unavailable model: %v", m)
+		}
+	}
+	for _, bad := range []string{"band=0", "band=10", "band=abc", "max_expense_tier=-1", "max_expense_tier=6", "max_expense_tier=abc"} {
+		dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/info?"+bad, nil, http.StatusBadRequest)
+	}
+
+	// Plan preview: normal plan defers on FILE_OVERLAP, read_only=1 bypasses overlap and sets read_only: true.
+	normalPlan := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+t2.Key, nil, 200)["data"].(map[string]any)["plan"].(map[string]any)
+	if normalPlan["deferred"] != true || normalPlan["defer_code"] != "FILE_OVERLAP" {
+		t.Fatalf("expected FILE_OVERLAP deferral, got %v", normalPlan)
+	}
+	roData := dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+t2.Key+"&read_only=1", nil, 200)["data"].(map[string]any)
+	roPlan := roData["plan"].(map[string]any)
+	if roData["read_only"] != true || roPlan["deferred"] == true {
+		t.Fatalf("expected non-deferred read_only plan, got %v", roData)
+	}
+	dispatchCall(t, ts, "", "GET", "/api/v1/projects/DSP/dispatch/plan?task="+t2.Key+"&script=1&read_only=1", nil, http.StatusBadRequest)
+
+	// agent_* settings: user-only and validated.
+	patch := map[string]any{
+		"agent_approve_from_expense":  3,
+		"agent_max_active_runs":       2,
+		"agent_max_spawns_per_hour":   8,
+		"agent_max_pending_approvals": 2,
+	}
+	dispatchCall(t, ts, "agent", "PATCH", "/api/v1/projects/DSP/dispatch/settings", patch, http.StatusForbidden)
+	dispatchCall(t, ts, "", "PATCH", "/api/v1/projects/DSP/dispatch/settings", map[string]any{"agent_approve_from_expense": 7}, http.StatusBadRequest)
+	ds := dispatchCall(t, ts, "", "PATCH", "/api/v1/projects/DSP/dispatch/settings", patch, 200)["data"].(map[string]any)
+	if ds["agent_approve_from_expense"].(float64) != 3 ||
+		ds["agent_max_active_runs"].(float64) != 2 ||
+		ds["agent_max_spawns_per_hour"].(float64) != 8 ||
+		ds["agent_max_pending_approvals"].(float64) != 2 {
+		t.Fatalf("settings = %v", ds)
+	}
+}

@@ -87,7 +87,7 @@ the user's: pass --actor user.`,
 
 func (a *App) newDispatchPlanCmd() *cobra.Command {
 	var tf dispatchTargetFlags
-	var script bool
+	var script, readOnly bool
 	cmd := &cobra.Command{
 		Use:   "plan TASK",
 		Short: "Show how a task would be dispatched now, without starting it",
@@ -102,7 +102,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 				return err
 			}
 			o := &dispatch.Orchestrator{Store: orchstore.Store{S: st}, Dossier: st.GetContext}
-			plan, err := o.Preview(cmd.Context(), project, args[0], tf.target(), script)
+			plan, err := o.PreviewWithOpts(cmd.Context(), project, args[0], tf.target(), script, readOnly)
 			if err != nil {
 				return err
 			}
@@ -117,6 +117,9 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 				return nil
 			}
 			fmt.Fprintf(a.Out, "%s: %s, band %d", plan.TaskKey, plan.ExecutionMode, plan.Band)
+			if readOnly {
+				fmt.Fprint(a.Out, " [read-only]")
+			}
 			if plan.NeedsApproval {
 				fmt.Fprint(a.Out, " (needs your approval: R3)")
 			}
@@ -140,6 +143,7 @@ func (a *App) newDispatchPlanCmd() *cobra.Command {
 	}
 	tf.add(cmd)
 	cmd.Flags().BoolVar(&script, "script", false, "Preview a zero-token script run (band 0)")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, "Preview a read-only verification/review run (skips file-overlap checks, makes no repo edits)")
 	return cmd
 }
 
@@ -166,6 +170,7 @@ func (a *App) newDispatchRunCmd() *cobra.Command {
 	var tf dispatchTargetFlags
 	var parentBranch string
 	var script []string
+	var readOnly bool
 	cmd := &cobra.Command{
 		Use:   "run TASK...",
 		Short: "Dispatch one or more tasks (user only)",
@@ -184,7 +189,7 @@ func (a *App) newDispatchRunCmd() *cobra.Command {
 				return err
 			}
 			p := tf.payload()
-			p.ParentBranch, p.Script = parentBranch, script
+			p.ParentBranch, p.Script, p.ReadOnly = parentBranch, script, readOnly
 			var made []model.DispatchRequest
 			var errs []string
 			var refused error
@@ -218,6 +223,7 @@ func (a *App) newDispatchRunCmd() *cobra.Command {
 	tf.add(cmd)
 	cmd.Flags().StringVar(&parentBranch, "parent-branch", "", "Branch the work merges into (default: the checkout's default branch)")
 	cmd.Flags().StringArrayVar(&script, "script", nil, "Run a zero-token script instead of a model: one argv element per flag")
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, "Run as a read-only verification/review (no repo edits, no merge; findings go to resolution)")
 	return cmd
 }
 
@@ -366,6 +372,7 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	var mode, adapter string
 	var paused, allowTraining bool
 	var maxParallel, softParallel, approveFrom, consultBand, reviewOffset, maxVerify, maxEsc, maxFail int
+	var agentApproveFrom, agentMaxActive, agentMaxSpawnsPerHour, agentMaxPendingApprovals int
 	var budget, startTarget, exploreRate float64
 	var exploreCap int
 	cmd := &cobra.Command{
@@ -402,6 +409,10 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 			setInt("max-parallel", maxParallel, &patch.MaxParallelRuns)
 			setInt("soft-parallel", softParallel, &patch.SoftParallelRuns)
 			setInt("approve-from-expense", approveFrom, &patch.ApproveFromExpense)
+			setInt("agent-approve-from-expense", agentApproveFrom, &patch.AgentApproveFromExpense)
+			setInt("agent-max-active", agentMaxActive, &patch.AgentMaxActiveRuns)
+			setInt("agent-max-spawns-per-hour", agentMaxSpawnsPerHour, &patch.AgentMaxSpawnsPerHour)
+			setInt("agent-max-pending-approvals", agentMaxPendingApprovals, &patch.AgentMaxPendingApprovals)
 			setInt("consult-band", consultBand, &patch.ConsultBand)
 			setInt("review-band-offset", reviewOffset, &patch.ReviewBandOffset)
 			setInt("max-verify-retries", maxVerify, &patch.MaxVerifyRetries)
@@ -443,6 +454,8 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 				ds.SoftParallelRuns, ds.MaxParallelRuns, ds.MaxVerifyRetries, ds.MaxEscalations, ds.MaxFailovers)
 			fmt.Fprintf(a.Out, "  approval from expense tier E%d; consult band %d; reviewer %d bands above the worker; daily budget $%.2f; models that train on data allowed: %v\n",
 				ds.ApproveFromExpense, ds.ConsultBand, ds.ReviewBandOffset, ds.DailyBudgetUSD, ds.AllowTrainingFreeTiers)
+			fmt.Fprintf(a.Out, "  agent dispatch: approval from E%d, max active %d, max spawns/hr %d, max pending approvals %d\n",
+				ds.AgentApproveFromExpense, ds.AgentMaxActiveRuns, ds.AgentMaxSpawnsPerHour, ds.AgentMaxPendingApprovals)
 			learned := "none (defaults)"
 			if len(ds.StartBands) > 0 {
 				var parts []string
@@ -466,6 +479,10 @@ func (a *App) newDispatchSettingsCmd() *cobra.Command {
 	f.IntVar(&maxParallel, "max-parallel", 0, "Hard cap on parallel runs (R3 above it)")
 	f.IntVar(&softParallel, "soft-parallel", 0, "Soft cap on parallel runs (R2 above it)")
 	f.IntVar(&approveFrom, "approve-from-expense", 0, "Runs at this expense tier or above need approval (6 = never)")
+	f.IntVar(&agentApproveFrom, "agent-approve-from-expense", 0, "Agent-spawned runs at this expense tier or above need approval (0 = always, 6 = defer to project)")
+	f.IntVar(&agentMaxActive, "agent-max-active", 0, "Max concurrent active agent-spawned runs per agent (0 = disabled)")
+	f.IntVar(&agentMaxSpawnsPerHour, "agent-max-spawns-per-hour", 0, "Max agent-spawned runs per project per hour (0 = disabled)")
+	f.IntVar(&agentMaxPendingApprovals, "agent-max-pending-approvals", 0, "Max awaiting_approval runs per project for agent spawns")
 	f.IntVar(&consultBand, "consult-band", 0, "Band of the failure-diagnosis consult")
 	f.IntVar(&reviewOffset, "review-band-offset", 0, "Bands above the worker that the reviewer of a change with no verify_cmds runs at (0-8, capped at band 9)")
 	f.IntVar(&maxVerify, "max-verify-retries", 0, "Verify retries before escalating")

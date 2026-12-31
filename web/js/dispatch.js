@@ -343,6 +343,8 @@ function runCard(r, titles, act, cb) {
       el('strong', { class: 'dispatch-run-title', text: titles.get(r.task_key) || '' }),
       stateBadge(r.state), riskBadge(r.risk_level),
       role ? el('span', { class: 'badge badge-agent', text: role }) : null,
+      r.meta?.read_only ? el('span', { class: 'badge badge-neutral', text: 'read-only', title: 'Read-only run: verifies or reviews without editing or merging.' }) : null,
+      r.requested_by_agent ? el('span', { class: 'badge badge-agent', text: `spawned by ${r.requested_by_agent}`, title: `Dispatched by agent ${r.requested_by_agent}.` }) : null,
       el('span', { class: 'muted dispatch-run-id', text: `run ${r.id}` }),
     ]),
     el('div', { class: 'muted', text: where }),
@@ -360,7 +362,13 @@ function finishedTable(runs, titles, act, cb) {
     el('thead', {}, [el('tr', {}, ['Task', 'Result', 'Model', 'Took', 'Finished', 'Summary', ''].map((h) => el('th', { text: h })))]),
     el('tbody', {}, rows.map((r) => el('tr', {}, [
       el('td', {}, [button(r.task_key, () => cb.selectTask(r.task_key), 'chip'), ' ', el('span', { class: 'muted', text: titles.get(r.task_key) || '' })]),
-      el('td', {}, [stateBadge(r.state)]),
+      el('td', {}, [
+        stateBadge(r.state),
+        r.meta?.read_only ? ' ' : null,
+        r.meta?.read_only ? el('span', { class: 'badge badge-neutral', text: 'read-only', title: 'Read-only run: verifies or reviews without editing or merging.' }) : null,
+        r.requested_by_agent ? ' ' : null,
+        r.requested_by_agent ? el('span', { class: 'badge badge-agent', text: `spawned by ${r.requested_by_agent}`, title: `Dispatched by agent ${r.requested_by_agent}.` }) : null,
+      ]),
       el('td', { class: 'mono', text: modelName(r) }),
       el('td', { text: r.started_at ? elapsed(r.started_at, r.finished_at || r.updated_at) : '–' }),
       el('td', { text: relTime(r.finished_at || r.updated_at) }),
@@ -406,7 +414,7 @@ function settingsSection(project, ds, act) {
   const save = async () => {
     const mode = modeRadios.map((l) => l.querySelector('input')).find((i) => i.checked)?.value || ds.mode;
     const patch = { mode, dispatch_paused: f.dispatch_paused.checked, allow_training_free_tiers: f.allow_training_free_tiers.checked };
-    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'review_band_offset', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
+    for (const k of ['soft_parallel_runs', 'max_parallel_runs', 'approve_from_expense', 'agent_approve_from_expense', 'agent_max_active_runs', 'agent_max_spawns_per_hour', 'agent_max_pending_approvals', 'max_verify_retries', 'max_escalations', 'max_failovers', 'consult_band', 'review_band_offset', 'start_band_target', 'explore_rate', 'explore_daily_cap']) {
       if (f[k].value !== '') patch[k] = Number(f[k].value);
     }
     if (patch.mode === 'auto' && ds.mode !== 'auto' && !await askConfirm({
@@ -430,6 +438,11 @@ function settingsSection(project, ds, act) {
       num('soft_parallel_runs', 'Soft parallel cap', 'Above this many runs at once, a new run counts as R2 (supervised mode asks you).', 1, 50),
       num('max_parallel_runs', 'Hard parallel cap', 'Above this many, a new run is R3 and always needs your approval.', 1, 50),
       num('approve_from_expense', 'Approve from cost tier', 'Runs on models at this tier or dearer (E0 free … E5) need your approval.', 0, 6)]),
+    group('Agent-spawned runs', [
+      num('agent_approve_from_expense', 'Agent approve from cost tier', 'Agent-spawned runs at this tier or dearer need your approval (0 asks even for E0, 6 defers to the project line).', 0, 6),
+      num('agent_max_active_runs', 'Agent max active runs', 'Concurrent active runs one agent may hold at once (0 disables agent spawning).', 0, 100),
+      num('agent_max_spawns_per_hour', 'Agent max spawns per hour', 'Maximum agent-spawned runs per project per hour (0 disables agent spawning).', 0, 1000),
+      num('agent_max_pending_approvals', 'Agent max pending approvals', 'Maximum runs waiting for your approval per project before agents pause spawning.', 0, 50)]),
     group('When a run fails', [
       num('max_verify_retries', 'Verify retries', 'How often the agent may fix its work after the verify commands fail.', 0, 10),
       num('max_escalations', 'Escalations', 'How many times a failing run may move to a stronger band.', 0, 5),

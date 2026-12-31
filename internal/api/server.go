@@ -246,6 +246,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
 	// Dispatch (spec §5.8): writes are the user's and become dispatch requests the MCP server runs
+	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/info", s.handleDispatchInfo)
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/plan", s.handleDispatchPlan)
 	s.mux.HandleFunc("GET /api/v1/projects/{key}/dispatch/runs", s.handleListDispatchRuns)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/dispatch/runs", s.handleCreateDispatchRuns)

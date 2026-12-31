@@ -148,6 +148,15 @@ func TestEveryRoute(t *testing.T) {
 		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{"expected_updated_at":"2020-01-01T00:00:00Z"}`, 409},
 		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/1/restore", `{}`, 200},
 		{"POST /api/v1/projects/{key}/notes/{id}/restore", "/api/v1/projects/RT/notes/999/restore", `{}`, 404},
+		{"POST /api/v1/notes", "/api/v1/notes", `{"title":"Global std","audience":"lead","pinned":true}`, 201}, // id 2
+		{"GET /api/v1/notes", "/api/v1/notes", "", 200},
+		{"PATCH /api/v1/notes/{id}", "/api/v1/notes/2", `{"body":"updated"}`, 200},
+		{"PATCH /api/v1/notes/{id}", "/api/v1/notes/1", `{"body":"wrong-scope"}`, 404},
+		{"POST /api/v1/projects/{key}/notes/{id}/mute", "/api/v1/projects/RT/notes/2/mute", `{}`, 200},
+		{"POST /api/v1/projects/{key}/notes/{id}/unmute", "/api/v1/projects/RT/notes/2/unmute", `{}`, 200},
+		{"POST /api/v1/notes/{id}/archive", "/api/v1/notes/2/archive", `{}`, 200},
+		{"POST /api/v1/notes/{id}/restore", "/api/v1/notes/2/restore", `{}`, 200},
+		{"POST /api/v1/notes/{id}/reset", "/api/v1/notes/999/reset", `{}`, 404},
 
 		{"GET /api/v1/feedback", "", "", 200},
 		{"POST /api/v1/tasks/{key}/review", "/api/v1/tasks/RT-1/review", `{"accept":true}`, 400},

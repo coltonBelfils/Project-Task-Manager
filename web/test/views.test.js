@@ -6,6 +6,7 @@ import { computeVisibleSet } from '../js/tree.js';
 import { renderInboxView } from '../js/inbox.js';
 import { renderFeedbackView } from '../js/feedback.js';
 import { renderCost } from '../js/dashboard.js';
+import { renderNotesView } from '../js/notes.js';
 
 const node = (key, extra = {}, children = []) => ({ key, title: `Title of ${key}`, status: 'todo', owner_role: 'agent', kind: 'task', effective_state: 'ready', children, ...extra });
 const filters = (extra = {}) => ({ status: 'open', owner: '', kind: '', difficulty: '', staleOnly: false, readyOnly: false, query: '', ...extra });
@@ -89,4 +90,35 @@ test('the feedback page shows what a report says, and offers a review only where
   assert.match(general.textContent, /Summary 1/);
   assert.equal(page.querySelectorAll('input').length, 2, 'the report without a task has no review form');
   assert.match((await render([])).textContent, /Nothing to review/);
+});
+
+test('the notes view renders project and global notes with audience, mute, and reset controls', async () => {
+  const now = '2026-12-31T10:00:00Z';
+  const projNotes = [{ id: 1, project_key: 'AA', title: 'Local gotcha', body: 'Use temp dir', tags: ['test'], updated_at: now }];
+  const globalNotes = [
+    { id: 2, global: true, builtin_key: 'engineering-craft', customized: true, audience: 'lead', pinned: true, muted: true, title: 'Engineering Craft', body: 'Craft body', updated_at: now },
+    { id: 3, global: true, builtin_key: 'worker-craft', customized: false, audience: 'worker', pinned: true, title: 'Worker Craft', body: 'Worker body', updated_at: now },
+  ];
+  const container = document.createElement('div');
+  await renderNotesView(container, { activeProjectKey: 'AA' }, {
+    load: { listNotes: async () => projNotes, listGlobalNotes: async () => globalNotes },
+    refresh: async () => {},
+  });
+  const text = container.textContent;
+  for (const want of ['Project Notes (AA)', 'Local gotcha', 'Shared Across All Projects', 'Engineering Craft', 'Lead', 'Customized', 'Muted in AA', 'Unmute in AA', 'Reset to default', 'Worker Craft', 'Workers', 'Built-in', 'Mute in AA']) {
+    assert.ok(text.includes(want), `missing ${want} in: ${text}`);
+  }
+  const resetButtons = container.querySelectorAll('button').filter((b) => b.textContent === 'Reset to default');
+  assert.equal(resetButtons.length, 1, 'Reset to default appears only on customized or archived built-ins');
+
+  // With no active project, global notes still render cleanly.
+  const noProj = document.createElement('div');
+  await renderNotesView(noProj, { activeProjectKey: '' }, {
+    load: { listNotes: async () => [], listGlobalNotes: async () => globalNotes },
+    refresh: async () => {},
+  });
+  assert.doesNotMatch(noProj.textContent, /Project Notes/);
+  assert.match(noProj.textContent, /Shared Across All Projects/);
+  assert.match(noProj.textContent, /Engineering Craft/);
+  assert.doesNotMatch(noProj.textContent, /Mute in /);
 });

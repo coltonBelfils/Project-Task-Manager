@@ -41,6 +41,8 @@ test('notes, team and dispatch changes touch their own page', () => {
   // The review list is made of tasks.
   for (const action of ['task_reviewed', 'task_deleted']) assert.equal(scopeOf(api(action, 'AA-1'), on('feedback')).view, true, action);
   assert.deepEqual(scopeOf(api('model_profile'), on('dispatch')), { ...none, view: true });
+  assert.deepEqual(scopeOf(api('note_updated', ''), on('notes')), { ...none, view: true }, 'global note refreshes notes tab');
+  assert.deepEqual(scopeOf(api('note_updated', ''), on('tree')), none, 'global note ignores other tabs');
 });
 
 test('changes that arrive together are merged', () => {

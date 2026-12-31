@@ -52,6 +52,16 @@ class Element extends Node {
     this.tagName = tag.toUpperCase();
     this.attrs = {};
     this.style = {};
+    this.classList = {
+      toggle: (cls, force) => {
+        const set = new Set((this.attrs.class || '').split(/\s+/).filter(Boolean));
+        const add = force === undefined ? !set.has(cls) : Boolean(force);
+        if (add) set.add(cls); else set.delete(cls);
+        this.attrs.class = [...set].join(' ');
+        return add;
+      },
+      contains: (cls) => (this.attrs.class || '').split(/\s+/).includes(cls),
+    };
     this.dataset = new Proxy({}, {
       get: (_, k) => this.attrs[attrOf(k)],
       set: (_, k, v) => { this.attrs[attrOf(k)] = String(v); return true; },

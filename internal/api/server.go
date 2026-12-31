@@ -195,6 +195,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/projects/{key}/notes/{id}", s.handleUpdateNote)
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/archive", s.handleArchiveNote(true))
 	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/restore", s.handleArchiveNote(false))
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/mute", s.handleMuteGlobalNote(true))
+	s.mux.HandleFunc("POST /api/v1/projects/{key}/notes/{id}/unmute", s.handleMuteGlobalNote(false))
+
+	// Global (owner-scoped) notes
+	s.mux.HandleFunc("GET /api/v1/notes", s.handleListGlobalNotes)
+	s.mux.HandleFunc("POST /api/v1/notes", s.handleAddGlobalNote)
+	s.mux.HandleFunc("PATCH /api/v1/notes/{id}", s.handleUpdateGlobalNote)
+	s.mux.HandleFunc("POST /api/v1/notes/{id}/archive", s.handleArchiveGlobalNote(true))
+	s.mux.HandleFunc("POST /api/v1/notes/{id}/restore", s.handleArchiveGlobalNote(false))
+	s.mux.HandleFunc("POST /api/v1/notes/{id}/reset", s.handleResetBuiltinNote)
 
 	// Tasks
 	s.mux.HandleFunc("GET /api/v1/tasks/{key}", s.handleGetTask)

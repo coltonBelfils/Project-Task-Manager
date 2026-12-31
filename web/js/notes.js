@@ -11,19 +11,34 @@ import { el, relTime, showToast } from './utils.js';
 const view = {
   query: '',
   showArchived: false,
-  editors: new Map(), // note id, or "new:KEY" -> { base, values, saving }
+  editors: new Map(), // note id, "new:KEY", or "new:global" -> { base, values, saving }
 };
 
 onProjectChange(() => { view.query = ''; }); // open editors belong to their note and stay
 
-const NEW_NOTE = { title: '', summary: '', body: '', tags: [], file_refs: [], pinned: false };
+const NEW_NOTE = { title: '', summary: '', body: '', audience: 'all', tags: [], file_refs: [], pinned: false };
 const splitList = (text, sep) => text.split(sep).map((s) => s.trim()).filter(Boolean);
+
+const AUDIENCE_LABELS = {
+  all: 'All agents',
+  lead: 'Lead',
+  worker: 'Workers',
+  review: 'Reviewers',
+};
+
+const AUDIENCE_OPTIONS = [
+  ['all', 'All agents'],
+  ['lead', 'Lead / interactive sessions'],
+  ['worker', 'Dispatched workers'],
+  ['review', 'Dispatched reviewers'],
+];
 
 // How each field is shown in the form, and how its text is read back.
 const FIELDS = {
   title: { show: (n) => n.title, read: (v) => v },
   summary: { show: (n) => n.summary || '', read: (v) => v },
   body: { show: (n) => n.body || '', read: (v) => v },
+  audience: { show: (n) => n.audience || 'all', read: (v) => v },
   tags: { show: (n) => (n.tags || []).join(', '), read: (v) => splitList(v, ',') },
   file_refs: { show: (n) => (n.file_refs || []).join('\n'), read: (v) => splitList(v, '\n') },
   pinned: { show: (n) => Boolean(n.pinned), read: (v) => v },
@@ -39,9 +54,10 @@ function changedFields(note, editor) {
 }
 
 const matches = (n, query) => !query
-  || [n.title, n.summary, n.body, ...(n.tags || []), ...(n.file_refs || [])].join('\n').toLowerCase().includes(query.toLowerCase());
+  || [n.title, n.summary, n.body, n.audience || '', n.builtin_key || '', ...(n.tags || []), ...(n.file_refs || [])]
+    .join('\n').toLowerCase().includes(query.toLowerCase());
 
-function editorForm(id, note, project, redraw, cb) {
+function editorForm(id, note, { project, isGlobal }, redraw, cb) {
   const editor = view.editors.get(id);
   const isNew = !note.id;
   const changedElsewhere = !isNew && note.updated_at !== editor.base;
@@ -59,6 +75,17 @@ function editorForm(id, note, project, redraw, cb) {
     node.value = value(name);
     return el('label', {}, [label, node]);
   };
+  const audience = el('select', {
+    name: 'audience',
+    dataset: { draft: `note-audience:${id}` },
+    onChange: (e) => { editor.values.audience = e.target.value; },
+  }, AUDIENCE_OPTIONS.map(([val, text]) => {
+    const opt = el('option', { value: val, text });
+    if (value('audience') === val) opt.selected = true;
+    return opt;
+  }));
+  audience.value = value('audience');
+
   const pinned = el('input', {
     type: 'checkbox',
     name: 'pinned',
@@ -85,15 +112,20 @@ function editorForm(id, note, project, redraw, cb) {
       }
       editor.saving = true;
       try {
-        if (isNew) await api.addNote(project, fields);
-        else await api.updateNote(project, note.id, { ...fields, expected_updated_at: editor.base });
+        if (isGlobal) {
+          if (isNew) await api.addGlobalNote(fields);
+          else await api.updateGlobalNote(note.id, { ...fields, expected_updated_at: editor.base });
+        } else if (isNew) {
+          await api.addNote(project, fields);
+        } else {
+          await api.updateNote(project, note.id, { ...fields, expected_updated_at: editor.base });
+        }
         view.editors.delete(id);
-        showToast(isNew ? 'Note added' : `Note #${note.id} saved`);
+        showToast(isNew ? (isGlobal ? 'Global note added' : 'Note added') : `Note #${note.id} saved`);
         await cb.refresh();
       } catch (err) {
         editor.saving = false;
         showToast(err.message, true);
-        // Shows the newer copy beside the text typed here.
         if (err.code === 'VERSION_MISMATCH') await cb.refresh();
       }
     },
@@ -120,40 +152,92 @@ function editorForm(id, note, project, redraw, cb) {
     field('input', 'summary', 'Summary (one line, up to 160 characters; agents see it when the note is off their task)', { maxlength: 160, autocomplete: 'off' }),
     field('textarea', 'body', 'Text (Markdown)', { rows: 12 }),
     el('div', { class: 'field-row' }, [
+      el('label', {}, ['Audience', audience]),
       field('input', 'tags', 'Tags (comma-separated)', { autocomplete: 'off' }),
-      field('textarea', 'file_refs', 'Files (one per line)', { rows: 2 }),
+      ...(isGlobal ? [] : [field('textarea', 'file_refs', 'Files (one per line)', { rows: 2 })]),
     ]),
-    el('label', { class: 'checkbox-inline' }, [pinned, 'Pinned: every agent reads it at the start of a session']),
+    el('label', { class: 'checkbox-inline' }, [
+      pinned,
+      isGlobal ? 'Pinned: matching agents read it across all projects' : 'Pinned: every agent reads it at the start of a session',
+    ]),
     el('div', { class: 'modal-footer' }, [
       el('button', { type: 'button', class: 'btn', text: 'Cancel', onClick: close }),
-      el('button', { type: 'submit', class: 'btn btn-primary', disabled: changedElsewhere, text: isNew ? 'Add note' : 'Save' }),
+      el('button', { type: 'submit', class: 'btn btn-primary', disabled: changedElsewhere, text: isNew ? (isGlobal ? 'Add global note' : 'Add note') : 'Save' }),
     ]),
   ]);
   return el('div', { class: 'card note-card' }, form);
 }
 
-function noteCard(note, project, open, cb) {
-  const change = async (request, done) => {
+function noteCard(note, { project, isGlobal }, open, cb) {
+  const change = async (fn, done) => {
     if (!await runAction(cb, async () => {
-      await request(project, note.id, note.updated_at);
+      await fn();
       showToast(`Note #${note.id} ${done}`);
-    })) await cb.refresh(); // it changed: show the newer copy
+    })) await cb.refresh();
   };
   const action = (text, onClick) => button(text, onClick, 'btn-xs', { 'aria-label': `${text} note ${note.id}` });
   const archive = async () => {
-    if (!await askConfirm({
-      title: `Archive "${note.title}"?`, message: 'Agents will no longer see it. You can restore it under Show archived.', ok: 'Archive', danger: true,
-    })) return;
-    await change(api.archiveNote, 'archived');
+    const message = isGlobal
+      ? 'Agents across all projects will no longer see it. You can restore it under Show archived.'
+      : 'Agents will no longer see it. You can restore it under Show archived.';
+    if (!await askConfirm({ title: `Archive "${note.title}"?`, message, ok: 'Archive', danger: true })) return;
+    await change(
+      () => (isGlobal ? api.archiveGlobalNote(note.id, note.updated_at) : api.archiveNote(project, note.id, note.updated_at)),
+      'archived',
+    );
   };
-  return el('article', { class: `card note-card ${note.pinned ? 'is-pinned' : ''} ${note.archived ? 'is-archived' : ''}`, dataset: { noteId: note.id } }, [
+  const reset = async () => {
+    if (!await askConfirm({
+      title: `Reset "${note.title}" to ptm's default?`,
+      message: 'Your edits to this built-in global note will be replaced with the current default shipped with ptm.',
+      ok: 'Reset to default',
+      danger: true,
+    })) return;
+    await change(() => api.resetGlobalNote(note.id), 'reset to default');
+  };
+
+  const actions = note.archived
+    ? [
+      action('Restore', () => change(
+        () => (isGlobal ? api.restoreGlobalNote(note.id, note.updated_at) : api.restoreNote(project, note.id, note.updated_at)),
+        'restored',
+      )),
+      ...(isGlobal && note.builtin_key ? [action('Reset to default', reset)] : []),
+    ]
+    : [
+      action('Edit', () => open(note.id, note.updated_at)),
+      ...(isGlobal && project
+        ? [note.muted
+          ? action(`Unmute in ${project}`, () => change(() => api.unmuteGlobalNote(project, note.id), `unmuted in ${project}`))
+          : action(`Mute in ${project}`, () => change(() => api.muteGlobalNote(project, note.id), `muted in ${project}`))]
+        : []),
+      ...(isGlobal && note.builtin_key && note.customized ? [action('Reset to default', reset)] : []),
+      action('Archive', archive),
+    ];
+
+  const classes = [
+    'card note-card',
+    note.pinned ? 'is-pinned' : '',
+    note.archived ? 'is-archived' : '',
+    isGlobal && note.muted ? 'is-muted' : '',
+  ].filter(Boolean).join(' ');
+
+  const aud = note.audience || 'all';
+  return el('article', { class: classes, dataset: { noteId: note.id } }, [
     el('div', { class: 'note-head' }, [
-      el('h3', { text: note.title }),
-      note.pinned ? el('span', { class: 'badge badge-wip', text: 'Pinned' }) : null,
-      note.archived ? el('span', { class: 'badge badge-neutral', text: 'Archived' }) : null,
-      el('span', { class: 'note-actions' }, note.archived
-        ? [action('Restore', () => change(api.restoreNote, 'restored'))]
-        : [action('Edit', () => open(note.id, note.updated_at)), action('Archive', archive)]),
+      el('div', { class: 'note-title-wrap' }, [
+        el('h3', { text: note.title }),
+        isGlobal ? el('span', { class: 'badge badge-user', text: 'Global' }) : null,
+        note.pinned ? el('span', { class: 'badge badge-wip', text: 'Pinned' }) : null,
+        aud !== 'all' ? el('span', { class: 'badge badge-agent', text: AUDIENCE_LABELS[aud] || aud }) : null,
+        isGlobal && note.builtin_key ? el('span', {
+          class: `badge ${note.customized ? 'badge-stale' : 'badge-neutral'}`,
+          text: note.customized ? 'Customized' : 'Built-in',
+        }) : null,
+        isGlobal && note.muted && project ? el('span', { class: 'badge badge-stale', text: `Muted in ${project}` }) : null,
+        note.archived ? el('span', { class: 'badge badge-neutral', text: 'Archived' }) : null,
+      ]),
+      el('span', { class: 'note-actions' }, actions),
     ]),
     el('div', { class: 'muted note-meta', title: new Date(note.updated_at).toLocaleString() },
       [`#${note.id}`, `updated ${relTime(note.updated_at)}`, (note.tags || []).join(', ')].filter(Boolean).join(' · ')),
@@ -165,13 +249,12 @@ function noteCard(note, project, open, cb) {
 
 export async function renderNotesView(container, state, cb) {
   const project = state.activeProjectKey;
-  if (!project) {
-    container.replaceChildren(el('p', { class: 'muted', text: 'Create a project first; its notes show here.' }));
-    return;
-  }
-  // Archived notes are always loaded, so one archived while you edit it keeps its editor.
-  const notes = await cb.load.listNotes(project);
-  const newID = `new:${project}`;
+  const [projectNotes, globalNotes] = await Promise.all([
+    project ? cb.load.listNotes(project) : Promise.resolve([]),
+    cb.load.listGlobalNotes(project || ''),
+  ]);
+  const newProjID = project ? `new:${project}` : '';
+  const newGlobalID = 'new:global';
 
   const draw = () => {
     const open = (id, base = '') => {
@@ -179,22 +262,34 @@ export async function renderNotesView(container, state, cb) {
       draw();
       container.querySelector(`[data-note-form="${id}"] [name=title]`)?.focus();
     };
-    const empty = el('p', { class: 'muted' });
-    const cards = [];
-    const applyFilter = () => {
-      let shown = 0;
-      for (const [node, note, editing] of cards) {
-        const show = editing || ((view.showArchived || !note.archived) && matches(note, view.query.trim()));
-        node.classList.toggle('hidden', !show);
-        if (show) shown++;
-      }
-      empty.textContent = view.query.trim() ? 'No notes match.' : 'No notes yet. Notes are lasting facts about the project that agents read: conventions, gotchas, how to release.';
-      empty.classList.toggle('hidden', shown > 0);
+    const buildSection = (notes, opts, emptyText) => {
+      const empty = el('p', { class: 'muted' });
+      const cards = notes.map((note) => {
+        const editing = view.editors.has(note.id);
+        return [editing ? editorForm(note.id, note, opts, draw, cb) : noteCard(note, opts, open, cb), note, editing];
+      });
+      const apply = () => {
+        let shown = 0;
+        for (const [node, note, editing] of cards) {
+          const show = editing || ((view.showArchived || !note.archived) && matches(note, view.query.trim()));
+          node.classList.toggle('hidden', !show);
+          if (show) shown++;
+        }
+        empty.textContent = view.query.trim() ? 'No notes match.' : emptyText;
+        empty.classList.toggle('hidden', shown > 0);
+      };
+      return { cards, empty, apply };
     };
-    for (const note of notes) {
-      const editing = view.editors.has(note.id);
-      cards.push([editing ? editorForm(note.id, note, project, draw, cb) : noteCard(note, project, open, cb), note, editing]);
-    }
+
+    const projSec = project
+      ? buildSection(projectNotes, { project, isGlobal: false }, 'No project notes yet. Add conventions, gotchas, or release steps specific to this project.')
+      : null;
+    const globalSec = buildSection(globalNotes, { project, isGlobal: true }, 'No global notes yet.');
+
+    const applyFilter = () => {
+      projSec?.apply();
+      globalSec.apply();
+    };
 
     const filter = el('input', {
       type: 'search',
@@ -203,16 +298,37 @@ export async function renderNotesView(container, state, cb) {
       value: view.query,
       onInput: (e) => { view.query = e.target.value; applyFilter(); },
     });
-    const adding = view.editors.has(newID);
+    const addingProj = Boolean(newProjID && view.editors.has(newProjID));
+    const addingGlobal = view.editors.has(newGlobalID);
+
     container.replaceChildren(
       el('div', { class: 'filter-bar' }, [
         filter,
         checkbox('Show archived', view.showArchived, (on) => { view.showArchived = on; applyFilter(); }, { 'aria-label': 'Show archived notes' }),
-        el('button', { type: 'button', class: 'btn btn-primary note-new', disabled: adding, text: '+ New Note', onClick: () => open(newID) }),
+        el('div', { class: 'note-new-actions' }, [
+          project ? el('button', { type: 'button', class: 'btn btn-primary', disabled: addingProj, text: '+ New Project Note', onClick: () => open(newProjID) }) : null,
+          el('button', { type: 'button', class: project ? 'btn' : 'btn btn-primary', disabled: addingGlobal, text: '+ New Global Note', onClick: () => open(newGlobalID) }),
+        ]),
       ]),
-      ...(adding ? [editorForm(newID, NEW_NOTE, project, draw, cb)] : []),
-      ...cards.map(([node]) => node),
-      empty,
+      ...(projSec ? [
+        el('section', { class: 'notes-section' }, [
+          el('div', { class: 'notes-section-head' }, [
+            el('h2', { text: `Project Notes (${project})` }),
+          ]),
+          ...(addingProj ? [editorForm(newProjID, NEW_NOTE, { project, isGlobal: false }, draw, cb)] : []),
+          ...projSec.cards.map(([node]) => node),
+          projSec.empty,
+        ]),
+      ] : []),
+      el('section', { class: 'notes-section' }, [
+        el('div', { class: 'notes-section-head' }, [
+          el('h2', { text: 'Shared Across All Projects' }),
+          el('p', { class: 'muted notes-section-sub', text: 'Shared across all your projects. Mute a note per project, or edit and reset built-in craft standards anytime.' }),
+        ]),
+        ...(addingGlobal ? [editorForm(newGlobalID, NEW_NOTE, { project, isGlobal: true }, draw, cb)] : []),
+        ...globalSec.cards.map(([node]) => node),
+        globalSec.empty,
+      ]),
     );
     applyFilter();
   };

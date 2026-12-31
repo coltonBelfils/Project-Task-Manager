@@ -475,18 +475,24 @@ dialog::backdrop {
 .form-error { color: var(--danger-color); margin: 0; }
 .form-error:empty { display: none; }
 
-/* Project notes */
+/* Project & global notes */
+.notes-section { margin-bottom: 22px; }
+.notes-section-head { margin-bottom: 10px; }
+.notes-section-head h2 { margin: 0; font-size: 15px; }
+.notes-section-sub { margin: 2px 0 0; }
 .note-card { margin-bottom: 10px; border-left: 3px solid var(--border); overflow-wrap: anywhere; }
 .note-card.is-pinned { border-left-color: var(--wip-color); }
-.note-card.is-archived { opacity: 0.7; }
-.note-head { display: flex; align-items: center; gap: 8px; }
+.note-card.is-muted { opacity: 0.78; border-left-color: var(--stale-color); }
+.note-card.is-archived { opacity: 0.65; }
+.note-head { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.note-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .note-head h3 { margin: 0; font-size: 14.5px; }
-.note-actions { margin-left: auto; display: flex; gap: 6px; }
+.note-actions { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
 .note-meta { font-size: 12px; margin-top: 2px; }
 .note-summary { margin: 8px 0 0; font-style: italic; }
 .note-body { font-size: 13.5px; }
 .note-body pre { overflow-x: auto; }
-.note-new { margin-left: auto; }
+.note-new-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
 .note-form { padding: 0; }
 .note-form textarea { field-sizing: content; min-height: 3.5em; }
 .note-form textarea[name=body] { min-height: 14em; }

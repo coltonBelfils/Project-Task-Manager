@@ -16,7 +16,7 @@ export function scopeOf(ev, state) {
   if (action === 'comment_added') return { ...NONE, view: tab === 'dashboard', task: key === state.selectedTaskKey };
   if (action !== 'team_release-task') { // that one changes a task
     for (const [prefix, page] of [['note_', 'notes'], ['team_', 'team'], ['dispatch_', 'dispatch']]) {
-      if (action.startsWith(prefix)) return key === state.activeProjectKey ? ownPage(page) : NONE;
+      if (action.startsWith(prefix)) return (!key && prefix === 'note_') || key === state.activeProjectKey ? ownPage(page) : NONE;
     }
   }
   // Tasks of different projects can depend on each other, so a change to any task may show on any

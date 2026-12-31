@@ -43,7 +43,7 @@ To share one server between computers, run `ptm mcp --http` and connect with a t
 4. `ptm_done` records what changed and how it was verified, and lists tasks whose plan the change may have made stale.
 5. `ptm_ask` puts a decision to the user and blocks the work that waits for it; `ptm_resolve` records the answer.
 
-The tool list is small because every session pays for it: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`, `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete`, `ptm_ask`, `ptm_resolve`, `ptm_note`, `ptm_project`, `ptm_guide`, `ptm_team` and `ptm_feedback`. Older tool names still work as hidden aliases. Replies are compact and paged. Ceremony scales with the task: a trivial fix is one task with a one-line check and a short resolution.
+The tool list is small because every session pays for it: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`, `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete`, `ptm_ask`, `ptm_resolve`, `ptm_note`, `ptm_project`, `ptm_guide`, `ptm_team`, `ptm_dispatch` (on hosted servers with dispatch) and `ptm_feedback`. Older tool names still work as hidden aliases. Replies are compact and paged. Ceremony scales with the task: a trivial fix is one task with a one-line check and a short resolution.
 
 ## Features
 
@@ -69,6 +69,7 @@ The tool list is small because every session pays for it: `ptm_next`, `ptm_show`
 
 **Dispatch** (optional)
 - ptm can run ready tasks on models by itself, on your own computers: it picks the cheapest model likely to succeed, verifies the result independently, and merges it. Expensive runs, destructive commands and unverified changes wait for you.
+- Connected user agents can also inspect available models/limits and spawn bounded sub-agent runs (including `read_only` verification/review runs) via `ptm_dispatch`, backed by the same orchestrator.
 - Tokens, cost and outcomes are recorded per model and effort level, and decide which models get which work.
 
 **Web UI**

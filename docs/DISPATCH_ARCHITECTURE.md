@@ -6,7 +6,7 @@ Dispatch lets ptm run ready tasks on models (or as plain scripts) by itself, on 
 
 - **Cheapest path that works.** Scripts, checks and git cost no tokens and run without a model. A model run starts in the lowest band likely to succeed.
 - **A worker never certifies itself.** ptm verifies, merges and completes the task; the worker's word that it is done only starts that.
-- **The user decides what is risky.** Limits are enforced in code, not by prompts. No agent message can lift them, and agents cannot start or configure runs.
+- **The user decides what is risky.** Limits are enforced in code, not by prompts. No agent message can lift them. User agents may spawn bounded sub-agent runs via `ptm_dispatch` (depth 1, no scripts, tighter expense ceiling and hourly/active caps), while settings, model profiles, autonomy policy, and R3 approvals stay strictly user-only.
 - **Bounded.** Retries, escalations and failovers all have caps, and then the user is asked.
 - **Runners are replaceable.** Everything specific to T3 Code or a provider stays behind the `Runner` interface.
 
@@ -15,7 +15,7 @@ Dispatch lets ptm run ready tasks on models (or as plain scripts) by itself, on 
 ```
 web UI, ptm dispatch ──► ptm serve (REST + SSE)        writes dispatch_requests
                               │  SQLite (WAL)
-                         ptm mcp --http                 runs the orchestrator
+user agents (ptm_dispatch) ──► ptm mcp --http          runs the orchestrator
                               │  team stream: commands down, results and events up
                          ptm-link on each computer      runs scripts, workers, checks and git
 ```
@@ -57,6 +57,8 @@ It can also end `failed` or `cancelled`, or wait as `orphaned` while its machine
 - **Worktrees.** ptm-link makes the task's worktree and later runs reuse it. T3 Code cannot start in an existing worktree, so there each run gets its own, on a branch `<task>-r<run>` that starts from the previous run's work.
 - **When the worker's turn ends** (its `ptm_finish`, a hook, or an inspect for scripts and API workers), ptm commits a checkpoint, runs the `verify_cmds` and the file-scope check, and sends a failure back to the worker up to `max_verify_retries` times. If all passes, it merges into the recorded parent branch, verifies the merged result, pushes without force, and completes the task.
 - **No `verify_cmds`?** Then nothing has checked the change, so a read-only reviewer model, `review_band_offset` bands above the worker, reads the diff first. It approves, asks for changes, or defers to the user. The user also decides when no reviewer gives a verdict.
+- **Read-only runs** (`read_only: true`) are for cross-checking or reviewing work without editing the repository. They skip `FILE_OVERLAP`, forbid edits/commits, skip WIP checkpoints on cancel/redirect, verify zero changed files plus clean worktree teardown (plus optional `verify_cmds`), transition directly from `verifying` to `succeeded` without merging or invoking a second reviewer, and store their findings in the task's `resolution`.
+- **Requester notifications.** Runs spawned by a user agent record `requested_by_agent`. Completion, PR open, failure, review fallback, and user rejection/cancellation send a team wake message (`from_role: "ptm"`, `answer: "wake"`) to the caller, suppressing the `for: user` give-up decision while the caller is still alive.
 
 ## Choosing a model
 
@@ -93,6 +95,7 @@ Modes: `manual` (default) starts only what the user starts. `supervised` also as
 ## Security
 
 - Every table is scoped to its owner; one user's server can never send commands to another's machine.
-- Changing settings and models, approving, and controlling runs are for the user: the API refuses agents.
+- Changing settings and models, approving, and controlling other callers' runs are for the user: the REST API refuses agents, and `ptm_dispatch` lets a user agent cancel, retry, or redirect only runs it spawned. Dispatched workers cannot spawn or control runs (max depth 1), and scripts are refused for agents.
+- **T3 worker-token caveat.** Until headless workers use per-run `ptm_w_...` worker tokens (`PTM-391`), T3 Code workers share the user's normal MCP token; the non-dispatched team-agent check plus hard project-wide caps (`max_parallel_runs`, `agent_max_active_runs`, `agent_max_spawns_per_hour`, `agent_max_pending_approvals`, and `agent_approve_from_expense`) bound what they can do in the meantime.
 - Status notes, errors and check output are redacted before they are stored. Provider keys stay on the machine that uses them.
 - API workers run commands in a sandbox (bubblewrap or Seatbelt) without network or credentials. On a computer without one they get no command tool.

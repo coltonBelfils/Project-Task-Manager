@@ -60,6 +60,7 @@ var GuideTopics = []string{
 	"remote",
 	"team",
 	"git",
+	"dispatch",
 	"feedback",
 	"setup",
 	"all",
@@ -78,6 +79,7 @@ var guideSections = map[string]string{
 	"remote":     "## Remote",
 	"team":       "## Team",
 	"git":        "## Git",
+	"dispatch":   "## Dispatch",
 	"feedback":   "## Feedback",
 
 	// Older topic names.

@@ -67,7 +67,7 @@ Details are in your tool list and `topic: "reference"`.
 - Read: `ptm_next`, `ptm_show`, `ptm_find`, `ptm_audit`
 - Plan and work: `ptm_add`, `ptm_start`, `ptm_done`, `ptm_update`, `ptm_delete` (mistakes only; cancel dropped work. Open dependents need `force: true`; reply lists `removed_subtasks`)
 - User: `ptm_ask`, `ptm_resolve`
-- Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `remote`, `team`, `git`, `feedback`, `setup`, `all`)
+- Memory and admin: `ptm_note`, `ptm_project`, `ptm_guide` (topics: `planning`, `user`, `notes`, `staleness`, `replanning`, `reference`, `remote`, `team`, `git`, `dispatch`, `feedback`, `setup`, `all`)
 - Others: `ptm_team` (agents working alongside you), `ptm_dispatch` (spawn agents on leaf tasks), `ptm_feedback` (tell the ptm maintainers what got in your way)
 
 ## Planning
@@ -231,6 +231,16 @@ This applies when `ptm_next` or `ptm_start` shows `git_flow` (on by default). If
 **Merge notices.** Every merge that lands is announced to the team; you send nothing. When you get one for the branch you work from, merge it into yours before your own merge.
 
 **Without `ptm-link`:** work in your own worktree on a branch named after the task, never in another agent's. Commit, then `merge_start {branch}` (your parent branch) and wait for your turn. Follow the steps in the reply: merge the target into your branch, run the full tests, check the diff for lost work, fast-forward and push (never force). Then `merge_done {branch, task, commit, files}`, `ptm_done`, and remove your worktree. Merge parent branches yourself.
+
+## Dispatch
+
+`ptm_dispatch` lets a connected user agent spin up sub-agents on leaf tasks using the same orchestrator that the web UI and CLI use. It is listed on hosted HTTP connections with dispatch enabled, and never on worker connections. Dispatched workers cannot call it to spawn more runs (recursion depth is capped at 1).
+
+- **Inspect first (`action: "info"`):** returns all effective models (band 1–9, expense tier E0–E5, quota pool, headroom, cooldowns, online machines, and status `autonomous`, `needs_approval`, or `unavailable`), all active limits with remaining headroom, `caller.can_spawn` (and why not, if false), and active runs. Filter with `band`, `provider`, `runnable_only`, or `max_expense_tier`.
+- **Delegate or cross-check:** you can create a leaf task with `ptm_add` solely to offload work or to cross-check/verify/review your work with a different, comparable, or stronger model. For reviewing or verifying a branch without changing code, pass `read_only: true` (and `parent_branch` for an unmerged branch): it skips file-overlap blocking, forbids repository edits and commits, tears down cleanly without merging or triggering an empty-diff reviewer, and stores findings in the task's `resolution`.
+- **Actions:** `info`, `plan` (dry run, optional `read_only`, `band`, or `provider`+`model`[+`effort`]), `run` (`task` or `tasks`, optional `band`/`provider`/`model`/`effort`/`parent_branch`/`read_only`), `runs` (`active_only`, `mine_only`, `task`, `limit`), and `cancel`, `retry`, or `redirect` (only on runs you spawned; `retry` never auto-answers `for: user` decisions).
+- **Limits (enforced server-side):** default `agent_approve_from_expense` is E4 (E0–E3 run autonomously; E4, E5, and unknown tiers park in `awaiting_approval` behind a `for: user` decision; effective line is `min(approve_from_expense, agent_approve_from_expense)`). Default caps per project are 3 active runs per agent, 10 agent spawns per hour, and 3 pending approvals, plus the project's `max_parallel_runs`. Scripts are refused for agents. Settings, model profiles, autonomy policy, and R3 approvals remain strictly user-only.
+- **Notifications:** completion, failure, PR open, review fallback, and user rejection/cancellation send a team wake message from `ptm` to the spawning agent.
 
 ## Feedback
 

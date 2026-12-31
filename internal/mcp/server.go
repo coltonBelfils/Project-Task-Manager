@@ -710,7 +710,7 @@ var promptList = []Prompt{
 		Name:        "ptm_guide",
 		Description: "Load the ptm agent guide (the core guide, a focused topic, or all of it).",
 		Arguments: []PromptArgument{
-			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, team, feedback, setup, or all."},
+			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, team, git, dispatch, feedback, setup, or all."},
 		},
 	},
 }

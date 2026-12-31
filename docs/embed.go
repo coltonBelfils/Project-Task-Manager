@@ -15,13 +15,106 @@ var AgentGuide string
 //go:embed AGENTS_SNIPPET.md
 var AgentsSnippet string
 
-// SkillMD is the agent skill file that the setup guide hands out.
+// SkillMD is the ptm agent skill file that the setup guide hands out.
 //
 //go:embed skill/SKILL.md
 var SkillMD string
 
+// EngineeringCraftSkillMD is the bundled engineering craftsmanship skill file.
+//
+//go:embed skill/engineering-craft/SKILL.md
+var EngineeringCraftSkillMD string
+
+// UIUXCraftSkillMD is the bundled UI/UX craftsmanship skill file.
+//
+//go:embed skill/ui-ux-craft/SKILL.md
+var UIUXCraftSkillMD string
+
+//go:embed DEFAULT_CRAFT_NOTE.md
+var defaultCraftNoteBody string
+
+//go:embed DEFAULT_WORKER_NOTE.md
+var defaultWorkerNoteBody string
+
+//go:embed DEFAULT_REVIEW_NOTE.md
+var defaultReviewNoteBody string
+
 //go:embed SETUP.md
 var setupMD string
+
+// BuiltinNote describes a default global note shipped with ptm. Audience uses the same values
+// as model.NoteAudience ("all", "lead", "worker", "review") to keep package docs dependency-free.
+type BuiltinNote struct {
+	Key      string
+	Title    string
+	Summary  string
+	Body     string
+	Tags     []string
+	Pinned   bool
+	Audience string
+}
+
+// BuiltinGlobalNotes returns the default global notes seeded for every user.
+func BuiltinGlobalNotes() []BuiltinNote {
+	return []BuiltinNote{
+		{
+			Key:      "engineering-craft",
+			Title:    "Engineering Craft & Ownership",
+			Summary:  "Own quality, durable design, root-cause fixes, and high-craft UI/UX; propose better designs before taking shortcuts.",
+			Body:     strings.TrimSpace(defaultCraftNoteBody),
+			Tags:     []string{"craft", "standards"},
+			Pinned:   true,
+			Audience: "lead",
+		},
+		{
+			Key:      "worker-craft",
+			Title:    "Worker Craft Standard",
+			Summary:  "Root-cause, well-tested fixes strictly inside file_refs; preserve checks and escalate rather than shipping hacks.",
+			Body:     strings.TrimSpace(defaultWorkerNoteBody),
+			Tags:     []string{"craft", "standards"},
+			Pinned:   true,
+			Audience: "worker",
+		},
+		{
+			Key:      "review-craft",
+			Title:    "Review Craft Rubric",
+			Summary:  "Review diffs for correctness, root-cause design, maintainability, error/state coverage, intact checks, and scope.",
+			Body:     strings.TrimSpace(defaultReviewNoteBody),
+			Tags:     []string{"craft", "standards"},
+			Pinned:   true,
+			Audience: "review",
+		},
+	}
+}
+
+// BuiltinGlobalNoteByKey returns the built-in global note with key, if one exists.
+func BuiltinGlobalNoteByKey(key string) (BuiltinNote, bool) {
+	key = strings.TrimSpace(key)
+	for _, n := range BuiltinGlobalNotes() {
+		if n.Key == key {
+			return n, true
+		}
+	}
+	return BuiltinNote{}, false
+}
+
+// stripFrontmatter removes a leading YAML frontmatter block from a Markdown skill file.
+func stripFrontmatter(md string) string {
+	s := strings.TrimSpace(md)
+	if !strings.HasPrefix(s, "---\n") {
+		return s
+	}
+	if end := strings.Index(s[4:], "\n---"); end >= 0 {
+		return strings.TrimSpace(s[4+end+4:])
+	}
+	return s
+}
+
+// CraftGuide combines the bundled engineering-craft and ui-ux-craft playbooks without their
+// skill frontmatter so MCP-only sessions can read the same source of truth via ptm_guide.
+func CraftGuide() string {
+	return strings.TrimSpace(stripFrontmatter(EngineeringCraftSkillMD) + "\n\n---\n\n" + stripFrontmatter(UIUXCraftSkillMD))
+}
 
 // SetupGuide tells an agent how to write ptm's files into a repository using only its MCP
 // connection. project is the key to put in AGENTS.md ("" leaves <KEY> for the agent to fill
@@ -44,6 +137,8 @@ func SetupGuide(project string, hosted bool) string {
 		"{{PROJECT}}", project,
 		"{{SNIPPET}}", snippet,
 		"{{SKILL}}", strings.TrimSpace(SkillMD),
+		"{{ENGINEERING_CRAFT_SKILL}}", strings.TrimSpace(EngineeringCraftSkillMD),
+		"{{UI_UX_CRAFT_SKILL}}", strings.TrimSpace(UIUXCraftSkillMD),
 	).Replace(text))
 }
 
@@ -62,6 +157,7 @@ var GuideTopics = []string{
 	"git",
 	"dispatch",
 	"feedback",
+	"craft",
 	"setup",
 	"all",
 }
@@ -117,6 +213,8 @@ func SelectGuideTopic(topic string) (string, bool) {
 		return GuideCore(), true
 	case "all", "full":
 		return AgentGuide, true
+	case "craft":
+		return CraftGuide(), true
 	case "setup":
 		return SetupGuide("", false), true
 	}

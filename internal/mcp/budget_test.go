@@ -44,7 +44,7 @@ func TestTokenBudget(t *testing.T) {
 	check("initialize", len(result(hosted, "initialize")), 1350)
 	check("tools/list", len(result(hosted, "tools/list")), 31800) // PTM-871 cut it from 39005; PTM-1002 added ptm_dispatch (+1710)
 	check("serverInstructions", len(serverInstructions), 1070)
-	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1150)
+	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1500) // PTM-1008 added the compact engineering craft & ownership anchor (+339)
 	check("SKILL.md", len(docs.SkillMD), 1050)
 	// PTM-247 raised core 5600→6150 for "Scale the ceremony to the task" (proportional ceremony + principles).
 	check("ptm_guide core", len(docs.GuideCore()), 6200)

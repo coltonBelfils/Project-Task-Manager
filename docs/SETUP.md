@@ -8,7 +8,7 @@ Do this when the user asks you to set up, install or refresh ptm in a repository
    - If there is a ptm section without markers, replace its standard text and keep anything written for this repository.
    - Otherwise add the block at the end, creating the file if needed.
    - If the repository has a `CLAUDE.md` that does not include AGENTS.md, add a line `@AGENTS.md` to it.
-3. **Skill.** Replace every existing `ptm/SKILL.md` in the repository's skill folders (`.agents/skills`, `.claude/skills`, `.codex/skills`) with the text under "Skill file". If there is none, create `.agents/skills/ptm/SKILL.md`.
+3. **Skills.** Replace every existing copy of each bundled skill (`ptm/SKILL.md`, `engineering-craft/SKILL.md`, `ui-ux-craft/SKILL.md`) in the repository's skill folders (`.agents/skills`, `.claude/skills`, `.codex/skills`) with the text under the skill sections below. For any skill not yet present in the repository, create it under `.agents/skills/<skill>/SKILL.md`.
 4. **Remove what older versions of ptm left.**
    - Delete hooks whose command runs `ptm prime` from `.claude/settings.json`, `.claude/settings.local.json` and `.agents/hooks.json`. Leave all other hooks and settings alone. You don't need a replacement: the server's instructions and AGENTS.md already tell agents to call `ptm_next`. (The command is retired and does nothing, so a hook you miss is harmless.)
 <!-- remote:start -->
@@ -27,8 +27,20 @@ Then tell the user which files you changed, and that open agent sessions need a 
 <!-- ptm:end -->
 ````
 
-## Skill file
+## Skill file (`ptm/SKILL.md`)
 
 ````markdown
 {{SKILL}}
+````
+
+## Skill file (`engineering-craft/SKILL.md`)
+
+````markdown
+{{ENGINEERING_CRAFT_SKILL}}
+````
+
+## Skill file (`ui-ux-craft/SKILL.md`)
+
+````markdown
+{{UI_UX_CRAFT_SKILL}}
 ````

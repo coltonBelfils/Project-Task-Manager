@@ -262,6 +262,9 @@ func (a *Accounts) insertUser(ctx context.Context, tx *sql.Tx, handle, displayNa
 	if err != nil {
 		return model.User{}, err
 	}
+	if err := ensureBuiltinNotesSQLTx(ctx, tx, id); err != nil {
+		return model.User{}, err
+	}
 	return userByIDTx(ctx, tx, id)
 }
 

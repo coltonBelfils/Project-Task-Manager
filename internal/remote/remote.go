@@ -154,6 +154,9 @@ func (a *App) open() error {
 		_ = conn.Close()
 		return err
 	}
+	if err := store.EnsureBuiltinNotesForAllUsers(context.Background(), conn); err != nil {
+		a.logf("warning: seed built-in notes: %v", err)
+	}
 	if _, err := store.NewLocal(conn).ImportFeedback(context.Background(), config.OldFeedbackDBPath(a.cfg.DBPath), config.FeedbackProject()); err != nil {
 		a.logf("warning: %v", err)
 	}

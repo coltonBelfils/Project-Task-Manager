@@ -517,7 +517,7 @@ func reviewBrief(rv, w model.DispatchRun, earlier string) string {
 		"Read the change with `git diff %s...%s` and the files it touches, and judge it against the task's description and acceptance criteria above. "+
 		"Do not edit files, commit, or run anything that changes state.\n\n"+
 		"The worker's report:\n%s\n\n"+
-		"Approve only if the change meets the acceptance criteria and you found no bug or regression. Request changes when there are concrete fixes the worker can make. "+
+		"Approve only if the change meets the acceptance criteria, follows any Review Craft rubric above, maintains clean boundaries and error handling, and has no bug, regression, weakened test, or suppressed check. Request changes when there are concrete fixes the worker can make. "+
 		"Defer when the user must judge: taste, a product decision, or a risk you cannot assess from the diff.\n\n"+
 		"%s\n",
 		w.ID, orDefault(w.Provider, "-"), orDefault(w.Model, "-"), orDefault(w.Effort, "default"), w.Band, w.TaskBranch, w.ParentBranch,

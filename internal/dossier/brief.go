@@ -8,13 +8,23 @@ import (
 	"ptm/internal/model"
 )
 
-// WorkerBrief renders the self-contained brief for one leaf task (PTM-255), without a stop
-// section: a dispatched run's launch prompt adds the one for its adapter (dispatch.WorkerStop,
-// PTM-409), since only the worker-mode profile has ptm_finish. Notes sharing a file or tag
-// with the task come in full; every other active note gets one line (noteDigest).
-// Ancestors, dependents and references are left out.
+// WorkerBrief renders the self-contained brief for a worker executing one leaf task (PTM-255),
+// without a stop section: a dispatched run's launch prompt adds the one for its adapter
+// (dispatch.WorkerStop, PTM-409), since only the worker-mode profile has ptm_finish.
 func WorkerBrief(d model.ContextDossier) string {
-	c, _ := Shape(d, true, nil)
+	return renderBrief(d, model.NoteAudienceWorker)
+}
+
+// ReviewBrief renders the self-contained brief for a read-only reviewer run.
+func ReviewBrief(d model.ContextDossier) string {
+	return renderBrief(d, model.NoteAudienceReview)
+}
+
+// renderBrief filters notes to target audience, showing overlapping notes and pinned notes
+// aimed specifically at target in full; other matching active notes appear in the digest.
+// Ancestors, dependents and references are left out.
+func renderBrief(d model.ContextDossier, target model.NoteAudience) string {
+	c, _ := ShapeForAudience(d, true, nil, target)
 	t := c.Task
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s %s\n", t.Key, t.Title)
@@ -43,17 +53,21 @@ func WorkerBrief(d model.ContextDossier) string {
 		comments = append(comments, fmt.Sprintf("%s %s: %s", m.At, m.Author, m.Body))
 	}
 	section("Recent comments", list(comments))
-	for _, n := range c.Notes {
-		notes = append(notes, "### "+n.Title+"\n"+n.Body)
-	}
-	section("Project notes", strings.Join(notes, "\n\n"))
 	shown := map[int64]bool{}
 	for _, n := range c.Notes {
+		notes = append(notes, "### "+n.Title+"\n"+n.Body)
 		shown[n.ID] = true
 	}
+	for _, n := range d.Notes {
+		if !shown[n.ID] && n.Pinned && n.Audience == target {
+			notes = append(notes, "### "+n.Title+"\n"+n.Body)
+			shown[n.ID] = true
+		}
+	}
+	section("Project notes", strings.Join(notes, "\n\n"))
 	var rest []model.Note
 	for _, n := range append(append([]model.Note(nil), d.Notes...), d.OtherNotes...) {
-		if !shown[n.ID] {
+		if !shown[n.ID] && n.Audience.Matches(target) {
 			rest = append(rest, n)
 		}
 	}

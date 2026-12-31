@@ -97,6 +97,9 @@ func (a *App) serverStore(ctx context.Context) (*store.Store, error) {
 	if _, err := st.ImportFeedback(ctx, config.OldFeedbackDBPath(dbPath), config.FeedbackProject()); err != nil {
 		fmt.Fprintf(a.ErrOut, "ptm: warning: %v\n", err)
 	}
+	if err := store.EnsureBuiltinNotesForAllUsers(ctx, a.conn); err != nil {
+		fmt.Fprintf(a.ErrOut, "ptm: warning: seed built-in notes: %v\n", err)
+	}
 	return st, nil
 }
 

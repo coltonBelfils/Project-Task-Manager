@@ -249,10 +249,15 @@ func exportNotesTx(ctx context.Context, tx *Tx, projectID int64, exp *model.Proj
 		tags := append([]string(nil), n.Tags...)
 		sort.Strings(tags)
 		fileRefs := append([]string(nil), n.FileRefs...)
+		var aud model.NoteAudience
+		if n.Audience != "" && n.Audience != model.NoteAudienceAll {
+			aud = n.Audience
+		}
 		exp.Notes = append(exp.Notes, model.ExportNote{
 			Title:      n.Title,
 			Summary:    n.Summary,
 			Body:       n.Body,
+			Audience:   aud,
 			Tags:       tags,
 			FileRefs:   fileRefs,
 			Pinned:     n.Pinned,
@@ -794,10 +799,14 @@ func (im *projectImporter) insertNotes(ctx context.Context, tx *Tx) error {
 		}
 		nCreated := nonEmptyOr(n.CreatedAt, im.now)
 		nUpdated := nonEmptyOr(n.UpdatedAt, nCreated)
+		aud, err := model.NormalizeNoteAudience(string(n.Audience))
+		if err != nil {
+			aud = model.NoteAudienceAll
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO notes(project_id, title, summary, body, tags, file_refs, pinned, archived, user_id, author_role, author_name, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
-		`, im.projID, n.Title, strings.TrimSpace(n.Summary), n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
+			INSERT INTO notes(project_id, owner_id, audience, title, summary, body, tags, file_refs, pinned, archived, user_id, author_role, author_name, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+		`, im.projID, tx.userID, string(aud), n.Title, strings.TrimSpace(n.Summary), n.Body, normalizeNoteTags(n.Tags), marshalFileRefs(n.FileRefs), pinned, arch, tx.userID, authorRole, nCreated, nUpdated); err != nil {
 			return err
 		}
 		im.counts.Notes++

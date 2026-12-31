@@ -327,7 +327,11 @@ func (o *Orchestrator) prompt(ctx context.Context, run model.DispatchRun, t mode
 		if err != nil {
 			return "", err
 		}
-		base = dossier.WorkerBrief(d)
+		if isReview(run) {
+			base = dossier.ReviewBrief(d)
+		} else {
+			base = dossier.WorkerBrief(d)
+		}
 	}
 	brief, err := o.brief(ctx, run, t)
 	if err != nil {

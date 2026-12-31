@@ -377,7 +377,15 @@ func (s *Store) buildNext(ctx context.Context, projectKey string, allProjects bo
 		}
 		report.Summary = &summary
 		report.ProjectKey = summary.Key
-		pinned, err := s.ListNotes(ctx, NoteFilter{ProjectKey: projectKey, PinnedOnly: true})
+		pinned, err := s.ListNotes(ctx, NoteFilter{ProjectKey: projectKey, IncludeGlobal: true, PinnedOnly: true, Audience: model.NoteAudienceLead})
+		if err != nil {
+			return report, err
+		}
+		if len(pinned) > 0 {
+			report.Notes = pinned
+		}
+	} else {
+		pinned, err := s.ListNotes(ctx, NoteFilter{GlobalOnly: true, PinnedOnly: true, Audience: model.NoteAudienceLead})
 		if err != nil {
 			return report, err
 		}

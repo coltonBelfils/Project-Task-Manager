@@ -612,3 +612,31 @@ func TestReviewRoundsStartAfterRequestedChanges(t *testing.T) {
 		t.Fatalf("round two's brief:\n%s", p)
 	}
 }
+
+func TestReviewAndWorkerPromptsReceiveAudienceNotes(t *testing.T) {
+	e := newEnv(t)
+	if err := e.st.EnsureBuiltinNotes(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.o.Dossier = e.st.GetContext
+	tk := e.unverifiedTask("Refine error handling")
+	w := e.dispatchAt(tk.Key, 1)
+	wp := e.launchedPrompt(w.ID)
+	if !strings.Contains(wp, "Worker Craft Standard") {
+		t.Errorf("worker prompt missing Worker Craft Standard:\n%s", wp)
+	}
+	if strings.Contains(wp, "Review Craft Rubric") || strings.Contains(wp, "Engineering Craft & Ownership") {
+		t.Errorf("worker prompt leaked non-worker craft note:\n%s", wp)
+	}
+	e.finished(w, model.WorkerReport{Summary: "Refined."})
+	rv := e.reviewerOf(w)
+	rp := e.launchedPrompt(rv.ID)
+	for _, want := range []string{"Review Craft Rubric", "follows any Review Craft rubric above"} {
+		if !strings.Contains(rp, want) {
+			t.Errorf("reviewer prompt missing %q:\n%s", want, rp)
+		}
+	}
+	if strings.Contains(rp, "Worker Craft Standard") || strings.Contains(rp, "Engineering Craft & Ownership") {
+		t.Errorf("reviewer prompt leaked non-review craft note:\n%s", rp)
+	}
+}

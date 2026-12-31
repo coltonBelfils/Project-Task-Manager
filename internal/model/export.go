@@ -98,16 +98,17 @@ type ExportComment struct {
 
 // ExportNote captures a durable project note.
 type ExportNote struct {
-	Title      string   `json:"title"`
-	Summary    string   `json:"summary,omitempty"`
-	Body       string   `json:"body,omitempty"`
-	Tags       []string `json:"tags,omitempty"`
-	FileRefs   []string `json:"file_refs,omitempty"`
-	Pinned     bool     `json:"pinned,omitempty"`
-	Archived   bool     `json:"archived,omitempty"`
-	AuthorRole string   `json:"author_role,omitempty"`
-	CreatedAt  string   `json:"created_at"`
-	UpdatedAt  string   `json:"updated_at"`
+	Title      string       `json:"title"`
+	Summary    string       `json:"summary,omitempty"`
+	Body       string       `json:"body,omitempty"`
+	Audience   NoteAudience `json:"audience,omitempty"`
+	Tags       []string     `json:"tags,omitempty"`
+	FileRefs   []string     `json:"file_refs,omitempty"`
+	Pinned     bool         `json:"pinned,omitempty"`
+	Archived   bool         `json:"archived,omitempty"`
+	AuthorRole string       `json:"author_role,omitempty"`
+	CreatedAt  string       `json:"created_at"`
+	UpdatedAt  string       `json:"updated_at"`
 }
 
 // ImportCounts counts the rows an import writes or a forced import removes.

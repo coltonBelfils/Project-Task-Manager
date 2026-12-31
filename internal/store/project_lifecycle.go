@@ -40,6 +40,7 @@ func (s *Store) ResetProject(ctx context.Context, keyOrSlug string, opts Project
 			`DELETE FROM tasks WHERE project_id = ?`,
 			`DELETE FROM tags WHERE project_id = ?`,
 			`DELETE FROM notes WHERE project_id = ?`,
+			`DELETE FROM project_note_overrides WHERE project_id = ?`,
 			`DELETE FROM team_messages WHERE project_id = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, p.ID); err != nil {
@@ -373,7 +374,7 @@ func rewriteKeyMentionsTx(ctx context.Context, tx *Tx, keys map[string]string) (
 		{"task_comments", "task_id IN " + ownTasks, "body"},
 		{"task_references", "from_task_id IN " + ownTasks, "note"},
 		{"task_invalidation_rules", "target_task_id IN " + ownTasks, "reason"},
-		{"notes", "project_id IN (SELECT id FROM projects WHERE owner_id = ?)", "title summary body"},
+		{"notes", "owner_id = ?", "title summary body"},
 	}
 	type change struct {
 		rowid int64

@@ -82,11 +82,16 @@ type CompactNote struct {
 	Body  string `json:"body"`
 }
 
-// Shape builds the compact dossier. Notes: only those that share a file or tag with the task
-// come in full (pinned-only notes are ptm_next's job), and not those seen reports as already
-// shown to the reader (nil: none were); the rest are note_titles. It also returns the notes it
-// gave in full, for the caller to remember.
+// Shape builds the compact dossier for interactive/lead sessions.
 func Shape(d model.ContextDossier, includeNotes bool, seen func(model.Note) bool) (Compact, []model.Note) {
+	return ShapeForAudience(d, includeNotes, seen, model.NoteAudienceLead)
+}
+
+// ShapeForAudience builds the compact dossier filtered to notes matching target audience.
+// Only notes that share a file or tag with the task come in full (pinned-only notes are
+// ptm_next's job), and not those seen reports as already shown to the reader (nil: none were);
+// the rest are note_titles. It also returns the notes it gave in full, for the caller to remember.
+func ShapeForAudience(d model.ContextDossier, includeNotes bool, seen func(model.Note) bool, target model.NoteAudience) (Compact, []model.Note) {
 	t := d.Task
 	out := Compact{
 		Project: d.Project.Key,
@@ -160,6 +165,9 @@ func Shape(d model.ContextDossier, includeNotes bool, seen func(model.Note) bool
 
 	var shown []model.Note
 	for _, n := range d.Notes {
+		if !n.Audience.Matches(target) {
+			continue
+		}
 		overlaps := model.NoteOverlapsTask(n, t.Tags, t.FileRefs)
 		if includeNotes && overlaps && (seen == nil || !seen(n)) {
 			out.Notes = append(out.Notes, CompactNote{ID: n.ID, Title: n.Title, Body: n.Body})

@@ -266,3 +266,186 @@ func TestNoteWritesRefuseAStaleCopy(t *testing.T) {
 		t.Fatalf("a restored note is not listed: %+v", list)
 	}
 }
+
+func TestGlobalNotesCRUDGuardrailsAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	_, alice, bob := twoOwners(t)
+	if _, err := alice.CreateProject(ctx, CreateProjectInput{Key: "AL", Name: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.CreateProject(ctx, CreateProjectInput{Key: "BO", Name: "Bob"}); err != nil {
+		t.Fatal(err)
+	}
+	leadAud := model.NoteAudienceLead
+	// Agents cannot write global notes without by_user.
+	if _, err := alice.AddNote(ctx, NoteInput{Global: true, Title: strp("Std"), Audience: &leadAud}, agent, ""); appCode(err) != model.ErrCodeForbidden {
+		t.Fatalf("agent add global: want forbidden, got %v", err)
+	}
+	// Global and project are mutually exclusive.
+	if _, err := alice.AddNote(ctx, NoteInput{Global: true, ProjectKey: "AL", Title: strp("Both"), ByUser: true}, agent, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("global+project: want validation, got %v", err)
+	}
+	// Invalid audience rejected.
+	badAud := model.NoteAudience("bogus")
+	if _, err := alice.AddNote(ctx, NoteInput{Global: true, Title: strp("Bad"), Audience: &badAud, ByUser: true}, user, ""); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("bad audience: want validation, got %v", err)
+	}
+
+	g, err := alice.AddNote(ctx, NoteInput{Global: true, Title: strp("Global lead"), Body: strp("lead-body"), Audience: &leadAud, Pinned: boolp(true)}, user, "alice")
+	if err != nil || !g.Global || g.ProjectKey != "" || g.Audience != model.NoteAudienceLead || !g.Pinned {
+		t.Fatalf("add global: %+v %v", g, err)
+	}
+	// Agent cannot update, archive, or restore global note without by_user.
+	if _, err := alice.UpdateNote(ctx, "", g.ID, NoteInput{Body: strp("hack")}, agent, ""); appCode(err) != model.ErrCodeForbidden {
+		t.Fatalf("agent update global: want forbidden, got %v", err)
+	}
+	if _, err := alice.ArchiveNote(ctx, "", g.ID, agent, ""); appCode(err) != model.ErrCodeForbidden {
+		t.Fatalf("agent archive global: want forbidden, got %v", err)
+	}
+	// Update with project scope must not match a global note.
+	if _, err := alice.UpdateNote(ctx, "AL", g.ID, NoteInput{Body: strp("x")}, user, "alice"); !isNotFound(err) {
+		t.Fatalf("project-scoped update on global note: want not found, got %v", err)
+	}
+	// Owner isolation: Bob cannot read, list, update, or mute Alice's global note.
+	if _, err := bob.GetNote(ctx, "", g.ID); !isNotFound(err) {
+		t.Fatalf("bob read alice global note: %v", err)
+	}
+	if _, err := bob.UpdateNote(ctx, "", g.ID, NoteInput{Body: strp("x")}, user, "bob"); !isNotFound(err) {
+		t.Fatalf("bob update alice global note: %v", err)
+	}
+	if _, err := bob.SetProjectNoteMute(ctx, "BO", g.ID, true, true, user, "bob"); !isNotFound(err) {
+		t.Fatalf("bob mute alice global note: %v", err)
+	}
+	if list, _ := bob.ListNotes(ctx, NoteFilter{GlobalOnly: true}); len(list) != 0 {
+		t.Fatalf("bob listed alice global note: %v", noteTitles(list))
+	}
+
+	// Archive and restore with by_user.
+	arch, err := alice.ArchiveNoteWithOpts(ctx, "", g.ID, g.UpdatedAt, true, agent, "helper")
+	if err != nil || !arch.Archived || arch.Pinned {
+		t.Fatalf("archive global: %+v %v", arch, err)
+	}
+	if _, err := alice.RestoreNoteWithOpts(ctx, "", g.ID, arch.UpdatedAt, false, agent, "helper"); appCode(err) != model.ErrCodeForbidden {
+		t.Fatalf("agent restore global: want forbidden, got %v", err)
+	}
+	rest, err := alice.RestoreNoteWithOpts(ctx, "", g.ID, arch.UpdatedAt, true, agent, "helper")
+	if err != nil || rest.Archived {
+		t.Fatalf("restore global: %+v %v", rest, err)
+	}
+}
+
+func TestBuiltinNotesSeedUpgradeCustomizeResetAndMute(t *testing.T) {
+	s, ctx := setupProject(t)
+	if err := s.EnsureBuiltinNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	globals, err := s.ListNotes(ctx, NoteFilter{GlobalOnly: true})
+	if err != nil || len(globals) < 3 {
+		t.Fatalf("expected seeded built-ins, got %+v (%v)", noteTitles(globals), err)
+	}
+	var craft model.Note
+	for _, n := range globals {
+		if n.BuiltinKey == "engineering-craft" {
+			craft = n
+		}
+	}
+	if craft.ID == 0 || !craft.Pinned || craft.Customized || craft.Audience != model.NoteAudienceLead {
+		t.Fatalf("unexpected craft builtin: %+v", craft)
+	}
+
+	// Uncustomized built-in refreshes on EnsureBuiltinNotes.
+	if _, err := s.DB().Exec(`UPDATE notes SET body = 'old default' WHERE id = ?`, craft.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureBuiltinNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, _ := s.GetNote(ctx, "", craft.ID)
+	if refreshed.Body == "old default" || refreshed.Customized {
+		t.Fatalf("uncustomized built-in did not upgrade: %+v", refreshed)
+	}
+
+	// Editing marks customized = true; EnsureBuiltinNotes preserves it.
+	edited, err := s.UpdateNote(ctx, "", craft.ID, NoteInput{Body: strp("my custom posture")}, user, "u")
+	if err != nil || !edited.Customized || edited.Body != "my custom posture" {
+		t.Fatalf("edit builtin: %+v %v", edited, err)
+	}
+	if err := s.EnsureBuiltinNotes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stillCustom, _ := s.GetNote(ctx, "", craft.ID)
+	if stillCustom.Body != "my custom posture" || !stillCustom.Customized {
+		t.Fatalf("customized built-in was overwritten: %+v", stillCustom)
+	}
+
+	// Reset restores canonical default and clears customized.
+	if _, err := s.ResetBuiltinNote(ctx, craft.ID, false, agent, ""); appCode(err) != model.ErrCodeForbidden {
+		t.Fatalf("agent reset builtin: want forbidden, got %v", err)
+	}
+	reset, err := s.ResetBuiltinNote(ctx, craft.ID, true, agent, "helper")
+	if err != nil || reset.Customized || reset.Body == "my custom posture" || !reset.Pinned {
+		t.Fatalf("reset builtin: %+v %v", reset, err)
+	}
+
+	// Non-builtin note cannot be reset.
+	projNote, _ := s.AddNote(ctx, NoteInput{ProjectKey: "RV", Title: strp("Local")}, agent, "")
+	if _, err := s.ResetBuiltinNote(ctx, projNote.ID, true, user, "u"); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("reset project note: want validation, got %v", err)
+	}
+
+	// GetNext returns lead + all pinned notes (not worker or review).
+	next, err := s.GetNext(ctx, "RV", false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := noteTitles(next.Notes)
+	if len(titles) != 1 || titles[0] != "Engineering Craft & Ownership" {
+		t.Fatalf("GetNext single project notes = %v, want only Engineering Craft & Ownership", titles)
+	}
+	nextAll, err := s.GetNext(ctx, "", true, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nextAll.Notes) != 1 || nextAll.Notes[0].Title != "Engineering Craft & Ownership" {
+		t.Fatalf("GetNext all_projects notes = %v, want only Engineering Craft & Ownership", noteTitles(nextAll.Notes))
+	}
+
+	// Muting a pinned global note as an agent raises a non-blocking review task and hides it from GetNext.
+	muted, err := s.SetProjectNoteMute(ctx, "RV", craft.ID, true, false, agent, "bot")
+	if err != nil || !muted.Muted {
+		t.Fatalf("mute: %+v %v", muted, err)
+	}
+	listed, err := s.ListNotes(ctx, NoteFilter{GlobalOnly: true, ProjectKey: "RV"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawMuted bool
+	for _, n := range listed {
+		if n.ID == craft.ID {
+			sawMuted = n.Muted
+		}
+	}
+	if !sawMuted {
+		t.Fatalf("expected GlobalOnly list with ProjectKey to mark muted=true")
+	}
+	nextAfterMute, _ := s.GetNext(ctx, "RV", false, 10)
+	if len(nextAfterMute.Notes) != 0 {
+		t.Fatalf("muted note still in GetNext: %v", noteTitles(nextAfterMute.Notes))
+	}
+	tasks, _ := s.ListTasks(ctx, ListTasksFilter{ProjectKey: "RV", OwnerRole: func() *model.OwnerRole { r := user; return &r }()})
+	if len(tasks) != 1 || !strings.Contains(tasks[0].Title, "muted in RV") {
+		t.Fatalf("expected agent mute review task, got %+v", tasks)
+	}
+	// Unmuting brings it back.
+	if _, err := s.SetProjectNoteMute(ctx, "RV", craft.ID, false, false, agent, "bot"); err != nil {
+		t.Fatal(err)
+	}
+	nextAfterUnmute, _ := s.GetNext(ctx, "RV", false, 10)
+	if len(nextAfterUnmute.Notes) != 1 {
+		t.Fatalf("unmuted note missing from GetNext: %v", noteTitles(nextAfterUnmute.Notes))
+	}
+	// Project notes cannot be muted.
+	if _, err := s.SetProjectNoteMute(ctx, "RV", projNote.ID, true, true, user, "u"); appCode(err) != model.ErrCodeValidation {
+		t.Fatalf("mute project note: want validation, got %v", err)
+	}
+}

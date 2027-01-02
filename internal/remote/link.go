@@ -50,7 +50,7 @@ main() {
   fi
   chmod 755 "$tmp"
   mv -f "$tmp" "$dir/ptm-link"
-  "$dir/ptm-link" setup --server "$server" </dev/null
+  "$dir/ptm-link" setup --server "$server" "$@" </dev/null
 }
 main
 `

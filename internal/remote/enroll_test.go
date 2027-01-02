@@ -1,11 +1,16 @@
 package remote
 
 import (
+	"context"
 	"encoding/json"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"ptm/internal/link"
 	"ptm/internal/model"
 )
 
@@ -98,5 +103,49 @@ func TestRemoteEnrollmentEndpoints(t *testing.T) {
 	_ = json.Unmarshal(wtRec.Body.Bytes(), &wtEnv)
 	if r := do(t, h, "GET", "/v1/link/enrollments", nil, auth(wtEnv.Data.Token)); r.Code != 403 {
 		t.Fatalf("worker list = %d %s", r.Code, r.Body)
+	}
+}
+
+func TestLinkEnrollEndToEndAndInstallScriptForwardsArgs(t *testing.T) {
+	dir := t.TempDir()
+	linkDir := filepath.Join(dir, "link")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linkDir, "ptm-link-darwin-arm64"), []byte("bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app := newApp(t, filepath.Join(dir, "ptm.db"), func(c *Config) {
+		c.LinkDir = linkDir
+		c.WebURL = "https://web.example"
+	})
+	srv := httptest.NewServer(app.Handler())
+	defer srv.Close()
+
+	// install.sh forwards extra flags (e.g. sh -s -- --harness antigravity).
+	if r := do(t, app.Handler(), "GET", "/link/install.sh", nil, nil); r.Code != 200 || !strings.Contains(r.Body.String(), `"$@"`) {
+		t.Fatalf("install.sh missing $@: %d %s", r.Code, r.Body)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	tok, handle, err := link.Enroll(ctx, srv.URL, "MacBookAir", 20*time.Millisecond, func(s model.StartEnrollmentResult) {
+		go func() {
+			defer close(done)
+			time.Sleep(30 * time.Millisecond)
+			if r := do(t, app.Handler(), "POST", "/v1/link/enrollments/"+s.UserCode+"/approve",
+				strings.NewReader(`{"token_name":"mba-e2e"}`), auth(tokA)); r.Code != 200 {
+				t.Errorf("approve failed: %d %s", r.Code, r.Body)
+			}
+		}()
+	})
+	<-done
+	if err != nil || !strings.HasPrefix(tok, "ptm_") || handle == "" {
+		t.Fatalf("Enroll failed: tok=%q handle=%q err=%v", tok, handle, err)
+	}
+	me, err := (link.Client{Server: srv.URL, Token: tok}).Me(ctx)
+	if err != nil || me != handle {
+		t.Fatalf("Me with enrolled token: %q %v (want %q)", me, err, handle)
 	}
 }

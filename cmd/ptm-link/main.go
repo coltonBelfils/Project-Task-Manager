@@ -191,6 +191,7 @@ func run(args []string) error {
 		host, _, _ = strings.Cut(host, ".")
 		machine := fs.String("machine", host, "name of this machine")
 		noMCP := fs.Bool("no-mcp", false, "skip configuring ptm HTTP MCP entries in agent harnesses")
+		forceEnroll := fs.Bool("enroll", false, "request a fresh device-code enrollment token even if one is already saved")
 		harnessRaw := fs.String("harness", "", "comma-separated harnesses to configure (claude,antigravity,codex,cursor)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -199,7 +200,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return setup(strings.TrimRight(*server, "/"), *machine, *noMCP, only)
+		return setup(strings.TrimRight(*server, "/"), *machine, *noMCP, *forceEnroll, only)
 	case "run", "install":
 		server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 		host, _ := os.Hostname()
@@ -647,10 +648,11 @@ func runDoctor(fix, probe bool, only []string, asJSON bool) error {
 	return nil
 }
 
-// setup makes ptm-link work on this computer: it finds and checks the API token, saves the
-// server address, configures harness MCP entries (unless noMCP), starts the background service,
-// gives the agents their hooks, and waits until it is connected.
-func setup(server, machine string, noMCP bool, only []string) error {
+// setup makes ptm-link work on this computer: it finds and checks the API token (or runs
+// device-code enrollment), saves the server address, configures harness MCP entries (unless
+// noMCP), starts the background service, gives the agents their hooks, and waits until it is
+// connected.
+func setup(server, machine string, noMCP, forceEnroll bool, only []string) error {
 	if server == "" {
 		return errors.New("pass --server URL: the address of your ptm server")
 	}
@@ -658,32 +660,55 @@ func setup(server, machine string, noMCP bool, only []string) error {
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	tok, handle := "", ""
-	for _, c := range harness.TokenCandidates(home, server, os.Getenv) {
-		h, err := (link.Client{Server: server, Token: c.Token}).Me(ctx)
-		var app *model.AppError
-		if err != nil && !errors.As(err, &app) {
-			return fmt.Errorf("cannot reach the ptm server at %s: %w", server, err)
-		}
-		if err == nil {
-			tok, handle = c.Token, h
-			fmt.Printf("Using the API token from %s (ptm user %s).\n", c.From, h)
-			break
+	if !forceEnroll {
+		for _, c := range harness.TokenCandidates(home, server, os.Getenv) {
+			h, err := (link.Client{Server: server, Token: c.Token}).Me(ctx)
+			var app *model.AppError
+			if err != nil && !errors.As(err, &app) {
+				return fmt.Errorf("cannot reach the ptm server at %s: %w", server, err)
+			}
+			if err == nil {
+				tok, handle = c.Token, h
+				fmt.Printf("Using the API token from %s (ptm user %s).\n", c.From, h)
+				break
+			}
 		}
 	}
-	for tok == "" {
-		t, err := askToken()
-		if err != nil {
-			return fmt.Errorf("no API token found on this computer, and none could be asked for (%v). Save yours in ~/.config/ptm/token and run this again", err)
+	if tok == "" {
+		t, h, err := link.Enroll(ctx, server, machine, 0, func(s model.StartEnrollmentResult) {
+			fmt.Printf("\nEnroll %q (%s/%s)\n", s.Machine, runtime.GOOS, runtime.GOARCH)
+			fmt.Printf("Verification code: %s\n", s.UserCode)
+			if s.ApproveURL != "" {
+				fmt.Printf("Approve at: %s\n", s.ApproveURL)
+			} else {
+				fmt.Printf("Approve in the ptm Web UI (Needs You or Dispatch -> Machines), or on the server run: ptm link approve %s\n", s.UserCode)
+			}
+			fmt.Println("Waiting for approval...")
+		})
+		switch {
+		case err == nil:
+			tok, handle = t, h
+			fmt.Printf("Approved! Signed in as ptm user %s.\n", h)
+		case errors.Is(err, link.ErrEnrollUnsupported):
+			for tok == "" {
+				t, aerr := askToken()
+				if aerr != nil {
+					return fmt.Errorf("no API token found on this computer, server does not support device enrollment, and none could be asked for (%v). Save yours in ~/.config/ptm/token and run this again", aerr)
+				}
+				h, verr := (link.Client{Server: server, Token: t}).Me(ctx)
+				if verr != nil {
+					fmt.Println("The server did not accept that token:", verr)
+					continue
+				}
+				tok, handle = t, h
+				fmt.Printf("Signed in as ptm user %s.\n", h)
+			}
+		default:
+			return err
 		}
-		h, err := (link.Client{Server: server, Token: t}).Me(ctx)
-		if err != nil {
-			fmt.Println("The server did not accept that token:", err)
-			continue
-		}
-		tok, handle = t, h
-		fmt.Printf("Signed in as ptm user %s.\n", h)
 	}
 	path, err := harness.SaveToken(home, tok)
 	if err != nil {

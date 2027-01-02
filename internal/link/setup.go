@@ -42,21 +42,21 @@ func (c Client) Me(ctx context.Context) (string, error) {
 
 // hookFile is one agent's user-level hooks file.
 type hookFile struct {
-	agent, dir, path string
-	set              func(top harness.Object, cmd func(provider string) string) (harness.Object, error)
-	unset            func(top harness.Object) (harness.Object, error)
+	id, agent, dir, path string
+	set                  func(top harness.Object, cmd func(provider string) string) (harness.Object, error)
+	unset                func(top harness.Object) (harness.Object, error)
 }
 
 func hookFiles(home string) []hookFile {
 	event := func(h harness.Harness, events map[string]string) hookFile {
-		return hookFile{h.Name, h.Dir(home), h.HooksFile(home),
+		return hookFile{h.ID, h.Name, h.Dir(home), h.HooksFile(home),
 			func(top harness.Object, cmd func(string) string) (harness.Object, error) {
 				return setEventHooks(top, cmd(h.ID), events)
 			},
 			func(top harness.Object) (harness.Object, error) { return setEventHooks(top, "", events) }}
 	}
 	agy := func(name, dir, path string) hookFile {
-		return hookFile{name, dir, path,
+		return hookFile{harness.Antigravity.ID, name, dir, path,
 			func(top harness.Object, cmd func(string) string) (harness.Object, error) {
 				return top.Set("ptm-link", agyHooks(cmd(harness.Antigravity.ID))), nil
 			},
@@ -179,11 +179,27 @@ func isOurs(hook json.RawMessage) bool {
 // InstallHooks gives every agent installed on this computer the hooks that call exe. It
 // returns the agents it set up.
 func InstallHooks(home, exe string) ([]string, error) {
+	return InstallHooksFor(home, exe, nil)
+}
+
+// InstallHooksFor gives installed agents matching only (or all installed agents when only is
+// empty) the hooks that call exe. "antigravity" covers both standalone Antigravity and T3 Code
+// Antigravity profiles.
+func InstallHooksFor(home, exe string, only []string) ([]string, error) {
 	if strings.ContainsAny(exe, "'\n") {
 		return nil, fmt.Errorf("cannot write the path %q into a hook", exe)
 	}
+	allow := map[string]bool{}
+	for _, id := range only {
+		if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
+			allow[id] = true
+		}
+	}
 	var done []string
 	for _, f := range hookFiles(home) {
+		if len(allow) > 0 && !allow[f.id] {
+			continue
+		}
 		if _, err := os.Stat(f.dir); err != nil {
 			continue // not installed
 		}

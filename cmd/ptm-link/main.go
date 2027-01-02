@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +32,9 @@ import (
 
 const usage = `ptm-link carries ptm team messages to the AI agents on this machine.
 
-  ptm-link setup --server URL             set everything up: token, background service, agent hooks
+  ptm-link setup --server URL             set everything up: token, MCP configs, service, agent hooks
+  ptm-link doctor [--fix] [--probe] [--json]  check (and repair with --fix) harness MCP configs,
+                                          T3 Antigravity profile links, and live MCP auth
   ptm-link install                        run it in the background from now on (systemd or launchd)
   ptm-link uninstall                      stop it and remove its agent hooks
   ptm-link status [--json]                is it connected, which agents does it know, and is
@@ -169,15 +172,34 @@ func run(args []string) error {
 			return fmt.Errorf("not running (%v); start it with: ptm-link install", err)
 		}
 		return nil
+	case "doctor":
+		fix := fs.Bool("fix", false, "configure or repair missing/stale harness MCP entries and hooks")
+		probe := fs.Bool("probe", true, "run a live MCP initialize handshake against configured harnesses")
+		harnessRaw := fs.String("harness", "", "comma-separated harnesses to check/fix (claude,antigravity,codex,cursor)")
+		asJSON := fs.Bool("json", false, "print the doctor report as JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		only, err := parseHarnessList(*harnessRaw)
+		if err != nil {
+			return err
+		}
+		return runDoctor(*fix, *probe, only, *asJSON)
 	case "setup":
 		server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 		host, _ := os.Hostname()
 		host, _, _ = strings.Cut(host, ".")
 		machine := fs.String("machine", host, "name of this machine")
+		noMCP := fs.Bool("no-mcp", false, "skip configuring ptm HTTP MCP entries in agent harnesses")
+		harnessRaw := fs.String("harness", "", "comma-separated harnesses to configure (claude,antigravity,codex,cursor)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return setup(strings.TrimRight(*server, "/"), *machine)
+		only, err := parseHarnessList(*harnessRaw)
+		if err != nil {
+			return err
+		}
+		return setup(strings.TrimRight(*server, "/"), *machine, *noMCP, only)
 	case "run", "install":
 		server := fs.String("server", config.LoadLinkConfig().Server, "ptm server URL")
 		host, _ := os.Hostname()
@@ -452,9 +474,183 @@ func uninstall() error {
 
 func must(s string, _ error) string { return s }
 
-// setup makes ptm-link work on this computer: it finds and checks the API token, starts the
-// background service, gives the agents their hooks, and waits until it is connected.
-func setup(server, machine string) error {
+// parseHarnessList parses and validates a comma-separated list of harness IDs.
+func parseHarnessList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	valid := map[string]bool{"claude": true, "antigravity": true, "codex": true, "cursor": true}
+	seen := map[string]bool{}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.ToLower(strings.TrimSpace(part))
+		if id == "" {
+			continue
+		}
+		if !valid[id] {
+			return nil, fmt.Errorf("unknown harness %q (valid: claude, antigravity, codex, cursor)", part)
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func lookPathFunc(name string) (string, error) {
+	if p := find(name); p != "" {
+		return p, nil
+	}
+	return "", exec.ErrNotFound
+}
+
+func filterHarnesses(list []harness.Status, only []string) []harness.Status {
+	if len(only) == 0 {
+		return list
+	}
+	allow := map[string]bool{}
+	for _, id := range only {
+		allow[id] = true
+	}
+	var out []harness.Status
+	for _, h := range list {
+		if allow[h.Harness] {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func doctorHasIssues(harnesses []harness.Status, probes []harness.HarnessProbe) bool {
+	for _, h := range harnesses {
+		if !h.Installed || h.Status == harness.MCPInherited {
+			continue
+		}
+		if h.Status != harness.MCPOK || strings.Contains(h.Detail, "out of sync") {
+			return true
+		}
+	}
+	for _, p := range probes {
+		if p.Probe.Status != harness.ProbeOK && p.Probe.Status != harness.ProbeSkipped {
+			return true
+		}
+	}
+	return false
+}
+
+func runDoctor(fix, probe bool, only []string, asJSON bool) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dir, _ := os.Getwd()
+	cfg := config.LoadLinkConfig()
+	server := cfg.Server
+	if server == "" {
+		if r, _ := link.Ask(socketPath(), link.Request{Event: "status"}, 2*time.Second); r.Status != nil {
+			if st, ok := r.Status.(map[string]any); ok {
+				if s, ok := st["server"].(string); ok {
+					server = s
+				}
+			}
+		}
+	}
+	if fix && server == "" {
+		return errors.New("no server URL configured: run ptm-link setup --server URL or save it in ~/.config/ptm/prime-remote")
+	}
+
+	var repairs []harness.RepairResult
+	var fixErr error
+	var hookAgents []string
+	if fix {
+		token := cfg.Token
+		if token == "" {
+			return errors.New("no API token found: save it in ~/.config/ptm/token or set $PTM_REMOTE_TOKEN")
+		}
+		if _, err := harness.SaveServer(home, server); err != nil {
+			return err
+		}
+		repairs, fixErr = harness.Repair(harness.RepairOptions{
+			Home: home, Server: server, Token: token, Dir: dir, Harnesses: only, LookPath: lookPathFunc,
+		})
+		if exe, err := os.Executable(); err == nil {
+			if real, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = real
+			}
+			hookAgents, _ = link.InstallHooksFor(home, exe, only)
+		}
+	}
+
+	scanOpts := harness.ScanOptions{Home: home, Dir: dir, Server: server, LookPath: lookPathFunc}
+	harnesses := filterHarnesses(harness.Scan(scanOpts), only)
+	var probes []harness.HarnessProbe
+	if probe {
+		for _, p := range harness.ProbeHarnesses(context.Background(), scanOpts, cfg.Token) {
+			if len(only) == 0 || slices.Contains(only, p.Harness) {
+				probes = append(probes, p)
+			}
+		}
+	}
+
+	if asJSON {
+		out := map[string]any{"server": server, "harnesses": harnesses}
+		if len(repairs) > 0 {
+			out["repairs"] = repairs
+		}
+		if len(hookAgents) > 0 {
+			out["hooks"] = hookAgents
+		}
+		if probe {
+			out["probes"] = probes
+		}
+		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		if len(repairs) > 0 {
+			fmt.Println("Repairs:")
+			for _, r := range repairs {
+				line := fmt.Sprintf("  %-12s %-10s (%s -> %s)", r.Name, r.Action, r.BeforeStatus, r.AfterStatus)
+				if r.Error != "" {
+					line += ": " + r.Error
+				} else if r.Detail != "" {
+					line += " (" + r.Detail + ")"
+				}
+				fmt.Println(line)
+			}
+		}
+		if len(hookAgents) > 0 {
+			fmt.Println("Hooks refreshed for:", strings.Join(hookAgents, ", "))
+		}
+		fmt.Print("ptm MCP in agent harnesses:\n" + harness.Format(harnesses))
+		if probe && len(probes) > 0 {
+			fmt.Println("Live MCP probes:")
+			for _, p := range probes {
+				line := fmt.Sprintf("  %-12s %-14s %s", p.Name, p.Probe.Status, p.URL)
+				if p.Probe.Detail != "" {
+					line += " (" + p.Probe.Detail + ")"
+				}
+				fmt.Println(line)
+			}
+		}
+	}
+
+	if fixErr != nil {
+		return fixErr
+	}
+	if doctorHasIssues(harnesses, probes) {
+		if !fix {
+			return errors.New("one or more harnesses need attention (run: ptm-link doctor --fix)")
+		}
+		return errors.New("one or more harnesses still need attention")
+	}
+	return nil
+}
+
+// setup makes ptm-link work on this computer: it finds and checks the API token, saves the
+// server address, configures harness MCP entries (unless noMCP), starts the background service,
+// gives the agents their hooks, and waits until it is connected.
+func setup(server, machine string, noMCP bool, only []string) error {
 	if server == "" {
 		return errors.New("pass --server URL: the address of your ptm server")
 	}
@@ -500,6 +696,39 @@ func setup(server, machine string) error {
 	}
 	fmt.Println("Saved the server address in", spath)
 
+	dir, _ := os.Getwd()
+	if !noMCP {
+		repairs, rerr := harness.Repair(harness.RepairOptions{
+			Home: home, Server: server, Token: tok, Dir: dir, Harnesses: only, LookPath: lookPathFunc,
+		})
+		for _, r := range repairs {
+			line := fmt.Sprintf("MCP %-12s %s", r.Name, r.Action)
+			if r.Config != "" {
+				line += " (" + r.Config + ")"
+			}
+			if r.Detail != "" {
+				line += " — " + r.Detail
+			}
+			if r.Error != "" {
+				line += " — error: " + r.Error
+			}
+			fmt.Println(line)
+		}
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "ptm-link: warning: some MCP configs could not be updated: %v\n", rerr)
+		}
+	} else {
+		var missing []string
+		for _, h := range harness.Scan(harness.ScanOptions{Home: home, Server: server, Dir: dir, LookPath: lookPathFunc}) {
+			if h.Installed && h.Status != harness.MCPInherited && h.Status != harness.MCPOK {
+				missing = append(missing, h.Name)
+			}
+		}
+		if len(missing) > 0 {
+			fmt.Printf("Skipped MCP config (--no-mcp). Still unconfigured: %s (run `ptm-link doctor --fix` to configure).\n", strings.Join(missing, ", "))
+		}
+	}
+
 	if err := install(server, machine); err != nil {
 		return err
 	}
@@ -510,7 +739,7 @@ func setup(server, machine string) error {
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	agents, err := link.InstallHooks(home, exe)
+	agents, err := link.InstallHooksFor(home, exe, only)
 	if err != nil {
 		return err
 	}

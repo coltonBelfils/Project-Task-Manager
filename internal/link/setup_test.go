@@ -128,6 +128,26 @@ func TestInstallHooksInT3AntigravityProfiles(t *testing.T) {
 	}
 }
 
+func TestInstallHooksForFiltersHarnesses(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", "")
+	for _, dir := range []string{".claude", ".gemini", ".codex", filepath.Join(".t3", "userdata", "providers", "antigravity", "p1")} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents, err := InstallHooksFor(home, "/home/u/.local/bin/ptm-link", []string{"antigravity"})
+	if err != nil || strings.Join(agents, ",") != "Antigravity,Antigravity in T3 Code" {
+		t.Fatalf("agents = %v, err = %v", agents, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude", "settings.json")); err == nil {
+		t.Error("unexpectedly wrote Claude Code hooks")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codex", "hooks.json")); err == nil {
+		t.Error("unexpectedly wrote Codex hooks")
+	}
+}
+
 func TestProjectFromAgentsMD(t *testing.T) {
 	dir := t.TempDir()
 	for body, want := range map[string]string{

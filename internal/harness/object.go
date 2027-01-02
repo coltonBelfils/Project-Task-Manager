@@ -121,6 +121,14 @@ func linkTarget(path string) (string, error) {
 // EditJSON rewrites a JSON settings file, through a symbolic link if it is one. The first
 // time, it keeps the original next to path.
 func EditJSON(path string, edit func(Object) (Object, error)) error {
+	return EditJSONMode(path, 0o644, edit)
+}
+
+// EditJSONMode is EditJSON with an explicit mode for newly created files. When createMode is
+// 0600 (files holding secrets such as MCP Bearer tokens), existing files and backups are also
+// tightened to 0600 and missing parent directories are created with 0700.
+func EditJSONMode(path string, createMode os.FileMode, edit func(Object) (Object, error)) error {
+	secret := createMode == 0o600
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -137,27 +145,49 @@ func EditJSON(path string, edit func(Object) (Object, error)) error {
 		return err
 	}
 	out.WriteByte('\n')
-	if bytes.Equal(out.Bytes(), old) {
-		return nil
-	}
-	mode := os.FileMode(0o644)
-	if st, err := os.Stat(path); err == nil {
-		mode = st.Mode().Perm()
-		if backup := path + ".before-ptm-link"; !exists(backup) {
-			if err := os.WriteFile(backup, old, mode); err != nil {
-				return err
-			}
-		}
-	}
 	target, err := linkTarget(path)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	mode := createMode
+	existed := false
+	if st, err := os.Stat(path); err == nil {
+		existed = true
+		if secret {
+			mode = 0o600
+		} else {
+			mode = st.Mode().Perm()
+		}
+	}
+	if bytes.Equal(out.Bytes(), old) {
+		if existed && secret {
+			_ = os.Chmod(target, 0o600)
+		}
+		return nil
+	}
+	if existed {
+		if backup := path + ".before-ptm-link"; !exists(backup) {
+			if err := os.WriteFile(backup, old, mode); err != nil {
+				return err
+			}
+			if secret {
+				_ = os.Chmod(backup, 0o600)
+			}
+		}
+	}
+	dirMode := os.FileMode(0o755)
+	if secret {
+		dirMode = 0o700
+	}
+	if err := os.MkdirAll(filepath.Dir(target), dirMode); err != nil {
 		return err
 	}
 	tmp := target + ".ptm-link-tmp"
 	if err := os.WriteFile(tmp, out.Bytes(), mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, target)

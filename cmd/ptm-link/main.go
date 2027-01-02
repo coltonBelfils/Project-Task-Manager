@@ -226,7 +226,7 @@ func run(args []string) error {
 		defer stop()
 		d := &link.Daemon{Client: link.Client{Server: *server, Token: token}, Machine: *machine, Logf: log.Printf,
 			T3: t3.Connector{Bin: find("t3")}, Agy: agy.Connector{Bin: find("agy"), Logf: log.Printf},
-			RunStateDir: runner.DefaultRunStateDir(), Git: linkgit.New()}
+			RunStateDir: runner.DefaultRunStateDir(), Git: linkgit.New(), LookPath: lookPathFunc}
 		d.Git.HookTimeout = cfg.GitHookTimeout
 		if cfg.Warning != "" {
 			log.Print(cfg.Warning)

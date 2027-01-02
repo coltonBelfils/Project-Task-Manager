@@ -68,6 +68,9 @@ type Daemon struct {
 	DrainCap, DrainSettle time.Duration
 	// RunGH runs `gh` for wait.gh (tests); nil runs the gh on PATH.
 	RunGH func(ctx context.Context, args ...string) ([]byte, error)
+	// Home and LookPath override user home directory and binary lookup for harness scans (tests).
+	Home     string
+	LookPath func(string) (string, error)
 
 	mu       sync.Mutex
 	sessions map[string]*session

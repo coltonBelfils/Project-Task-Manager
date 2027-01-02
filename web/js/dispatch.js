@@ -458,21 +458,44 @@ function settingsSection(project, ds, act) {
   ]);
 }
 
+function machineHarnesses(m) {
+  return Array.isArray(m.harnesses)
+    ? m.harnesses.filter((h) => h.installed && h.status !== 'inherited' && h.status !== 'not_installed')
+    : [];
+}
+
+const harnessNeedsSetup = (h) => h.status !== 'ok' || (h.detail || '').includes('out of sync');
+
 function capacitySection(machines, models, act) {
   const usable = machines.filter(available).length;
   const enabled = models.profiles.filter((p) => p.enabled).length;
+  let harnessIssues = 0;
   const machineRows = machines.map((m) => {
     let adapters = [];
     try { adapters = (Array.isArray(m.adapters) ? m.adapters : []).filter((a) => a.available).map((a) => a.adapter); } catch { adapters = []; }
-    return el('div', { class: 'team-head' }, [
-      el('span', { class: `team-dot ${available(m) ? 'busy' : 'stale'}` }),
-      el('strong', { text: m.machine }),
-      el('span', { class: 'muted', text: [`${m.os || '?'}/${m.arch || '?'}`, `up to ${m.max_concurrency} runs`, adapters.length ? `runs ${adapters.join(', ')}` : '',
-        m.dispatch_enabled ? '' : 'opted out of dispatch', m.disconnected_at ? `offline since ${relTime(m.disconnected_at)}` : '', `reported ${relTime(m.updated_at)}`].filter(Boolean).join(' · ') }),
+    const harnesses = machineHarnesses(m);
+    const bad = harnesses.filter(harnessNeedsSetup);
+    harnessIssues += bad.length;
+    return el('div', { class: 'dispatch-machine' }, [
+      el('div', { class: 'team-head' }, [
+        el('span', { class: `team-dot ${available(m) ? 'busy' : 'stale'}` }),
+        el('strong', { text: m.machine }),
+        el('span', { class: 'muted', text: [`${m.os || '?'}/${m.arch || '?'}`, `up to ${m.max_concurrency} runs`, adapters.length ? `runs ${adapters.join(', ')}` : '',
+          m.dispatch_enabled ? '' : 'opted out of dispatch', m.disconnected_at ? `offline since ${relTime(m.disconnected_at)}` : '', `reported ${relTime(m.updated_at)}`].filter(Boolean).join(' · ') }),
+      ]),
+      harnesses.length ? el('div', { class: 'dispatch-harnesses' }, [
+        ...harnesses.map((h) => {
+          const warn = harnessNeedsSetup(h);
+          const label = warn ? `${h.name}: ${h.status === 'ok' ? 'profile out of sync' : h.status.replace(/_/g, ' ')}` : `${h.name}: ok`;
+          return el('span', { class: `badge ${warn ? 'badge-stale' : 'badge-neutral'}`, title: h.detail || h.config || '', text: label });
+        }),
+        bad.length ? el('span', { class: 'muted', text: `Run ptm-link doctor --fix on ${m.machine}` }) : null,
+      ]) : null,
     ]);
   });
   const cooling = (models.health || []).filter((h) => h.state !== 'healthy');
-  return section('capacity', [el('strong', { text: 'Machines and models' }), el('span', { class: 'muted', text: ` ${usable} machine(s) available · ${enabled} model(s) enabled${cooling.length ? ` · ${cooling.length} rate limited` : ''}` })], [
+  const issueNote = harnessIssues ? ` · ${harnessIssues} harness${harnessIssues === 1 ? ' needs' : 'es need'} MCP setup` : '';
+  return section('capacity', [el('strong', { text: 'Machines and models' }), el('span', { class: 'muted', text: ` ${usable} machine(s) available · ${enabled} model(s) enabled${cooling.length ? ` · ${cooling.length} rate limited` : ''}${issueNote}` })], [
     el('h4', { text: 'Machines' }),
     machines.length ? null : el('p', { class: 'muted', text: 'No ptm-link machine has reported yet. Install ptm-link on a computer with your agents; runs start there.' }),
     ...machineRows,

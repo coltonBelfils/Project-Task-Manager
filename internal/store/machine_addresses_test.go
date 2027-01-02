@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"ptm/internal/db"
+	"ptm/internal/model"
 )
 
 // PTM-850: every session asks this on its first call, so it must not wait for a writer.
@@ -70,5 +72,61 @@ func TestAnAddressNamesItsMachine(t *testing.T) {
 		if due, err := s.LinkNoticeDue(ctx, "192.0.2.3"); err != nil || due == declined {
 			t.Errorf("declined %v: due %v %v", declined, due, err)
 		}
+	}
+}
+
+func TestUnconfiguredHarnessesForAddr(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "harnesses.db")
+	conn := openTestDB(t, dbPath)
+	ctx := context.Background()
+	acc := NewAccounts(conn)
+	localUser, _ := acc.UserByID(ctx, LocalUserID)
+	bob, err := acc.CreateUser(ctx, localUser, CreateUserInput{Handle: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := ForUser(conn, LocalUserID)
+	sBob := ForUser(conn, bob.ID)
+
+	if err := s.LinkSeen(ctx, "mba", []string{"100.98.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	harnesses, _ := json.Marshal([]model.MachineHarness{
+		{Harness: "antigravity", Name: "Antigravity", Installed: true, Status: "ok"},
+		{Harness: "claude", Name: "Claude Code", Installed: true, Status: "missing"},
+		{Harness: "codex", Name: "Codex", Installed: false, Status: "not_installed"},
+		{Harness: "t3", Name: "T3 Code", Installed: true, Status: "inherited"},
+	})
+	if _, err := s.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mba", OS: "darwin", Arch: "arm64", Harnesses: harnesses}); err != nil {
+		t.Fatal(err)
+	}
+	machine, issues, err := s.UnconfiguredHarnessesForAddr(ctx, "100.98.0.1")
+	if err != nil || machine != "mba" || len(issues) != 1 || issues[0].Harness != "claude" {
+		t.Fatalf("got machine=%q issues=%+v err=%v", machine, issues, err)
+	}
+	// Owner isolation: bob sees nothing.
+	if m, iss, err := sBob.UnconfiguredHarnessesForAddr(ctx, "100.98.0.1"); err != nil || m != "" || len(iss) != 0 {
+		t.Fatalf("bob saw %q %+v %v", m, iss, err)
+	}
+	// Declined address suppresses notices.
+	if err := s.DeclineLink(ctx, "100.98.0.1", true); err != nil {
+		t.Fatal(err)
+	}
+	if m, iss, err := s.UnconfiguredHarnessesForAddr(ctx, "100.98.0.1"); err != nil || m != "" || len(iss) != 0 {
+		t.Fatalf("declined saw %q %+v %v", m, iss, err)
+	}
+	// Re-enabled and fixed clears issues.
+	if err := s.DeclineLink(ctx, "100.98.0.1", false); err != nil {
+		t.Fatal(err)
+	}
+	fixed, _ := json.Marshal([]model.MachineHarness{
+		{Harness: "antigravity", Name: "Antigravity", Installed: true, Status: "ok"},
+		{Harness: "claude", Name: "Claude Code", Installed: true, Status: "ok"},
+	})
+	if _, err := s.UpsertMachineCapabilities(ctx, model.MachineCapabilities{Machine: "mba", Harnesses: fixed}); err != nil {
+		t.Fatal(err)
+	}
+	if m, iss, err := s.UnconfiguredHarnessesForAddr(ctx, "100.98.0.1"); err != nil || m != "" || len(iss) != 0 {
+		t.Fatalf("after fix saw %q %+v %v", m, iss, err)
 	}
 }

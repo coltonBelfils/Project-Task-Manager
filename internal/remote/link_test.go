@@ -469,3 +469,66 @@ func TestMachineLinkedTracksStreams(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestHarnessMCPNoticeInNext(t *testing.T) {
+	dir := t.TempDir()
+	linkDir := filepath.Join(dir, "link")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(linkDir, "ptm-link-darwin-arm64"), []byte("bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app := newApp(t, filepath.Join(dir, "ptm.db"), func(c *Config) { c.LinkDir = linkDir; c.TrustProxy = true })
+	h := app.Handler()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go func() { _ = Serve(ctx, ln, h) }()
+	base := "http://" + ln.Addr().String()
+
+	stream, closeStream := openStream(t, base, tokA, "mba&addr=100.64.0.9&os=darwin&arch=arm64")
+	defer closeStream()
+	select {
+	case <-stream:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream sent nothing")
+	}
+
+	postCaps := func(harnesses string) {
+		body := `{"machine":"mba","os":"darwin","arch":"arm64","harnesses":` + harnesses + `}`
+		hd := map[string]string{"Authorization": "Bearer " + tokA, "Content-Type": "application/json"}
+		if rec := doFrom(t, h, "100.64.0.9:50000", "POST", "/v1/link/capabilities", strings.NewReader(body), hd); rec.Code != 200 {
+			t.Fatalf("capabilities: %d %s", rec.Code, rec.Body)
+		}
+	}
+	next := func(addr string) string {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_next","arguments":{"all_projects":true}}}`
+		hd := map[string]string{"Authorization": "Bearer " + tokA, "X-Forwarded-For": addr, "X-Forwarded-Host": "example.com", "X-Forwarded-Proto": "https"}
+		return doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(body), hd).Body.String()
+	}
+
+	postCaps(`[{"harness":"antigravity","name":"Antigravity","installed":true,"status":"ok"},{"harness":"claude","name":"Claude Code","installed":true,"status":"missing"}]`)
+	if got := next("100.64.0.9"); !strings.Contains(got, "harness_mcp") || !strings.Contains(got, "Claude Code (missing)") || !strings.Contains(got, "ptm-link doctor --fix") {
+		t.Fatalf("expected harness_mcp notice, got: %s", got)
+	}
+	// Fixed clears the notice.
+	postCaps(`[{"harness":"antigravity","name":"Antigravity","installed":true,"status":"ok"},{"harness":"claude","name":"Claude Code","installed":true,"status":"ok"}]`)
+	if got := next("100.64.0.9"); strings.Contains(got, "harness_mcp") {
+		t.Fatalf("unexpected harness_mcp after fix: %s", got)
+	}
+	// Unconfigured again, then suppressed by link_notice: false.
+	postCaps(`[{"harness":"claude","name":"Claude Code","installed":true,"status":"stale_url"}]`)
+	if got := next("100.64.0.9"); !strings.Contains(got, "Claude Code (stale_url)") {
+		t.Fatalf("expected stale_url notice, got: %s", got)
+	}
+	decline := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ptm_team","arguments":{"action":"settings","link_notice":false}}}`
+	hd := map[string]string{"Authorization": "Bearer " + tokA, "X-Forwarded-For": "100.64.0.9", "X-Forwarded-Host": "example.com", "X-Forwarded-Proto": "https"}
+	_ = doFrom(t, h, "127.0.0.1:50000", "POST", "/mcp", strings.NewReader(decline), hd)
+	if got := next("100.64.0.9"); strings.Contains(got, "harness_mcp") {
+		t.Fatalf("unexpected harness_mcp after link_notice:false: %s", got)
+	}
+}

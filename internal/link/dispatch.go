@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	"ptm/internal/harness"
 	linkgit "ptm/internal/link/git"
 	"ptm/internal/link/providerkeys"
 	"ptm/internal/link/runner"
@@ -474,6 +476,28 @@ func (d *Daemon) Capabilities(ctx context.Context) model.MachineCapabilities {
 		repos = []model.MachineRepo{}
 	}
 	m.Repos, _ = json.Marshal(repos)
+
+	home := d.Home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	lookPath := d.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	var harnesses []model.MachineHarness
+	if home != "" {
+		for _, h := range harness.Scan(harness.ScanOptions{Home: home, Server: d.Client.Server, LookPath: lookPath}) {
+			harnesses = append(harnesses, model.MachineHarness{
+				Harness: h.Harness, Name: h.Name, Installed: h.Installed,
+				Config: h.Config, Status: h.Status, URL: h.URL, Command: h.Command, Detail: h.Detail,
+			})
+		}
+	}
+	if harnesses == nil {
+		harnesses = []model.MachineHarness{}
+	}
+	m.Harnesses, _ = json.Marshal(harnesses)
 	return m
 }
 

@@ -68,3 +68,30 @@ test('settings section exposes all four agent dispatch limit inputs without inli
   assert.match(main.textContent, /Agent-spawned runs/);
   assert.equal(main.querySelectorAll('[style]').length, 0);
 });
+
+test('capacity section flags unconfigured machine harnesses without inline styles', async () => {
+  const machines = [{
+    machine: 'MacBookAir',
+    os: 'darwin',
+    arch: 'arm64',
+    max_concurrency: 4,
+    dispatch_enabled: true,
+    adapters: [],
+    harnesses: [
+      { harness: 'antigravity', name: 'Antigravity', installed: true, status: 'ok' },
+      { harness: 'claude', name: 'Claude Code', installed: true, status: 'missing' },
+      { harness: 'codex', name: 'Codex', installed: false, status: 'not_installed' },
+      { harness: 't3', name: 'T3 Code', installed: true, status: 'inherited' },
+    ],
+    updated_at: '2026-12-22T10:00:00Z',
+  }];
+  const main = await render([], machines);
+  const text = main.textContent;
+  assert.match(text, /1 harness needs MCP setup/);
+  assert.match(text, /Antigravity: ok/);
+  assert.match(text, /Claude Code: missing/);
+  assert.match(text, /Run ptm-link doctor --fix on MacBookAir/);
+  assert.doesNotMatch(text, /Codex/);
+  assert.doesNotMatch(text, /T3 Code/);
+  assert.equal(main.querySelectorAll('[style]').length, 0);
+});

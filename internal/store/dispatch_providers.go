@@ -163,6 +163,10 @@ func (s *Store) UpsertMachineCapabilities(ctx context.Context, m model.MachineCa
 	if err != nil {
 		return m, err
 	}
+	harnesses, err := jsonArray("harnesses", m.Harnesses)
+	if err != nil {
+		return m, err
+	}
 	if m.MaxConcurrency < 0 {
 		return m, validationErr("max_concurrency cannot be negative")
 	}
@@ -170,14 +174,14 @@ func (s *Store) UpsertMachineCapabilities(ctx context.Context, m model.MachineCa
 	m.UpdatedAt = nowUTC()
 	err = s.withTx(ctx, func(tx *Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO machines(owner_id, name, os, arch, adapters_json, providers_json,
-			repos_json, max_concurrency, dispatch_enabled, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+			repos_json, harnesses_json, max_concurrency, dispatch_enabled, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(owner_id, name) DO UPDATE SET os=excluded.os, arch=excluded.arch, adapters_json=excluded.adapters_json,
-			providers_json=excluded.providers_json, repos_json=excluded.repos_json, max_concurrency=excluded.max_concurrency,
-			dispatch_enabled=excluded.dispatch_enabled, updated_at=excluded.updated_at`,
-			tx.userID, m.Machine, m.OS, m.Arch, adapters, providers, repos, m.MaxConcurrency, boolInt(m.DispatchEnabled), m.UpdatedAt)
+			providers_json=excluded.providers_json, repos_json=excluded.repos_json, harnesses_json=excluded.harnesses_json,
+			max_concurrency=excluded.max_concurrency, dispatch_enabled=excluded.dispatch_enabled, updated_at=excluded.updated_at`,
+			tx.userID, m.Machine, m.OS, m.Arch, adapters, providers, repos, harnesses, m.MaxConcurrency, boolInt(m.DispatchEnabled), m.UpdatedAt)
 		return err
 	})
-	m.Adapters, m.Providers, m.Repos = json.RawMessage(adapters), json.RawMessage(providers), json.RawMessage(repos)
+	m.Adapters, m.Providers, m.Repos, m.Harnesses = json.RawMessage(adapters), json.RawMessage(providers), json.RawMessage(repos), json.RawMessage(harnesses)
 	return m, err
 }
 
@@ -195,7 +199,7 @@ func (s *Store) SetMachineDisconnected(ctx context.Context, machine, at string) 
 func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCapabilities, error) {
 	var out []model.MachineCapabilities
 	err := s.withReadTx(ctx, func(tx *Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT name, os, arch, adapters_json, providers_json, repos_json, max_concurrency,
+		rows, err := tx.QueryContext(ctx, `SELECT name, os, arch, adapters_json, providers_json, repos_json, harnesses_json, max_concurrency,
 			dispatch_enabled, updated_at, disconnected_at FROM machines WHERE owner_id = ? ORDER BY updated_at DESC, name`, tx.userID)
 		if err != nil {
 			return err
@@ -203,15 +207,64 @@ func (s *Store) ListMachineCapabilities(ctx context.Context) ([]model.MachineCap
 		defer rows.Close()
 		for rows.Next() {
 			var m model.MachineCapabilities
-			var a, p, r string
+			var a, p, r, h string
 			var en int
-			if err := rows.Scan(&m.Machine, &m.OS, &m.Arch, &a, &p, &r, &m.MaxConcurrency, &en, &m.UpdatedAt, &m.DisconnectedAt); err != nil {
+			if err := rows.Scan(&m.Machine, &m.OS, &m.Arch, &a, &p, &r, &h, &m.MaxConcurrency, &en, &m.UpdatedAt, &m.DisconnectedAt); err != nil {
 				return err
 			}
-			m.Adapters, m.Providers, m.Repos, m.DispatchEnabled = json.RawMessage(a), json.RawMessage(p), json.RawMessage(r), en != 0
+			m.Adapters, m.Providers, m.Repos, m.Harnesses, m.DispatchEnabled = json.RawMessage(a), json.RawMessage(p), json.RawMessage(r), json.RawMessage(h), en != 0
 			out = append(out, m)
 		}
 		return rows.Err()
 	})
 	return out, err
+}
+
+// UnconfiguredHarnessesForAddr returns the machine mapped to addr and any installed harnesses on
+// it whose ptm MCP entry needs setup or repair. Returns nil if the address is unknown, has no
+// machine, or the user declined ptm-link notices there.
+func (s *Store) UnconfiguredHarnessesForAddr(ctx context.Context, addr string) (string, []model.MachineHarness, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", nil, nil
+	}
+	var machine string
+	var issues []model.MachineHarness
+	err := s.withReadTx(ctx, func(tx *Tx) error {
+		var declined string
+		err := tx.QueryRowContext(ctx, `SELECT machine, declined_at FROM machine_addresses WHERE owner_id = ? AND addr = ?`,
+			tx.userID, addr).Scan(&machine, &declined)
+		if errors.Is(err, sql.ErrNoRows) || declined != "" || machine == "" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var raw string
+		err = tx.QueryRowContext(ctx, `SELECT harnesses_json FROM machines WHERE owner_id = ? AND name = ?`,
+			tx.userID, machine).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var list []model.MachineHarness
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			return nil
+		}
+		for _, h := range list {
+			if !h.Installed || h.Status == "inherited" || h.Status == "not_installed" {
+				continue
+			}
+			if h.Status != "ok" || strings.Contains(h.Detail, "out of sync") {
+				issues = append(issues, h)
+			}
+		}
+		return nil
+	})
+	if len(issues) == 0 {
+		return "", nil, err
+	}
+	return machine, issues, err
 }

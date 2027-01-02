@@ -457,6 +457,19 @@ type ProviderHealth struct {
 	UpdatedAt           string `json:"updated_at"`
 }
 
+// MachineHarness is the secret-free MCP configuration status of one agent harness on a
+// ptm-link machine.
+type MachineHarness struct {
+	Harness   string `json:"harness"`
+	Name      string `json:"name"`
+	Installed bool   `json:"installed"`
+	Config    string `json:"config,omitempty"`
+	Status    string `json:"status"`
+	URL       string `json:"url,omitempty"`
+	Command   string `json:"command,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
 // MachineCapabilities is what one ptm-link machine reported it can run.
 type MachineCapabilities struct {
 	Machine         string          `json:"machine"`
@@ -465,6 +478,7 @@ type MachineCapabilities struct {
 	Adapters        json.RawMessage `json:"adapters,omitempty"`  // []RunnerCapabilities
 	Providers       json.RawMessage `json:"providers,omitempty"` // []runner.ProviderOffering
 	Repos           json.RawMessage `json:"repos,omitempty"`     // [{root_path, default_branch}]
+	Harnesses       json.RawMessage `json:"harnesses,omitempty"` // []MachineHarness
 	MaxConcurrency  int             `json:"max_concurrency"`
 	DispatchEnabled bool            `json:"dispatch_enabled"`
 	UpdatedAt       string          `json:"updated_at,omitempty"`

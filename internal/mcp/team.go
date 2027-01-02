@@ -289,12 +289,26 @@ func (s *Server) linkNotice(ctx context.Context) string {
 		return "Tell the user (update_link): the ptm-link on this computer is too old to update itself. " +
 			"Rerunning `" + s.opts.LinkInstall + "` once installs a ptm-link that keeps itself up to date from then on. Until then, this notice comes with every ptm_next."
 	}
-	if due, err := s.store.LinkNoticeDue(ctx, s.opts.ClientAddr); err != nil || !due {
+	if due, err := s.store.LinkNoticeDue(ctx, s.opts.ClientAddr); err != nil {
+		return ""
+	} else if due {
+		return "Tell the user (install_link): this computer does not run ptm-link, so ptm agents here get team messages only with ptm replies, and idle ones are never woken. " +
+			"They install it with `" + s.opts.LinkInstall + "` (or you run it, with their OK); sessions opened before then must be restarted to get its hooks. " +
+			`If they don't want it on this computer, call ptm_team {action: "settings", link_notice: false}. Until one of those happens, this notice comes with every ptm_next.`
+	}
+	machine, issues, err := s.store.UnconfiguredHarnessesForAddr(ctx, s.opts.ClientAddr)
+	if err != nil || len(issues) == 0 {
 		return ""
 	}
-	return "Tell the user (install_link): this computer does not run ptm-link, so ptm agents here get team messages only with ptm replies, and idle ones are never woken. " +
-		"They install it with `" + s.opts.LinkInstall + "` (or you run it, with their OK); sessions opened before then must be restarted to get its hooks. " +
-		`If they don't want it on this computer, call ptm_team {action: "settings", link_notice: false}. Until one of those happens, this notice comes with every ptm_next.`
+	var parts []string
+	for _, h := range issues {
+		reason := h.Status
+		if h.Status == "ok" && strings.Contains(h.Detail, "out of sync") {
+			reason = "profile out of sync"
+		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", h.Name, reason))
+	}
+	return fmt.Sprintf("Tell the user (harness_mcp): on %s, ptm MCP needs setup in %s. Run `ptm-link doctor --fix` there to configure it.", machine, strings.Join(parts, ", "))
 }
 
 // addLinkNotice puts the ptm-link notice ahead of a ptm_next reply, where it is not missed.

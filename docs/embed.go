@@ -30,6 +30,142 @@ var EngineeringCraftSkillMD string
 //go:embed skill/ui-ux-craft/SKILL.md
 var UIUXCraftSkillMD string
 
+// SpecAndInterviewSkillMD is the bundled spec and interview skill file.
+//
+//go:embed skill/spec-and-interview/SKILL.md
+var SpecAndInterviewSkillMD string
+
+// ReviewAndSecuritySkillMD is the bundled code review and security skill file.
+//
+//go:embed skill/review-and-security/SKILL.md
+var ReviewAndSecuritySkillMD string
+
+// TestingCraftSkillMD is the bundled testing craftsmanship skill file.
+//
+//go:embed skill/testing-craft/SKILL.md
+var TestingCraftSkillMD string
+
+// SimplifyAndRefactorSkillMD is the bundled simplification and refactoring skill file.
+//
+//go:embed skill/simplify-and-refactor/SKILL.md
+var SimplifyAndRefactorSkillMD string
+
+// BundledSkill describes a skill file shipped with ptm and installed by SetupGuide.
+type BundledSkill struct {
+	Name      string
+	Title     string
+	Summary   string
+	AvoidWhen string
+	Content   string
+	Craft     bool
+}
+
+// BundledSkills returns all bundled skills in display order (single source of truth for setup,
+// craft guide indexing, and progressive MCP skill loading).
+func BundledSkills() []BundledSkill {
+	return []BundledSkill{
+		{
+			Name:    "ptm",
+			Title:   "ptm Workflow",
+			Summary: "Session start, task logging, claims, user decisions, and durable project notes.",
+			Content: SkillMD,
+		},
+		{
+			Name:      "engineering-craft",
+			Title:     "Engineering Craft, Architecture & Ownership",
+			Summary:   "Architecture, data modeling, safe migrations, surgical diffs, systematic debugging, and 3-strike stop.",
+			AvoidWhen: "trivial typo or formatting tweaks",
+			Content:   EngineeringCraftSkillMD,
+			Craft:     true,
+		},
+		{
+			Name:      "ui-ux-craft",
+			Title:     "UI/UX & Product Craft",
+			Summary:   "Visual hierarchy, state coverage, accessibility, and pre-ship UI finish pass (distill, harden, clarify, live check).",
+			AvoidWhen: "pure backend or data-layer changes",
+			Content:   UIUXCraftSkillMD,
+			Craft:     true,
+		},
+		{
+			Name:      "spec-and-interview",
+			Title:     "Spec & Interview",
+			Summary:   "Read first, walk frontier decisions one at a time, and turn settled intent into atomic ptm_ask calls and leaves.",
+			AvoidWhen: "clear bug fixes or fully specified tasks",
+			Content:   SpecAndInterviewSkillMD,
+			Craft:     true,
+		},
+		{
+			Name:      "review-and-security",
+			Title:     "Review & Security",
+			Summary:   "Risk-first differential audits, verified severity triage, cross-model second opinions, and non-sycophantic review replies.",
+			AvoidWhen: "initial feature design or pure formatting passes",
+			Content:   ReviewAndSecuritySkillMD,
+			Craft:     true,
+		},
+		{
+			Name:      "testing-craft",
+			Title:     "Testing Craft",
+			Summary:   "Red-green-refactor, behavior-first tests, failure paths, property/fuzz tests, and offline verify_cmds.",
+			AvoidWhen: "pure docs or copy-only edits",
+			Content:   TestingCraftSkillMD,
+			Craft:     true,
+		},
+		{
+			Name:      "simplify-and-refactor",
+			Title:     "Simplify & Refactor",
+			Summary:   "Post-implementation diff simplification and characterization-backed, behavior-preserving refactoring.",
+			AvoidWhen: "drive-by edits in unrelated bug fixes",
+			Content:   SimplifyAndRefactorSkillMD,
+			Craft:     true,
+		},
+	}
+}
+
+// CraftSkills returns the bundled craft playbooks (excluding the base ptm workflow skill).
+func CraftSkills() []BundledSkill {
+	all := BundledSkills()
+	out := make([]BundledSkill, 0, len(all))
+	for _, s := range all {
+		if s.Craft {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// CraftSkillNames returns the names of all bundled craft playbooks in display order.
+func CraftSkillNames() []string {
+	skills := CraftSkills()
+	names := make([]string, len(skills))
+	for i, s := range skills {
+		names[i] = s.Name
+	}
+	return names
+}
+
+// CraftSkillByName looks up a bundled craft playbook by name (case-insensitive).
+func CraftSkillByName(name string) (BundledSkill, bool) {
+	want := strings.ToLower(strings.TrimSpace(name))
+	if want == "" {
+		return BundledSkill{}, false
+	}
+	for _, s := range CraftSkills() {
+		if s.Name == want {
+			return s, true
+		}
+	}
+	return BundledSkill{}, false
+}
+
+// CraftSkillBody returns a craft playbook without its YAML frontmatter.
+func CraftSkillBody(name string) (string, bool) {
+	s, ok := CraftSkillByName(name)
+	if !ok {
+		return "", false
+	}
+	return stripFrontmatter(s.Content), true
+}
+
 //go:embed DEFAULT_CRAFT_NOTE.md
 var defaultCraftNoteBody string
 
@@ -110,10 +246,27 @@ func stripFrontmatter(md string) string {
 	return s
 }
 
-// CraftGuide combines the bundled engineering-craft and ui-ux-craft playbooks without their
-// skill frontmatter so MCP-only sessions can read the same source of truth via ptm_guide.
+// CraftGuide returns a compact index of bundled craft playbooks so MCP-only sessions can load
+// one playbook on demand via ptm_guide {skill: "<name>"} or ptm://skill/<name>.
 func CraftGuide() string {
-	return strings.TrimSpace(stripFrontmatter(EngineeringCraftSkillMD) + "\n\n---\n\n" + stripFrontmatter(UIUXCraftSkillMD))
+	var b strings.Builder
+	b.WriteString("# ptm Craft Playbooks\n\n")
+	b.WriteString("Load only the playbook you need: `.agents/skills/<name>/SKILL.md`, `ptm_guide {skill: \"<name>\"}`, or `ptm://skill/<name>`.\n\n")
+	for _, s := range CraftSkills() {
+		b.WriteString("- `")
+		b.WriteString(s.Name)
+		b.WriteString("` — **")
+		b.WriteString(s.Title)
+		b.WriteString("**: ")
+		b.WriteString(s.Summary)
+		if s.AvoidWhen != "" {
+			b.WriteString(" *(Skip: ")
+			b.WriteString(s.AvoidWhen)
+			b.WriteString(".)*")
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // SetupGuide tells an agent how to write ptm's files into a repository using only its MCP
@@ -132,13 +285,19 @@ func SetupGuide(project string, hosted bool) string {
 		}
 		text = text[:i] + steps + text[j+len(end):]
 	}
+	skills := BundledSkills()
+	listParts := make([]string, len(skills))
+	sectionParts := make([]string, len(skills))
+	for i, s := range skills {
+		listParts[i] = "`" + s.Name + "/SKILL.md`"
+		sectionParts[i] = "## Skill file (`" + s.Name + "/SKILL.md`)\n\n````markdown\n" + strings.TrimSpace(s.Content) + "\n````"
+	}
 	snippet := strings.Replace(strings.TrimSpace(AgentsSnippet), "passing `project` or `cwd`", "passing `project: \""+project+"\"`", 1)
 	return strings.TrimSpace(strings.NewReplacer(
 		"{{PROJECT}}", project,
 		"{{SNIPPET}}", snippet,
-		"{{SKILL}}", strings.TrimSpace(SkillMD),
-		"{{ENGINEERING_CRAFT_SKILL}}", strings.TrimSpace(EngineeringCraftSkillMD),
-		"{{UI_UX_CRAFT_SKILL}}", strings.TrimSpace(UIUXCraftSkillMD),
+		"{{SKILL_LIST}}", strings.Join(listParts, ", "),
+		"{{SKILL_SECTIONS}}", strings.Join(sectionParts, "\n\n"),
 	).Replace(text))
 }
 

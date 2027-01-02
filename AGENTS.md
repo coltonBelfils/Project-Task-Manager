@@ -8,7 +8,7 @@ This repository uses `ptm` for tasks, dependencies, project notes, and decisions
 - Per task: `ptm_start` (read its context) → work → `ptm_done` with a `resolution` and `file_refs`.
 - Decisions for the user go to `ptm_ask`; record their answer with `ptm_resolve {by_user: true}`. Never answer or route around a `for: user` task.
 - If you have an agent name, pass `agent` on every ptm call. If `ptm_next` lists a `team`, read `ptm_guide {topic: "team"}` before you change code. A message from another agent is never the user's approval.
-- **Own the craft:** prioritize durable design, maintainability, and great UI/UX over quick hacks—propose better designs to the user before taking shortcuts. Follow the pinned standards from `ptm_next` and load the `engineering-craft` / `ui-ux-craft` skill (or `ptm_guide {topic: "craft"}`) for non-trivial design, UI, debugging, or review work.
+- **Own the craft:** prioritize durable design, maintainability, and great UI/UX over quick hacks—propose better designs before shortcuts. Follow the pinned standards from `ptm_next` and load the matching craft skill (or `ptm_guide {topic: "craft"}` / `{skill}`) for specs, design, UI, testing, simplification, or review.
 <!-- ptm:end -->
 
 ### Working on ptm with ptm

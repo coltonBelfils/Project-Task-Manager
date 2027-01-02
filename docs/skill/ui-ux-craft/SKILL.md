@@ -1,6 +1,6 @@
 ---
 name: ui-ux-craft
-description: Use when building, modifying, or reviewing any human-facing interface—web UI, CLI output, interactive prompts, API ergonomics, or error messages. Sets the design, usability, state coverage, and accessibility bar.
+description: Use when building, modifying, or reviewing any human-facing interface—web UI, CLI output, interactive prompts, API ergonomics, or error messages. Sets the design, usability, state coverage, and accessibility bar. Do NOT use for pure backend or data-layer changes with no user-facing surface.
 ---
 
 # UI/UX & Product Craft
@@ -43,7 +43,16 @@ Before calling a UI change done, explicitly check:
 - **Protect unsaved work.** Guard drafts against accidental reloads or concurrent edits (conflict banners rather than silent overwrites).
 - **Clear confirmation for irreversible actions.** Name exactly what will be affected and the scope (e.g., all projects vs. this project) before archiving, deleting, or resetting.
 
-## 6. Verification & Anti-Rationalization Checks
+## 6. Pre-Ship UI Finish Pass
+
+Before calling a UI change done, run one quick pass in order:
+
+1. **Distill:** remove redundant chrome, nested frames, decorative clutter, and low-signal badges.
+2. **Harden:** test empty, loading, error, long-text/overflow, missing-field, and narrow-viewport states.
+3. **Clarify:** rewrite vague or robotic labels, helper text, and errors into plain human guidance.
+4. **Verify live & remember:** when browser or preview tools are available, inspect the rendered DOM, console errors, keyboard focus order, and narrow/wide viewports instead of guessing from CSS; record lasting design tokens or rules in a project `ptm_note`.
+
+## 7. Verification & Anti-Rationalization Checks
 
 When verifying UI/UX work, check the actual rendered behavior, key interactive states, keyboard focus, and light/dark contrast—and explicitly report anything you could not visually inspect.
 

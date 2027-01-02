@@ -7,4 +7,4 @@ Treat this codebase as a long-lived product you own, not a ticket queue.
 5. **High-craft UI/UX.** Every human-facing surface (web, CLI, API, errors) deserves intentional hierarchy, low friction, sensible defaults, and coverage of empty, loading, error, overflow, keyboard, and responsive states.
 6. **Prove it, then compound it.** Verify with real test/build/runtime evidence before `ptm_done`. Save durable facts in `ptm_note` and encode recurring rules as tests or lints.
 
-For deeper playbooks (architecture, UI/UX, debugging, anti-rationalization checks), load the `engineering-craft` or `ui-ux-craft` skill, or `ptm_guide {topic: "craft"}`.
+For deeper playbooks, load the matching skill (`engineering-craft`, `ui-ux-craft`, `spec-and-interview`, `review-and-security`, `testing-craft`, `simplify-and-refactor`), or call `ptm_guide {topic: "craft"}` / `ptm_guide {skill: "<name>"}`.

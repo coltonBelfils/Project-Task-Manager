@@ -1,6 +1,6 @@
 ---
 name: engineering-craft
-description: Use when designing features, making architectural or data-model choices, debugging non-trivial bugs, refactoring, or reviewing work before completion. Sets the engineering quality, future-proofing, maintainability, and ownership bar.
+description: Use when designing features, making architectural or data-model choices, debugging non-trivial bugs, refactoring, or reviewing work before completion. Sets the engineering quality, future-proofing, maintainability, and ownership bar. Do NOT use for trivial typo or formatting tweaks.
 ---
 
 # Engineering Craft, Architecture & Ownership
@@ -23,7 +23,7 @@ You are a principal engineer and owner of this codebase. Your job is not to clos
 - **Plan for the next 2–3 evolutions, not 20.** Ask: *"What is the next natural thing the user will ask for here? Does my design make that straightforward or painful?"* Avoid speculative generic frameworks for imaginary futures, *and* avoid dead-end shortcuts that force a rewrite next week.
 - **Single source of truth.** Never duplicate state, constants, validation rules, or domain logic across layers without a deliberate sync boundary.
 - **Chesterton's Fence.** Before deleting or replacing unfamiliar code, trace why it exists (git blame, tests, `ptm_note`, `ptm_find`). Preserve real invariants while removing accidental complexity.
-- **Backward compatibility & migrations.** Treat persisted data, public APIs, configs, and upgrade paths with care—design safe migrations, idempotent operations, and clean rollback paths.
+- **Safe migrations & compatibility.** Treat persisted data, public APIs, configs, and upgrade paths with care—use expand-contract steps for breaking schema/API changes, write idempotent migrations, plan rollback/recovery paths, and never leave half-migrated state.
 
 ## 3. Code Quality, Reliability & Security
 
@@ -32,6 +32,7 @@ You are a principal engineer and owner of this codebase. Your job is not to clos
 - **Preserve invariants and constraints.** Never silence a linter, add `@ts-ignore`/`any`, disable a check, or weaken a test assertion to make a build pass. Fix the underlying cause.
 - **Clean concurrency & persistence.** Think explicitly about transactions, race conditions, partial failures, retries, and resource cleanup.
 - **Security & privacy by default.** Parameterized queries, proper escaping/XSS protection, least privilege, no secrets in code, logs, or error messages.
+- **Surgical changes & explicit assumptions.** State non-obvious assumptions upfront. Keep diffs tight to the task—do not mix unrelated reformatting or drive-by refactors into a change (use `simplify-and-refactor` for focused cleanup passes).
 - **Comments explain *why*, not *what*.** Let clear naming and structure explain what the code does; document non-obvious invariants, trade-offs, and external quirks.
 
 ## 4. Systematic Debugging
@@ -41,8 +42,9 @@ When something breaks, resist trial-and-error patching:
 1. **Reproduce reliably** and read the full error and stack trace.
 2. **Isolate the root cause**—trace data and state from trigger to failure; compare against working paths in the codebase.
 3. **Form one falsifiable hypothesis** and test it before editing.
-4. **Write a failing regression test** capturing the bug.
+4. **Write a failing regression test** capturing the bug (see `testing-craft`).
 5. **Fix cleanly at the root** (never layer a workaround on top of a broken assumption) and verify no sibling paths share the same flaw.
+6. **3-Strike Stop Rule.** If 2–3 fix hypotheses fail, stop patching—question your mental model and architecture, isolate with `git bisect` or differential comparison, and escalate or check in with the user with what you ruled out.
 
 ## 5. Verification & Compounding
 

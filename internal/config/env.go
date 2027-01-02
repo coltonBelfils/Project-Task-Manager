@@ -32,6 +32,7 @@ const (
 	EnvAllowNewer      = "PTM_ALLOW_NEWER_SCHEMA"
 	EnvTrustProxy      = "PTM_TRUST_PROXY"
 	EnvPublicURL       = "PTM_PUBLIC_URL"
+	EnvWebURL          = "PTM_WEB_URL"
 	EnvBootstrapSHA256 = "PTM_BOOTSTRAP_TOKEN_SHA256"
 	EnvBootstrapAdmin  = "PTM_BOOTSTRAP_ADMIN"
 	EnvWorkerAgent     = "PTM_WORKER_AGENT"
@@ -132,18 +133,24 @@ type ServerConfig struct {
 	BootstrapTokenSHA256 string
 	BootstrapAdmin       string
 	PublicURL            string
+	WebURL               string
 	TrustProxy           bool
 }
 
-// LoadServerConfig reads PTM_BOOTSTRAP_TOKEN_SHA256, PTM_BOOTSTRAP_ADMIN, PTM_PUBLIC_URL and
-// PTM_TRUST_PROXY. Plaintext bootstrap tokens are rejected so they never end up in a server's
-// configuration.
+// LoadServerConfig reads PTM_BOOTSTRAP_TOKEN_SHA256, PTM_BOOTSTRAP_ADMIN, PTM_PUBLIC_URL,
+// PTM_WEB_URL and PTM_TRUST_PROXY. Plaintext bootstrap tokens are rejected so they never end up
+// in a server's configuration.
 func LoadServerConfig() (ServerConfig, error) {
 	if env("PTM_MCP_TOKENS") != "" {
 		return ServerConfig{}, model.NewAppError(model.ErrCodeValidation, "$PTM_MCP_TOKENS is no longer supported",
 			"Tokens are per user and stored in the database: unset it and create one with `ptm token create`.")
 	}
-	c := ServerConfig{BootstrapTokenSHA256: env(EnvBootstrapSHA256), BootstrapAdmin: env(EnvBootstrapAdmin), PublicURL: env(EnvPublicURL)}
+	c := ServerConfig{
+		BootstrapTokenSHA256: env(EnvBootstrapSHA256),
+		BootstrapAdmin:       env(EnvBootstrapAdmin),
+		PublicURL:            env(EnvPublicURL),
+		WebURL:               env(EnvWebURL),
+	}
 	switch {
 	case c.BootstrapTokenSHA256 == "" && c.BootstrapAdmin != "":
 		return c, invalid("%s is set but %s is not", EnvBootstrapAdmin, EnvBootstrapSHA256)

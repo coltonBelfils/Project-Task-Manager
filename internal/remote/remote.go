@@ -57,6 +57,9 @@ type Config struct {
 	// /link/install.sh, the ptm-link install notice, and worker MCP URLs. When set, it
 	// overrides Host and X-Forwarded-* headers.
 	PublicURL string
+	// WebURL is the optional Web UI base URL (http(s)://host[:port]) used in enrollment
+	// approval links (PTM_WEB_URL / --web-url).
+	WebURL string
 	// TrustProxy, when true, causes X-Forwarded-Host, X-Forwarded-Proto, and
 	// X-Forwarded-For headers to be honored from non-loopback peers as well as loopback
 	// proxies.
@@ -125,6 +128,11 @@ func New(cfg Config) (*App, error) {
 		return nil, fmt.Errorf("remote: public URL: %w", err)
 	}
 	cfg.PublicURL = pubURL
+	webURL, err := httpcore.NormalizePublicURL(cfg.WebURL)
+	if err != nil {
+		return nil, fmt.Errorf("remote: web URL: %w", err)
+	}
+	cfg.WebURL = webURL
 	if b := cfg.Bootstrap; b != nil {
 		h, err := store.NormalizeHandle(b.Handle)
 		if err != nil {
@@ -211,6 +219,11 @@ func (a *App) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /link/install.sh", a.serveInstallScript)
 	mux.HandleFunc("GET /link/{file}", a.serveLinkBinary)
+	mux.Handle("POST /v1/link/enroll", a.originOnly(a.serveStartEnrollment))
+	mux.Handle("POST /v1/link/enroll/poll", a.originOnly(a.servePollEnrollment))
+	mux.Handle("GET /v1/link/enrollments", a.guard(a.serveListEnrollments))
+	mux.Handle("POST /v1/link/enrollments/{ref}/approve", a.guard(a.serveApproveEnrollment))
+	mux.Handle("POST /v1/link/enrollments/{ref}/deny", a.guard(a.serveDenyEnrollment))
 	mux.Handle("/mcp", a.guardScoped(true, a.serveMCP))
 	mux.Handle("GET /v1/me", a.guard(a.serveMe))
 	mux.Handle("GET /v1/users", a.guard(a.serveListUsers))

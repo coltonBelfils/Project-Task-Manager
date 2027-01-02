@@ -28,6 +28,7 @@ func TestOnlyServerAndOperatorCommands(t *testing.T) {
 		"dispatch requests", "dispatch retry", "dispatch run", "dispatch runs", "dispatch settings",
 		"export",
 		"import",
+		"link", "link approve", "link deny", "link pending",
 		"mcp",
 		"project", "project create", "project list",
 		"serve",

@@ -22,7 +22,7 @@ import (
 )
 
 func (a *App) newMCPCmd() *cobra.Command {
-	var cwdFlag, httpAddr, worker, publicURL string
+	var cwdFlag, httpAddr, worker, publicURL, webURL string
 	var allowOrigins []string
 	var noAuth, trustProxy bool
 
@@ -68,8 +68,8 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 			}
 
 			if httpAddr == "" {
-				if noAuth || len(allowOrigins) > 0 || publicURL != "" || trustProxy {
-					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --allow-origin, --public-url and --trust-proxy require --http", "")
+				if noAuth || len(allowOrigins) > 0 || publicURL != "" || webURL != "" || trustProxy {
+					return model.NewAppError(model.ErrCodeValidation, "--no-auth, --allow-origin, --public-url, --web-url and --trust-proxy require --http", "")
 				}
 				st, err := a.serverStore(ctx)
 				if err != nil {
@@ -110,6 +110,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 			}
 
 			pubURL := cmp.Or(strings.TrimSpace(publicURL), server.PublicURL)
+			wURL := cmp.Or(strings.TrimSpace(webURL), server.WebURL)
 			if !cmd.Flags().Changed("trust-proxy") {
 				trustProxy = server.TrustProxy
 			}
@@ -127,6 +128,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 				MCP:              opts,
 				LinkDir:          filepath.Join(filepath.Dir(dbPath), "link"),
 				PublicURL:        pubURL,
+				WebURL:           wURL,
 				TrustProxy:       trustProxy,
 				Logger:           log.New(a.ErrOut, "ptm mcp: ", log.LstdFlags),
 			})
@@ -158,6 +160,7 @@ URLs; without it, X-Forwarded-Host/Proto/For headers are trusted only from loopb
 	cmd.Flags().StringVar(&worker, "worker", "", "Serve worker mode for one task: only ptm_task and ptm_finish (agent name: $PTM_WORKER_AGENT or --actor-name)")
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "Skip auth for --http and act as the local user (loopback addresses only)")
 	cmd.Flags().StringVar(&publicURL, "public-url", "", "Canonical public base URL for install scripts and worker URLs (or $PTM_PUBLIC_URL; e.g. https://ptm.example.com:8443)")
+	cmd.Flags().StringVar(&webURL, "web-url", "", "Optional Web UI base URL for device-code enrollment approval links (or $PTM_WEB_URL; e.g. https://ptm.example.com)")
 	cmd.Flags().BoolVar(&trustProxy, "trust-proxy", false, "Trust X-Forwarded-Host/Proto/For headers from non-loopback proxies (or $PTM_TRUST_PROXY=1)")
 	return cmd
 }

@@ -239,6 +239,10 @@ var modeVariants = map[string][][]string{
 		{"task", "resolution", "by_user", "ack_stale"},
 		{"tier_change", "approve", "by_user"},
 	},
+	"ptm_guide": {
+		{"topic"},
+		{"skill"},
+	},
 	"ptm_find": {
 		{"query", "match", "limit", "offset", "fields", "compact", "all_projects"},
 		{"ready", "parent", "owner_role", "difficulty", "limit", "offset", "fields", "compact", "all_projects"},

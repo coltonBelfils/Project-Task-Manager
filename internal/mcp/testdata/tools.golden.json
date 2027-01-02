@@ -1511,7 +1511,7 @@
   },
   {
     "name": "ptm_guide",
-    "description": "Return the ptm agent guide: no topic for the short core guide; \"reference\" for fields and error codes; \"setup\" (with project) to set up or refresh ptm in a repository.",
+    "description": "Return the ptm agent guide or a craft playbook: no args for core; \"topic\" for a section (\"craft\" indexes playbooks, \"setup\" with project sets up a repo); \"skill\" for one craft playbook.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1522,6 +1522,18 @@
           "type": "string"
         },
         "project": {
+          "type": "string"
+        },
+        "skill": {
+          "description": "Optional bundled craft playbook to load on demand.",
+          "enum": [
+            "engineering-craft",
+            "ui-ux-craft",
+            "spec-and-interview",
+            "review-and-security",
+            "testing-craft",
+            "simplify-and-refactor"
+          ],
           "type": "string"
         },
         "topic": {

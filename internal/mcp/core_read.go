@@ -531,9 +531,10 @@ func (s *Server) projectLifecycle(ctx context.Context, in projectLifecycleArgs) 
 func (c *toolCatalog) addGuideTool() {
 	c.add(Tool{
 		Name:        "ptm_guide",
-		Description: "Return the ptm agent guide: no topic for the short core guide; \"reference\" for fields and error codes; \"setup\" (with project) to set up or refresh ptm in a repository.",
+		Description: "Return the ptm agent guide or a craft playbook: no args for core; \"topic\" for a section (\"craft\" indexes playbooks, \"setup\" with project sets up a repo); \"skill\" for one craft playbook.",
 		InputSchema: objSchema(map[string]any{
 			"topic":   strProp("Optional topic (default core).", docs.GuideTopics...),
+			"skill":   strProp("Optional bundled craft playbook to load on demand.", docs.CraftSkillNames()...),
 			"project": strProp("With topic setup: the project key to put in AGENTS.md."),
 			"cwd":     cwdProp(),
 		}),
@@ -541,17 +542,42 @@ func (c *toolCatalog) addGuideTool() {
 	}, func(s *Server, ctx context.Context, raw json.RawMessage) (any, error) {
 		var in struct {
 			Topic   string `json:"topic"`
+			Skill   string `json:"skill"`
 			Project string `json:"project"`
 			CWD     string `json:"cwd"`
 		}
 		if err := decodeArgs(raw, &in); err != nil {
 			return nil, err
 		}
+		topic := strings.TrimSpace(in.Topic)
+		skill := strings.TrimSpace(in.Skill)
+		if topic != "" && skill != "" {
+			return nil, model.NewAppError(
+				model.ErrCodeValidation,
+				"pass either topic or skill, not both",
+				"Use topic for a guide section or skill for a bundled craft playbook.",
+			)
+		}
+		if skill != "" {
+			cs, ok := docs.CraftSkillByName(skill)
+			if !ok {
+				return nil, model.NewAppError(
+					model.ErrCodeValidation,
+					fmt.Sprintf("unknown craft skill %q", in.Skill),
+					fmt.Sprintf("Valid skills: %s.", strings.Join(docs.CraftSkillNames(), ", ")),
+				)
+			}
+			body, _ := docs.CraftSkillBody(cs.Name)
+			return map[string]any{
+				"skill":   cs.Name,
+				"content": body,
+			}, nil
+		}
 		key := s.resolveProjectOptional(ctx, in.Project, in.CWD)
 		if p, err := s.store.GetProject(ctx, key); key != "" && err == nil {
 			key = p.Key
 		}
-		content, ok := s.guideTopic(in.Topic, key)
+		content, ok := s.guideTopic(topic, key)
 		if !ok {
 			return nil, model.NewAppError(
 				model.ErrCodeValidation,
@@ -560,7 +586,7 @@ func (c *toolCatalog) addGuideTool() {
 			)
 		}
 		return map[string]any{
-			"topic":   strings.TrimSpace(in.Topic),
+			"topic":   topic,
 			"content": content,
 		}, nil
 	})

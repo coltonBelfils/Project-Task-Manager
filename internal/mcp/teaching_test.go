@@ -33,6 +33,9 @@ func TestTeachingTextNamesOnlyCoreTools(t *testing.T) {
 		}
 		texts["guide topic "+topic] = content
 	}
+	for _, s := range docs.CraftSkills() {
+		texts["skill "+s.Name] = s.Content
+	}
 	if len(srv.catalog.hidden) < 30 {
 		t.Fatalf("expected the legacy aliases to be hidden, got %d", len(srv.catalog.hidden))
 	}

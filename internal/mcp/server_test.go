@@ -656,6 +656,30 @@ func TestGuideResources(t *testing.T) {
 			t.Errorf("%s: %+v", uri, rpcErr)
 		}
 	}
+	for _, name := range docs.CraftSkillNames() {
+		want, ok := docs.CraftSkillBody(name)
+		if !ok {
+			t.Fatalf("CraftSkillBody(%q) missing", name)
+		}
+		if got := read("ptm://skill/" + name); got != want {
+			t.Errorf("ptm://skill/%s does not match CraftSkillBody", name)
+		}
+	}
+	for _, uri := range []string{"ptm://skill/bogus", "ptm://skill/", "ptm://skill/a/b", "ptm://skill/ptm"} {
+		if _, rpcErr := srv.readResource(t.Context(), uri); rpcErr == nil || rpcErr.Code != codeResourceNotFound {
+			t.Errorf("%s: %+v", uri, rpcErr)
+		}
+	}
+	gp, rpcErr := srv.getPrompt("ptm_guide", map[string]string{"skill": "testing-craft"})
+	if rpcErr != nil || len(gp.Messages) != 1 || !strings.Contains(gp.Messages[0].Content.Text, "# Testing Craft") {
+		t.Fatalf("ptm_guide prompt with skill failed: %+v %+v", gp, rpcErr)
+	}
+	if _, rpcErr := srv.getPrompt("ptm_guide", map[string]string{"skill": "bogus"}); rpcErr == nil || rpcErr.Code != codeInvalidParams {
+		t.Errorf("expected invalid params for unknown skill prompt, got %+v", rpcErr)
+	}
+	if _, rpcErr := srv.getPrompt("ptm_guide", map[string]string{"topic": "craft", "skill": "testing-craft"}); rpcErr == nil || rpcErr.Code != codeInvalidParams {
+		t.Errorf("expected invalid params for both topic and skill prompt, got %+v", rpcErr)
+	}
 }
 
 func TestResourcesAndPrompts(t *testing.T) {
@@ -697,8 +721,8 @@ func TestResourcesAndPrompts(t *testing.T) {
 		ResourceTemplates []ResourceTemplate `json:"resourceTemplates"`
 	}
 	_ = json.Unmarshal(resps[1].Result, &rtl)
-	if len(rtl.ResourceTemplates) != 3 {
-		t.Fatalf("expected 3 resource templates, got %+v", rtl.ResourceTemplates)
+	if len(rtl.ResourceTemplates) != 4 {
+		t.Fatalf("expected 4 resource templates, got %+v", rtl.ResourceTemplates)
 	}
 
 	for idx := 2; idx <= 6; idx++ {

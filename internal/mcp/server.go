@@ -561,6 +561,12 @@ var resourceTemplates = []ResourceTemplate{
 		MimeType:    "text/markdown",
 	},
 	{
+		URITemplate: "ptm://skill/{name}",
+		Name:        "PTM Craft Skill Playbook",
+		Description: "One bundled craft playbook: " + strings.Join(docs.CraftSkillNames(), ", ") + ".",
+		MimeType:    "text/markdown",
+	},
+	{
 		URITemplate: "ptm://project/{key}",
 		Name:        "PTM Project Summary",
 		Description: "Project metadata and task health counters for a project key or slug.",
@@ -629,6 +635,18 @@ func (s *Server) readResource(ctx context.Context, uri string) (ResourceContents
 	if topic, ok := strings.CutPrefix(uri, "ptm://guide/"); ok {
 		content, ok := s.guideTopic(topic, "")
 		if !ok || strings.TrimSpace(topic) == "" {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		return ResourceContents{URI: uri, MimeType: "text/markdown", Text: content}, nil
+	}
+
+	if name, ok := strings.CutPrefix(uri, "ptm://skill/"); ok {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.Contains(name, "/") {
+			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
+		}
+		content, ok := docs.CraftSkillBody(name)
+		if !ok {
 			return ResourceContents{}, &jsonRPCError{Code: codeResourceNotFound, Message: fmt.Sprintf("resource %q not found", uri)}
 		}
 		return ResourceContents{URI: uri, MimeType: "text/markdown", Text: content}, nil
@@ -708,9 +726,10 @@ var promptList = []Prompt{
 	},
 	{
 		Name:        "ptm_guide",
-		Description: "Load the ptm agent guide (the core guide, a focused topic, or all of it).",
+		Description: "Load the ptm agent guide (core, a focused topic, or all) or one bundled craft playbook.",
 		Arguments: []PromptArgument{
-			{Name: "topic", Description: "Optional topic: core (default), planning, user, notes, staleness, replanning, reference, cli, remote, team, git, dispatch, feedback, setup, or all."},
+			{Name: "topic", Description: "Optional topic (default core): " + strings.Join(docs.GuideTopics, ", ") + "."},
+			{Name: "skill", Description: "Optional craft playbook: " + strings.Join(docs.CraftSkillNames(), ", ") + "."},
 		},
 	},
 }
@@ -753,7 +772,32 @@ func (s *Server) getPrompt(name string, args map[string]string) (GetPromptResult
 		}, nil
 
 	case "ptm_guide":
-		topic := args["topic"]
+		topic := strings.TrimSpace(args["topic"])
+		skill := strings.TrimSpace(args["skill"])
+		if topic != "" && skill != "" {
+			return GetPromptResult{}, &jsonRPCError{
+				Code:    codeInvalidParams,
+				Message: "pass either topic or skill, not both",
+			}
+		}
+		if skill != "" {
+			content, ok := docs.CraftSkillBody(skill)
+			if !ok {
+				return GetPromptResult{}, &jsonRPCError{
+					Code:    codeInvalidParams,
+					Message: fmt.Sprintf("unknown craft skill %q (valid: %s)", skill, strings.Join(docs.CraftSkillNames(), ", ")),
+				}
+			}
+			return GetPromptResult{
+				Description: "ptm craft playbook: " + strings.ToLower(skill),
+				Messages: []PromptMessage{
+					{
+						Role:    "user",
+						Content: ContentBlock{Type: "text", Text: content},
+					},
+				},
+			}, nil
+		}
 		content, ok := s.guideTopic(topic, "")
 		if !ok {
 			return GetPromptResult{}, &jsonRPCError{

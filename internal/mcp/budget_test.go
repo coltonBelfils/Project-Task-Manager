@@ -42,12 +42,14 @@ func TestTokenBudget(t *testing.T) {
 	}
 	hosted := NewServer(newTestStore(t), hostedOptions("budget-agent"))
 	check("initialize", len(result(hosted, "initialize")), 1350)
-	check("tools/list", len(result(hosted, "tools/list")), 32000) // PTM-871: 31800; PTM-1010: global notes params/actions (+244)
+	check("tools/list", len(result(hosted, "tools/list")), 32260) // PTM-871: 31800; PTM-1010: global notes (+244); PTM-1023: ptm_guide.skill (+241)
 	check("serverInstructions", len(serverInstructions), 1070)
 	check("AGENTS_SNIPPET.md", len(docs.AgentsSnippet), 1500) // PTM-1008 added the compact engineering craft & ownership anchor (+339)
 	check("SKILL.md", len(docs.SkillMD), 1050)
 	// PTM-247 raised core 5600→6150; PTM-1012 added `craft` topic (+9).
 	check("ptm_guide core", len(docs.GuideCore()), 6250)
+	// PTM-1023: compact progressive-disclosure index of bundled craft playbooks.
+	check("ptm_guide craft", len(docs.CraftGuide()), 1500)
 	// PTM-873 cut the whole guide from 59033. PTM-1004 added dispatch (+2298). PTM-1012 added global notes & craft docs (+755).
 	check("ptm_guide all", len(docs.AgentGuide), 33700)
 	prompt, rpcErr := srv.getPrompt("ptm_session_start", map[string]string{"project": "FB"})

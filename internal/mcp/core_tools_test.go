@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"ptm/docs"
 	"ptm/internal/model"
 	"ptm/internal/store"
 )
@@ -533,14 +534,31 @@ func TestGlobalNotesAndCraftGuideMCP(t *testing.T) {
 		t.Fatalf("ptm_start leaked worker/review note titles: %v", started.Context.NoteTitles)
 	}
 
-	// ptm_guide {topic: "craft"} serves combined playbook without frontmatter.
+	// ptm_guide {topic: "craft"} serves compact playbook index without frontmatter.
 	var guide struct {
+		Topic   string `json:"topic"`
+		Skill   string `json:"skill"`
 		Content string `json:"content"`
 	}
 	mustToolJSON(t, srv, "ptm_guide", map[string]any{"topic": "craft"}, &guide)
-	if strings.HasPrefix(guide.Content, "---") || !strings.Contains(guide.Content, "Engineering Craft") || !strings.Contains(guide.Content, "UI/UX") {
-		t.Fatalf("unexpected craft guide: %.200s", guide.Content)
+	if guide.Topic != "craft" || strings.HasPrefix(guide.Content, "---") || !strings.Contains(guide.Content, "ptm_guide {skill:") {
+		t.Fatalf("unexpected craft guide index: %+v", guide)
 	}
+	for _, name := range docs.CraftSkillNames() {
+		if !strings.Contains(guide.Content, "`"+name+"`") {
+			t.Errorf("craft guide index missing skill %q:\n%s", name, guide.Content)
+		}
+		var sg struct {
+			Skill   string `json:"skill"`
+			Content string `json:"content"`
+		}
+		mustToolJSON(t, srv, "ptm_guide", map[string]any{"skill": name}, &sg)
+		if sg.Skill != name || strings.TrimSpace(sg.Content) == "" || strings.HasPrefix(sg.Content, "---") {
+			t.Errorf("ptm_guide {skill: %q} returned invalid response: %+v", name, sg)
+		}
+	}
+	expectToolAppError(t, srv, "ptm_guide", map[string]any{"skill": "bogus"}, model.ErrCodeValidation)
+	expectToolAppError(t, srv, "ptm_guide", map[string]any{"topic": "craft", "skill": "testing-craft"}, model.ErrCodeValidation)
 }
 
 func TestDiscoveredFromMCP(t *testing.T) {

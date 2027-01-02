@@ -58,7 +58,7 @@ type mcpEntry struct {
 // scanners find a harness's ptm entry, and say which file it is in or would be.
 var scanners = map[string]func(s ScanOptions) (entry *mcpEntry, config, detail string){
 	Claude.ID:      scanClaude,
-	Antigravity.ID: scanJSONFiles(Antigravity),
+	Antigravity.ID: scanAntigravity,
 	Codex.ID:       scanCodex,
 	Cursor.ID:      scanJSONFiles(Cursor),
 }
@@ -274,6 +274,53 @@ func scanClaude(s ScanOptions) (*mcpEntry, string, string) {
 		detail = joinDetail(detail, "user scope")
 	}
 	return e, tildePath(s.Home, path), detail
+}
+
+func scanAntigravity(s ScanOptions) (*mcpEntry, string, string) {
+	entry, cfg, detail := scanJSONFiles(Antigravity)(s)
+	if msg := t3AntigravityProfileIssue(s.Home, s.Server); msg != "" {
+		detail = joinDetail(detail, msg)
+	}
+	return entry, cfg, detail
+}
+
+// t3AntigravityProfileIssue checks whether every T3 Code Antigravity profile's
+// config/mcp_config.json matches ~/.gemini/config/mcp_config.json (typically via symlink) or
+// holds an up-to-date ptm entry for server.
+func t3AntigravityProfileIssue(home, server string) string {
+	profiles := T3AntigravityProfiles(home)
+	if len(profiles) == 0 {
+		return ""
+	}
+	baseInfo, baseErr := os.Stat(filepath.Join(home, Antigravity.mcp[0]))
+	var outOfSync []string
+	for _, profile := range profiles {
+		profPath := filepath.Join(profile, "config", "mcp_config.json")
+		profInfo, profErr := os.Stat(profPath)
+		if profErr != nil {
+			outOfSync = append(outOfSync, filepath.Base(profile))
+			continue
+		}
+		if baseErr == nil && os.SameFile(baseInfo, profInfo) {
+			continue
+		}
+		servers, pDetail, ok := readMCPServers(profPath)
+		if !ok || pDetail != "" {
+			outOfSync = append(outOfSync, filepath.Base(profile))
+			continue
+		}
+		e, _ := pickPTM(servers, server)
+		if e == nil || e.disabled || e.url == "" || (server != "" && !sameServer(e.url, server)) {
+			outOfSync = append(outOfSync, filepath.Base(profile))
+		}
+	}
+	if len(outOfSync) == 0 {
+		return ""
+	}
+	if len(outOfSync) == 1 {
+		return "T3 Antigravity profile " + outOfSync[0] + " mcp_config.json is missing or out of sync"
+	}
+	return "T3 Antigravity profiles (" + strings.Join(outOfSync, ", ") + ") mcp_config.json missing or out of sync"
 }
 
 func scanJSONFiles(h Harness) func(ScanOptions) (*mcpEntry, string, string) {

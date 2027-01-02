@@ -34,6 +34,7 @@ func byHarness(list []Status) map[string]Status {
 }
 
 func TestScanClassifies(t *testing.T) {
+	t.Setenv("T3CODE_HOME", "")
 	home := t.TempDir()
 	// Claude Code: user scope OK.
 	writeFixture(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{"ptm":{"type":"http","url":"`+testServer+`/mcp?k=secret","headers":{"Authorization":"Bearer `+testToken+`"}}}}`)
@@ -91,6 +92,7 @@ Authorization = "Bearer `+testToken+`"
 }
 
 func TestScanMissingAndNotInstalled(t *testing.T) {
+	t.Setenv("T3CODE_HOME", "")
 	home := t.TempDir()
 	writeFixture(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{"github":{"type":"http","url":"https://api.github.com/mcp"}}}`)
 	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
@@ -144,6 +146,7 @@ func TestScanClaudeScopes(t *testing.T) {
 }
 
 func TestScanFindsRenamedEntryAndBadJSON(t *testing.T) {
+	t.Setenv("T3CODE_HOME", "")
 	home := t.TempDir()
 	writeFixture(t, filepath.Join(home, ".cursor", "mcp.json"), `{"mcpServers":{"tasks":{"url":"`+testServer+`/mcp/"}}}`)
 	writeFixture(t, filepath.Join(home, ".gemini", "config", "mcp_config.json"), `{not json`)
@@ -154,6 +157,63 @@ func TestScanFindsRenamedEntryAndBadJSON(t *testing.T) {
 	if got["antigravity"].Status != MCPMissing || !strings.Contains(got["antigravity"].Detail, "cannot parse") {
 		t.Errorf("antigravity %+v", got["antigravity"])
 	}
+}
+
+func TestScanT3AntigravityProfiles(t *testing.T) {
+	t.Setenv("T3CODE_HOME", "")
+
+	t.Run("synced symlink has no warning", func(t *testing.T) {
+		home := t.TempDir()
+		base := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+		writeFixture(t, base, `{"mcpServers":{"ptm":{"serverUrl":"`+testServer+`/mcp"}}}`)
+		profCfg := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "p1", "config")
+		if err := os.MkdirAll(profCfg, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(base, filepath.Join(profCfg, "mcp_config.json")); err != nil {
+			t.Fatal(err)
+		}
+		got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))["antigravity"]
+		if !got.Installed || got.Status != MCPOK || got.Detail != "" {
+			t.Fatalf("antigravity = %+v", got)
+		}
+	})
+
+	t.Run("missing profile mcp_config.json is flagged", func(t *testing.T) {
+		home := t.TempDir()
+		writeFixture(t, filepath.Join(home, ".gemini", "config", "mcp_config.json"), `{"mcpServers":{"ptm":{"serverUrl":"`+testServer+`/mcp"}}}`)
+		profDir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "p1")
+		if err := os.MkdirAll(profDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))["antigravity"]
+		if !got.Installed || got.Status != MCPOK || !strings.Contains(got.Detail, "missing or out of sync") {
+			t.Fatalf("antigravity = %+v", got)
+		}
+	})
+
+	t.Run("diverged separate file is flagged", func(t *testing.T) {
+		home := t.TempDir()
+		writeFixture(t, filepath.Join(home, ".gemini", "config", "mcp_config.json"), `{"mcpServers":{"ptm":{"serverUrl":"`+testServer+`/mcp"}}}`)
+		writeFixture(t, filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "p1", "config", "mcp_config.json"),
+			`{"mcpServers":{"ptm":{"serverUrl":"https://old.example/mcp"}}}`)
+		got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))["antigravity"]
+		if !got.Installed || !strings.Contains(got.Detail, "missing or out of sync") {
+			t.Fatalf("antigravity = %+v", got)
+		}
+	})
+
+	t.Run("t3-only antigravity install counts as installed and missing", func(t *testing.T) {
+		home := t.TempDir()
+		profDir := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "p1")
+		if err := os.MkdirAll(profDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got := byHarness(Scan(ScanOptions{Home: home, Server: testServer, LookPath: noBinaries}))["antigravity"]
+		if !got.Installed || got.Status != MCPMissing || !strings.Contains(got.Detail, "missing or out of sync") {
+			t.Fatalf("antigravity = %+v", got)
+		}
+	})
 }
 
 func TestSameServer(t *testing.T) {

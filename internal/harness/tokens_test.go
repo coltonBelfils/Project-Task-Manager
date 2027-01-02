@@ -57,3 +57,22 @@ func TestTokenCandidatesSkipWorkerTokens(t *testing.T) {
 		t.Fatalf("candidates: %+v", got)
 	}
 }
+
+func TestSaveServer(t *testing.T) {
+	home := t.TempDir()
+	path, err := SaveServer(home, "  https://pi.example.ts.net:8443/mcp/  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://pi.example.ts.net:8443"
+	if b, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(b)) != want {
+		t.Fatalf("prime-remote = %q, %v; want %q", b, err, want)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("prime-remote mode = %v, %v; want 0600", st.Mode(), err)
+	}
+	// Saving the same normalized URL is a no-op.
+	if path2, err := SaveServer(home, want); err != nil || path2 != path {
+		t.Fatalf("second SaveServer = %q, %v", path2, err)
+	}
+}

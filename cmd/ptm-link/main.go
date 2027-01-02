@@ -88,12 +88,17 @@ func find(name string) string {
 }
 
 // scanHarnesses checks each agent harness's ptm MCP entry against the configured server, with
-// the current directory as the project for Claude Code's project scopes.
-func scanHarnesses() []harness.Status {
+// the current directory as the project for Claude Code's project scopes. serverOverride is used
+// only when prime-remote / $PTM_LINK_SERVER / $PTM_REMOTE_URL are unset (e.g. from the daemon).
+func scanHarnesses(serverOverride string) []harness.Status {
 	home, _ := os.UserHomeDir()
 	dir, _ := os.Getwd()
+	server := config.LoadLinkConfig().Server
+	if server == "" {
+		server = serverOverride
+	}
 	return harness.Scan(harness.ScanOptions{Home: home, Dir: dir,
-		Server: config.LoadLinkConfig().Server,
+		Server: server,
 		LookPath: func(name string) (string, error) {
 			if p := find(name); p != "" {
 				return p, nil
@@ -142,8 +147,14 @@ func run(args []string) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		harnesses := scanHarnesses()
 		r, err := link.Ask(socketPath(), link.Request{Event: "status"}, 2*time.Second)
+		serverOverride := ""
+		if st, ok := r.Status.(map[string]any); ok {
+			if s, ok := st["server"].(string); ok {
+				serverOverride = s
+			}
+		}
+		harnesses := scanHarnesses(serverOverride)
 		if *asJSON {
 			b, _ := json.MarshalIndent(map[string]any{"link": r.Status, "harnesses": harnesses}, "", "  ")
 			fmt.Println(string(b))
@@ -314,6 +325,67 @@ func runAll(cmds [][]string) error {
 	return nil
 }
 
+func isEphemeralPathDir(dir string) bool {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return true
+	}
+	clean := filepath.Clean(dir)
+	lower := strings.ToLower(clean)
+	if strings.Contains(lower, "rm-guard") {
+		return true
+	}
+	tmpPrefixes := []string{"/tmp", "/private/tmp", "/var/tmp", "/var/folders"}
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+		tmpPrefixes = append(tmpPrefixes, filepath.Clean(tmp))
+	}
+	for _, p := range tmpPrefixes {
+		if clean == p || strings.HasPrefix(clean, p+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeServicePath removes ephemeral temp/agent-wrapper directories, deduplicates entries
+// while preserving order, and ensures standard tool bin directories are present so launchd and
+// systemd services can always find ptm-link, t3, agy, claude, and standard tools.
+func sanitizeServicePath(rawPath, home, exeDir string) string {
+	return sanitizeServicePathFor(runtime.GOOS, rawPath, home, exeDir)
+}
+
+func sanitizeServicePathFor(goos, rawPath, home, exeDir string) string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if isEphemeralPathDir(dir) {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	for _, entry := range strings.Split(rawPath, string(os.PathListSeparator)) {
+		add(entry)
+	}
+	add(exeDir)
+	if home != "" {
+		add(filepath.Join(home, ".local", "bin"))
+	}
+	if goos == "darwin" {
+		add("/opt/homebrew/bin")
+	} else if fi, err := os.Stat("/opt/homebrew/bin"); err == nil && fi.IsDir() {
+		add("/opt/homebrew/bin")
+	}
+	for _, d := range []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		add(d)
+	}
+	return strings.Join(out, string(os.PathListSeparator))
+}
+
 func install(server, machine string) error {
 	path, start, stop, err := service()
 	if err != nil {
@@ -323,18 +395,20 @@ func install(server, machine string) error {
 	if err != nil {
 		return err
 	}
-	for _, v := range []string{exe, server, machine, os.Getenv("PATH")} {
+	home, _ := os.UserHomeDir()
+	svcPath := sanitizeServicePath(os.Getenv("PATH"), home, filepath.Dir(exe))
+	for _, v := range []string{exe, server, machine, svcPath} {
 		if strings.ContainsAny(v, "\"\n%<>&") {
 			return fmt.Errorf("cannot write %q into a service file", v)
 		}
 	}
-	body := fmt.Sprintf(unit, exe, server, machine, os.Getenv("PATH"))
+	body := fmt.Sprintf(unit, exe, server, machine, svcPath)
 	if runtime.GOOS == "darwin" {
 		logs := filepath.Join(filepath.Dir(socketPath()), "ptm-link.log")
 		if err := os.MkdirAll(filepath.Dir(logs), 0o700); err != nil {
 			return err
 		}
-		body = fmt.Sprintf(plist, exe, server, machine, os.Getenv("PATH"), logs)
+		body = fmt.Sprintf(plist, exe, server, machine, svcPath, logs)
 		if _, err := os.Stat(path); err == nil {
 			_ = runAll(stop)
 		}
@@ -420,6 +494,11 @@ func setup(server, machine string) error {
 		return err
 	}
 	fmt.Println("Saved the token in", path)
+	spath, err := harness.SaveServer(home, server)
+	if err != nil {
+		return err
+	}
+	fmt.Println("Saved the server address in", spath)
 
 	if err := install(server, machine); err != nil {
 		return err

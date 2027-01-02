@@ -84,3 +84,18 @@ func SaveToken(home, tok string) (string, error) {
 	}
 	return path, os.WriteFile(path, []byte(tok+"\n"), 0o600)
 }
+
+// SaveServer writes the normalized server base URL (without a trailing /mcp or slash) to
+// ~/.config/ptm/prime-remote so ptm-link status and doctor know the canonical server.
+func SaveServer(home, server string) (string, error) {
+	base := strings.TrimRight(strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(server), "/"), "/mcp"), "/")
+	dir := config.DirIn(home)
+	path := filepath.Join(dir, "prime-remote")
+	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == base {
+		return path, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return path, os.WriteFile(path, []byte(base+"\n"), 0o600)
+}

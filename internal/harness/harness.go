@@ -44,7 +44,13 @@ func (h Harness) Dir(home string) string {
 func (h Harness) HooksFile(home string) string { return filepath.Join(home, h.hooks) }
 
 func (h Harness) installed(home string) bool {
-	return exists(h.Dir(home)) || h.ID == Claude.ID && exists(filepath.Join(home, h.mcp[0]))
+	if exists(h.Dir(home)) {
+		return true
+	}
+	if h.ID == Claude.ID && exists(filepath.Join(home, h.mcp[0])) {
+		return true
+	}
+	return h.ID == Antigravity.ID && len(T3AntigravityProfiles(home)) > 0
 }
 
 func mcpFiles() []string {
